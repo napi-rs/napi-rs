@@ -625,35 +625,39 @@ mod tests {
     forget(wrapped);
 
     // `check_class_identity` also rejects untracked / foreign pointers for
-    // `#[napi(disposable)]` classes (including disposable ZSTs).
-    struct DisposableA(#[allow(dead_code)] u64);
-    struct DisposableEmpty;
-    crate::bindgen_runtime::register_disposable_class(TypeId::of::<DisposableA>(), "DisposableA");
-    crate::bindgen_runtime::register_disposable_class(
-      TypeId::of::<DisposableEmpty>(),
-      "DisposableEmpty",
-    );
+    // `#[napi(disposable)]` classes (including disposable ZSTs). Under `noop`,
+    // `register_disposable_class` does nothing, so no class is disposable.
+    #[cfg(not(feature = "noop"))]
+    {
+      struct DisposableA(#[allow(dead_code)] u64);
+      struct DisposableEmpty;
+      crate::bindgen_runtime::register_disposable_class(TypeId::of::<DisposableA>(), "DisposableA");
+      crate::bindgen_runtime::register_disposable_class(
+        TypeId::of::<DisposableEmpty>(),
+        "DisposableEmpty",
+      );
 
-    let mut disp_val = DisposableA(1);
-    let disp_ptr: *mut c_void = (&mut disp_val as *mut DisposableA).cast();
-    assert!(check_class_identity::<DisposableA>(disp_ptr, || "DisposableA").is_err());
-    assert!(check_class_identity::<DisposableEmpty>(disp_ptr, || "DisposableEmpty").is_err());
+      let mut disp_val = DisposableA(1);
+      let disp_ptr: *mut c_void = (&mut disp_val as *mut DisposableA).cast();
+      assert!(check_class_identity::<DisposableA>(disp_ptr, || "DisposableA").is_err());
+      assert!(check_class_identity::<DisposableEmpty>(disp_ptr, || "DisposableEmpty").is_err());
 
-    record(disp_ptr, None);
-    assert!(check_class_identity::<DisposableA>(disp_ptr, || "DisposableA").is_err());
-    assert!(check_class_identity::<DisposableEmpty>(disp_ptr, || "DisposableEmpty").is_err());
+      record(disp_ptr, None);
+      assert!(check_class_identity::<DisposableA>(disp_ptr, || "DisposableA").is_err());
+      assert!(check_class_identity::<DisposableEmpty>(disp_ptr, || "DisposableEmpty").is_err());
 
-    let disp_a_id = class_id_of::<DisposableA>().unwrap();
-    record(disp_ptr, disp_a_id);
-    assert!(check_class_identity::<DisposableA>(disp_ptr, || "DisposableA").is_ok());
-    assert!(check_class_identity::<DisposableEmpty>(disp_ptr, || "DisposableEmpty").is_err());
+      let disp_a_id = class_id_of::<DisposableA>().unwrap();
+      record(disp_ptr, disp_a_id);
+      assert!(check_class_identity::<DisposableA>(disp_ptr, || "DisposableA").is_ok());
+      assert!(check_class_identity::<DisposableEmpty>(disp_ptr, || "DisposableEmpty").is_err());
 
-    let disp_empty_id = class_id_of::<DisposableEmpty>().unwrap();
-    record(disp_ptr, disp_empty_id);
-    assert!(check_class_identity::<DisposableEmpty>(disp_ptr, || "DisposableEmpty").is_ok());
-    assert!(check_class_identity::<DisposableA>(disp_ptr, || "DisposableA").is_err());
+      let disp_empty_id = class_id_of::<DisposableEmpty>().unwrap();
+      record(disp_ptr, disp_empty_id);
+      assert!(check_class_identity::<DisposableEmpty>(disp_ptr, || "DisposableEmpty").is_ok());
+      assert!(check_class_identity::<DisposableA>(disp_ptr, || "DisposableA").is_err());
 
-    forget(disp_ptr);
+      forget(disp_ptr);
+    }
   }
 
   #[test]
@@ -690,13 +694,18 @@ mod tests {
     assert!(!is_disposed_sentinel_of::<SentinelA>(b));
 
     // A disposed `SentinelA` is reported as disposed to `SentinelA` and as the
-    // wrong class to every other class, including zero-sized ones.
+    // wrong class to every other class, including zero-sized ones. Under
+    // `noop`, `register_disposable_class` does nothing, so the class has no
+    // disposable name and `SentinelA` gets the wrong-class message too.
     let err = check_class_identity::<SentinelA>(a, || "SentinelA").unwrap_err();
     assert_eq!(err.status, Status::InvalidArg);
+    #[cfg(not(feature = "noop"))]
     assert_eq!(
       err.reason,
       "Instance of `SentinelA` has already been disposed"
     );
+    #[cfg(feature = "noop")]
+    assert_eq!(err.reason, "Value is not an instance of class `SentinelA`");
     let err = check_class_identity::<SentinelB>(a, || "SentinelB").unwrap_err();
     assert_eq!(err.reason, "Value is not an instance of class `SentinelB`");
     let err = check_class_identity::<ClassA>(a, || "ClassA").unwrap_err();
