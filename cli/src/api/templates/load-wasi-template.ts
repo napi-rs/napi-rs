@@ -1728,10 +1728,13 @@ let __wasiReentryClosed = false
  * gives up) leaves that call spinning on this thread for good. The binding is
  * unusable after a crash disposal, so those calls are dropped.
  *
- * Known residual, still able to enter wasm after a crash disposal because emnapi
- * offers no hook for them: the \`FinalizationRegistry\` callbacks that free
- * external memory when GC collects a value (\`_free\`, the shared-buffer meta
- * release), threadsafe-function dispatch of \`async-send\` type 1 and
+ * emnapi 2.0.0-beta.5 and later gate the rest themselves once the crash
+ * disposal has called \`Context.abort()\` (see
+ * \`__abortEmnapiContextAfterThreadCrash\`). Known residual on older emnapi,
+ * still able to enter wasm after a crash disposal because it offers no hook for
+ * them: the \`FinalizationRegistry\` callbacks that free external memory when
+ * GC collects a value (\`_free\`, the shared-buffer meta release),
+ * threadsafe-function dispatch of \`async-send\` type 1 and
  * \`_emnapi_next_tick\` (both \`Promise.resolve().then\`), and every deferred
  * call under emnapi 1.x, whose \`createContext\` ignores \`features\`.
  */
@@ -1860,7 +1863,9 @@ function __fillWasiThreadCrashError() {
  * the port again.
  *
  * The field is private in emnapi's typings, so read it defensively; a context
- * without it (a non-Node host, a future emnapi) is left alone.
+ * without it (a non-Node host, a future emnapi) is left alone. Only used for
+ * emnapi before 2.0.0-beta.5, whose context has no \`abort()\`: see
+ * \`__abortEmnapiContextAfterThreadCrash\`.
  */
 function __releaseEmnapiWaitingRequestHandle() {
   try {
@@ -1873,14 +1878,44 @@ function __releaseEmnapiWaitingRequestHandle() {
 }
 
 /**
+ * Stops emnapi itself from entering wasm again after a wasm thread died.
+ *
+ * \`@emnapi/runtime\` 2.0.0-beta.5 added \`Context.abort()\` for this. It runs no
+ * cleanup hook and does not enter wasm. It latches the context as aborted,
+ * which the 2.0.0-beta.5 core and plugins check before every deferred call into
+ * wasm (the \`FinalizationRegistry\` callbacks that free external memory,
+ * \`setImmediate\` / \`nextTick\` work, threadsafe-function dispatch, the
+ * finalizer queue); it drops the queued ones, turns a later
+ * \`Context.destroy()\` into a no-op, removes the \`beforeExit\` auto-destroy,
+ * and unrefs and closes the waiting-request port, so a Node event loop can exit
+ * on its own. A call into a binding export after this throws instead of
+ * entering wasm.
+ *
+ * A context without \`abort()\` (emnapi 1.x, 2.0.0-beta.2..4), or one whose
+ * \`abort()\` throws, gets the older private-field path: only the
+ * waiting-request port is released.
+ */
+function __abortEmnapiContextAfterThreadCrash() {
+  try {
+    const context = __emnapiContext
+    if (context && typeof context.abort === 'function') {
+      context.abort()
+      return
+    }
+  } catch {}
+  __releaseEmnapiWaitingRequestHandle()
+}
+
+/**
  * The public disposer after a wasm thread died. The normal chain drains async
  * work, runs the environment cleanup barrier and destroys the context — every
  * one of those re-enters wasm, and the barrier's shutdown waits for the dead
  * thread's work in a raw atomic wait. An app that handled the worker's error
  * and then disposes would block there for good. Only stop the workers, then
  * reject: the binding was not cleaned up and cannot be, so reporting success
- * would be a lie. The context is not destroyed — only its waiting-request port
- * is unrefed, so a Node event loop can exit on its own.
+ * would be a lie. The context is not destroyed: it is aborted, which also
+ * releases its waiting-request port, so a Node event loop can exit on its own.
+ * See \`__abortEmnapiContextAfterThreadCrash\`.
  *
  * Latched: every later call returns the same promise.
  */
@@ -1888,7 +1923,7 @@ function __disposeWasiBindingAfterThreadCrash() {
   if (__wasiThreadCrashDisposePromise) {
     return __wasiThreadCrashDisposePromise
   }
-  __releaseEmnapiWaitingRequestHandle()
+  __abortEmnapiContextAfterThreadCrash()
 ${releaseCurrentThreadHostTimers('  ')}\
   // No call into wasm after this: see \`__wasiSetImmediate\`.
   __wasiReentryClosed = true

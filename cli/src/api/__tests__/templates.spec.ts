@@ -2481,7 +2481,9 @@ return { crashed, cause: crashed ? __getWasiThreadCrashError().cause : undefined
  * `refCounter.refHandle` records 'port ref' / 'port unref', and every other
  * member records its name, so a step that touched the context shows up too.
  * `context` picks a context without a counter, one whose counter getter
- * throws, or no context at all.
+ * throws, or no context at all, or an emnapi 2.0.0-beta.5 context whose
+ * `abort()` records 'context.abort()' (or throws, with 'abort throws'). Reading
+ * `abort` itself is the feature check and is not recorded.
  */
 async function runWasiPublicDisposer(
   code: string,
@@ -2490,7 +2492,12 @@ async function runWasiPublicDisposer(
     errorEvent?: boolean
     fatalError?: boolean
     terminateThrows?: boolean
-    context?: 'no counter' | 'throwing counter' | 'none'
+    context?:
+      | 'no counter'
+      | 'throwing counter'
+      | 'none'
+      | 'abort'
+      | 'abort throws'
   },
   calls = 1,
 ): Promise<{
@@ -2529,6 +2536,21 @@ async function runWasiPublicDisposer(
         throw new Error('private field')
       },
     }
+  } else if (crash.context === 'abort') {
+    context = {
+      refCounter,
+      abort() {
+        steps.push('context.abort()')
+      },
+    }
+  } else if (crash.context === 'abort throws') {
+    context = {
+      refCounter,
+      abort() {
+        steps.push('context.abort() threw')
+        throw new Error('abort failed')
+      },
+    }
   } else if (crash.context !== 'none') {
     context = { refCounter }
   }
@@ -2538,7 +2560,7 @@ async function runWasiPublicDisposer(
     // make; record it.
     context = new Proxy(context, {
       get(target, key, receiver) {
-        if (key !== 'refCounter') {
+        if (key !== 'refCounter' && key !== 'abort') {
           steps.push(`context.${String(key)}`)
         }
         return Reflect.get(target, key, receiver)
@@ -2602,6 +2624,7 @@ ${generatedFunction(code, '__recordWasiThreadCrashError')}
 ${generatedFunction(code, '__getWasiThreadCrashError')}
 ${generatedFunction(code, '__fillWasiThreadCrashError')}
 ${generatedFunction(code, '__releaseEmnapiWaitingRequestHandle')}
+${generatedFunction(code, '__abortEmnapiContextAfterThreadCrash')}
 ${generatedFunction(code, '__disposeWasiBindingAfterThreadCrash')}
 ${generatedFunction(code, '__abortWasiDisposalIfThreadCrashed')}
 ${generatedFunction(code, '__settleWasiDisposalAfterThreadCrash')}
@@ -2713,16 +2736,16 @@ test('node WASI public disposer skips the wasm teardown after a thread crash', a
 // emnapi's Node Context refs a MessagePort (refCounter.refHandle) while async
 // work or threadsafe-function requests are in flight. The dead thread's requests
 // never finish, so after the crash disposal rejected nothing else was left
-// running and the port alone kept the process from exiting. The crash path
-// unrefs it without touching anything else on the context; the no-crash path
-// never touches it.
+// running and the port alone kept the process from exiting. On emnapi before
+// 2.0.0-beta.5 (no Context.abort()) the crash path unrefs it without touching
+// anything else on the context; the no-crash path never touches it.
 test('node WASI crash disposal releases the waiting-request port', async (t) => {
   const code = createWasiBinding('test', '@scope/test')
   const release = generatedFunction(code, '__releaseEmnapiWaitingRequestHandle')
   t.true(release.length > 0)
   t.true(
     generatedFunction(code, '__disposeWasiBindingAfterThreadCrash').includes(
-      '  __releaseEmnapiWaitingRequestHandle()\n  // No call into wasm after this: see `__wasiSetImmediate`.\n  __wasiReentryClosed = true\n  let workerResult\n',
+      '  __abortEmnapiContextAfterThreadCrash()\n  // No call into wasm after this: see `__wasiSetImmediate`.\n  __wasiReentryClosed = true\n  let workerResult\n',
     ),
     'released before the workers are terminated',
   )
@@ -2757,6 +2780,120 @@ test('node WASI crash disposal releases the waiting-request port', async (t) => 
   }
 })
 
+// emnapi 2.0.0-beta.5 added Context.abort(): it gates every deferred call emnapi
+// makes into wasm (FinalizationRegistry frees, setImmediate / nextTick work,
+// threadsafe-function dispatch, the finalizer queue) and releases the
+// waiting-request port itself, without running a cleanup hook. The crash
+// disposal calls it once, before the workers are terminated, and then leaves
+// the private counter alone. A context without it, or whose abort() throws,
+// keeps the older port release.
+test('threaded WASI crash disposal aborts an emnapi 2.0.0-beta.5 context', async (t) => {
+  const code = createWasiBinding('test', '@scope/test')
+  const abort = generatedFunction(code, '__abortEmnapiContextAfterThreadCrash')
+  t.true(abort.includes("typeof context.abort === 'function'"))
+  t.false(abort.includes('destroy'))
+  // Both threaded loaders share it.
+  t.is(
+    generatedFunction(
+      createWasiBrowserBinding('test'),
+      '__abortEmnapiContextAfterThreadCrash',
+    ),
+    abort,
+  )
+  t.true(
+    generatedFunction(
+      createWasiBrowserBinding('test'),
+      '__disposeWasiBindingAfterThreadCrash',
+    ).includes('  __abortEmnapiContextAfterThreadCrash()\n'),
+  )
+
+  // No crash: abort() is never called.
+  const clean = await runWasiPublicDisposer(code, { context: 'abort' })
+  t.false(clean.steps.includes('context.abort()'))
+  t.deepEqual(clean.results, [{ value: undefined }])
+
+  // Crash: aborted exactly once across three disposer calls and the 'exit'
+  // listener, before the workers are terminated; the private port is not
+  // touched, and nothing else on the context is read.
+  const crashed = await runWasiPublicDisposer(
+    code,
+    { flag: true, context: 'abort' },
+    3,
+  )
+  t.deepEqual(crashed.steps, ['context.abort()', 'terminate', 'terminate'])
+  t.is(crashed.count, 2)
+  t.true(crashed.samePromise)
+  for (const result of crashed.results) {
+    t.regex(result.error.message, /worker thread crashed/)
+  }
+  t.is(crashed.exitError, undefined)
+
+  // An abort() that throws falls back to the port release, and the disposer
+  // still rejects with the crash error.
+  const thrown = await runWasiPublicDisposer(code, {
+    flag: true,
+    context: 'abort throws',
+  })
+  t.deepEqual(thrown.steps, [
+    'context.abort() threw',
+    'port unref',
+    'terminate',
+    'terminate',
+  ])
+  t.regex(thrown.results[0].error.message, /worker thread crashed/)
+})
+
+// The same against the real @emnapi/runtime this package is tested with: after
+// the crash disposal the context is aborted, a deferred task it had scheduled
+// never runs, and a later destroy() is a no-op.
+test('threaded WASI crash disposal aborts a real @emnapi/runtime context', async (t) => {
+  const emnapiRuntime: any = await import('@emnapi/runtime')
+  const code = createWasiBinding('test', '@scope/test')
+  const context = emnapiRuntime.createContext({ autoDestroy: false })
+  context.suppressDestroy()
+  t.is(typeof context.abort, 'function', emnapiRuntime.version)
+  const ran: string[] = []
+  context.scheduleImmediate(() => ran.push('deferred task'))
+  t.true(context.hasPendingWork())
+  const latchStart = code.indexOf('const __wasiThreadCrashFlag = ')
+  const latchState = code.slice(
+    latchStart,
+    code.indexOf('let __wasiThreadCrashed = false\n', latchStart) +
+      'let __wasiThreadCrashed = false\n'.length,
+  )
+  const dispose = new Function(
+    '__emnapiContext',
+    `
+let __wasiThreadCrashDisposePromise
+let __wasiReentryClosed = false
+${latchState}
+function __getWasiThreadManager() {
+  return undefined
+}
+function __terminateWasiWorkers() {}
+${generatedFunction(code, '__createCleanupError')}
+${generatedFunction(code, '__attachCleanupErrors')}
+${generatedFunction(code, '__readWasiThreadCrashReport')}
+${generatedFunction(code, '__getWasiThreadCrashError')}
+${generatedFunction(code, '__fillWasiThreadCrashError')}
+${generatedFunction(code, '__getWasiThreadManagerFatalError')}
+${generatedFunction(code, '__releaseEmnapiWaitingRequestHandle')}
+${generatedFunction(code, '__abortEmnapiContextAfterThreadCrash')}
+${generatedFunction(code, '__disposeWasiBindingAfterThreadCrash')}
+return __disposeWasiBindingAfterThreadCrash
+`,
+  )(context) as () => Promise<unknown>
+  await t.throwsAsync(dispose(), { message: /worker thread crashed/ })
+  t.true(context.isAborted())
+  t.false(context.hasPendingWork())
+  t.false(context.canCallIntoJs())
+  // destroy() after abort() runs nothing.
+  context.destroy()
+  await new Promise((resolve) => setImmediate(resolve))
+  await new Promise((resolve) => setImmediate(resolve))
+  t.deepEqual(ran, [])
+})
+
 // A CurrentThread sleep arms a referenced host timeout through the
 // `@napi-rs/async-runtime` timer host. Only `__disposeCurrentThreadHosts`
 // released it, from `__destroyEmnapiContext`, which the crash paths never
@@ -2784,7 +2921,7 @@ test('node WASI crash paths release the CurrentThread host timers', async (t) =>
   )
   t.true(
     generatedFunction(code, '__disposeWasiBindingAfterThreadCrash').includes(
-      '  __releaseEmnapiWaitingRequestHandle()\n  __releaseCurrentThreadHostTimers()\n  // No call into wasm after this: see `__wasiSetImmediate`.\n  __wasiReentryClosed = true\n  let workerResult\n',
+      '  __abortEmnapiContextAfterThreadCrash()\n  __releaseCurrentThreadHostTimers()\n  // No call into wasm after this: see `__wasiSetImmediate`.\n  __wasiReentryClosed = true\n  let workerResult\n',
     ),
     'released before the workers are terminated',
   )
@@ -2904,6 +3041,7 @@ ${generatedFunction(code, '__recordWasiThreadCrashError')}
 ${generatedFunction(code, '__getWasiThreadCrashError')}
 ${generatedFunction(code, '__fillWasiThreadCrashError')}
 ${generatedFunction(code, '__releaseEmnapiWaitingRequestHandle')}
+${generatedFunction(code, '__abortEmnapiContextAfterThreadCrash')}
 ${generatedFunction(code, '__disposeWasiBindingAfterThreadCrash')}
 ${gate}
 return {
@@ -3377,6 +3515,7 @@ ${generatedFunction(code, '__recordWasiThreadCrashError')}
 ${generatedFunction(code, '__getWasiThreadCrashError')}
 ${generatedFunction(code, '__fillWasiThreadCrashError')}
 ${generatedFunction(code, '__releaseEmnapiWaitingRequestHandle')}
+${generatedFunction(code, '__abortEmnapiContextAfterThreadCrash')}
 ${generatedFunction(code, '__disposeWasiBindingAfterThreadCrash')}
 ${generatedFunction(code, '__abortWasiDisposalIfThreadCrashed')}
 ${generatedFunction(code, '__settleWasiDisposalAfterThreadCrash')}
@@ -6126,6 +6265,7 @@ ${generatedFunction(code, '__recordWasiThreadCrashError')}
 ${generatedFunction(code, '__getWasiThreadCrashError')}
 ${generatedFunction(code, '__fillWasiThreadCrashError')}
 ${generatedFunction(code, '__releaseEmnapiWaitingRequestHandle')}
+${generatedFunction(code, '__abortEmnapiContextAfterThreadCrash')}
 ${generatedFunction(code, '__disposeWasiBindingAfterThreadCrash')}
 ${generatedFunction(code, '__abortWasiDisposalIfThreadCrashed')}
 ${generatedFunction(code, '__settleWasiDisposalAfterThreadCrash')}
