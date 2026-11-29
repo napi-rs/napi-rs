@@ -1035,6 +1035,7 @@ module.exports.arrayBufferFromExternalReadBack = nativeBinding.arrayBufferFromEx
 module.exports.arrayBufferLenAsync = nativeBinding.arrayBufferLenAsync
 module.exports.arrayBufferPassThrough = nativeBinding.arrayBufferPassThrough
 module.exports.arrayParams = nativeBinding.arrayParams
+module.exports.assignUint8ClampedSliceToThis = nativeBinding.assignUint8ClampedSliceToThis
 module.exports.asyncBufferToArray = nativeBinding.asyncBufferToArray
 module.exports.asyncFnPendingForever = nativeBinding.asyncFnPendingForever
 module.exports.asyncFnResolveNow = nativeBinding.asyncFnResolveNow

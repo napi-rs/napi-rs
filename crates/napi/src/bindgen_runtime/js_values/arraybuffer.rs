@@ -2024,7 +2024,11 @@ impl<'env> Uint8ClampedSlice<'env> {
   }
 
   /// extends the lifetime of the `TypedArray` to the lifetime of the `This`
-  pub fn assign_to_this<'a, U>(&self, this: This<'a, U>, name: &str) -> Result<Self>
+  pub fn assign_to_this<'a, U>(
+    &self,
+    this: This<'a, U>,
+    name: &str,
+  ) -> Result<Uint8ClampedSlice<'a>>
   where
     U: FromNapiValue + JsObjectValue<'a>,
   {
@@ -2036,7 +2040,7 @@ impl<'env> Uint8ClampedSlice<'env> {
       "Failed to assign {} to this",
       Self::type_name()
     )?;
-    Ok(Self {
+    Ok(Uint8ClampedSlice {
       env: self.env,
       raw_value: self.raw_value,
       inner: self.inner,

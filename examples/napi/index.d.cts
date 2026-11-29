@@ -958,6 +958,12 @@ export declare function arrayBufferPassThrough(buf: Uint8Array): Promise<Uint8Ar
 
 export declare function arrayParams(arr: Array<number>): number
 
+/**
+ * Sets `this.clamped` to `input` and returns it. `assign_to_this` ties the
+ * slice it returns to `This`, not to `input`, so it can be returned here.
+ */
+export declare function assignUint8ClampedSliceToThis(input: Uint8ClampedArray): Uint8ClampedArray
+
 export declare function asyncBufferToArray(buf: ArrayBuffer): Array<number>
 
 /**

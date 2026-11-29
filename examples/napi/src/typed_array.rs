@@ -469,6 +469,16 @@ pub fn create_uint8_clamped_array_from_data(env: &Env) -> Result<Uint8ClampedSli
   Uint8ClampedSlice::from_data(env, b"Hello world")
 }
 
+/// Sets `this.clamped` to `input` and returns it. `assign_to_this` ties the
+/// slice it returns to `This`, not to `input`, so it can be returned here.
+#[napi]
+pub fn assign_uint8_clamped_slice_to_this<'this>(
+  this: This<'this>,
+  input: Uint8ClampedSlice,
+) -> Result<Uint8ClampedSlice<'this>> {
+  input.assign_to_this(this, "clamped")
+}
+
 #[napi]
 pub fn create_uint8_clamped_array_from_external(env: &Env) -> Result<Uint8ClampedSlice<'_>> {
   let mut data = b"Hello world".to_vec();
