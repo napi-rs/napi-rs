@@ -1697,8 +1697,20 @@ function __hasWasiThreadCrashed() {
   if (__wasiThreadCrashed || Atomics.load(__wasiThreadCrashFlag, 0) !== 0) {
     return true
   }
-  const manager = __getWasiThreadManager()
-  return Boolean(manager && manager._fatalError)
+  return Boolean(__getWasiThreadManagerFatalError(__getWasiThreadManager()))
+}
+
+/**
+ * The error the thread manager latched when one of its workers failed, if any.
+ * \`@emnapi/wasi-threads\` 2.3.0 (pinned by \`@emnapi/core\` 2.0.0-beta.5) has
+ * a public \`fatalError\` getter for it; older releases only have the private
+ * \`_fatalError\` field behind it.
+ */
+function __getWasiThreadManagerFatalError(manager) {
+  if (!manager) {
+    return undefined
+  }
+  return 'fatalError' in manager ? manager.fatalError : manager._fatalError
 }
 
 let __wasiThreadCrashDisposePromise
@@ -1786,10 +1798,10 @@ function __readWasiThreadCrashReport() {
  *
  * The shared flag is raised before this thread has processed the worker's
  * 'error' event, and once the workers are terminated that event is often
- * never delivered, so neither it nor emnapi's \`_fatalError\` can be counted
+ * never delivered, so neither it nor emnapi's \`fatalError\` can be counted
  * on. The cause is filled in from the first source that has it: the error the
  * 'error' listener kept, else the worker's shared crash report, else
- * \`_fatalError\` — here, and again from the 'error' listener when it arrives
+ * \`fatalError\` — here, and again from the 'error' listener when it arrives
  * later. Until then the error carries only its message.
  */
 function __getWasiThreadCrashError() {
@@ -1815,8 +1827,7 @@ function __fillWasiThreadCrashError() {
         cause = report ? report.error : undefined
       }
       if (cause === undefined) {
-        const manager = __getWasiThreadManager()
-        cause = manager ? manager._fatalError : undefined
+        cause = __getWasiThreadManagerFatalError(__getWasiThreadManager())
       }
       if (cause !== undefined && cause !== null) {
         crashError.cause = cause

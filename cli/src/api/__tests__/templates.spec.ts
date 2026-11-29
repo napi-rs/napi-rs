@@ -2359,6 +2359,7 @@ function __releaseCurrentThreadHostTimers() {
   steps.push('release host timers')
 }
 ${generatedFunction(code, '__hasWasiThreadCrashed')}
+${generatedFunction(code, '__getWasiThreadManagerFatalError')}
 ${generatedFunction(code, '__disposeWasiBindingAtExit')}
 if (crash.flag) Atomics.store(__wasiThreadCrashFlag, 0, 1)
 if (crash.errorEvent) __wasiThreadCrashed = true
@@ -2395,6 +2396,79 @@ test('node WASI loader skips the wasm teardown at exit after a thread crash', (t
       ['terminate'],
       JSON.stringify(crash),
     )
+  }
+})
+
+// @emnapi/wasi-threads 2.3.0 (pinned by @emnapi/core 2.0.0-beta.5) exposes the
+// error the thread manager latched as a public `fatalError` getter. The crash
+// latch reads it there, and falls back to the private `_fatalError` field only
+// for a manager that has no getter (@emnapi/core 1.x and 2.0.0-beta.2..4).
+test('threaded WASI crash latch reads ThreadManager.fatalError, else _fatalError', (t) => {
+  for (const [label, code] of [
+    ['node cjs', createWasiBinding('test', '@scope/test')],
+    ['browser esm', createWasiBrowserBinding('test')],
+  ] as const) {
+    const latchStart = code.indexOf('const __wasiThreadCrashFlag = ')
+    const latchState = code.slice(
+      latchStart,
+      code.indexOf('let __wasiThreadCrashed = false\n', latchStart) +
+        'let __wasiThreadCrashed = false\n'.length,
+    )
+    t.true(latchStart > 0, label)
+    t.false(
+      generatedFunction(code, '__hasWasiThreadCrashed').includes('_fatalError'),
+      label,
+    )
+    const check = new Function(
+      'manager',
+      `
+${latchState}
+function __getWasiThreadManager() {
+  return manager
+}
+${generatedFunction(code, '__hasWasiThreadCrashed')}
+${generatedFunction(code, '__getWasiThreadManagerFatalError')}
+${generatedFunction(code, '__readWasiThreadCrashReport')}
+${generatedFunction(code, '__getWasiThreadCrashError')}
+${generatedFunction(code, '__fillWasiThreadCrashError')}
+const crashed = __hasWasiThreadCrashed()
+return { crashed, cause: crashed ? __getWasiThreadCrashError().cause : undefined }
+`,
+    ) as (manager: unknown) => { crashed: boolean; cause?: unknown }
+
+    // A beta.5 manager: the getter is on the prototype, the field is private.
+    class PublicManager {
+      #error: Error | undefined
+      constructor(error?: Error) {
+        this.#error = error
+      }
+      get fatalError() {
+        return this.#error
+      }
+      terminateWorker() {}
+    }
+    const publicError = new Error('public fatal error')
+    t.deepEqual(check(new PublicManager()), {
+      crashed: false,
+      cause: undefined,
+    })
+    const fromGetter = check(new PublicManager(publicError))
+    t.true(fromGetter.crashed, label)
+    t.is(fromGetter.cause, publicError, label)
+    // With a getter, a stale private field is not read.
+    const stale = Object.assign(new PublicManager(), {
+      _fatalError: new Error('private field'),
+    })
+    t.false(check(stale).crashed, label)
+
+    // An older manager: only the private field.
+    const privateError = new Error('private fatal error')
+    const fromField = check({ terminateWorker() {}, _fatalError: privateError })
+    t.true(fromField.crashed, label)
+    t.is(fromField.cause, privateError, label)
+    t.false(check({ terminateWorker() {} }).crashed, label)
+    // No manager at all.
+    t.false(check(undefined).crashed, label)
   }
 })
 
@@ -2522,6 +2596,7 @@ function __releaseCurrentThreadHostTimers() {
 ${generatedFunction(code, '__createCleanupError')}
 ${generatedFunction(code, '__attachCleanupErrors')}
 ${generatedFunction(code, '__hasWasiThreadCrashed')}
+${generatedFunction(code, '__getWasiThreadManagerFatalError')}
 ${generatedFunction(code, '__readWasiThreadCrashReport')}
 ${generatedFunction(code, '__recordWasiThreadCrashError')}
 ${generatedFunction(code, '__getWasiThreadCrashError')}
@@ -2823,6 +2898,7 @@ function __releaseCurrentThreadHostTimers() {}
 ${generatedFunction(code, '__createCleanupError')}
 ${generatedFunction(code, '__attachCleanupErrors')}
 ${generatedFunction(code, '__hasWasiThreadCrashed')}
+${generatedFunction(code, '__getWasiThreadManagerFatalError')}
 ${generatedFunction(code, '__readWasiThreadCrashReport')}
 ${generatedFunction(code, '__recordWasiThreadCrashError')}
 ${generatedFunction(code, '__getWasiThreadCrashError')}
@@ -3089,6 +3165,7 @@ function __getWasiThreadManager() {
 }
 ${generatedFunction(code, '__isThenable')}
 ${generatedFunction(code, '__hasWasiThreadCrashed')}
+${generatedFunction(code, '__getWasiThreadManagerFatalError')}
 ${generatedFunction(code, '__scheduleCurrentThreadHostTimer')}
 ${generatedFunction(code, '__trackCurrentThreadHostTimers')}
 ${generatedFunction(code, '__releaseCurrentThreadHostTimers')}
@@ -3294,6 +3371,7 @@ function __terminateWasiWorkers() {
 ${generatedFunction(code, '__createCleanupError')}
 ${generatedFunction(code, '__attachCleanupErrors')}
 ${generatedFunction(code, '__hasWasiThreadCrashed')}
+${generatedFunction(code, '__getWasiThreadManagerFatalError')}
 ${generatedFunction(code, '__readWasiThreadCrashReport')}
 ${generatedFunction(code, '__recordWasiThreadCrashError')}
 ${generatedFunction(code, '__getWasiThreadCrashError')}
@@ -4507,6 +4585,7 @@ ${generatedFunction(code, '__readWasiThreadCrashReport')}
 ${generatedFunction(code, '__recordWasiThreadCrashError')}
 ${generatedFunction(code, '__getWasiThreadCrashError')}
 ${generatedFunction(code, '__fillWasiThreadCrashError')}
+${generatedFunction(code, '__getWasiThreadManagerFatalError')}
 return {
   workerData: {
     crashFlag: __wasiThreadCrashFlag,
@@ -6041,6 +6120,7 @@ function __terminateWasiWorkers() { steps.push('terminate'); return Promise.reso
 ${generatedFunction(code, '__createCleanupError')}
 ${generatedFunction(code, '__attachCleanupErrors')}
 ${generatedFunction(code, '__hasWasiThreadCrashed')}
+${generatedFunction(code, '__getWasiThreadManagerFatalError')}
 ${generatedFunction(code, '__readWasiThreadCrashReport')}
 ${generatedFunction(code, '__recordWasiThreadCrashError')}
 ${generatedFunction(code, '__getWasiThreadCrashError')}
