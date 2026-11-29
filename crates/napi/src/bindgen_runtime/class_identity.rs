@@ -216,7 +216,11 @@ pub(crate) fn disposed_sentinel() -> *mut c_void {
 /// The sentinel `[Symbol.dispose]()` wraps onto a disposed instance of the class
 /// with `class_id`: `3, 5, ..., 0xffd` for IDs `1..=2046`. Larger IDs share
 /// `0xfff`, so for those classes a disposed instance of another such class is
-/// reported as disposed instead of as the wrong class. Both are errors.
+/// reported as disposed instead of as the wrong class. Methods and accessors
+/// throw either way, but `[Symbol.dispose]()` returns `undefined` for a disposed
+/// receiver, so on these builds `A.prototype[Symbol.dispose].call(disposedB)`
+/// returns `undefined` instead of throwing when both IDs are 2047 or larger.
+/// Nothing is read or freed in that case.
 #[cfg(not(all(feature = "napi8", not(target_family = "wasm"))))]
 pub(crate) fn disposed_sentinel(class_id: NonZeroU32) -> *mut c_void {
   let index = class_id.get() as usize;
