@@ -1041,6 +1041,12 @@ function __drainWasiAsyncWork() {
  * spawned are already registered and loaded.
  *
  * Not `terminateAllThreads()`: that one recreates the pool it just shut down.
+ *
+ * `@emnapi/wasi-threads` 2.3.0 (pinned by `@emnapi/core` 2.0.0-beta.5) returns
+ * the promise of the `worker.terminate()` it starts, which is what the wait
+ * below needs. Older releases drop that promise and return nothing; only then
+ * is the worker terminated a second time, for a promise that settles at its
+ * exit.
  */
 function __terminateWasiWorkers() {
   const cleanupErrors = []
@@ -1051,13 +1057,15 @@ function __terminateWasiWorkers() {
     let result
     try {
       if (threadManager) {
-        threadManager.terminateWorker(worker)
+        result = threadManager.terminateWorker(worker)
         // `terminateWorker` leaves behind a reporter that logs every message
         // still queued on the port, which Node flushes on exit. Nothing is
         // listening for those any more.
         worker.onmessage = undefined
       }
-      result = worker.terminate()
+      if (!__isThenable(result)) {
+        result = worker.terminate()
+      }
     } catch (error) {
       cleanupErrors.push(error)
       continue
@@ -1479,8 +1487,20 @@ function __hasWasiThreadCrashed() {
   if (__wasiThreadCrashed || Atomics.load(__wasiThreadCrashFlag, 0) !== 0) {
     return true
   }
-  const manager = __getWasiThreadManager()
-  return Boolean(manager && manager._fatalError)
+  return Boolean(__getWasiThreadManagerFatalError(__getWasiThreadManager()))
+}
+
+/**
+ * The error the thread manager latched when one of its workers failed, if any.
+ * `@emnapi/wasi-threads` 2.3.0 (pinned by `@emnapi/core` 2.0.0-beta.5) has
+ * a public `fatalError` getter for it; older releases only have the private
+ * `_fatalError` field behind it.
+ */
+function __getWasiThreadManagerFatalError(manager) {
+  if (!manager) {
+    return undefined
+  }
+  return 'fatalError' in manager ? manager.fatalError : manager._fatalError
 }
 
 let __wasiThreadCrashDisposePromise
@@ -1498,10 +1518,13 @@ let __wasiReentryClosed = false
  * gives up) leaves that call spinning on this thread for good. The binding is
  * unusable after a crash disposal, so those calls are dropped.
  *
- * Known residual, still able to enter wasm after a crash disposal because emnapi
- * offers no hook for them: the `FinalizationRegistry` callbacks that free
- * external memory when GC collects a value (`_free`, the shared-buffer meta
- * release), threadsafe-function dispatch of `async-send` type 1 and
+ * emnapi 2.0.0-beta.5 and later gate the rest themselves once the crash
+ * disposal has called `Context.abort()` (see
+ * `__abortEmnapiContextAfterThreadCrash`). Known residual on older emnapi,
+ * still able to enter wasm after a crash disposal because it offers no hook for
+ * them: the `FinalizationRegistry` callbacks that free external memory when
+ * GC collects a value (`_free`, the shared-buffer meta release),
+ * threadsafe-function dispatch of `async-send` type 1 and
  * `_emnapi_next_tick` (both `Promise.resolve().then`), and every deferred
  * call under emnapi 1.x, whose `createContext` ignores `features`.
  */
@@ -1568,10 +1591,10 @@ function __readWasiThreadCrashReport() {
  *
  * The shared flag is raised before this thread has processed the worker's
  * 'error' event, and once the workers are terminated that event is often
- * never delivered, so neither it nor emnapi's `_fatalError` can be counted
+ * never delivered, so neither it nor emnapi's `fatalError` can be counted
  * on. The cause is filled in from the first source that has it: the error the
  * 'error' listener kept, else the worker's shared crash report, else
- * `_fatalError` — here, and again from the 'error' listener when it arrives
+ * `fatalError` — here, and again from the 'error' listener when it arrives
  * later. Until then the error carries only its message.
  */
 function __getWasiThreadCrashError() {
@@ -1597,8 +1620,7 @@ function __fillWasiThreadCrashError() {
         cause = report ? report.error : undefined
       }
       if (cause === undefined) {
-        const manager = __getWasiThreadManager()
-        cause = manager ? manager._fatalError : undefined
+        cause = __getWasiThreadManagerFatalError(__getWasiThreadManager())
       }
       if (cause !== undefined && cause !== null) {
         crashError.cause = cause
@@ -1631,7 +1653,9 @@ function __fillWasiThreadCrashError() {
  * the port again.
  *
  * The field is private in emnapi's typings, so read it defensively; a context
- * without it (a non-Node host, a future emnapi) is left alone.
+ * without it (a non-Node host, a future emnapi) is left alone. Only used for
+ * emnapi before 2.0.0-beta.5, whose context has no `abort()`: see
+ * `__abortEmnapiContextAfterThreadCrash`.
  */
 function __releaseEmnapiWaitingRequestHandle() {
   try {
@@ -1644,14 +1668,44 @@ function __releaseEmnapiWaitingRequestHandle() {
 }
 
 /**
+ * Stops emnapi itself from entering wasm again after a wasm thread died.
+ *
+ * `@emnapi/runtime` 2.0.0-beta.5 added `Context.abort()` for this. It runs no
+ * cleanup hook and does not enter wasm. It latches the context as aborted,
+ * which the 2.0.0-beta.5 core and plugins check before every deferred call into
+ * wasm (the `FinalizationRegistry` callbacks that free external memory,
+ * `setImmediate` / `nextTick` work, threadsafe-function dispatch, the
+ * finalizer queue); it drops the queued ones, turns a later
+ * `Context.destroy()` into a no-op, removes the `beforeExit` auto-destroy,
+ * and unrefs and closes the waiting-request port, so a Node event loop can exit
+ * on its own. A call into a binding export after this throws instead of
+ * entering wasm.
+ *
+ * A context without `abort()` (emnapi 1.x, 2.0.0-beta.2..4), or one whose
+ * `abort()` throws, gets the older private-field path: only the
+ * waiting-request port is released.
+ */
+function __abortEmnapiContextAfterThreadCrash() {
+  try {
+    const context = __emnapiContext
+    if (context && typeof context.abort === 'function') {
+      context.abort()
+      return
+    }
+  } catch {}
+  __releaseEmnapiWaitingRequestHandle()
+}
+
+/**
  * The public disposer after a wasm thread died. The normal chain drains async
  * work, runs the environment cleanup barrier and destroys the context — every
  * one of those re-enters wasm, and the barrier's shutdown waits for the dead
  * thread's work in a raw atomic wait. An app that handled the worker's error
  * and then disposes would block there for good. Only stop the workers, then
  * reject: the binding was not cleaned up and cannot be, so reporting success
- * would be a lie. The context is not destroyed — only its waiting-request port
- * is unrefed, so a Node event loop can exit on its own.
+ * would be a lie. The context is not destroyed: it is aborted, which also
+ * releases its waiting-request port, so a Node event loop can exit on its own.
+ * See `__abortEmnapiContextAfterThreadCrash`.
  *
  * Latched: every later call returns the same promise.
  */
@@ -1659,7 +1713,7 @@ function __disposeWasiBindingAfterThreadCrash() {
   if (__wasiThreadCrashDisposePromise) {
     return __wasiThreadCrashDisposePromise
   }
-  __releaseEmnapiWaitingRequestHandle()
+  __abortEmnapiContextAfterThreadCrash()
   // No call into wasm after this: see `__wasiSetImmediate`.
   __wasiReentryClosed = true
   let workerResult
@@ -1865,7 +1919,6 @@ export const Asset = __napiModule.exports.Asset
 export const JsAsset = __napiModule.exports.JsAsset
 export const Assets = __napiModule.exports.Assets
 export const JsAssets = __napiModule.exports.JsAssets
-export const AssignedTypedArraySlices = __napiModule.exports.AssignedTypedArraySlices
 export const AsyncDataSource = __napiModule.exports.AsyncDataSource
 export const AsyncFib = __napiModule.exports.AsyncFib
 export const AsyncThrowClass = __napiModule.exports.AsyncThrowClass
@@ -1993,7 +2046,6 @@ export const argRefsPendingForever = __napiModule.exports.argRefsPendingForever
 export const argRefsResolveNow = __napiModule.exports.argRefsResolveNow
 export const argRefsSliceNow = __napiModule.exports.argRefsSliceNow
 export const arrayBufferCopyFrom = __napiModule.exports.arrayBufferCopyFrom
-export const arrayBufferCopyFromReadBack = __napiModule.exports.arrayBufferCopyFromReadBack
 export const arrayBufferFromData = __napiModule.exports.arrayBufferFromData
 export const arrayBufferFromExternal = __napiModule.exports.arrayBufferFromExternal
 export const arrayBufferFromExternalReadBack = __napiModule.exports.arrayBufferFromExternalReadBack
@@ -2098,7 +2150,6 @@ export const concatUtf16 = __napiModule.exports.concatUtf16
 export const contains = __napiModule.exports.contains
 export const convertU32Array = __napiModule.exports.convertU32Array
 export const createArraybuffer = __napiModule.exports.createArraybuffer
-export const createArraybufferOfSize = __napiModule.exports.createArraybufferOfSize
 export const createBigInt = __napiModule.exports.createBigInt
 export const createBigIntI64 = __napiModule.exports.createBigIntI64
 export const createBufferSliceFromCopiedData = __napiModule.exports.createBufferSliceFromCopiedData
@@ -2146,11 +2197,8 @@ export const createStaticUtf16String = __napiModule.exports.createStaticUtf16Str
 export const createSymbol = __napiModule.exports.createSymbol
 export const createSymbolFor = __napiModule.exports.createSymbolFor
 export const createSymbolRef = __napiModule.exports.createSymbolRef
-export const createUint16ArraySliceOfSize = __napiModule.exports.createUint16ArraySliceOfSize
-export const createUint8ArraySliceOfSize = __napiModule.exports.createUint8ArraySliceOfSize
 export const createUint8ClampedArrayFromData = __napiModule.exports.createUint8ClampedArrayFromData
 export const createUint8ClampedArrayFromExternal = __napiModule.exports.createUint8ClampedArrayFromExternal
-export const createUint8ClampedSliceOfSize = __napiModule.exports.createUint8ClampedSliceOfSize
 export const createUseNullableStruct = __napiModule.exports.createUseNullableStruct
 export const createZeroCopyLatin1String = __napiModule.exports.createZeroCopyLatin1String
 export const createZeroCopyUtf16String = __napiModule.exports.createZeroCopyUtf16String
@@ -2456,16 +2504,13 @@ export const u64ArrayToArray = __napiModule.exports.u64ArrayToArray
 export const u8ArrayToArray = __napiModule.exports.u8ArrayToArray
 export const uInit8ArrayFromString = __napiModule.exports.uInit8ArrayFromString
 export const uint16ArraySliceCopyFrom = __napiModule.exports.uint16ArraySliceCopyFrom
-export const uint16ArraySliceCopyFromReadBack = __napiModule.exports.uint16ArraySliceCopyFromReadBack
 export const uint16ArraySync = __napiModule.exports.uint16ArraySync
 export const uint16ArraySyncAfterCallback = __napiModule.exports.uint16ArraySyncAfterCallback
 export const uint8ArrayFromData = __napiModule.exports.uint8ArrayFromData
 export const uint8ArrayFromExternal = __napiModule.exports.uint8ArrayFromExternal
 export const uint8ArraySliceCopyFrom = __napiModule.exports.uint8ArraySliceCopyFrom
-export const uint8ArraySliceCopyFromReadBack = __napiModule.exports.uint8ArraySliceCopyFromReadBack
 export const uint8ArraySliceFromExternalReadBack = __napiModule.exports.uint8ArraySliceFromExternalReadBack
 export const uint8ClampedSliceCopyFrom = __napiModule.exports.uint8ClampedSliceCopyFrom
-export const uint8ClampedSliceCopyFromReadBack = __napiModule.exports.uint8ClampedSliceCopyFromReadBack
 export const uint8ClampedSliceFromExternalReadBack = __napiModule.exports.uint8ClampedSliceFromExternalReadBack
 export const unwrapObjectAsARejected = __napiModule.exports.unwrapObjectAsARejected
 export const unwrapObjectAsTypeTagARejected = __napiModule.exports.unwrapObjectAsTypeTagARejected

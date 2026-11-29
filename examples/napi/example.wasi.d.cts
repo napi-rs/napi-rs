@@ -126,14 +126,6 @@ export declare class Assets {
 }
 export type JsAssets = Assets
 
-export declare class AssignedTypedArraySlices {
-  constructor(u8Data: Array<number>, clampedData: Array<number>)
-  readU8(): Array<number>
-  readClamped(): Array<number>
-  readEmptyU8(): Array<number>
-  readEmptyClamped(): Array<number>
-}
-
 /**
  * This type implements JavaScript's async iterable protocol.
  * It can be used with `for await...of` loops.
@@ -940,8 +932,6 @@ export declare function argRefsSliceNow(data: Uint8Array): Promise<number>
 
 export declare function arrayBufferCopyFrom(data: Array<number>): ArrayBuffer
 
-export declare function arrayBufferCopyFromReadBack(data: Array<number>): Array<number>
-
 export declare function arrayBufferFromData(): ArrayBuffer
 
 export declare function arrayBufferFromExternal(): ArrayBuffer
@@ -1346,8 +1336,6 @@ export declare function convertU32Array(input: Uint32Array): Array<number>
 
 export declare function createArraybuffer(): ArrayBuffer
 
-export declare function createArraybufferOfSize(size: number): ArrayBuffer
-
 export declare function createBigInt(): bigint
 
 export declare function createBigIntI64(): bigint
@@ -1472,15 +1460,9 @@ export declare function createSymbolFor(desc: string): symbol
 
 export declare function createSymbolRef(desc: string): symbol
 
-export declare function createUint16ArraySliceOfSize(size: number): Uint16Array
-
-export declare function createUint8ArraySliceOfSize(size: number): Uint8Array
-
 export declare function createUint8ClampedArrayFromData(): Uint8ClampedArray
 
 export declare function createUint8ClampedArrayFromExternal(): Uint8ClampedArray
-
-export declare function createUint8ClampedSliceOfSize(size: number): Uint8ClampedArray
 
 export declare function createUseNullableStruct(): UseNullableStruct
 
@@ -2685,8 +2667,6 @@ export declare function uInit8ArrayFromString(): Promise<Uint8Array>
 
 export declare function uint16ArraySliceCopyFrom(data: Array<number>): Uint16Array
 
-export declare function uint16ArraySliceCopyFromReadBack(data: Array<number>): Array<number>
-
 export declare function uint16ArraySync(data: Uint16Array): void
 
 export declare function uint16ArraySyncAfterCallback(data: Uint16Array, callback: () => void): void
@@ -2697,13 +2677,9 @@ export declare function uint8ArrayFromExternal(): Uint8Array
 
 export declare function uint8ArraySliceCopyFrom(data: Array<number>): Uint8Array
 
-export declare function uint8ArraySliceCopyFromReadBack(data: Array<number>): Array<number>
-
 export declare function uint8ArraySliceFromExternalReadBack(): string
 
 export declare function uint8ClampedSliceCopyFrom(data: Array<number>): Uint8ClampedArray
-
-export declare function uint8ClampedSliceCopyFromReadBack(data: Array<number>): Array<number>
 
 export declare function uint8ClampedSliceFromExternalReadBack(): string
 

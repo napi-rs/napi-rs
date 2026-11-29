@@ -299,6 +299,12 @@ function __supportsContextAutoDestroyOption(__context) {
   if (!__context) {
     return false;
   }
+  // @emnapi/runtime 2.0.0-beta.5 and later: `abort()` is public, and every
+  // such release takes the option. Before it, the private
+  // `_removeBeforeExitListener` (2.0.0-beta.4), else the version.
+  if (typeof __context.abort === "function") {
+    return true;
+  }
   if (typeof __context._removeBeforeExitListener === "function") {
     return true;
   }

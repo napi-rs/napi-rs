@@ -1009,6 +1009,12 @@ function __drainWasiAsyncWork() {
  * spawned are already registered and loaded.
  *
  * Not `terminateAllThreads()`: that one recreates the pool it just shut down.
+ *
+ * `@emnapi/wasi-threads` 2.3.0 (pinned by `@emnapi/core` 2.0.0-beta.5) returns
+ * the promise of the `worker.terminate()` it starts, which is what the wait
+ * below needs. Older releases drop that promise and return nothing; only then
+ * is the worker terminated a second time, for a promise that settles at its
+ * exit.
  */
 function __terminateWasiWorkers() {
   const cleanupErrors = [];
@@ -1019,13 +1025,15 @@ function __terminateWasiWorkers() {
     let result;
     try {
       if (threadManager) {
-        threadManager.terminateWorker(worker);
+        result = threadManager.terminateWorker(worker);
         // `terminateWorker` leaves behind a reporter that logs every message
         // still queued on the port, which Node flushes on exit. Nothing is
         // listening for those any more.
         worker.onmessage = undefined;
       }
-      result = worker.terminate();
+      if (!__isThenable(result)) {
+        result = worker.terminate();
+      }
     } catch (error) {
       cleanupErrors.push(error);
       continue;
@@ -1382,7 +1390,6 @@ export const Asset = __napiModule.exports.Asset;
 export const JsAsset = __napiModule.exports.JsAsset;
 export const Assets = __napiModule.exports.Assets;
 export const JsAssets = __napiModule.exports.JsAssets;
-export const AssignedTypedArraySlices = __napiModule.exports.AssignedTypedArraySlices;
 export const AsyncDataSource = __napiModule.exports.AsyncDataSource;
 export const AsyncFib = __napiModule.exports.AsyncFib;
 export const AsyncThrowClass = __napiModule.exports.AsyncThrowClass;
@@ -1515,7 +1522,6 @@ export const argRefsPendingForever = __napiModule.exports.argRefsPendingForever;
 export const argRefsResolveNow = __napiModule.exports.argRefsResolveNow;
 export const argRefsSliceNow = __napiModule.exports.argRefsSliceNow;
 export const arrayBufferCopyFrom = __napiModule.exports.arrayBufferCopyFrom;
-export const arrayBufferCopyFromReadBack = __napiModule.exports.arrayBufferCopyFromReadBack;
 export const arrayBufferFromData = __napiModule.exports.arrayBufferFromData;
 export const arrayBufferFromExternal = __napiModule.exports.arrayBufferFromExternal;
 export const arrayBufferFromExternalReadBack = __napiModule.exports.arrayBufferFromExternalReadBack;
@@ -1625,7 +1631,6 @@ export const concatUtf16 = __napiModule.exports.concatUtf16;
 export const contains = __napiModule.exports.contains;
 export const convertU32Array = __napiModule.exports.convertU32Array;
 export const createArraybuffer = __napiModule.exports.createArraybuffer;
-export const createArraybufferOfSize = __napiModule.exports.createArraybufferOfSize;
 export const createBigInt = __napiModule.exports.createBigInt;
 export const createBigIntI64 = __napiModule.exports.createBigIntI64;
 export const createBufferSliceFromCopiedData = __napiModule.exports.createBufferSliceFromCopiedData;
@@ -1676,12 +1681,9 @@ export const createStaticUtf16String = __napiModule.exports.createStaticUtf16Str
 export const createSymbol = __napiModule.exports.createSymbol;
 export const createSymbolFor = __napiModule.exports.createSymbolFor;
 export const createSymbolRef = __napiModule.exports.createSymbolRef;
-export const createUint16ArraySliceOfSize = __napiModule.exports.createUint16ArraySliceOfSize;
-export const createUint8ArraySliceOfSize = __napiModule.exports.createUint8ArraySliceOfSize;
 export const createUint8ClampedArrayFromData = __napiModule.exports.createUint8ClampedArrayFromData;
 export const createUint8ClampedArrayFromExternal =
   __napiModule.exports.createUint8ClampedArrayFromExternal;
-export const createUint8ClampedSliceOfSize = __napiModule.exports.createUint8ClampedSliceOfSize;
 export const createUseNullableStruct = __napiModule.exports.createUseNullableStruct;
 export const createZeroCopyLatin1String = __napiModule.exports.createZeroCopyLatin1String;
 export const createZeroCopyUtf16String = __napiModule.exports.createZeroCopyUtf16String;
@@ -2014,19 +2016,14 @@ export const u64ArrayToArray = __napiModule.exports.u64ArrayToArray;
 export const u8ArrayToArray = __napiModule.exports.u8ArrayToArray;
 export const uInit8ArrayFromString = __napiModule.exports.uInit8ArrayFromString;
 export const uint16ArraySliceCopyFrom = __napiModule.exports.uint16ArraySliceCopyFrom;
-export const uint16ArraySliceCopyFromReadBack =
-  __napiModule.exports.uint16ArraySliceCopyFromReadBack;
 export const uint16ArraySync = __napiModule.exports.uint16ArraySync;
 export const uint16ArraySyncAfterCallback = __napiModule.exports.uint16ArraySyncAfterCallback;
 export const uint8ArrayFromData = __napiModule.exports.uint8ArrayFromData;
 export const uint8ArrayFromExternal = __napiModule.exports.uint8ArrayFromExternal;
 export const uint8ArraySliceCopyFrom = __napiModule.exports.uint8ArraySliceCopyFrom;
-export const uint8ArraySliceCopyFromReadBack = __napiModule.exports.uint8ArraySliceCopyFromReadBack;
 export const uint8ArraySliceFromExternalReadBack =
   __napiModule.exports.uint8ArraySliceFromExternalReadBack;
 export const uint8ClampedSliceCopyFrom = __napiModule.exports.uint8ClampedSliceCopyFrom;
-export const uint8ClampedSliceCopyFromReadBack =
-  __napiModule.exports.uint8ClampedSliceCopyFromReadBack;
 export const uint8ClampedSliceFromExternalReadBack =
   __napiModule.exports.uint8ClampedSliceFromExternalReadBack;
 export const unwrapObjectAsARejected = __napiModule.exports.unwrapObjectAsARejected;
