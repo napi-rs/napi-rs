@@ -32,10 +32,24 @@ export const RootPublishers = ['npm', 'pnpm', 'yarn', 'yarn-classic'] as const
 
 export type RootPublisher = ValueOfConstArray<typeof RootPublishers>
 
+/**
+ * A module the generated JS binding (`index.js` / `index.cjs`) loads as the
+ * binding when nothing else loaded: no native addon and no WASI binding.
+ *
+ * It should be a generated WASI loader, for example the one a WebContainer
+ * fallback such as `napi-postinstall/fallback` downloads and returns. The
+ * binding then reports that loader's `__napiBindingTarget` when it is a WASI
+ * flavor this package builds (`'wasm32-wasi'` for a package without a WASI
+ * target). Any other module is reported as `'native'`; the CommonJS binding
+ * writes that marker onto the module's exports, and throws
+ * `ERR_NAPI_BINDING_TARGET_CONFLICT` when the module already reports another
+ * value.
+ */
 export interface FallbackBindingConfig {
   /**
    * Module specifier passed to `require(...)` when native and WASI binding
-   * resolution both fail.
+   * resolution both fail. A relative specifier resolves from the generated JS
+   * binding file (in `--output-dir`), not from the package root.
    */
   specifier: string
   /**
@@ -299,7 +313,10 @@ export interface UserNapiConfig {
 
   /**
    * Optional declarative fallback module loaded via `require(specifier)` when
-   * both native and WASI binding resolution fail.
+   * both native and WASI binding resolution fail. A string is the
+   * `specifier`. See {@link FallbackBindingConfig}: it should be a generated
+   * WASI loader, and a relative specifier resolves from the generated JS
+   * binding file.
    */
   fallbackBinding?: string | FallbackBindingConfig
 
