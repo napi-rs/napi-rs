@@ -4710,6 +4710,134 @@ test('browser WASI worker writes crash report and raises loader + addon crash fl
   }
 })
 
+// A browser fires the Worker's 'error' event with `error: null` and only a
+// message ("Uncaught RuntimeError: unreachable"). The worker has already written
+// the full error to the shared report in `beforeReportError`, so a message-only
+// Error from the event must not become the crash error's cause.
+test('browser WASI loader keeps the worker report over a message-only error event', (t) => {
+  const code = createWasiBrowserBinding(
+    'test-wasi',
+    4000,
+    65536,
+    false,
+    false,
+    false,
+    false,
+    true,
+  )
+  const latchStart = code.indexOf('const __wasiThreadCrashFlag = ')
+  const latchState = code.slice(
+    latchStart,
+    code.indexOf('let __wasiThreadCrashed = false\n', latchStart) +
+      'let __wasiThreadCrashed = false\n'.length,
+  )
+  const listenerStart = code.indexOf(
+    "      worker.addEventListener('error', (event) => {\n",
+  )
+  t.true(listenerStart > 0)
+  const listener = code.slice(
+    listenerStart,
+    code.indexOf('\n      })\n', listenerStart) + '\n      })\n'.length,
+  )
+  const workerCode = createWasiBrowserWorkerBinding(false, false)
+  const bridge = workerCode.slice(workerCode.indexOf('let __crashFlag\n'))
+
+  type Loader = {
+    report: SharedArrayBuffer
+    crashFlag: Int32Array
+    fire: (event: unknown) => void
+    crashError: () => any
+    crashed: () => boolean
+  }
+  const makeLoader = () =>
+    new Function(`
+${latchState}
+function __getWasiThreadManager() {
+  return undefined
+}
+${generatedFunction(code, '__getWasiThreadManagerFatalError')}
+${generatedFunction(code, '__readWasiThreadCrashReport')}
+${generatedFunction(code, '__recordWasiThreadCrashError')}
+${generatedFunction(code, '__getWasiThreadCrashError')}
+${generatedFunction(code, '__fillWasiThreadCrashError')}
+const worker = {
+  addEventListener(type, fn) {
+    if (type === 'error') this.fire = fn
+  },
+}
+${listener}
+return {
+  report: __wasiThreadCrashReport,
+  crashFlag: __wasiThreadCrashFlag,
+  fire: worker.fire,
+  crashError: __getWasiThreadCrashError,
+  crashed: () => __wasiThreadCrashed,
+}
+`)() as Loader
+  // The browser worker's `beforeReportError` hook, given the loader's flag
+  // and report over its control message.
+  const crashWorker = (loader: Loader, error: unknown) => {
+    const handler = {
+      instance: undefined,
+      beforeReportError() {},
+      handle() {},
+    }
+    const globals: { onmessage?: (event: { data: unknown }) => void } = {}
+    new Function('handler', 'globalThis', bridge)(handler, globals)
+    globals.onmessage!({
+      data: {
+        __napiRsCrashFlag: loader.crashFlag,
+        __napiRsCrashReport: loader.report,
+      },
+    })
+    ;(handler.beforeReportError as (...args: unknown[]) => void)(error, 'start')
+  }
+  const browserEvent = {
+    error: null,
+    message: 'Uncaught RuntimeError: unreachable',
+  }
+
+  // Report first, then the event: the report's error is the cause.
+  const trap = new WebAssembly.RuntimeError('unreachable')
+  const reported = makeLoader()
+  crashWorker(reported, trap)
+  reported.fire(browserEvent)
+  t.true(reported.crashed())
+  const cause = reported.crashError().cause
+  t.is(cause.name, 'RuntimeError')
+  t.is(cause.message, 'unreachable')
+  t.is(cause.stack, trap.stack)
+
+  // The crash error was built before the report was complete: the event
+  // still fills its cause from the report.
+  const early = makeLoader()
+  const earlyError = early.crashError()
+  t.is(earlyError.cause, undefined)
+  crashWorker(early, trap)
+  early.fire(browserEvent)
+  t.is(earlyError.cause.name, 'RuntimeError')
+  t.is(earlyError.cause.stack, trap.stack)
+
+  // No report (the worker failed before its hook ran): the event's message.
+  const unreported = makeLoader()
+  unreported.fire(browserEvent)
+  t.true(unreported.crashed())
+  t.is(
+    unreported.crashError().cause.message,
+    'Uncaught RuntimeError: unreachable',
+  )
+  const silent = makeLoader()
+  silent.fire({ error: null, message: '' })
+  t.is(silent.crashError().cause.message, 'WASI browser worker crashed')
+
+  // A real error object on the event is still kept as it is.
+  const withObject = makeLoader()
+  crashWorker(withObject, trap)
+  const eventError = new Error('from the event')
+  withObject.fire({ error: eventError, message: 'from the event' })
+  t.is(withObject.crashError().cause, eventError)
+})
+
 /**
  * Wires the worker's crash hook to the loader's crash error over one shared
  * report, the way `__createWasiWorker` passes it, and returns both ends.

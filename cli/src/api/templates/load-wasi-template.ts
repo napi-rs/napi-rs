@@ -2180,15 +2180,24 @@ const __workerPoolSize = Math.max(
       __wasiWorkers.add(worker)
       worker.addEventListener('error', (event) => {
         __wasiThreadCrashed = true
-        const error =
-          event && event.error !== undefined && event.error !== null
-            ? event.error
-            : event &&
-                typeof event.message === 'string' &&
-                event.message.length > 0
-              ? new Error(event.message)
-              : new Error('WASI browser worker crashed')
-        __recordWasiThreadCrashError(error)
+        if (event && event.error !== undefined && event.error !== null) {
+          __recordWasiThreadCrashError(event.error)
+          return
+        }
+        // A browser gives the Worker's 'error' event only the message (its
+        // \`error\` is null). The worker wrote the full error, with its name and
+        // stack, to the shared report before this event was sent, so that one
+        // stays the cause.
+        const report = __readWasiThreadCrashReport()
+        if (report && report.error !== undefined) {
+          __fillWasiThreadCrashError()
+          return
+        }
+        __recordWasiThreadCrashError(
+          event && typeof event.message === 'string' && event.message.length > 0
+            ? new Error(event.message)
+            : new Error('WASI browser worker crashed'),
+        )
       })
       worker.addEventListener('messageerror', () => {
         __wasiThreadCrashed = true
