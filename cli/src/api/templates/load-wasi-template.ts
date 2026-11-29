@@ -1321,6 +1321,12 @@ ${abortDisposalAfterThreadCrash('        ')}\
  * spawned are already registered and loaded.
  *
  * Not \`terminateAllThreads()\`: that one recreates the pool it just shut down.
+ *
+ * \`@emnapi/wasi-threads\` 2.3.0 (pinned by \`@emnapi/core\` 2.0.0-beta.5) returns
+ * the promise of the \`worker.terminate()\` it starts, which is what the wait
+ * below needs. Older releases drop that promise and return nothing; only then
+ * is the worker terminated a second time, for a promise that settles at its
+ * exit.
  */
 function __terminateWasiWorkers() {
   const cleanupErrors = []
@@ -1331,13 +1337,15 @@ function __terminateWasiWorkers() {
     let result
     try {
       if (threadManager) {
-        threadManager.terminateWorker(worker)
+        result = threadManager.terminateWorker(worker)
         // \`terminateWorker\` leaves behind a reporter that logs every message
         // still queued on the port, which Node flushes on exit. Nothing is
         // listening for those any more.
         worker.onmessage = undefined
       }
-      result = worker.terminate()
+      if (!__isThenable(result)) {
+        result = worker.terminate()
+      }
     } catch (error) {
       cleanupErrors.push(error)
       continue
@@ -4521,13 +4529,18 @@ function __removeWasiPoolWorker(manager, worker) {
 /**
  * Takes a Worker the thread manager just terminated out of \`__wasiWorkers\`
  * once it has exited, not before. \`terminateWorker\` only starts Node's
- * asynchronous \`worker.terminate()\` and drops its promise, so a disposal that
- * begins before the exit has to find this Worker in the set and wait for it
- * like any other. A second \`terminate()\` settles when the Worker has exited,
- * the way \`__terminateWasiWorkers\` waits.
+ * asynchronous \`worker.terminate()\`, so a disposal that begins before the
+ * exit has to find this Worker in the set and wait for it like any other.
+ *
+ * \`terminating\` is what \`terminateWorker\` returned: the promise of that
+ * \`terminate()\` from \`@emnapi/wasi-threads\` 2.3.0 on. Older releases drop it
+ * and return nothing; then a second \`terminate()\` settles when the Worker
+ * has exited, the way \`__terminateWasiWorkers\` waits.
  */
-function __untrackWasiWorkerOnExit(worker) {
-  const terminated = worker.terminate()
+function __untrackWasiWorkerOnExit(worker, terminating) {
+  const terminated = __isThenable(terminating)
+    ? terminating
+    : worker.terminate()
   if (__isThenable(terminated)) {
     Promise.resolve(terminated).then(
       () => {
@@ -4582,9 +4595,9 @@ function __reconcileWasiThreadPool() {
     // that does not update \`unusedWorkers\` the way emnapi does cannot spin.
     for (let excess = manager.unusedWorkers.length - count; excess > 0; excess--) {
       const worker = manager.unusedWorkers[manager.unusedWorkers.length - 1]
-      manager.terminateWorker(worker)
+      const terminating = manager.terminateWorker(worker)
       __removeWasiPoolWorker(manager, worker)
-      __untrackWasiWorkerOnExit(worker)
+      __untrackWasiWorkerOnExit(worker, terminating)
       // Compatibility with @emnapi/wasi-threads 2.1.0 and older:
       // \`terminateWorker\` installs a reporter that logs every emnapi message
       // still queued on the port, so a Worker that finished loading just
@@ -4607,8 +4620,7 @@ function __reconcileWasiThreadPool() {
         if (worker !== undefined) {
           __removeWasiPoolWorker(manager, worker)
           try {
-            manager.terminateWorker(worker)
-            __untrackWasiWorkerOnExit(worker)
+            __untrackWasiWorkerOnExit(worker, manager.terminateWorker(worker))
           } catch {}
         }
         return

@@ -583,11 +583,18 @@ for (const { name, code } of [
       start,
       code.indexOf('function __finishWasiDisposal() {'),
     )
-    const mark = body.indexOf('threadManager.terminateWorker(worker)')
+    const mark = body.indexOf('result = threadManager.terminateWorker(worker)')
     const terminate = body.indexOf('result = worker.terminate()')
     t.true(terminate > 0)
     t.true(mark > 0, 'the termination has to be marked on the thread manager')
     t.true(mark < terminate, 'and marked before the worker is terminated')
+    // Terminated a second time only when the manager returned no promise
+    // (@emnapi/wasi-threads before 2.3.0).
+    t.true(
+      body.includes(
+        '      if (!__isThenable(result)) {\n        result = worker.terminate()\n      }\n',
+      ),
+    )
     // Not `terminateAllThreads()`: it recreates the pool it just shut down.
     t.false(body.includes('terminateAllThreads'))
     // `terminateWorker` leaves a reporter behind that logs every message still
@@ -4821,6 +4828,8 @@ interface PoolWorkerStub {
  * out of the pool itself; 2.1.0 leaves it there. \`asyncExit\` models Node's
  * \`worker.terminate()\`, whose promise settles only at the exit; without it
  * \`terminate()\` returns nothing, as a browser Worker's does.
+ * \`returnsPromise\` models @emnapi/wasi-threads 2.3.0, whose \`terminateWorker\`
+ * returns \`Promise.resolve(worker.terminate())\`; older ones return nothing.
  */
 function createPoolManagerStub(
   options: {
@@ -4828,6 +4837,7 @@ function createPoolManagerStub(
     allocateThrowsAt?: number
     terminateRemoves?: boolean
     asyncExit?: boolean
+    returnsPromise?: boolean
   } = {},
 ) {
   const load = options.load ?? ((worker) => Promise.resolve(worker))
@@ -4871,10 +4881,11 @@ function createPoolManagerStub(
         const index = manager.unusedWorkers.indexOf(worker)
         if (index !== -1) manager.unusedWorkers.splice(index, 1)
       }
-      // emnapi starts the termination and drops its promise.
-      worker.terminate()
+      // emnapi starts the termination; up to 2.2.0 it drops the promise.
+      const terminated = worker.terminate()
       // emnapi replaces the handler with a reporter that logs every message.
       worker.onmessage = () => {}
+      return options.returnsPromise ? Promise.resolve(terminated) : undefined
     },
   }
   return manager
@@ -5111,6 +5122,72 @@ test('node WASI pool reconcile keeps a terminated Worker tracked until it has ex
   alone.allocated[0].exit()
   await new Promise((resolve) => setTimeout(resolve, 0))
   t.deepEqual(ids(alonePool.wasiWorkers), [])
+})
+
+// @emnapi/wasi-threads 2.3.0 (pinned by @emnapi/core 2.0.0-beta.5) returns the
+// promise of the worker.terminate() it starts. The loader waits on that promise
+// instead of terminating the Worker a second time, both when the pool shrinks
+// and when disposal stops the workers. An older manager returns nothing, and
+// then the loader still terminates again for a promise of the exit.
+test('node WASI loader waits on the promise terminateWorker returns, else terminates again', async (t) => {
+  // The browser loader shares the disposal half.
+  t.is(
+    generatedFunction(
+      createWasiBrowserBinding('test'),
+      '__terminateWasiWorkers',
+    ),
+    generatedFunction(threadedNodeLoader(), '__terminateWasiWorkers'),
+  )
+  for (const returnsPromise of [true, false]) {
+    const label = returnsPromise ? 'wasi-threads 2.3.0' : 'wasi-threads 2.2.0'
+    const expectedCalls = returnsPromise ? 1 : 2
+    const manager = createPoolManagerStub({ asyncExit: true, returnsPromise })
+    const state: PoolReconcileState = { manager, poolWorkers: 2 }
+    const pool = createPoolReconcile(threadedNodeLoader(), state)
+    pool.reconcile()
+
+    // The pool shrinks: Worker 1 stays tracked until its exit.
+    state.poolWorkers = 1
+    pool.reconcile()
+    const [shrunk] = manager.terminated
+    t.is(shrunk.id, 1, label)
+    t.is(shrunk.terminateCalls, expectedCalls, label)
+    t.deepEqual(ids(pool.wasiWorkers), [0, 1], label)
+    shrunk.exit()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    t.deepEqual(ids(pool.wasiWorkers), [0], label)
+
+    // Disposal: settles at Worker 0's exit, not before.
+    const order: string[] = []
+    const disposed = Promise.resolve(pool.terminateWorkers()).then(() => {
+      order.push('disposed')
+    })
+    const [idle] = manager.allocated
+    t.is(idle.terminateCalls, expectedCalls, label)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    t.deepEqual(order, [], label)
+    idle.exit()
+    await disposed
+    t.deepEqual(order, ['disposed'], label)
+    t.deepEqual(ids(pool.wasiWorkers), [], label)
+    // The reporter `terminateWorker` installed is gone again.
+    t.is(idle.onmessage, undefined, label)
+  }
+
+  // A browser Worker's terminate() returns nothing; 2.3.0 then hands back an
+  // already resolved promise. One terminate() each, and disposal settles.
+  const browserLike = createPoolManagerStub({ returnsPromise: true })
+  const browserPool = createPoolReconcile(threadedNodeLoader(), {
+    manager: browserLike,
+    poolWorkers: 2,
+  })
+  browserPool.reconcile()
+  await browserPool.terminateWorkers()
+  t.deepEqual(
+    browserLike.allocated.map((worker) => worker.terminateCalls),
+    [1, 1],
+  )
+  t.deepEqual(ids(browserPool.wasiWorkers), [])
 })
 
 test('node WASI pool reconcile drops a Worker whose load rejects', async (t) => {
