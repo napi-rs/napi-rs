@@ -30,6 +30,12 @@ import { prepareInstantiateOptions } from './emnapi-compat.js'
 //   package must declare `@emnapi/core` and `@emnapi/runtime` itself, as
 //   generated packages do.
 //
+// The `require.cache` lookups only see CommonJS. `runtime-node.js` is an ES
+// module and not in `require.cache`, so without a context only the worker
+// entry lookup applies there. An `@emnapi/runtime` copy loaded through ESM
+// `import` is not in `require.cache` either: a context from it falls back to
+// this package's own pair, behind the generation check in `prepare`.
+//
 // Anything else uses this package's own peers, as before. All of it reads
 // only `require.cache` and the file system, so it works on every engine that
 // runs the Node entries, not only on V8.
