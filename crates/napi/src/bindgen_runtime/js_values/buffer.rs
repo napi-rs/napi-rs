@@ -679,11 +679,14 @@ impl FromNapiValue for Buffer {
     //
     // In order to guarantee that `slice::from_raw_parts` is sound, the pointer must be non-null, so
     // let's make sure it always is, even in the case of `napi_get_buffer_info` returning a null
-    // ptr.
-    let buf = NonNull::new(buf as *mut u8);
-    let inner = match buf {
-      Some(buf) if len != 0 => buf,
-      _ => NonNull::dangling(),
+    // ptr. A non-empty Buffer with a null pointer is an error, see `view_data_ptr`.
+    let inner = match view_data_ptr(buf, len, "Buffer") {
+      Ok(inner) => inner,
+      Err(err) => {
+        // Nothing owns `ref_` yet: delete it, or the value is never collected.
+        unsafe { sys::napi_delete_reference(env, ref_) };
+        return Err(err);
+      }
     };
 
     Ok(Self {

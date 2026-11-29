@@ -107,6 +107,35 @@ fn sync_copied_arraybuffer(
   )
 }
 
+/// The data pointer of a view of `length` elements, as Node-API reported it.
+///
+/// For an empty view Node-API may report any pointer, null included, so a
+/// dangling one stands in for it. A non-empty view needs a real address, but
+/// emnapi reports the `byteOffset` of a view over the wasm instance's own
+/// memory as its address, so such a view that starts at byte 0 comes back as
+/// null. No slice can be built from that pointer, so it is an error.
+#[inline]
+pub(crate) fn view_data_ptr<T>(data: *mut c_void, length: usize, kind: &str) -> Result<NonNull<T>> {
+  if length == 0 {
+    return Ok(NonNull::dangling());
+  }
+  match NonNull::new(data.cast()) {
+    Some(data) => Ok(data),
+    None => Err(null_view_data_error(kind, length)),
+  }
+}
+
+#[cold]
+#[inline(never)]
+fn null_view_data_error(kind: &str, length: usize) -> Error {
+  Error::new(
+    Status::InvalidArg,
+    format!(
+      "{kind} of length {length} has a null data pointer (on wasm: a view that starts at byte 0 of the module's own memory)"
+    ),
+  )
+}
+
 /// Create an engine-owned `ArrayBuffer` that holds a copy of `bytes`, and
 /// return it with its data pointer.
 fn create_arraybuffer_copy(
@@ -1391,13 +1420,9 @@ macro_rules! impl_from_slice {
         //
         // In order to guarantee that `slice::from_raw_parts` is sound, the pointer must be non-null, so
         // let's make sure it always is, even in the case of `napi_get_typedarray_info` returning a null
-        // ptr.
+        // ptr. A non-empty view with a null pointer is an error, see `view_data_ptr`.
         Ok(Self {
-          inner: if length == 0 {
-            ptr::NonNull::dangling()
-          } else {
-            ptr::NonNull::new_unchecked(data.cast())
-          },
+          inner: view_data_ptr(data, length, stringify!($name))?,
           length,
           raw_value: napi_val,
           env,
@@ -1474,11 +1499,8 @@ macro_rules! impl_from_slice {
             format!("Expected $name, got {}", typed_array_type),
           ));
         }
-        Ok(if length == 0 {
-          &mut []
-        } else {
-          unsafe { core::slice::from_raw_parts_mut(data as *mut $rust_type, length) }
-        })
+        let data = view_data_ptr::<$rust_type>(data, length, stringify!($name))?;
+        Ok(unsafe { core::slice::from_raw_parts_mut(data.as_ptr(), length) })
       }
     }
 
@@ -1509,11 +1531,8 @@ macro_rules! impl_from_slice {
             format!("Expected $name, got {}", typed_array_type),
           ));
         }
-        Ok(if length == 0 {
-          &[]
-        } else {
-          unsafe { core::slice::from_raw_parts_mut(data as *mut $rust_type, length) }
-        })
+        let data = view_data_ptr::<$rust_type>(data, length, stringify!($name))?;
+        Ok(unsafe { core::slice::from_raw_parts(data.as_ptr(), length) })
       }
     }
 
@@ -1703,11 +1722,7 @@ impl FromNapiValue for Uint8ClampedSlice<'_> {
       ));
     }
     Ok(Self {
-      inner: if length == 0 {
-        NonNull::dangling()
-      } else {
-        unsafe { NonNull::new_unchecked(data.cast()) }
-      },
+      inner: view_data_ptr(data, length, "Uint8ClampedArray")?,
       length,
       raw_value: napi_val,
       env,

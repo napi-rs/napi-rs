@@ -380,6 +380,19 @@ fn accept_uint8_clamped_slice_and_buffer_slice(a: BufferSlice, b: Uint8ClampedSl
   a.len() + b.len()
 }
 
+/// Takes a `*ArraySlice` argument (the `acceptSlice` `&[u8]` argument goes
+/// through a different `FromNapiValue` impl).
+#[napi]
+fn accept_uint8_array_slice(input: Uint8ArraySlice) -> usize {
+  input.len()
+}
+
+/// `Option<&[u8]>` converts through `FromNapiValue for &[u8]`.
+#[napi]
+fn accept_optional_u8_slice(input: Option<&[u8]>) -> Option<u32> {
+  input.map(|input| input.len() as u32)
+}
+
 struct AsyncBuffer {
   buf: Buffer,
 }
