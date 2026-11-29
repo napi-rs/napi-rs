@@ -28,6 +28,9 @@ pub(crate) struct RefEntry {
   /// The class wrapped at this address, see `class_identity.rs`.
   #[cfg_attr(all(feature = "napi8", not(target_family = "wasm")), allow(dead_code))]
   pub(crate) class_id: ClassId,
+  /// Set when `[Symbol.dispose]()` detaches the JS wrapper while active borrows,
+  /// `ClassInstance` pins, or `Reference<T>` handles defer destruction.
+  pub(crate) disposed: bool,
 }
 
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -42,6 +45,7 @@ pub(crate) fn add_ref(
       let entry = RefEntry {
         info: value,
         class_id,
+        disposed: false,
       };
       if let Some(RefEntry {
         info: (_, previous_ref, previous_rc),
@@ -98,6 +102,12 @@ impl<T> Drop for Reference<T> {
         "Reference unref failed, status code: {}",
         crate::Status::from(status)
       );
+      if rc_strong_count == 2 && crate::bindgen_runtime::is_disposable_class::<T>() {
+        crate::bindgen_runtime::release_disposable_ref_count(
+          self.env as crate::sys::napi_env,
+          self.raw.cast(),
+        );
+      }
     };
   }
 }
@@ -114,13 +124,24 @@ impl<T: 'static> Reference<T> {
   #[doc(hidden)]
   pub unsafe fn from_value_ptr(t: *mut c_void, env: crate::sys::napi_env) -> Result<Self> {
     // Reject a pointer wrapped for another class on builds without type tags
-    // (#3608). No-op on napi8 native.
+    // (#3608). On napi8 native this only rejects the sentinel of a disposed
+    // `#[napi(disposable)]` instance.
     check_class_identity::<T>(t, std::any::type_name::<T>)?;
     if let Some(RefEntry {
       info: (wrapped_value, napi_ref, finalize_callbacks_ptr),
+      disposed,
       ..
     }) = REFERENCE_MAP.with(|cell| cell.borrow_mut(|map| map.get(&t).copied()))
     {
+      if disposed {
+        let name = crate::bindgen_runtime::disposable_class_js_name::<T>()
+          .map(|s| s.trim_end_matches('\0'))
+          .unwrap_or_else(std::any::type_name::<T>);
+        return Err(Error::new(
+          Status::InvalidArg,
+          format!("Instance of `{name}` has already been disposed"),
+        ));
+      }
       let mut ref_count = 0;
       check_status!(
         unsafe { crate::sys::napi_reference_ref(env, napi_ref, &mut ref_count) },
@@ -262,7 +283,7 @@ impl<T> Clone for WeakReference<T> {
 
 impl<T: 'static> ToNapiValue for WeakReference<T> {
   unsafe fn to_napi_value(env: crate::sys::napi_env, val: Self) -> Result<crate::sys::napi_value> {
-    if Weak::strong_count(&val.finalize_callbacks) == 0 {
+    if !val.is_alive() {
       return Err(Error::new(
         Status::GenericFailure,
         format!(
@@ -281,7 +302,19 @@ impl<T: 'static> ToNapiValue for WeakReference<T> {
 }
 
 impl<T: 'static> WeakReference<T> {
+  fn is_alive(&self) -> bool {
+    if Weak::strong_count(&self.finalize_callbacks) == 0 {
+      return false;
+    }
+    let ptr = self.raw.cast::<c_void>();
+    REFERENCE_MAP
+      .with(|cell| cell.borrow_mut(|map| map.get(&ptr).is_some_and(|entry| !entry.disposed)))
+  }
+
   pub fn upgrade(&self, env: Env) -> Result<Option<Reference<T>>> {
+    if !self.is_alive() {
+      return Ok(None);
+    }
     if let Some(finalize_callbacks) = self.finalize_callbacks.upgrade() {
       let mut ref_count = 0;
       check_status!(
@@ -299,16 +332,42 @@ impl<T: 'static> WeakReference<T> {
     }
   }
 
+  /// Returns a shared reference to the underlying native value if still alive.
+  ///
+  /// # Panics
+  ///
+  /// Panics for `#[napi(disposable)]` classes because returning `&T` without
+  /// pinning cannot prevent re-entrant `[Symbol.dispose]()` from freeing `T`
+  /// while the reference is live. Call [`WeakReference::upgrade`] instead.
+  /// Inside a `#[napi]` callback without `catch_unwind` this panic aborts the
+  /// process, so use `upgrade(env)` for disposable classes.
   pub fn get(&self) -> Option<&T> {
-    if Weak::strong_count(&self.finalize_callbacks) == 0 {
+    assert!(
+      !crate::bindgen_runtime::is_disposable_class::<T>(),
+      "WeakReference::get is not supported for #[napi(disposable)] classes; call WeakReference::upgrade(env) instead"
+    );
+    if !self.is_alive() {
       None
     } else {
       Some(unsafe { Box::leak(Box::from_raw(self.raw)) })
     }
   }
 
+  /// Returns an exclusive reference to the underlying native value if still alive.
+  ///
+  /// # Panics
+  ///
+  /// Panics for `#[napi(disposable)]` classes because returning `&mut T` without
+  /// pinning cannot prevent re-entrant `[Symbol.dispose]()` from freeing `T`
+  /// while the reference is live. Call [`WeakReference::upgrade`] instead.
+  /// Inside a `#[napi]` callback without `catch_unwind` this panic aborts the
+  /// process, so use `upgrade(env)` for disposable classes.
   pub fn get_mut(&mut self) -> Option<&mut T> {
-    if Weak::strong_count(&self.finalize_callbacks) == 0 {
+    assert!(
+      !crate::bindgen_runtime::is_disposable_class::<T>(),
+      "WeakReference::get_mut is not supported for #[napi(disposable)] classes; call WeakReference::upgrade(env) instead"
+    );
+    if !self.is_alive() {
       None
     } else {
       Some(unsafe { Box::leak(Box::from_raw(self.raw)) })

@@ -9,7 +9,12 @@ const runtime =
         join(workerData.runtimeDirectory, 'runtime.cjs'),
       )
     : await import(
-        pathToFileURL(join(workerData.runtimeDirectory, 'runtime.js')).href
+        pathToFileURL(
+          join(
+            workerData.runtimeDirectory,
+            workerData.format === 'node-esm' ? 'runtime-node.js' : 'runtime.js',
+          ),
+        ).href
       )
 const postMessage = (message) => parentPort.postMessage(message)
 // emnapi's TSFN worker wakeup uses the Web Worker global, as generated
