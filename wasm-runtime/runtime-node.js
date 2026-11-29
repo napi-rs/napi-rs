@@ -27,7 +27,16 @@ const ownCore = unwrapNamespace(
 )
 const ownRuntime = unwrapNamespace(emnapiRuntimeNamespace, 'createContext')
 
-const ownRequire = createRequire(import.meta.url)
+// A bundler that turns this file into CommonJS can leave `import.meta` empty
+// (esbuild `--format=cjs` does), and `createRequire(undefined)` throws while
+// the bundle loads. Use the bundle's own `require` then. Without any require,
+// the pairing keeps this package's peers and the bundled plugins.
+let ownRequire
+try {
+  ownRequire = createRequire(import.meta.url)
+} catch {
+  ownRequire = typeof require === 'function' ? require : undefined
+}
 const nodeBuiltins = {
   createRequire,
   fs,

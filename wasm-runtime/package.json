@@ -35,6 +35,7 @@
     "@emnapi/core": "2.0.0-beta.4",
     "@emnapi/runtime": "2.0.0-beta.4",
     "buffer": "^6.0.3",
+    "esbuild": "^0.28.1",
     "events": "^3.3.0",
     "memfs": "^4.64.0",
     "node-inspect-extracted": "^3.3.2",

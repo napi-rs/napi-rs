@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict'
+import { execFile } from 'node:child_process'
 import { cp, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
 import { createRequire } from 'node:module'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { promisify } from 'node:util'
 
 const runtimeDirectory = dirname(fileURLToPath(import.meta.url))
+const execFileAsync = promisify(execFile)
 
 const writeModulePackage = async (
   fixtureDirectory,
@@ -305,4 +308,61 @@ export {
   } finally {
     await bundle.close()
   }
+})
+
+test('an esbuild CommonJS bundle of an ESM import loads on Node', async (t) => {
+  const { build } = await import('esbuild')
+  const fixtureDirectory = await mkdtemp(
+    join(tmpdir(), 'napi-rs-wasm-runtime-esbuild-cjs-'),
+  )
+  t.after(() => rm(fixtureDirectory, { force: true, recursive: true }))
+  await mkdir(join(fixtureDirectory, 'node_modules', '@napi-rs'), {
+    recursive: true,
+  })
+  await symlink(
+    runtimeDirectory,
+    join(fixtureDirectory, 'node_modules', '@napi-rs', 'wasm-runtime'),
+    'dir',
+  )
+  const entry = join(fixtureDirectory, 'entry.mjs')
+  await writeFile(
+    entry,
+    `import {
+  MessageHandler,
+  getDefaultContext,
+  instantiateNapiModuleSync,
+} from '@napi-rs/wasm-runtime'
+console.log(
+  JSON.stringify({
+    instantiateNapiModuleSync: typeof instantiateNapiModuleSync,
+    MessageHandler: typeof MessageHandler,
+    context: typeof getDefaultContext(),
+  }),
+)
+`,
+  )
+  const outfile = join(fixtureDirectory, 'out.cjs')
+  const { metafile } = await build({
+    entryPoints: [entry],
+    bundle: true,
+    platform: 'node',
+    format: 'cjs',
+    outfile,
+    metafile: true,
+    logLevel: 'silent',
+  })
+  // esbuild resolves the `import` statement through `node` + `import`, the
+  // ESM entry, and empties `import.meta` in the CommonJS output.
+  assert.ok(
+    Object.keys(metafile.inputs).some((input) =>
+      /(?:^|[\\/])runtime-node\.js$/.test(input),
+    ),
+    `Expected runtime-node.js in the bundle, got: ${Object.keys(metafile.inputs).join(', ')}`,
+  )
+  const { stdout } = await execFileAsync(process.execPath, [outfile])
+  assert.deepEqual(JSON.parse(stdout), {
+    instantiateNapiModuleSync: 'function',
+    MessageHandler: 'function',
+    context: 'object',
+  })
 })

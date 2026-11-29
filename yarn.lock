@@ -1884,6 +1884,7 @@ __metadata:
     "@emnapi/runtime": "npm:2.0.0-beta.4"
     "@tybys/wasm-util": "npm:^0.10.3"
     buffer: "npm:^6.0.3"
+    esbuild: "npm:^0.28.1"
     events: "npm:^3.3.0"
     memfs: "npm:^4.64.0"
     node-inspect-extracted: "npm:^3.3.2"
