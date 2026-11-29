@@ -368,6 +368,12 @@ export function createPairedRuntime({
       pair.plugins = null
       if ((generationOf(pair.core.version) ?? 0) >= 2) {
         try {
+          // Only when `pair.require` resolves the very core that runs. In a
+          // bundle the core is inlined, but the bundle's require resolves the
+          // `node_modules` next to the bundle, which can hold another copy.
+          if (pair.require('@emnapi/core') !== pair.core) {
+            return null
+          }
           const b = getBuiltins()
           if (b !== null) {
             // Only the plugins of this very core package.

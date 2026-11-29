@@ -366,3 +366,114 @@ console.log(
     context: 'object',
   })
 })
+
+// A bundle inlines its own `@emnapi/core`, while the `node_modules` next to
+// the bundle can hold another copy (hoisted from another binding, say). The
+// bundle must keep its bundled plugins: plugins of another copy depend on that
+// copy's private context fields.
+const bundlers = {
+  'rolldown ESM': async (entry, file) => {
+    const { rolldown } = await import('rolldown')
+    const bundle = await rolldown({ input: entry, platform: 'node' })
+    try {
+      await bundle.write({ format: 'esm', file, codeSplitting: false })
+    } finally {
+      await bundle.close()
+    }
+  },
+  'esbuild CommonJS': async (entry, file) => {
+    const { build } = await import('esbuild')
+    await build({
+      entryPoints: [entry],
+      bundle: true,
+      platform: 'node',
+      format: 'cjs',
+      outfile: file,
+      logLevel: 'silent',
+    })
+  },
+}
+for (const [bundler, bundle] of Object.entries(bundlers)) {
+  test(`${bundler} bundle ignores the plugins of another @emnapi/core next to it`, async (t) => {
+    const fixtureDirectory = await mkdtemp(
+      join(tmpdir(), 'napi-rs-wasm-runtime-bundled-plugins-'),
+    )
+    t.after(() => rm(fixtureDirectory, { force: true, recursive: true }))
+    await mkdir(join(fixtureDirectory, 'node_modules', '@napi-rs'), {
+      recursive: true,
+    })
+    await symlink(
+      runtimeDirectory,
+      join(fixtureDirectory, 'node_modules', '@napi-rs', 'wasm-runtime'),
+      'dir',
+    )
+    const appDirectory = join(fixtureDirectory, 'app')
+    const foreignVersion = '2.0.0-beta.3'
+    await writeModulePackage(
+      appDirectory,
+      '@emnapi/core',
+      foreignVersion,
+      `export const version = '${foreignVersion}'\n`,
+      `module.exports = { version: '${foreignVersion}' }\n`,
+      { './plugins': { import: './plugins.js', require: './plugins.cjs' } },
+    )
+    const mark = (name) =>
+      `() => ((globalThis.__foreignPlugins ??= []).push('${name}'), {})`
+    const foreignCoreDirectory = join(
+      appDirectory,
+      'node_modules',
+      '@emnapi',
+      'core',
+    )
+    await Promise.all([
+      writeFile(
+        join(foreignCoreDirectory, 'plugins.js'),
+        `export const asyncWork = ${mark('asyncWork')}
+export const tsfn = ${mark('tsfn')}
+`,
+      ),
+      writeFile(
+        join(foreignCoreDirectory, 'plugins.cjs'),
+        `module.exports = { asyncWork: ${mark('asyncWork')}, tsfn: ${mark('tsfn')} }\n`,
+      ),
+    ])
+    const entry = join(fixtureDirectory, 'entry.mjs')
+    await writeFile(
+      entry,
+      `import {
+  emnapiAsyncWorkPlugin,
+  emnapiTSFNPlugin,
+  getDefaultContext,
+  instantiateNapiModuleSync,
+} from '@napi-rs/wasm-runtime'
+let error
+try {
+  // The core runs the plugin factories before it compiles the module.
+  instantiateNapiModuleSync(new Uint8Array(0), {
+    context: getDefaultContext(),
+    asyncWorkPoolSize: 0,
+    plugins: [emnapiAsyncWorkPlugin, emnapiTSFNPlugin],
+  })
+} catch (e) {
+  error = e
+}
+console.log(
+  JSON.stringify({
+    error: error instanceof WebAssembly.CompileError ? 'CompileError' : String(error),
+    foreignPlugins: globalThis.__foreignPlugins ?? [],
+  }),
+)
+`,
+    )
+    const file = join(
+      appDirectory,
+      bundler.startsWith('esbuild') ? 'out.cjs' : 'out.mjs',
+    )
+    await bundle(entry, file)
+    const { stdout } = await execFileAsync(process.execPath, [file])
+    assert.deepEqual(JSON.parse(stdout), {
+      error: 'CompileError',
+      foreignPlugins: [],
+    })
+  })
+}
