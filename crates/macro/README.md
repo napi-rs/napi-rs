@@ -135,16 +135,33 @@ instances work with `using`:
 ```rust
 #[napi(disposable)]
 pub struct Connection {
-  // ...
+  url: String,
+}
+
+#[napi]
+impl Connection {
+  #[napi(constructor)]
+  pub fn new(url: String) -> Self {
+    Connection { url }
+  }
+
+  #[napi]
+  pub fn query(&self, sql: String) -> String {
+    format!("{}: {}", self.url, sql)
+  }
 }
 ```
 
 ```ts
 {
-  using conn = new Connection()
+  using conn = new Connection('db://local')
   conn.query('select 1')
 } // conn[Symbol.dispose]() runs here
 ```
+
+`disposable` does not add a constructor: give the class a
+`#[napi(constructor)]` function as above, or use
+`#[napi(disposable, constructor)]` on a struct with `pub` fields.
 
 `[Symbol.dispose]()` detaches the native value from the JS object and drops it
 (after `ObjectFinalize::finalize` when the class uses `custom_finalize`).
@@ -154,12 +171,17 @@ method, getter, setter, and field of the instance, and passing it as `&T`,
 "Instance of `Connection` has already been disposed".
 
 The generated TypeScript declares `[globalThis.Symbol.dispose](): void` on the
-class, so the consuming project needs `esnext.disposable` in its TypeScript
-`lib`, or `skipLibCheck` (see
-[Well-known symbol class members](#well-known-symbol-class-members)). Do not
-also add a `well_known_symbol = "dispose"` member: that fails to compile, as
-does combining `disposable` with `object`, `array`, `transparent`, `iterator`,
-or `async_iterator`.
+class (see
+[Well-known symbol class members](#well-known-symbol-class-members)). A project
+that uses `using` or `Symbol.dispose` needs `esnext.disposable` (or `esnext`) in
+its TypeScript `lib`. `skipLibCheck` only hides the error inside the generated
+declaration file, so it is enough only for a project that uses neither.
+
+Do not also add a `well_known_symbol = "dispose"` method with `self`, getter,
+setter, or field: that fails to compile, as does combining `disposable` with
+`object`, `array`, `transparent`, `iterator`, or `async_iterator`. A static
+method (no `self`) with `well_known_symbol = "dispose"` is allowed: it is
+defined on the constructor, not on instances.
 
 Disposal never frees a value Rust still uses. If something holds the value when
 `[Symbol.dispose]()` is called, the JS object is detached at once and the drop
