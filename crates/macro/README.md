@@ -126,3 +126,59 @@ Do not use `well_known_symbol = "iterator"` on a class with `#[napi(iterator)]`,
 or `"asyncIterator"` on one with `#[napi(async_iterator)]`: those features set
 the same symbol as an own property of every instance, which shadows the class
 member.
+
+## Disposable classes
+
+`#[napi(disposable)]` on a class struct generates `[Symbol.dispose]()`, so
+instances work with `using`:
+
+```rust
+#[napi(disposable)]
+pub struct Connection {
+  // ...
+}
+```
+
+```ts
+{
+  using conn = new Connection()
+  conn.query('select 1')
+} // conn[Symbol.dispose]() runs here
+```
+
+`[Symbol.dispose]()` detaches the native value from the JS object and drops it
+(after `ObjectFinalize::finalize` when the class uses `custom_finalize`).
+Calling it again returns `undefined` and does nothing. After disposal, every
+method, getter, setter, and field of the instance, and passing it as `&T`,
+`&mut T`, `ClassInstance<T>`, or `Reference<T>`, throws
+"Instance of `Connection` has already been disposed".
+
+The generated TypeScript declares `[globalThis.Symbol.dispose](): void` on the
+class, so the consuming project needs `esnext.disposable` in its TypeScript
+`lib`, or `skipLibCheck` (see
+[Well-known symbol class members](#well-known-symbol-class-members)). Do not
+also add a `well_known_symbol = "dispose"` member: that fails to compile, as
+does combining `disposable` with `object`, `array`, `transparent`, `iterator`,
+or `async_iterator`.
+
+Disposal never frees a value Rust still uses. If something holds the value when
+`[Symbol.dispose]()` is called, the JS object is detached at once and the drop
+waits for the last hold to end:
+
+- a `&self` / `&mut self` borrow, or a `&T` / `&mut T` or `ClassInstance<T>`
+  argument: until the call returns, or until an `async fn` or `AsyncTask` that
+  borrows it settles;
+- a `Reference<T>` or `SharedReference`: until the last one drops.
+
+APIs that cannot keep such a hold are rejected for disposable classes:
+
+- `ClassInstance<T>` can only be extracted while a `#[napi]` callback converts
+  its arguments; elsewhere (for example from an object property) it is an
+  error. Store a `Reference<T>` instead.
+- `into_instance` needs an active `#[napi]` callback frame; otherwise return the
+  value directly or use `into_reference`.
+- `ClassInstance::assign_to_this` and `assign_to_this_with_attributes` return an
+  error; store a `Reference<T>` instead.
+- `WeakReference::get` and `get_mut` panic. Inside a `#[napi]` callback without
+  `catch_unwind` that aborts the process, so use `WeakReference::upgrade(env)`,
+  which returns `None` once the instance is disposed.
