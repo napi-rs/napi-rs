@@ -1,4 +1,4 @@
-// napi-rs-artifact-metadata:{"version":2,"rootEntry":"index.cjs","exports":["Animal","AnimalWithDefaultConstructor","AnotherClassForEither","AnotherCssStyleSheet","AnotherCSSStyleSheet","ArgRefHolder","Asset","JsAsset","Assets","JsAssets","AsyncDataSource","AsyncFib","AsyncThrowClass","Bird","Blake2BHasher","Blake2bHasher","Blake2BKey","Blake2bKey","BorrowedCache","CatchOnConstructor","CatchOnConstructor2","ClassInArray","ClassReturnInPromise","ClassWithFactory","ClassWithLifetime","ClosableStreamRead","Context","CounterRepro","CreateStringClass","CssRuleList","CSSRuleList","CssStyleSheet","CSSStyleSheet","CustomFinalize","CustomStruct","DefaultUseNullableClass","DelayedCounter","Dog","EagerReleaseHolder","FailingAsyncGenerator","FailingGenerator","Fib","Fib2","Fib3","Fib4","GetterSetterWithClosures","Issue3600Empty","Issue3600Tracked","Issue3602Empty","Issue3602ThrowInCtor","Issue3602Tracked","Issue3608Holder","Issue3608Other","Issue3608Wide","JsClassForEither","JSOnlyMethodsClass","RustOnlyMethodsClass","JsRemote","JsRepo","MyJsNamedClass","OriginalRustNameForJsNamedStruct","NinjaTurtle","NotUseNullableClass","NotWritableClass","Optional","OptionalBeforeRequiredClass","OptionalConditionalBeforeRequiredClass","PackageJsonReader","Reader","ReentrantBorrowOrderTest","RenamedForIssue3427","RenamedForIssue3427Rust","Selector","SleepOverlapProbe","SpawnedAsyncTask","StaticPropertyFlags","SymbolNamedClass","SymbolNamedFields","Thing","ThingList","TypeTagA","TypeTagB","UnwrapForgerySurface","UseNullableClass","WellKnownSymbolClass","Width","acceptArraybuffer","acceptPromiseExternal","acceptSlice","acceptStream","acceptThreadsafeFunction","acceptThreadsafeFunctionFatal","acceptThreadsafeFunctionTupleArgs","acceptThreadsafeFunctionTupleNoFnArgs","acceptUint8ClampedSlice","acceptUint8ClampedSliceAndBufferSlice","acceptUntypedTypedArray","acceptUntypedTypedArrayBytes","add","ALIAS","AliasedEnum","aliasEitherMutExternal","aliasExternalRefAndMut","aliasExternalRefAndRef","aliasExternalRefPair","aliasMutMutExternal","aliasMutRefExternal","aliasOptionalMutExternal","aliasRefMutExternal","aliasRefRefExternal","aliasVecMutExternal","appendBuffer","appendToOsString","apply0","apply1","applyStashedProperties","applyStashedPropertyValue","argRefCounters","argRefsPendingForever","argRefsResolveNow","argRefsSliceNow","arrayBufferCopyFrom","arrayBufferFromData","arrayBufferFromExternal","arrayBufferFromExternalReadBack","arrayBufferLenAsync","arrayBufferPassThrough","arrayParams","asyncBufferToArray","asyncFnPendingForever","asyncFnResolveNow","asyncFnSleep","asyncMultiTwo","asyncPlus100","asyncReduceBuffer","asyncResolveArray","asyncTaskArraybuffer","asyncTaskCounted","asyncTaskFinally","asyncTaskIsExecuting","asyncTaskOptionalReturn","asyncTaskPromiseSettleMode","asyncTaskReadFile","asyncTaskRejectIsExecuting","asyncTaskRejectWithCapturedValue","asyncTaskSettleCounters","asyncTaskSignalWhenExecuting","asyncTaskSignalWhenExecutingReject","asyncTaskThrowInResolve","asyncTaskVoidReturn","awaitRejectionOffThread","bigintAdd","bigintFromI128","bigintFromI64","bigintGetU64AsString","blockBorrowGate","borrowGateWaiters","btreeSetToJs","btreeSetToRust","bufferAssertionTarget","bufferComplexOverride","bufferDestructureBinding","bufferGenericConstraint","bufferGenericShadow","bufferLenAsync","bufferPassThrough","buffersDroppedOffThread","bufferSliceCopyFromMutated","bufferSliceCopyFromReadBack","bufferSliceFromDataMutated","bufferSliceFromDataReadBack","bufferSliceFromExternalMutated","bufferSliceFromExternalReadBack","bufferValueBinding","bufferWithAsyncBlock","buildThreadsafeFunctionFromFunction","buildThreadsafeFunctionFromFunctionCalleeHandle","call0","call1","call2","callAsyncWithUnknownReturnValue","callbackInSpawn","callbackReturnPromise","callbackReturnPromiseAndSpawn","callCatchOnPromise","callCatchOnPromiseCapturing","callFinallyOnPromise","callFunction","callFunctionWithArg","callFunctionWithArgAndCtx","callLongThreadsafeFunction","callRuleHandler","callThenOnPromise","callThenOnPromiseCapturing","callThreadsafeFunction","callWithNestedFunctionArg","callWithTupleArg","cancelPendingRead","cancelReadableStream","cancelStashedOnJsThread","captureErrorInCallback","chronoDateAdd1Minute","chronoDateFixtureReturn1","chronoDateFixtureReturn2","chronoDateWithTimezoneReturn","chronoDateWithTimezoneToMillis","chronoLocalDateReturn","chronoLocalDateToMillis","chronoNativeDateTime","chronoNativeDateTimeReturn","chronoUtcDateReturn","chronoUtcDateToMillis","churnGlobalHandles","classRefsDeletedAtTeardown","cleanupReentrantBorrowOrderTestTargets","clearStashedProperties","closeBorrowGate","closureDropCount","compressSync","concatLatin1","concatStr","concatUtf16","contains","convertU32Array","createArraybuffer","createBigInt","createBigIntI64","createBufferSliceFromCopiedData","createBufferSliceOfSize","createClosureReadingExternal","createDeferredThenFail","createDuplicateExternalRef","createErrorFromRetainedValue","createErroringReadableStream","createExternal","createExternalBufferSlice","createExternalLatin1CustomFinalize","createExternalLatin1Empty","createExternalLatin1Long","createExternalLatin1Short","createExternalLatin1String","createExternalLatin1WithLatin1Chars","createExternalRef","createExternalString","createExternalTypedArray","createExternalUtf16String","createForeignExternal","createFunction","createI32ArrayFromExternal","createNotUseNullableStruct","createObj","createObjectRef","createObjectWithClassField","createObjWithProperty","createOptionalExternal","createPanickingClosureFunction","createReadableStream","createReadableStreamFromClass","createReadableStreamWithObject","createReentrantBorrowOrderTestTarget","createReferenceOnFunction","createRejectedPromise","createResolvedPromise","createStaticLatin1String","createStaticUtf16String","createSymbol","createSymbolFor","createSymbolRef","createUint8ClampedArrayFromData","createUint8ClampedArrayFromExternal","createUseNullableStruct","createZeroCopyLatin1String","createZeroCopyUtf16String","customGcRefCounts","customGcTsfnsReleasedAtTeardown","CustomNumEnum","customStatusCode","CustomStringEnum","dateToNumber","deep","DEFAULT_COST","deferredDropCounters","defineClass","defineClassTwiceWithClosures","defineClassWithClosures","definePropertiesTwiceWithClosures","defineSymbolClass","defineSymbolObject","derefUint8Array","describeCapturedValue","describePromiseRejection","detachReentrantBorrowOrderTestTarget","drainStreamCount","dropBuffersOffThread","dropClonedErrorsOnTwoThreads","dropDeferredAfterObserve","dropDeferredAtEnvTeardown","dropDeferredOffThread","dropDeferredOffThreadWithCallback","dropDeferredUnsettled","dropDeferredWithExceptionPending","dropErrorFromValueOffThread","dropHeldFunctionRefsAtTeardown","dropKeptDeferreds","dropStashedCancelHandle","either3","either4","eitherBoolOrFunction","eitherBoolOrTuple","eitherF64OrU32","eitherFromObjects","eitherFromOption","eitherPromiseInEitherA","eitherStringOrNumber","eitherUint16OrFloat64Array","Empty","enumToI32","errorMessageContainsNullByte","escapeExternalFromObject","esmResolve","extendsJavascriptError","f32ArrayToArray","f64ArrayToArray","fibonacci","float64ArraySliceCopyFrom","float64ArraySync","fnReceivedAliased","functionRefsDroppedAtTeardown","generateFunctionAndCallIt","getBigintJsonValue","getBtreeMapping","getBuffer","getBufferSlice","getClassFromArray","getCwd","getEmptyBuffer","getEmptyTypedArray","getExternal","getExternalRef","getGlobal","getIndexMapping","getIndexMappingWithHasher","getMapping","getMappingWithHasher","getModuleFileName","getMyVec","getNestedNumArr","getNull","getNullByteProperty","getNumArr","getNums","getOptionalExternal","getPackageJsonName","getStrFromObject","getterFromObj","getTuple","getUndefined","getWords","holdFunctionRefsOnThread","i16ArrayToArray","i32ArrayToArray","i64ArrayToArray","i8ArrayToArray","indexmapPassthrough","indexSetToJs","indexSetToRust","intoUtf8","issue3427Either","issue3427Option","issue3427Strict","issue3600EmptyDropped","issue3600EmptyInstances","issue3600PendingEmptyIntoInstance","issue3600PendingEmptyIntoReference","issue3600PendingEmptyReturn","issue3600PendingIntoInstance","issue3600PendingIntoReference","issue3600PendingReturn","issue3600TrackedDropped","issue3602EmptyCreated","issue3602EmptyDropped","issue3602ThrowInCtorDropped","issue3602TrackedCreated","issue3602TrackedDropped","issue3608BumpOther","issue3608ReadOther","issue3608ReadOtherInstance","issue3655RejectedCalls","issue3655RejectedCallsCalleeHandled","issue3655RejectedPayloadLocksHandle","joinPath","jsErrorCallback","jsErrorFromRetainedValue","jsErrorWithoutRetainedValue","jsRangeErrorFromRetainedValue","jsRangeErrorWithoutRetainedValue","jsTypeErrorFromRetainedValue","jsTypeErrorWithoutRetainedValue","keepDeferreds","Kind","KindInValidate","legacyNinjaTurtleConstructor","listObjKeys","makeDeepSerdeValue","makeTypeTagA","mapOption","mergeTupleArray","moduleRetentionRequests","mutateArraybuffer","mutateExternal","mutateOptionalExternal","mutateTypedArray","nestedZeroArgTask","objectGetNamedPropertyShouldPerformTypecheck","objectRemoveWrappedA","objectRewrapAfterRemove","objectRewrapWithDifferentType","objectWithCApis","objectWrapMismatchKeepsWrap","objectWrapRoundtrip","objectWrapWithA","openBorrowGate","optionalCallbackTypes","optionEnd","optionOnly","optionStart","optionStartEnd","overrideIndividualArgOnFunction","overrideIndividualArgOnFunctionWithCbArg","overrideWholeFunctionType","panic","panicInAsync","passSetToJs","passSetToRust","passSetWithHasherToJs","pathParent","plusOne","promiseInEither","promiseRawReturnClassInstance","queuedCancelAtTeardownOutcome","readBorrowedCache","readBorrowedCacheAlias","readBorrowedCacheAsyncBlock","readBorrowedCacheMaybe","readBorrowedCacheMaybeResult","readBorrowedCacheSpawnInside","readBorrowedCacheVec","readBorrowedCacheWithReentry","readBorrowedCacheWithSignal","readBorrowedExternalAsyncFn","readBorrowedExternalTask","readerWakerClonesAfterRead","readFile","readFileAsync","readOptionalExternalAsyncFn","readPackageJson","readThenCancel","receiveAllOptionalObject","receiveBindingVitePluginMeta","receiveBufferSliceWithLifetime","receiveClassOrNumber","receiveDifferentClass","receiveMutClassOrNumber","receiveObjectOnlyFromJs","receiveObjectWithClassField","receiveStrictObject","receiveString","reenterDuringExternalArgConversion","reenterExternalCallback","reenterMutExternalCallback","REENTRY_GATE","referenceAsCallback","referenceWithTupleArg","reflectRefsDeletedAtTeardown","removeWrappedObjectAsU8Rejected","returnCString","returnEither","returnEitherClass","returnFromSharedCrate","returnNull","returnObjectOnlyToJs","returnUndefined","returnUndefinedIfInvalid","returnUndefinedIfInvalidPromise","reuseStashedPropertyOnObjectsAndClasses","roundtripStr","runScript","setNullByteProperty","setSymbolInObj","settledDeferreds","shorterEscapableScope","shorterScope","shutdownAsyncRuntimeNow","shutdownRuntime","spawnAsyncTask","spawnFutureLifetime","spawnThreadInThread","stashBufferInThreadLocal","stashErrorInThreadLocal","stashPropertiesUntilExit","stashPropertiesWithNames","stashPropertiesWithNapiValues","stashPropertyValue","stashPropertyValueDuringPendingException","stashTypedArrayInThreadLocal","Status","StatusInValidate","StringEnum","sumBtreeMapping","sumIndexMapping","sumMapping","sumNums","testEscapedQuotesInComments","testLatin1Methods","testSerdeBigNumberPrecision","testSerdeBufferBytes","testSerdeI128FromJs","testSerdeI64FromJs","testSerdeJsonFromJs","testSerdeNumberFromJs","testSerdeRoundtrip","testSerdeU128FromJs","testUtf8Methods","testWorkers","threadsafeFunctionBuildThrowErrorWithStatus","threadsafeFunctionClosureCapture","threadsafeFunctionFatalMode","threadsafeFunctionFatalModeError","threadsafeFunctionThrowError","threadsafeFunctionThrowErrorWithStatus","throwAsyncError","throwDetachedPendingException","throwError","throwErrorWithCause","throwSyntaxError","toJsObj","tryCloneErrorCauseOffThread","tryCloneErrorCauseTransitiveOffThread","tryCloneErrorOffThread","tryCloneErrorOffThreadKeepReference","tsfnAsyncCall","tsfnCallWithCallback","tsfnInEither","tsfnReturnExternal","tsfnReturnPromise","tsfnReturnPromiseTimeout","tsfnThrowFromJs","tsfnThrowFromJsCallbackContainsTsfn","tsfnThrowFromJsCatch","tsfnThrowFromJsCatchDropInThread","tsfnThrowFromJsCatchHandled","tsfnThrowFromJsCatchRecover","tsfnWeak","tsRename","u16ArrayToArray","u32ArrayToArray","u64ArrayToArray","u8ArrayToArray","uInit8ArrayFromString","uint16ArraySliceCopyFrom","uint16ArraySync","uint16ArraySyncAfterCallback","uint8ArrayFromData","uint8ArrayFromExternal","uint8ArraySliceCopyFrom","uint8ArraySliceFromExternalReadBack","uint8ClampedSliceCopyFrom","uint8ClampedSliceFromExternalReadBack","unwrapObjectAsARejected","unwrapObjectAsTypeTagARejected","unwrapObjectAsU8Rejected","validateArray","validateBigint","validateBoolean","validateBuffer","validateBufferSlice","validateDate","validateDateTime","validateEnum","validateExternal","validateFunction","validateHashMap","validateNull","validateNumber","validateOptional","validatePromise","validateString","validateStringEnum","validateStructuredEnum","validateStructuredEnumLowercase","validateSymbol","validateTypedArray","validateTypedArraySlice","validateUint8ClampedSlice","validateUndefined","waitForBorrowGateWaiters","wasmMemorySizeBytes","withAbortController","withAbortSignalHandle","withinAsyncRuntimeIfAvailable","withoutAbortController","xxh64Alias","xxh2","xxh3","ComplexClass"],"managedRootEntries":["browser.js","index.cjs","example.wasm","example.debug.wasm"]}
+// napi-rs-artifact-metadata:{"version":2,"rootEntry":"index.cjs","exports":["Animal","AnimalWithDefaultConstructor","AnotherClassForEither","AnotherCssStyleSheet","AnotherCSSStyleSheet","ArgRefHolder","Asset","JsAsset","Assets","JsAssets","AsyncDataSource","AsyncFib","AsyncThrowClass","Bird","Blake2BHasher","Blake2bHasher","Blake2BKey","Blake2bKey","BorrowedCache","CatchOnConstructor","CatchOnConstructor2","ClassInArray","ClassReturnInPromise","ClassWithFactory","ClassWithLifetime","ClosableStreamRead","Context","CounterRepro","CreateStringClass","CssRuleList","CSSRuleList","CssStyleSheet","CSSStyleSheet","CustomFinalize","CustomStruct","DefaultUseNullableClass","DelayedCounter","DisposableAlignedZst","DisposableCustomFinalize","DisposableDefaultCtor","DisposableFieldHook","DisposableFinalizeCallback","DisposableNonDisposable","DisposableRefHolder","DisposableResource","DisposableSharedHolder","DisposableSibling","DisposableWeakHolder","DisposableWithLifetime","DisposableZst","Dog","EagerReleaseHolder","FailingAsyncGenerator","FailingGenerator","Fib","Fib2","Fib3","Fib4","GetterSetterWithClosures","Issue3600Empty","Issue3600Tracked","Issue3602Empty","Issue3602ThrowInCtor","Issue3602Tracked","Issue3608Holder","Issue3608Other","Issue3608Wide","JsClassForEither","JSOnlyMethodsClass","RustOnlyMethodsClass","JsRemote","JsRepo","MyJsNamedClass","OriginalRustNameForJsNamedStruct","NinjaTurtle","NotUseNullableClass","NotWritableClass","Optional","OptionalBeforeRequiredClass","OptionalConditionalBeforeRequiredClass","PackageJsonReader","Reader","ReentrantBorrowOrderTest","RenamedDisposable","DisposableCustomJsName","RenamedForIssue3427","RenamedForIssue3427Rust","Selector","SleepOverlapProbe","SpawnedAsyncTask","StaticPropertyFlags","SymbolNamedClass","SymbolNamedFields","Thing","ThingList","TypeTagA","TypeTagB","UnwrapForgerySurface","UseNullableClass","WellKnownSymbolClass","Width","acceptArraybuffer","acceptPromiseExternal","acceptSlice","acceptStream","acceptThreadsafeFunction","acceptThreadsafeFunctionFatal","acceptThreadsafeFunctionTupleArgs","acceptThreadsafeFunctionTupleNoFnArgs","acceptUint8ClampedSlice","acceptUint8ClampedSliceAndBufferSlice","acceptUntypedTypedArray","acceptUntypedTypedArrayBytes","add","ALIAS","AliasedEnum","aliasEitherMutExternal","aliasExternalRefAndMut","aliasExternalRefAndRef","aliasExternalRefPair","aliasMutMutExternal","aliasMutRefExternal","aliasOptionalMutExternal","aliasRefMutExternal","aliasRefRefExternal","aliasVecMutExternal","appendBuffer","appendToOsString","apply0","apply1","applyStashedProperties","applyStashedPropertyValue","argRefCounters","argRefsPendingForever","argRefsResolveNow","argRefsSliceNow","arrayBufferCopyFrom","arrayBufferFromData","arrayBufferFromExternal","arrayBufferFromExternalReadBack","arrayBufferLenAsync","arrayBufferPassThrough","arrayParams","asyncBufferToArray","asyncFnPendingForever","asyncFnResolveNow","asyncFnSleep","asyncMultiTwo","asyncPlus100","asyncReduceBuffer","asyncResolveArray","asyncTaskArraybuffer","asyncTaskCounted","asyncTaskFinally","asyncTaskIsExecuting","asyncTaskOptionalReturn","asyncTaskPromiseSettleMode","asyncTaskReadFile","asyncTaskRejectIsExecuting","asyncTaskRejectWithCapturedValue","asyncTaskSettleCounters","asyncTaskSignalWhenExecuting","asyncTaskSignalWhenExecutingReject","asyncTaskThrowInResolve","asyncTaskVoidReturn","awaitRejectionOffThread","bigintAdd","bigintFromI128","bigintFromI64","bigintGetU64AsString","blockBorrowGate","borrowGateWaiters","btreeSetToJs","btreeSetToRust","bufferAssertionTarget","bufferComplexOverride","bufferDestructureBinding","bufferGenericConstraint","bufferGenericShadow","bufferLenAsync","bufferPassThrough","buffersDroppedOffThread","bufferSliceCopyFromMutated","bufferSliceCopyFromReadBack","bufferSliceFromDataMutated","bufferSliceFromDataReadBack","bufferSliceFromExternalMutated","bufferSliceFromExternalReadBack","bufferValueBinding","bufferWithAsyncBlock","buildThreadsafeFunctionFromFunction","buildThreadsafeFunctionFromFunctionCalleeHandle","bumpDisposableMutRef","call0","call1","call2","callAsyncWithUnknownReturnValue","callbackInSpawn","callbackReturnPromise","callbackReturnPromiseAndSpawn","callCatchOnPromise","callCatchOnPromiseCapturing","callFinallyOnPromise","callFunction","callFunctionWithArg","callFunctionWithArgAndCtx","callLongThreadsafeFunction","callRuleHandler","callThenOnPromise","callThenOnPromiseCapturing","callThreadsafeFunction","callWithNestedFunctionArg","callWithTupleArg","cancelPendingRead","cancelReadableStream","cancelStashedOnJsThread","captureErrorInCallback","chronoDateAdd1Minute","chronoDateFixtureReturn1","chronoDateFixtureReturn2","chronoDateWithTimezoneReturn","chronoDateWithTimezoneToMillis","chronoLocalDateReturn","chronoLocalDateToMillis","chronoNativeDateTime","chronoNativeDateTimeReturn","chronoUtcDateReturn","chronoUtcDateToMillis","churnGlobalHandles","classRefsDeletedAtTeardown","cleanupReentrantBorrowOrderTestTargets","clearStashedProperties","closeBorrowGate","closureDropCount","compressSync","concatLatin1","concatStr","concatUtf16","contains","convertU32Array","createArraybuffer","createBigInt","createBigIntI64","createBufferSliceFromCopiedData","createBufferSliceOfSize","createClosureReadingExternal","createDeferredThenFail","createDisposableAlignedZst","createDisposableByValue","createDisposableZst","createDuplicateExternalRef","createErrorFromRetainedValue","createErroringReadableStream","createExternal","createExternalBufferSlice","createExternalLatin1CustomFinalize","createExternalLatin1Empty","createExternalLatin1Long","createExternalLatin1Short","createExternalLatin1String","createExternalLatin1WithLatin1Chars","createExternalRef","createExternalString","createExternalTypedArray","createExternalUtf16String","createForeignExternal","createForeignWrappedObject","createFunction","createI32ArrayFromExternal","createNotUseNullableStruct","createObj","createObjectRef","createObjectWithClassField","createObjWithProperty","createOptionalExternal","createPanickingClosureFunction","createReadableStream","createReadableStreamFromClass","createReadableStreamWithObject","createReentrantBorrowOrderTestTarget","createReferenceOnFunction","createRejectedPromise","createResolvedPromise","createStaticLatin1String","createStaticUtf16String","createSymbol","createSymbolFor","createSymbolRef","createUint8ClampedArrayFromData","createUint8ClampedArrayFromExternal","createUseNullableStruct","createZeroCopyLatin1String","createZeroCopyUtf16String","customGcRefCounts","customGcTsfnsReleasedAtTeardown","CustomNumEnum","customStatusCode","CustomStringEnum","dateToNumber","deep","DEFAULT_COST","deferredDropCounters","defineClass","defineClassTwiceWithClosures","defineClassWithClosures","definePropertiesTwiceWithClosures","defineSymbolClass","defineSymbolObject","derefUint8Array","describeCapturedValue","describePromiseRejection","detachReentrantBorrowOrderTestTarget","drainStreamCount","dropBuffersOffThread","dropClonedErrorsOnTwoThreads","dropDeferredAfterObserve","dropDeferredAtEnvTeardown","dropDeferredOffThread","dropDeferredOffThreadWithCallback","dropDeferredUnsettled","dropDeferredWithExceptionPending","dropErrorFromValueOffThread","dropHeldFunctionRefsAtTeardown","dropKeptDeferreds","dropStashedCancelHandle","either3","either4","eitherBoolOrFunction","eitherBoolOrTuple","eitherF64OrU32","eitherFromObjects","eitherFromOption","eitherPromiseInEitherA","eitherStringOrNumber","eitherUint16OrFloat64Array","Empty","enumToI32","errorMessageContainsNullByte","escapeExternalFromObject","esmResolve","extendsJavascriptError","f32ArrayToArray","f64ArrayToArray","fibonacci","float64ArraySliceCopyFrom","float64ArraySync","fnReceivedAliased","functionRefsDroppedAtTeardown","generateFunctionAndCallIt","getBigintJsonValue","getBtreeMapping","getBuffer","getBufferSlice","getClassFromArray","getCwd","getDisposableAlignedZstDropCount","getDisposableDropCount","getDisposableFinalizeCount","getDisposableSharedViewDropCount","getDisposableSharedViewDropObservation","getDisposableZstDropCount","getEmptyBuffer","getEmptyTypedArray","getExternal","getExternalRef","getGlobal","getIndexMapping","getIndexMappingWithHasher","getMapping","getMappingWithHasher","getModuleFileName","getMyVec","getNestedNumArr","getNull","getNullByteProperty","getNumArr","getNums","getOptionalExternal","getPackageJsonName","getStrFromObject","getterFromObj","getTuple","getUndefined","getWords","holdFunctionRefsOnThread","i16ArrayToArray","i32ArrayToArray","i64ArrayToArray","i8ArrayToArray","indexmapPassthrough","indexSetToJs","indexSetToRust","intoInstanceDisposedInCallback","intoTwoDisposableFinalizeCallbacks","intoUtf8","issue3427Either","issue3427Option","issue3427Strict","issue3600EmptyDropped","issue3600EmptyInstances","issue3600PendingEmptyIntoInstance","issue3600PendingEmptyIntoReference","issue3600PendingEmptyReturn","issue3600PendingIntoInstance","issue3600PendingIntoReference","issue3600PendingReturn","issue3600TrackedDropped","issue3602EmptyCreated","issue3602EmptyDropped","issue3602ThrowInCtorDropped","issue3602TrackedCreated","issue3602TrackedDropped","issue3608BumpOther","issue3608ReadOther","issue3608ReadOtherInstance","issue3655RejectedCalls","issue3655RejectedCallsCalleeHandled","issue3655RejectedPayloadLocksHandle","joinPath","jsErrorCallback","jsErrorFromRetainedValue","jsErrorWithoutRetainedValue","jsRangeErrorFromRetainedValue","jsRangeErrorWithoutRetainedValue","jsTypeErrorFromRetainedValue","jsTypeErrorWithoutRetainedValue","keepDeferreds","Kind","KindInValidate","legacyNinjaTurtleConstructor","listObjKeys","makeDeepSerdeValue","makeTypeTagA","mapOption","mergeTupleArray","moduleRetentionRequests","mutateArraybuffer","mutateExternal","mutateOptionalExternal","mutateTypedArray","nestedZeroArgTask","objectGetNamedPropertyShouldPerformTypecheck","objectRemoveWrappedA","objectRewrapAfterRemove","objectRewrapWithDifferentType","objectWithCApis","objectWrapMismatchKeepsWrap","objectWrapRoundtrip","objectWrapWithA","openBorrowGate","openDisposableAsyncGate","optionalCallbackTypes","optionEnd","optionOnly","optionStart","optionStartEnd","overrideIndividualArgOnFunction","overrideIndividualArgOnFunctionWithCbArg","overrideWholeFunctionType","panic","panicInAsync","passSetToJs","passSetToRust","passSetWithHasherToJs","pathParent","plusOne","promiseInEither","promiseRawReturnClassInstance","queuedCancelAtTeardownOutcome","readBorrowedCache","readBorrowedCacheAlias","readBorrowedCacheAsyncBlock","readBorrowedCacheMaybe","readBorrowedCacheMaybeResult","readBorrowedCacheSpawnInside","readBorrowedCacheVec","readBorrowedCacheWithReentry","readBorrowedCacheWithSignal","readBorrowedExternalAsyncFn","readBorrowedExternalTask","readDisposableInstance","readDisposableInstanceFromObjectProperty","readDisposableRef","readDisposableRefStrict","readerWakerClonesAfterRead","readFile","readFileAsync","readForeignWrappedObject","readOptionalExternalAsyncFn","readPackageJson","readThenCancel","receiveAllOptionalObject","receiveBindingVitePluginMeta","receiveBufferSliceWithLifetime","receiveClassOrNumber","receiveDifferentClass","receiveMutClassOrNumber","receiveObjectOnlyFromJs","receiveObjectWithClassField","receiveStrictObject","receiveString","reenterDuringExternalArgConversion","reenterExternalCallback","reenterMutExternalCallback","REENTRY_GATE","referenceAsCallback","referenceWithTupleArg","reflectRefsDeletedAtTeardown","releaseDisposableAsyncGate","removeWrappedObjectAsU8Rejected","returnCString","returnEither","returnEitherClass","returnFromSharedCrate","returnNull","returnObjectOnlyToJs","returnUndefined","returnUndefinedIfInvalid","returnUndefinedIfInvalidPromise","reuseStashedPropertyOnObjectsAndClasses","roundtripStr","runScript","setNullByteProperty","setSymbolInObj","settledDeferreds","shorterEscapableScope","shorterScope","shutdownAsyncRuntimeNow","shutdownRuntime","spawnAsyncTask","spawnFutureLifetime","spawnThreadInThread","stashBufferInThreadLocal","stashErrorInThreadLocal","stashPropertiesUntilExit","stashPropertiesWithNames","stashPropertiesWithNapiValues","stashPropertyValue","stashPropertyValueDuringPendingException","stashTypedArrayInThreadLocal","Status","StatusInValidate","StringEnum","sumBtreeMapping","sumIndexMapping","sumMapping","sumNums","testEscapedQuotesInComments","testLatin1Methods","testSerdeBigNumberPrecision","testSerdeBufferBytes","testSerdeI128FromJs","testSerdeI64FromJs","testSerdeJsonFromJs","testSerdeNumberFromJs","testSerdeRoundtrip","testSerdeU128FromJs","testUtf8Methods","testWorkers","threadsafeFunctionBuildThrowErrorWithStatus","threadsafeFunctionClosureCapture","threadsafeFunctionFatalMode","threadsafeFunctionFatalModeError","threadsafeFunctionThrowError","threadsafeFunctionThrowErrorWithStatus","throwAsyncError","throwDetachedPendingException","throwError","throwErrorWithCause","throwSyntaxError","toJsObj","tryCloneErrorCauseOffThread","tryCloneErrorCauseTransitiveOffThread","tryCloneErrorOffThread","tryCloneErrorOffThreadKeepReference","tsfnAsyncCall","tsfnCallWithCallback","tsfnInEither","tsfnReturnExternal","tsfnReturnPromise","tsfnReturnPromiseTimeout","tsfnThrowFromJs","tsfnThrowFromJsCallbackContainsTsfn","tsfnThrowFromJsCatch","tsfnThrowFromJsCatchDropInThread","tsfnThrowFromJsCatchHandled","tsfnThrowFromJsCatchRecover","tsfnWeak","tsRename","u16ArrayToArray","u32ArrayToArray","u64ArrayToArray","u8ArrayToArray","uInit8ArrayFromString","uint16ArraySliceCopyFrom","uint16ArraySync","uint16ArraySyncAfterCallback","uint8ArrayFromData","uint8ArrayFromExternal","uint8ArraySliceCopyFrom","uint8ArraySliceFromExternalReadBack","uint8ClampedSliceCopyFrom","uint8ClampedSliceFromExternalReadBack","unwrapObjectAsARejected","unwrapObjectAsTypeTagARejected","unwrapObjectAsU8Rejected","validateArray","validateBigint","validateBoolean","validateBuffer","validateBufferSlice","validateDate","validateDateTime","validateEnum","validateExternal","validateFunction","validateHashMap","validateNull","validateNumber","validateOptional","validatePromise","validateString","validateStringEnum","validateStructuredEnum","validateStructuredEnumLowercase","validateSymbol","validateTypedArray","validateTypedArraySlice","validateUint8ClampedSlice","validateUndefined","waitDisposableAsyncGateEntered","waitForBorrowGateWaiters","wasmMemorySizeBytes","withAbortController","withAbortSignalHandle","withDisposableInstanceCallback","withinAsyncRuntimeIfAvailable","withoutAbortController","withTwoDisposableFinalizeCallbacks","xxh64Alias","xxh2","xxh3","ComplexClass"],"managedRootEntries":["browser.js","index.cjs","example.wasm","example.debug.wasm"]}
 /* eslint-disable */
 /* auto-generated by NAPI-RS */
 
@@ -217,8 +217,20 @@ function __hasWasiThreadCrashed() {
   if (__wasiThreadCrashed || Atomics.load(__wasiThreadCrashFlag, 0) !== 0) {
     return true
   }
-  const manager = __getWasiThreadManager()
-  return Boolean(manager && manager._fatalError)
+  return Boolean(__getWasiThreadManagerFatalError(__getWasiThreadManager()))
+}
+
+/**
+ * The error the thread manager latched when one of its workers failed, if any.
+ * `@emnapi/wasi-threads` 2.3.0 (pinned by `@emnapi/core` 2.0.0-beta.5) has
+ * a public `fatalError` getter for it; older releases only have the private
+ * `_fatalError` field behind it.
+ */
+function __getWasiThreadManagerFatalError(manager) {
+  if (!manager) {
+    return undefined
+  }
+  return 'fatalError' in manager ? manager.fatalError : manager._fatalError
 }
 
 let __wasiThreadCrashDisposePromise
@@ -236,16 +248,19 @@ let __wasiReentryClosed = false
  * gives up) leaves that call spinning on this thread for good. The binding is
  * unusable after a crash disposal, so those calls are dropped.
  *
- * Known residual, still able to enter wasm after a crash disposal because emnapi
- * offers no hook for them: the `FinalizationRegistry` callbacks that free
- * external memory when GC collects a value (`_free`, the shared-buffer meta
- * release), threadsafe-function dispatch of `async-send` type 1 and
+ * emnapi 2.0.0-beta.5 and later gate the rest themselves once the crash
+ * disposal has called `Context.abort()` (see
+ * `__abortEmnapiContextAfterThreadCrash`). Known residual on older emnapi,
+ * still able to enter wasm after a crash disposal because it offers no hook for
+ * them: the `FinalizationRegistry` callbacks that free external memory when
+ * GC collects a value (`_free`, the shared-buffer meta release),
+ * threadsafe-function dispatch of `async-send` type 1 and
  * `_emnapi_next_tick` (both `Promise.resolve().then`), and every deferred
  * call under emnapi 1.x, whose `createContext` ignores `features`.
  */
 function __wasiSetImmediate(callback) {
   return setImmediate(function () {
-    if (!__wasiReentryClosed) {
+    if (!__wasiReentryClosed && !__hasWasiThreadCrashed()) {
       callback()
     }
   })
@@ -306,10 +321,10 @@ function __readWasiThreadCrashReport() {
  *
  * The shared flag is raised before this thread has processed the worker's
  * 'error' event, and once the workers are terminated that event is often
- * never delivered, so neither it nor emnapi's `_fatalError` can be counted
+ * never delivered, so neither it nor emnapi's `fatalError` can be counted
  * on. The cause is filled in from the first source that has it: the error the
  * 'error' listener kept, else the worker's shared crash report, else
- * `_fatalError` — here, and again from the 'error' listener when it arrives
+ * `fatalError` — here, and again from the 'error' listener when it arrives
  * later. Until then the error carries only its message.
  */
 function __getWasiThreadCrashError() {
@@ -335,8 +350,7 @@ function __fillWasiThreadCrashError() {
         cause = report ? report.error : undefined
       }
       if (cause === undefined) {
-        const manager = __getWasiThreadManager()
-        cause = manager ? manager._fatalError : undefined
+        cause = __getWasiThreadManagerFatalError(__getWasiThreadManager())
       }
       if (cause !== undefined && cause !== null) {
         crashError.cause = cause
@@ -369,7 +383,9 @@ function __fillWasiThreadCrashError() {
  * the port again.
  *
  * The field is private in emnapi's typings, so read it defensively; a context
- * without it (a non-Node host, a future emnapi) is left alone.
+ * without it (a non-Node host, a future emnapi) is left alone. Only used for
+ * emnapi before 2.0.0-beta.5, whose context has no `abort()`: see
+ * `__abortEmnapiContextAfterThreadCrash`.
  */
 function __releaseEmnapiWaitingRequestHandle() {
   try {
@@ -382,15 +398,44 @@ function __releaseEmnapiWaitingRequestHandle() {
 }
 
 /**
+ * Stops emnapi itself from entering wasm again after a wasm thread died.
+ *
+ * `@emnapi/runtime` 2.0.0-beta.5 added `Context.abort()` for this. It runs no
+ * cleanup hook and does not enter wasm. It latches the context as aborted,
+ * which the 2.0.0-beta.5 core and plugins check before every deferred call into
+ * wasm (the `FinalizationRegistry` callbacks that free external memory,
+ * `setImmediate` / `nextTick` work, threadsafe-function dispatch, the
+ * finalizer queue); it drops the queued ones, turns a later
+ * `Context.destroy()` into a no-op, removes the `beforeExit` auto-destroy,
+ * and unrefs and closes the waiting-request port, so a Node event loop can exit
+ * on its own. A call into a binding export after this throws instead of
+ * entering wasm.
+ *
+ * A context without `abort()` (emnapi 1.x, 2.0.0-beta.2..4), or one whose
+ * `abort()` throws, gets the older private-field path: only the
+ * waiting-request port is released.
+ */
+function __abortEmnapiContextAfterThreadCrash() {
+  try {
+    const context = __emnapiContext
+    if (context && typeof context.abort === 'function') {
+      context.abort()
+      return
+    }
+  } catch {}
+  __releaseEmnapiWaitingRequestHandle()
+}
+
+/**
  * The public disposer after a wasm thread died. The normal chain drains async
  * work, runs the environment cleanup barrier and destroys the context — every
  * one of those re-enters wasm, and the barrier's shutdown waits for the dead
- * thread's work in the same raw atomic wait `__disposeWasiBindingAtExit`
- * avoids. An app that handled the worker's error and then disposes would block
- * there for good. Only stop the workers, then reject: the binding was not
- * cleaned up and cannot be, so reporting success would be a lie. The context
- * is not destroyed — only its waiting-request port is unrefed, so the process
- * can exit on its own — and the 'exit' listener takes its short path too.
+ * thread's work in a raw atomic wait. An app that handled the worker's error
+ * and then disposes would block there for good. Only stop the workers, then
+ * reject: the binding was not cleaned up and cannot be, so reporting success
+ * would be a lie. The context is not destroyed: it is aborted, which also
+ * releases its waiting-request port, so a Node event loop can exit on its own.
+ * See `__abortEmnapiContextAfterThreadCrash`.
  *
  * Latched: every later call returns the same promise.
  */
@@ -398,7 +443,7 @@ function __disposeWasiBindingAfterThreadCrash() {
   if (__wasiThreadCrashDisposePromise) {
     return __wasiThreadCrashDisposePromise
   }
-  __releaseEmnapiWaitingRequestHandle()
+  __abortEmnapiContextAfterThreadCrash()
   // No call into wasm after this: see `__wasiSetImmediate`.
   __wasiReentryClosed = true
   let workerResult
@@ -474,9 +519,7 @@ function __settleWasiDisposalAfterThreadCrash(resolve, reject) {
  * wasm: the barrier, its finish and `Context.destroy()` are skipped, and the
  * crash disposal releases the waiting-request port and terminates the workers,
  * once. The initialization error itself is left to propagate: the crash error
- * is returned as the rollback's cleanup error, so
- * `__completeWasiInitializationRollback` attaches it — as the cause when the
- * error has none — and keeps the record, since the context was not destroyed.
+ * is returned as the rollback's cleanup error.
  */
 function __rollbackWasiInitializationAfterThreadCrash() {
   const crashError = __getWasiThreadCrashError()
@@ -504,13 +547,18 @@ function __removeWasiPoolWorker(manager, worker) {
 /**
  * Takes a Worker the thread manager just terminated out of `__wasiWorkers`
  * once it has exited, not before. `terminateWorker` only starts Node's
- * asynchronous `worker.terminate()` and drops its promise, so a disposal that
- * begins before the exit has to find this Worker in the set and wait for it
- * like any other. A second `terminate()` settles when the Worker has exited,
- * the way `__terminateWasiWorkers` waits.
+ * asynchronous `worker.terminate()`, so a disposal that begins before the
+ * exit has to find this Worker in the set and wait for it like any other.
+ *
+ * `terminating` is what `terminateWorker` returned: the promise of that
+ * `terminate()` from `@emnapi/wasi-threads` 2.3.0 on. Older releases drop it
+ * and return nothing; then a second `terminate()` settles when the Worker
+ * has exited, the way `__terminateWasiWorkers` waits.
  */
-function __untrackWasiWorkerOnExit(worker) {
-  const terminated = worker.terminate()
+function __untrackWasiWorkerOnExit(worker, terminating) {
+  const terminated = __isThenable(terminating)
+    ? terminating
+    : worker.terminate()
   if (__isThenable(terminated)) {
     Promise.resolve(terminated).then(
       () => {
@@ -565,9 +613,9 @@ function __reconcileWasiThreadPool() {
     // that does not update `unusedWorkers` the way emnapi does cannot spin.
     for (let excess = manager.unusedWorkers.length - count; excess > 0; excess--) {
       const worker = manager.unusedWorkers[manager.unusedWorkers.length - 1]
-      manager.terminateWorker(worker)
+      const terminating = manager.terminateWorker(worker)
       __removeWasiPoolWorker(manager, worker)
-      __untrackWasiWorkerOnExit(worker)
+      __untrackWasiWorkerOnExit(worker, terminating)
       // Compatibility with @emnapi/wasi-threads 2.1.0 and older:
       // `terminateWorker` installs a reporter that logs every emnapi message
       // still queued on the port, so a Worker that finished loading just
@@ -590,8 +638,7 @@ function __reconcileWasiThreadPool() {
         if (worker !== undefined) {
           __removeWasiPoolWorker(manager, worker)
           try {
-            manager.terminateWorker(worker)
-            __untrackWasiWorkerOnExit(worker)
+            __untrackWasiWorkerOnExit(worker, manager.terminateWorker(worker))
           } catch {}
         }
         return
@@ -1597,6 +1644,12 @@ function __drainWasiAsyncWork() {
  * spawned are already registered and loaded.
  *
  * Not `terminateAllThreads()`: that one recreates the pool it just shut down.
+ *
+ * `@emnapi/wasi-threads` 2.3.0 (pinned by `@emnapi/core` 2.0.0-beta.5) returns
+ * the promise of the `worker.terminate()` it starts, which is what the wait
+ * below needs. Older releases drop that promise and return nothing; only then
+ * is the worker terminated a second time, for a promise that settles at its
+ * exit.
  */
 function __terminateWasiWorkers() {
   const cleanupErrors = []
@@ -1607,13 +1660,15 @@ function __terminateWasiWorkers() {
     let result
     try {
       if (threadManager) {
-        threadManager.terminateWorker(worker)
+        result = threadManager.terminateWorker(worker)
         // `terminateWorker` leaves behind a reporter that logs every message
         // still queued on the port, which Node flushes on exit. Nothing is
         // listening for those any more.
         worker.onmessage = undefined
       }
-      result = worker.terminate()
+      if (!__isThenable(result)) {
+        result = worker.terminate()
+      }
     } catch (error) {
       cleanupErrors.push(error)
       continue
@@ -2129,6 +2184,52 @@ __completeWasiDisposal = __removeWasiExitListener
 // is leaving and those promises have no observer left anyway.
 __retainWasiRollbackForRetry = __registerWasiExitListener
 
+function __supportsContextAutoDestroyOption(__context) {
+  if (!__context) {
+    return false
+  }
+  // @emnapi/runtime 2.0.0-beta.5 and later: `abort()` is public, and every
+  // such release takes the option. Before it, the private
+  // `_removeBeforeExitListener` (2.0.0-beta.4), else the version.
+  if (typeof __context.abort === 'function') {
+    return true
+  }
+  if (typeof __context._removeBeforeExitListener === 'function') {
+    return true
+  }
+  try {
+    const __v =
+      typeof __context.getRuntimeVersions === 'function'
+        ? __context.getRuntimeVersions()?.version
+        : undefined
+    if (typeof __v === 'string') {
+      const __m = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+.*)?$/.exec(
+        __v,
+      )
+      if (__m) {
+        const __major = Number(__m[1])
+        const __minor = Number(__m[2])
+        const __patch = Number(__m[3])
+        const __pre = __m[4]
+        if (__major > 2) {
+          return true
+        }
+        if (__major === 2) {
+          if (__minor > 0 || __patch > 0 || __pre === undefined) {
+            return true
+          }
+          const __beta = /^beta\.(\d+)$/.exec(__pre)
+          if (__beta) {
+            return Number(__beta[1]) >= 4
+          }
+          return /^rc(?:\.|$)/.test(__pre)
+        }
+      }
+    }
+  } catch {}
+  return false
+}
+
 function __captureEmnapiAutoDestroyListener() {
   if (
     typeof process.prependListener !== 'function' ||
@@ -2149,11 +2250,11 @@ function __captureEmnapiAutoDestroyListener() {
   } catch {
     return
   }
-  return () => {
+  return (__shouldRemove) => {
     try {
       process.removeListener('newListener', __captureListener)
     } catch {}
-    if (__autoDestroyListener !== undefined) {
+    if (__shouldRemove && __autoDestroyListener !== undefined) {
       try {
         process.removeListener('beforeExit', __autoDestroyListener)
       } catch {}
@@ -2162,22 +2263,26 @@ function __captureEmnapiAutoDestroyListener() {
 }
 
 try {
-  const __finishAutoDestroyCapture = __captureEmnapiAutoDestroyListener()
+  const __releaseAutoDestroyListener = __captureEmnapiAutoDestroyListener()
   try {
     __emnapiContext = __wrapEmnapiContextDestroyForSettlement(
       __emnapiCreateContext({ autoDestroy: false, features: { setImmediate: __wasiSetImmediate } }),
       __prepareWasmEnvCleanup,
       __isPreparingWasmEnvCleanup,
     )
-    // emnapi 2.x still registers an unconditional once-listener for
-    // beforeExit that auto-destroys the context, and suppressDestroy() only
-    // neutralizes its callback without removing it. This loader owns cleanup
-    // through its 'exit' listener, so emnapi's listener is captured and
-    // removed; suppressDestroy() remains the safety net when removal fails.
+    // On @emnapi/runtime >= 2.0.0-beta.4, `{ autoDestroy: false }` skips
+    // registering a process.once('beforeExit') listener altogether, and
+    // suppressDestroy() removes any registered listener. Older emnapi releases
+    // (1.x, 2.0.0-beta.2/beta.3) ignore `autoDestroy: false` and leave the
+    // listener attached after suppressDestroy(); only for those runtimes do we
+    // remove the captured listener, so an app listener registered during
+    // beta.4+ setup (e.g. from an async_hooks init callback) is never removed.
     __emnapiContext.suppressDestroy()
   } finally {
-    // Remove only the exact emnapi callback captured above.
-    __finishAutoDestroyCapture?.()
+    __releaseAutoDestroyListener?.(
+      __emnapiContext !== undefined &&
+        !__supportsContextAutoDestroyOption(__emnapiContext),
+    )
   }
 
   ;({
@@ -2334,6 +2439,19 @@ module.exports.CustomFinalize = __napiModule.exports.CustomFinalize
 module.exports.CustomStruct = __napiModule.exports.CustomStruct
 module.exports.DefaultUseNullableClass = __napiModule.exports.DefaultUseNullableClass
 module.exports.DelayedCounter = __napiModule.exports.DelayedCounter
+module.exports.DisposableAlignedZst = __napiModule.exports.DisposableAlignedZst
+module.exports.DisposableCustomFinalize = __napiModule.exports.DisposableCustomFinalize
+module.exports.DisposableDefaultCtor = __napiModule.exports.DisposableDefaultCtor
+module.exports.DisposableFieldHook = __napiModule.exports.DisposableFieldHook
+module.exports.DisposableFinalizeCallback = __napiModule.exports.DisposableFinalizeCallback
+module.exports.DisposableNonDisposable = __napiModule.exports.DisposableNonDisposable
+module.exports.DisposableRefHolder = __napiModule.exports.DisposableRefHolder
+module.exports.DisposableResource = __napiModule.exports.DisposableResource
+module.exports.DisposableSharedHolder = __napiModule.exports.DisposableSharedHolder
+module.exports.DisposableSibling = __napiModule.exports.DisposableSibling
+module.exports.DisposableWeakHolder = __napiModule.exports.DisposableWeakHolder
+module.exports.DisposableWithLifetime = __napiModule.exports.DisposableWithLifetime
+module.exports.DisposableZst = __napiModule.exports.DisposableZst
 module.exports.Dog = __napiModule.exports.Dog
 module.exports.EagerReleaseHolder = __napiModule.exports.EagerReleaseHolder
 module.exports.FailingAsyncGenerator = __napiModule.exports.FailingAsyncGenerator
@@ -2367,6 +2485,8 @@ module.exports.OptionalConditionalBeforeRequiredClass = __napiModule.exports.Opt
 module.exports.PackageJsonReader = __napiModule.exports.PackageJsonReader
 module.exports.Reader = __napiModule.exports.Reader
 module.exports.ReentrantBorrowOrderTest = __napiModule.exports.ReentrantBorrowOrderTest
+module.exports.RenamedDisposable = __napiModule.exports.RenamedDisposable
+module.exports.DisposableCustomJsName = __napiModule.exports.DisposableCustomJsName
 module.exports.RenamedForIssue3427 = __napiModule.exports.RenamedForIssue3427
 module.exports.RenamedForIssue3427Rust = __napiModule.exports.RenamedForIssue3427Rust
 module.exports.Selector = __napiModule.exports.Selector
@@ -2474,6 +2594,7 @@ module.exports.bufferValueBinding = __napiModule.exports.bufferValueBinding
 module.exports.bufferWithAsyncBlock = __napiModule.exports.bufferWithAsyncBlock
 module.exports.buildThreadsafeFunctionFromFunction = __napiModule.exports.buildThreadsafeFunctionFromFunction
 module.exports.buildThreadsafeFunctionFromFunctionCalleeHandle = __napiModule.exports.buildThreadsafeFunctionFromFunctionCalleeHandle
+module.exports.bumpDisposableMutRef = __napiModule.exports.bumpDisposableMutRef
 module.exports.call0 = __napiModule.exports.call0
 module.exports.call1 = __napiModule.exports.call1
 module.exports.call2 = __napiModule.exports.call2
@@ -2528,6 +2649,9 @@ module.exports.createBufferSliceFromCopiedData = __napiModule.exports.createBuff
 module.exports.createBufferSliceOfSize = __napiModule.exports.createBufferSliceOfSize
 module.exports.createClosureReadingExternal = __napiModule.exports.createClosureReadingExternal
 module.exports.createDeferredThenFail = __napiModule.exports.createDeferredThenFail
+module.exports.createDisposableAlignedZst = __napiModule.exports.createDisposableAlignedZst
+module.exports.createDisposableByValue = __napiModule.exports.createDisposableByValue
+module.exports.createDisposableZst = __napiModule.exports.createDisposableZst
 module.exports.createDuplicateExternalRef = __napiModule.exports.createDuplicateExternalRef
 module.exports.createErrorFromRetainedValue = __napiModule.exports.createErrorFromRetainedValue
 module.exports.createErroringReadableStream = __napiModule.exports.createErroringReadableStream
@@ -2544,6 +2668,7 @@ module.exports.createExternalString = __napiModule.exports.createExternalString
 module.exports.createExternalTypedArray = __napiModule.exports.createExternalTypedArray
 module.exports.createExternalUtf16String = __napiModule.exports.createExternalUtf16String
 module.exports.createForeignExternal = __napiModule.exports.createForeignExternal
+module.exports.createForeignWrappedObject = __napiModule.exports.createForeignWrappedObject
 module.exports.createFunction = __napiModule.exports.createFunction
 module.exports.createI32ArrayFromExternal = __napiModule.exports.createI32ArrayFromExternal
 module.exports.createNotUseNullableStruct = __napiModule.exports.createNotUseNullableStruct
@@ -2632,6 +2757,12 @@ module.exports.getBuffer = __napiModule.exports.getBuffer
 module.exports.getBufferSlice = __napiModule.exports.getBufferSlice
 module.exports.getClassFromArray = __napiModule.exports.getClassFromArray
 module.exports.getCwd = __napiModule.exports.getCwd
+module.exports.getDisposableAlignedZstDropCount = __napiModule.exports.getDisposableAlignedZstDropCount
+module.exports.getDisposableDropCount = __napiModule.exports.getDisposableDropCount
+module.exports.getDisposableFinalizeCount = __napiModule.exports.getDisposableFinalizeCount
+module.exports.getDisposableSharedViewDropCount = __napiModule.exports.getDisposableSharedViewDropCount
+module.exports.getDisposableSharedViewDropObservation = __napiModule.exports.getDisposableSharedViewDropObservation
+module.exports.getDisposableZstDropCount = __napiModule.exports.getDisposableZstDropCount
 module.exports.getEmptyBuffer = __napiModule.exports.getEmptyBuffer
 module.exports.getEmptyTypedArray = __napiModule.exports.getEmptyTypedArray
 module.exports.getExternal = __napiModule.exports.getExternal
@@ -2663,6 +2794,8 @@ module.exports.i8ArrayToArray = __napiModule.exports.i8ArrayToArray
 module.exports.indexmapPassthrough = __napiModule.exports.indexmapPassthrough
 module.exports.indexSetToJs = __napiModule.exports.indexSetToJs
 module.exports.indexSetToRust = __napiModule.exports.indexSetToRust
+module.exports.intoInstanceDisposedInCallback = __napiModule.exports.intoInstanceDisposedInCallback
+module.exports.intoTwoDisposableFinalizeCallbacks = __napiModule.exports.intoTwoDisposableFinalizeCallbacks
 module.exports.intoUtf8 = __napiModule.exports.intoUtf8
 module.exports.issue3427Either = __napiModule.exports.issue3427Either
 module.exports.issue3427Option = __napiModule.exports.issue3427Option
@@ -2719,6 +2852,7 @@ module.exports.objectWrapMismatchKeepsWrap = __napiModule.exports.objectWrapMism
 module.exports.objectWrapRoundtrip = __napiModule.exports.objectWrapRoundtrip
 module.exports.objectWrapWithA = __napiModule.exports.objectWrapWithA
 module.exports.openBorrowGate = __napiModule.exports.openBorrowGate
+module.exports.openDisposableAsyncGate = __napiModule.exports.openDisposableAsyncGate
 module.exports.optionalCallbackTypes = __napiModule.exports.optionalCallbackTypes
 module.exports.optionEnd = __napiModule.exports.optionEnd
 module.exports.optionOnly = __napiModule.exports.optionOnly
@@ -2748,9 +2882,14 @@ module.exports.readBorrowedCacheWithReentry = __napiModule.exports.readBorrowedC
 module.exports.readBorrowedCacheWithSignal = __napiModule.exports.readBorrowedCacheWithSignal
 module.exports.readBorrowedExternalAsyncFn = __napiModule.exports.readBorrowedExternalAsyncFn
 module.exports.readBorrowedExternalTask = __napiModule.exports.readBorrowedExternalTask
+module.exports.readDisposableInstance = __napiModule.exports.readDisposableInstance
+module.exports.readDisposableInstanceFromObjectProperty = __napiModule.exports.readDisposableInstanceFromObjectProperty
+module.exports.readDisposableRef = __napiModule.exports.readDisposableRef
+module.exports.readDisposableRefStrict = __napiModule.exports.readDisposableRefStrict
 module.exports.readerWakerClonesAfterRead = __napiModule.exports.readerWakerClonesAfterRead
 module.exports.readFile = __napiModule.exports.readFile
 module.exports.readFileAsync = __napiModule.exports.readFileAsync
+module.exports.readForeignWrappedObject = __napiModule.exports.readForeignWrappedObject
 module.exports.readOptionalExternalAsyncFn = __napiModule.exports.readOptionalExternalAsyncFn
 module.exports.readPackageJson = __napiModule.exports.readPackageJson
 module.exports.readThenCancel = __napiModule.exports.readThenCancel
@@ -2771,6 +2910,7 @@ module.exports.REENTRY_GATE = __napiModule.exports.REENTRY_GATE
 module.exports.referenceAsCallback = __napiModule.exports.referenceAsCallback
 module.exports.referenceWithTupleArg = __napiModule.exports.referenceWithTupleArg
 module.exports.reflectRefsDeletedAtTeardown = __napiModule.exports.reflectRefsDeletedAtTeardown
+module.exports.releaseDisposableAsyncGate = __napiModule.exports.releaseDisposableAsyncGate
 module.exports.removeWrappedObjectAsU8Rejected = __napiModule.exports.removeWrappedObjectAsU8Rejected
 module.exports.returnCString = __napiModule.exports.returnCString
 module.exports.returnEither = __napiModule.exports.returnEither
@@ -2892,12 +3032,15 @@ module.exports.validateTypedArray = __napiModule.exports.validateTypedArray
 module.exports.validateTypedArraySlice = __napiModule.exports.validateTypedArraySlice
 module.exports.validateUint8ClampedSlice = __napiModule.exports.validateUint8ClampedSlice
 module.exports.validateUndefined = __napiModule.exports.validateUndefined
+module.exports.waitDisposableAsyncGateEntered = __napiModule.exports.waitDisposableAsyncGateEntered
 module.exports.waitForBorrowGateWaiters = __napiModule.exports.waitForBorrowGateWaiters
 module.exports.wasmMemorySizeBytes = __napiModule.exports.wasmMemorySizeBytes
 module.exports.withAbortController = __napiModule.exports.withAbortController
 module.exports.withAbortSignalHandle = __napiModule.exports.withAbortSignalHandle
+module.exports.withDisposableInstanceCallback = __napiModule.exports.withDisposableInstanceCallback
 module.exports.withinAsyncRuntimeIfAvailable = __napiModule.exports.withinAsyncRuntimeIfAvailable
 module.exports.withoutAbortController = __napiModule.exports.withoutAbortController
+module.exports.withTwoDisposableFinalizeCallbacks = __napiModule.exports.withTwoDisposableFinalizeCallbacks
 module.exports.xxh64Alias = __napiModule.exports.xxh64Alias
 module.exports.xxh2 = __napiModule.exports.xxh2
 module.exports.xxh3 = __napiModule.exports.xxh3

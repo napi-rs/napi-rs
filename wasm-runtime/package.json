@@ -24,6 +24,7 @@
   "files": [
     "runtime.cjs",
     "runtime.js",
+    "runtime-node.js",
     "fs-proxy.js",
     "dist/*.cjs",
     "dist/*.js",
@@ -31,9 +32,10 @@
     "dist/THIRD-PARTY-LICENSE"
   ],
   "devDependencies": {
-    "@emnapi/core": "2.0.0-beta.4",
-    "@emnapi/runtime": "2.0.0-beta.4",
+    "@emnapi/core": "2.0.0-beta.5",
+    "@emnapi/runtime": "2.0.0-beta.5",
     "buffer": "^6.0.3",
+    "esbuild": "^0.28.1",
     "events": "^3.3.0",
     "memfs": "^4.64.0",
     "node-inspect-extracted": "^3.3.2",
@@ -48,8 +50,8 @@
     "@tybys/wasm-util": "^0.10.3"
   },
   "peerDependencies": {
-    "@emnapi/core": "^1.7.1 || 2.0.0-beta.2 || 2.0.0-beta.3 || 2.0.0-beta.4",
-    "@emnapi/runtime": "^1.7.1 || 2.0.0-beta.2 || 2.0.0-beta.3 || 2.0.0-beta.4"
+    "@emnapi/core": "^1.7.1 || 2.0.0-beta.2 || 2.0.0-beta.3 || 2.0.0-beta.4 || 2.0.0-beta.5",
+    "@emnapi/runtime": "^1.7.1 || 2.0.0-beta.2 || 2.0.0-beta.3 || 2.0.0-beta.4 || 2.0.0-beta.5"
   },
   "scripts": {
     "build": "rolldown -c",
@@ -62,6 +64,10 @@
   },
   "exports": {
     ".": {
+      "node": {
+        "import": "./runtime-node.js",
+        "require": "./runtime.cjs"
+      },
       "import": "./runtime.js",
       "require": "./runtime.cjs"
     },

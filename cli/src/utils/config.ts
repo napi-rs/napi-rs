@@ -32,6 +32,79 @@ export const RootPublishers = ['npm', 'pnpm', 'yarn', 'yarn-classic'] as const
 
 export type RootPublisher = ValueOfConstArray<typeof RootPublishers>
 
+/**
+ * A module the generated JS binding (`index.js` / `index.cjs`) loads as the
+ * binding when nothing else loaded: no native addon and no WASI binding.
+ *
+ * It should be a generated WASI loader, for example the one a WebContainer
+ * fallback such as `napi-postinstall/fallback` downloads and returns. The
+ * binding then reports that loader's `__napiBindingTarget` when it is a WASI
+ * flavor this package builds (`'wasm32-wasi'` for a package without a WASI
+ * target). Any other module is reported as `'native'`; the CommonJS binding
+ * writes that marker onto the module's exports, and throws
+ * `ERR_NAPI_BINDING_TARGET_CONFLICT` when the module already reports another
+ * value.
+ */
+export interface FallbackBindingConfig {
+  /**
+   * Module specifier passed to `require(...)` when native and WASI binding
+   * resolution both fail. A relative specifier resolves from the generated JS
+   * binding file (in `--output-dir`), not from the package root.
+   */
+  specifier: string
+  /**
+   * Optional key on `process.versions` (for example `'webcontainer'`) that must
+   * be truthy before requiring `specifier`.
+   */
+  processVersion?: string
+}
+
+export function normalizeFallbackBinding(
+  fallbackBinding: string | FallbackBindingConfig | undefined,
+): FallbackBindingConfig | undefined {
+  if (fallbackBinding === undefined) {
+    return undefined
+  }
+  if (typeof fallbackBinding === 'string') {
+    if (fallbackBinding.trim().length === 0) {
+      throw new Error(
+        'napi.fallbackBinding must be a non-empty module specifier string',
+      )
+    }
+    return { specifier: fallbackBinding }
+  }
+  if (
+    typeof fallbackBinding !== 'object' ||
+    fallbackBinding === null ||
+    Array.isArray(fallbackBinding)
+  ) {
+    throw new Error(
+      'napi.fallbackBinding must be a non-empty string or an object with a non-empty specifier',
+    )
+  }
+  if (
+    typeof fallbackBinding.specifier !== 'string' ||
+    fallbackBinding.specifier.trim().length === 0
+  ) {
+    throw new Error('napi.fallbackBinding.specifier must be a non-empty string')
+  }
+  if (
+    fallbackBinding.processVersion !== undefined &&
+    (typeof fallbackBinding.processVersion !== 'string' ||
+      fallbackBinding.processVersion.trim().length === 0)
+  ) {
+    throw new Error(
+      'napi.fallbackBinding.processVersion must be a non-empty string when provided',
+    )
+  }
+  return fallbackBinding.processVersion !== undefined
+    ? {
+        specifier: fallbackBinding.specifier,
+        processVersion: fallbackBinding.processVersion,
+      }
+    : { specifier: fallbackBinding.specifier }
+}
+
 export interface UserNapiConfig {
   /**
    * Name of the binary to be generated, default to `index`
@@ -239,6 +312,15 @@ export interface UserNapiConfig {
   }
 
   /**
+   * Optional declarative fallback module loaded via `require(specifier)` when
+   * both native and WASI binding resolution fail. A string is the
+   * `specifier`. See {@link FallbackBindingConfig}: it should be a generated
+   * WASI loader, and a relative specifier resolves from the generated JS
+   * binding file.
+   */
+  fallbackBinding?: string | FallbackBindingConfig
+
+  /**
    * @deprecated binaryName instead
    */
   name?: string
@@ -312,6 +394,7 @@ export type NapiConfig = Required<
     | 'constEnum'
     | 'runtimeStringEnum'
     | 'rootPublisher'
+    | 'fallbackBinding'
   > & {
     targets: Target[]
     packageJson: CommonPackageJsonFields
@@ -373,6 +456,10 @@ export async function readNapiConfig(
     },
     omit(userNapiConfig, ['targets']),
   )
+
+  if (napiConfig.fallbackBinding !== undefined) {
+    normalizeFallbackBinding(napiConfig.fallbackBinding)
+  }
 
   let targets: string[] = userNapiConfig.targets ?? []
 

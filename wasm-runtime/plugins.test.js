@@ -38,10 +38,10 @@ const compile = (shared) => {
 const modules = [compile(false), compile(true)]
 
 const createTestContext = (runtime, t) => {
-  // Contexts retain a one-shot beforeExit hook even after explicit destroy.
-  // Remove only this test's hook once its context has been destroyed.
+  // Older emnapi contexts retain a one-shot beforeExit hook even after explicit
+  // destroy. Remove only this test's hook once its context has been destroyed.
   const existingHooks = new Set(process.listeners('beforeExit'))
-  const context = runtime.createContext()
+  const context = runtime.createContext({ autoDestroy: false })
   const hooks = process
     .listeners('beforeExit')
     .filter((hook) => !existingHooks.has(hook))
@@ -52,11 +52,17 @@ const createTestContext = (runtime, t) => {
   return context
 }
 
-for (const format of ['cjs', 'esm']) {
+// `node-esm` is the Node `import` entry, which pairs each call with its own
+// emnapi copy the way `runtime.cjs` does.
+const esmEntries = { esm: 'runtime.js', 'node-esm': 'runtime-node.js' }
+
+for (const format of ['cjs', 'esm', 'node-esm']) {
   const runtime =
     format === 'cjs'
       ? require(join(runtimeDirectory, 'runtime.cjs'))
-      : await import(pathToFileURL(join(runtimeDirectory, 'runtime.js')).href)
+      : await import(
+          pathToFileURL(join(runtimeDirectory, esmEntries[format])).href
+        )
 
   for (const async of [false, true]) {
     for (const workerMode of [false, true]) {
