@@ -1,6 +1,6 @@
 use std::{
   cell::{Cell, RefCell},
-  collections::HashMap,
+  collections::{hash_map::Entry, HashMap},
   ffi::c_void,
   ptr,
   sync::{Arc, Mutex, MutexGuard},
@@ -41,7 +41,34 @@ struct NativeBorrowState {
   exclusive: bool,
   dispose_pins: usize,
   has_live_refs: bool,
-  pending_dispose: Option<PendingDispose>,
+  // Boxed: every borrow of every class inserts and removes one state, and only a
+  // deferred `#[napi(disposable)]` disposal sets this.
+  pending_dispose: Option<Box<PendingDispose>>,
+}
+
+impl NativeBorrowState {
+  fn release_borrow(&mut self, kind: NativeBorrowKind) {
+    match kind {
+      NativeBorrowKind::Shared => {
+        self.shared = self
+          .shared
+          .checked_sub(1)
+          .expect("native shared borrow count underflow");
+      }
+      NativeBorrowKind::Exclusive => self.exclusive = false,
+    }
+  }
+
+  fn release_dispose_pin(&mut self) {
+    self.dispose_pins = self
+      .dispose_pins
+      .checked_sub(1)
+      .expect("native dispose pin count underflow");
+  }
+
+  fn is_unheld(&self) -> bool {
+    self.shared == 0 && !self.exclusive && self.dispose_pins == 0 && !self.has_live_refs
+  }
 }
 
 type NativeBorrowMap = HashMap<usize, NativeBorrowState, FxBuildHasher>;
@@ -69,7 +96,10 @@ fn native_borrows(key: usize) -> MutexGuard<'static, NativeBorrowMap> {
 type SharedStorage = Arc<Mutex<NativeBorrowStorage>>;
 
 enum ScopeEntry {
-  Barrier(Option<Vec<(sys::napi_env, DisposePinGuard)>>),
+  // Boxed so the entry, pushed and popped by every callback, stays two words;
+  // only a disposable `into_instance` pin allocates it.
+  #[allow(clippy::box_collection)]
+  Barrier(Option<Box<Vec<(sys::napi_env, DisposePinGuard)>>>),
   Collecting(Option<SharedStorage>),
 }
 
@@ -217,12 +247,21 @@ struct TakenReleaseWork {
   custom_gc: Option<Arc<CustomGcHandle>>,
 }
 
-fn take_ready_pending_dispose(borrows: &mut NativeBorrowMap, key: usize) -> Option<PendingDispose> {
-  let ready = borrows.get(&key).is_some_and(|state| {
-    state.shared == 0 && !state.exclusive && state.dispose_pins == 0 && !state.has_live_refs
-  });
-  if ready {
-    borrows.remove(&key).and_then(|state| state.pending_dispose)
+/// Releases one hold on the state of `key` with `release`, and removes the state
+/// once nothing holds the value, returning its pending disposal. One hash lookup.
+/// Panics with `missing` when `key` has no state.
+fn release_hold(
+  borrows: &mut NativeBorrowMap,
+  key: usize,
+  release: impl FnOnce(&mut NativeBorrowState),
+  missing: &'static str,
+) -> Option<PendingDispose> {
+  let Entry::Occupied(mut entry) = borrows.entry(key) else {
+    panic!("{missing}");
+  };
+  release(entry.get_mut());
+  if entry.get().is_unheld() {
+    entry.remove().pending_dispose.map(|pending| *pending)
   } else {
     None
   }
@@ -263,6 +302,9 @@ fn complete_pending_dispose(
 }
 
 fn finish_release_work(work: TakenReleaseWork, mode: ReleaseMode) {
+  if work.roots.is_empty() && work.pending_disposals.is_empty() {
+    return;
+  }
   match mode {
     ReleaseMode::LiveEnv(expected_env) => {
       release_roots_direct(work.roots, work.owner_thread, Some(expected_env));
@@ -330,27 +372,39 @@ impl NativeBorrowStorage {
   /// for storage pooling. Every `NATIVE_BORROWS` shard lock is dropped before
   /// returning, and the caller MUST drop the `storage` lock before calling
   /// [`finish_release_work`].
-  fn take_release_work(&mut self) -> TakenReleaseWork {
+  ///
+  /// `None` when nothing is left to do once the guards and pins are released (no
+  /// roots and no disposal became ready): the common synchronous callback, which
+  /// then costs no more than dropping its guards.
+  fn take_release_work(&mut self) -> Option<TakenReleaseWork> {
+    self.borrowed_values.clear();
+    if self.guards.is_empty() && self.dispose_pins.is_empty() && self.roots.is_empty() {
+      return None;
+    }
     let mut pending_disposals = Vec::new();
     for guard in self.guards.drain(..) {
       if let Some(pending) = guard.release_inner() {
         pending_disposals.push(pending);
       }
     }
-    for pin in self.dispose_pins.drain(..) {
-      if let Some(pending) = pin.release_inner() {
-        pending_disposals.push(pending);
+    if !self.dispose_pins.is_empty() {
+      for pin in self.dispose_pins.drain(..) {
+        if let Some(pending) = pin.release_inner() {
+          pending_disposals.push(pending);
+        }
       }
     }
-    self.borrowed_values.clear();
+    if pending_disposals.is_empty() && self.roots.is_empty() {
+      return None;
+    }
     let roots = std::mem::take(&mut self.roots);
-    TakenReleaseWork {
+    Some(TakenReleaseWork {
       roots,
       pending_disposals,
       owner_thread: self.owner_thread,
       #[cfg(all(feature = "napi4", not(feature = "noop")))]
       custom_gc: self.custom_gc.clone(),
-    }
+    })
   }
 
   /// Upgrades the recorded borrowed values into `napi_ref` roots.
@@ -441,7 +495,10 @@ fn close_scope(storage: &Mutex<NativeBorrowStorage>, settle_env: Option<sys::nap
       // Outstanding leases own the release: the last one out performs it.
       return;
     }
-    storage.take_release_work()
+    let Some(work) = storage.take_release_work() else {
+      return;
+    };
+    work
   };
   let mode = match settle_env {
     Some(env) => ReleaseMode::LiveEnv(env),
@@ -464,7 +521,10 @@ fn close_scope_in_frame(storage: &Mutex<NativeBorrowStorage>) {
       // deferred (finished) scopes.
       return;
     }
-    storage.take_release_work()
+    let Some(work) = storage.take_release_work() else {
+      return;
+    };
+    work
   };
   finish_release_work(work, ReleaseMode::InFrame);
 }
@@ -483,7 +543,10 @@ fn release_lease(storage: &Mutex<NativeBorrowStorage>, settle_env: Option<sys::n
     if !storage.closed || storage.open_leases != 0 {
       return;
     }
-    storage.take_release_work()
+    let Some(work) = storage.take_release_work() else {
+      return;
+    };
+    work
   };
   let mode = match settle_env {
     Some(env) => ReleaseMode::LiveEnv(env),
@@ -555,7 +618,7 @@ impl Drop for NativeBorrowBarrier {
     // later finalizers' Node-API calls with `PendingException`.
     if let Some(pins) = barrier_pins {
       let mut pending_disposals = Vec::new();
-      for (env, pin) in pins {
+      for (env, pin) in *pins {
         if let Some(pending) = pin.release_inner() {
           pending_disposals.push((env, pending));
         }
@@ -1040,12 +1103,14 @@ impl Drop for NativeBorrowScopeRelease {
 pub struct NativeBorrowGuard {
   key: usize,
   kind: NativeBorrowKind,
-  release_env: Option<sys::napi_env>,
+  /// The live env a ready disposal completes against when this guard drops, or null
+  /// (no env known: the disposal is handed to the custom-GC delegate).
+  release_env: sys::napi_env,
 }
 
 impl NativeBorrowGuard {
   fn acquire<T>(value: *mut T, kind: NativeBorrowKind) -> Result<Self> {
-    Self::acquire_inner(value, kind, None)
+    Self::acquire_inner(value, kind, ptr::null_mut())
   }
 
   fn acquire_with_env<T>(
@@ -1053,13 +1118,13 @@ impl NativeBorrowGuard {
     value: *mut T,
     kind: NativeBorrowKind,
   ) -> Result<Self> {
-    Self::acquire_inner(value, kind, Some(env))
+    Self::acquire_inner(value, kind, env)
   }
 
   fn acquire_inner<T>(
     value: *mut T,
     kind: NativeBorrowKind,
-    release_env: Option<sys::napi_env>,
+    release_env: sys::napi_env,
   ) -> Result<Self> {
     if value.is_null() {
       return Err(Error::new(
@@ -1097,25 +1162,19 @@ impl NativeBorrowGuard {
     })
   }
 
-  fn release_inner(mut self) -> Option<PendingDispose> {
-    let key = std::mem::replace(&mut self.key, 0);
+  fn release_inner(self) -> Option<PendingDispose> {
+    // Released here, so `Drop` must not run.
+    let this = std::mem::ManuallyDrop::new(self);
+    let (key, kind) = (this.key, this.kind);
     if key == 0 {
       return None;
     }
-    let mut borrows = native_borrows(key);
-    let state = borrows
-      .get_mut(&key)
-      .expect("native borrow guard must have a registered state");
-    match self.kind {
-      NativeBorrowKind::Shared => {
-        state.shared = state
-          .shared
-          .checked_sub(1)
-          .expect("native shared borrow count underflow");
-      }
-      NativeBorrowKind::Exclusive => state.exclusive = false,
-    }
-    take_ready_pending_dispose(&mut borrows, key)
+    release_hold(
+      &mut native_borrows(key),
+      key,
+      |state| state.release_borrow(kind),
+      "native borrow guard must have a registered state",
+    )
   }
 }
 
@@ -1125,26 +1184,18 @@ impl Drop for NativeBorrowGuard {
     if key == 0 {
       return;
     }
-    let pending = {
-      let mut borrows = native_borrows(key);
-      let state = borrows
-        .get_mut(&key)
-        .expect("native borrow guard must have a registered state");
-      match self.kind {
-        NativeBorrowKind::Shared => {
-          state.shared = state
-            .shared
-            .checked_sub(1)
-            .expect("native shared borrow count underflow");
-        }
-        NativeBorrowKind::Exclusive => state.exclusive = false,
-      }
-      take_ready_pending_dispose(&mut borrows, key)
-    };
+    let kind = self.kind;
+    let pending = release_hold(
+      &mut native_borrows(key),
+      key,
+      |state| state.release_borrow(kind),
+      "native borrow guard must have a registered state",
+    );
     if let Some(pending) = pending {
-      let mode = match self.release_env {
-        Some(env) => ReleaseMode::LiveEnv(env),
-        None => ReleaseMode::Abandon,
+      let mode = if self.release_env.is_null() {
+        ReleaseMode::Abandon
+      } else {
+        ReleaseMode::LiveEnv(self.release_env)
       };
       let mut batch = crate::bindgen_runtime::DeferredDisposeBatch::new(true);
       complete_pending_dispose(pending, mode, &mut batch, false);
@@ -1180,15 +1231,12 @@ impl DisposePinGuard {
     if key == 0 {
       return None;
     }
-    let mut borrows = native_borrows(key);
-    let state = borrows
-      .get_mut(&key)
-      .expect("native dispose pin guard must have a registered state");
-    state.dispose_pins = state
-      .dispose_pins
-      .checked_sub(1)
-      .expect("native dispose pin count underflow");
-    take_ready_pending_dispose(&mut borrows, key)
+    release_hold(
+      &mut native_borrows(key),
+      key,
+      NativeBorrowState::release_dispose_pin,
+      "native dispose pin guard must have a registered state",
+    )
   }
 }
 
@@ -1198,17 +1246,12 @@ impl Drop for DisposePinGuard {
     if key == 0 {
       return;
     }
-    let pending = {
-      let mut borrows = native_borrows(key);
-      let state = borrows
-        .get_mut(&key)
-        .expect("native dispose pin guard must have a registered state");
-      state.dispose_pins = state
-        .dispose_pins
-        .checked_sub(1)
-        .expect("native dispose pin count underflow");
-      take_ready_pending_dispose(&mut borrows, key)
-    };
+    let pending = release_hold(
+      &mut native_borrows(key),
+      key,
+      NativeBorrowState::release_dispose_pin,
+      "native dispose pin guard must have a registered state",
+    );
     if let Some(pending) = pending {
       let mut batch = crate::bindgen_runtime::DeferredDisposeBatch::new(true);
       complete_pending_dispose(pending, ReleaseMode::Abandon, &mut batch, false);
@@ -1405,7 +1448,7 @@ pub unsafe fn pin_disposable_in_active_frame(
       let pin = DisposePinGuard::acquire(value)?;
       NATIVE_BORROW_SCOPES.with(|scopes| {
         if let Some(ScopeEntry::Barrier(pins)) = scopes.borrow_mut().last_mut() {
-          pins.get_or_insert_with(Vec::new).push((env, pin));
+          pins.get_or_insert_with(Default::default).push((env, pin));
         } else {
           unreachable!("active native borrow barrier disappeared during pin acquisition");
         }
@@ -1443,14 +1486,14 @@ pub(crate) fn schedule_or_defer_dispose(
   }
   let state = borrows.entry(key).or_default();
   state.has_live_refs = has_live_refs;
-  state.pending_dispose = Some(PendingDispose {
+  state.pending_dispose = Some(Box::new(PendingDispose {
     ptr,
     finalize,
     owner_env: env,
     owner_thread: thread::current().id(),
     #[cfg(all(feature = "napi4", not(feature = "noop")))]
     custom_gc: custom_gc_handle_for_env(env),
-  });
+  }));
   true
 }
 
@@ -1463,9 +1506,13 @@ pub(crate) fn release_disposable_ref_count(env: sys::napi_env, ptr: *mut c_void)
   let key = ptr as usize;
   let pending = {
     let mut borrows = native_borrows(key);
-    if let Some(state) = borrows.get_mut(&key) {
-      state.has_live_refs = false;
-      take_ready_pending_dispose(&mut borrows, key)
+    if borrows.contains_key(&key) {
+      release_hold(
+        &mut borrows,
+        key,
+        |state| state.has_live_refs = false,
+        "native borrow state disappeared under its shard lock",
+      )
     } else {
       None
     }
@@ -2180,6 +2227,61 @@ mod tests {
     assert_eq!(counter.load(Ordering::SeqCst), 1);
     drop(ex);
     assert_eq!(counter.load(Ordering::SeqCst), 2);
+  }
+
+  #[test]
+  fn release_work_is_skipped_only_when_nothing_is_pending() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    unsafe fn count_finalize(_env: sys::napi_env, ptr: *mut c_void) -> Result<()> {
+      let counter = unsafe { &*(ptr as *const AtomicUsize) };
+      counter.fetch_add(1, Ordering::SeqCst);
+      Ok(())
+    }
+
+    let env = 0x2000usize as sys::napi_env;
+    let mut plain = 1u32;
+    let plain_ptr = &mut plain as *mut u32;
+    let counter = AtomicUsize::new(0);
+    let disposable_ptr = (&counter as *const AtomicUsize).cast_mut().cast::<c_void>();
+    let mut storage = NativeBorrowStorage::default();
+
+    assert!(storage.take_release_work().is_none());
+
+    // Plain borrows only, as in every call on a class that is not disposable:
+    // the guards are released and no release work is built.
+    storage.guards.push(
+      NativeBorrowGuard::acquire_with_env(env, plain_ptr, NativeBorrowKind::Exclusive).unwrap(),
+    );
+    storage.borrowed_values.push(NativeBorrowedValue {
+      env,
+      value: ptr::null_mut(),
+    });
+    assert!(storage.take_release_work().is_none());
+    assert!(storage.guards.is_empty());
+    assert!(storage.borrowed_values.is_empty());
+    let key = plain_ptr as usize;
+    assert!(!native_borrows(key).contains_key(&key));
+
+    // Releasing a borrow that makes a deferred disposal ready is still release work.
+    storage.guards.push(
+      NativeBorrowGuard::acquire_with_env(env, disposable_ptr, NativeBorrowKind::Shared).unwrap(),
+    );
+    assert!(schedule_or_defer_dispose(
+      env,
+      disposable_ptr,
+      false,
+      count_finalize
+    ));
+    let work = storage
+      .take_release_work()
+      .expect("a ready disposal is release work");
+    assert_eq!(work.pending_disposals.len(), 1);
+    assert_eq!(counter.load(Ordering::SeqCst), 0);
+    finish_release_work(work, ReleaseMode::LiveEnv(env));
+    assert_eq!(counter.load(Ordering::SeqCst), 1);
+    let key = disposable_ptr as usize;
+    assert!(!native_borrows(key).contains_key(&key));
   }
 
   #[test]

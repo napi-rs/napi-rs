@@ -308,13 +308,12 @@ fn check_class_identity_with<T>(
   class_name: fn() -> &'static str,
   registered_type_id: impl FnOnce(usize) -> Option<TypeId>,
 ) -> crate::Result<()> {
-  let is_disposable = super::is_disposable_class::<T>();
   // No byte is read through a zero-sized non-disposable `T`. Zero-sized
   // instances can also share one dangling key (older `napi-derive` output, or a
   // zero-sized class aligned above 1), so the recorded class may belong to
   // another instance. Disposable ZSTs always get unique `alloc_class_value`
   // keys and recorded class IDs, so check them strictly too.
-  if std::mem::size_of::<T>() == 0 && !is_disposable {
+  if std::mem::size_of::<T>() == 0 && !super::is_disposable_class::<T>() {
     // A disposed sentinel is odd, so it is misaligned for a ZST aligned above 1.
     if is_disposed_sentinel(wrapped) {
       return Err(rejected_class_error::<T>(wrapped, class_name));
@@ -329,8 +328,9 @@ fn check_class_identity_with<T>(
     // `#[napi(disposable)]` classes can only be wrapped by this addon's class
     // glue and always record `Some(class_id)` in `REFERENCE_MAP`. Reject
     // untracked / foreign `napi_wrap` pointers so prototype spoofing cannot
-    // cause type confusion on wasm or pre-`napi8` builds.
-    _ if is_disposable => false,
+    // cause type confusion on wasm or pre-`napi8` builds. Looked up only here,
+    // off the path of a recorded instance.
+    _ if super::is_disposable_class::<T>() => false,
     // Not wrapped by this copy's class glue (a second loaded copy of the addon,
     // `wrap_and_tag`, hand-written `napi_wrap`): accepted as before. A live `T`
     // is never in the null page or misaligned; such a pointer is the dangling
