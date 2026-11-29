@@ -6171,11 +6171,13 @@ test('WASI worker __writeCrashReport bounds oversized error.name and waits for a
   //    worker seeing `header[0] === 1` waits until `header[0]` flips to `2`.
   //    Subscribe to worker `message`, `error`, and `exit` immediately upon
   //    creation so scheduler delays can never lose the worker's reply.
+  //    The worker's `Atomics.wait` on the report records the 50 ms bound but
+  //    waits up to 10 s, and tells the main thread when it starts waiting, so
+  //    a busy main thread cannot make the worker give up before the primary
+  //    report is published. Case 4 covers the 50 ms timeout itself.
   {
     const report = new SharedArrayBuffer(4096)
     const header = new Int32Array(report, 0, 3)
-    const sync = new SharedArrayBuffer(4)
-    const syncView = new Int32Array(sync)
     Atomics.store(header, 0, 1)
 
     const worker = new Worker(
@@ -6183,45 +6185,59 @@ test('WASI worker __writeCrashReport bounds oversized error.name and waits for a
 const { parentPort, workerData } = require('node:worker_threads')
 const threadId = 22
 ${writeCrashReportSrc}
-const syncView = new Int32Array(workerData.sync)
-Atomics.store(syncView, 0, 1)
-parentPort.postMessage({ type: 'ready' })
-Atomics.wait(syncView, 0, 1)
-const startedAt = Date.now()
+const waits = []
+const originalWait = Atomics.wait
+Atomics.wait = (typedArray, index, value, timeout) => {
+  if (typedArray.buffer !== workerData.report) {
+    return originalWait(typedArray, index, value, timeout)
+  }
+  parentPort.postMessage({ type: 'waiting' })
+  const result = originalWait(typedArray, index, value, 10000)
+  waits.push({ index, value, timeout, result })
+  return result
+}
 __writeCrashReport(workerData.report, new Error('second-writer'))
 parentPort.postMessage({
   type: 'done',
-  elapsedMs: Date.now() - startedAt,
   stateAfter: Atomics.load(new Int32Array(workerData.report, 0, 3), 0),
+  waits,
 })
 `,
-      { eval: true, workerData: { report, sync } },
+      { eval: true, workerData: { report } },
     )
     t.teardown(() => worker.terminate())
 
-    let resolveReady!: () => void
-    let rejectReady!: (err: Error) => void
-    const readyPromise = new Promise<void>((resolve, reject) => {
-      resolveReady = resolve
-      rejectReady = reject
+    let resolveWaiting!: () => void
+    let rejectWaiting!: (err: Error) => void
+    const waitingPromise = new Promise<void>((resolve, reject) => {
+      resolveWaiting = resolve
+      rejectWaiting = reject
     })
     let doneSettled = false
     const resultPromise = new Promise<{
-      elapsedMs: number
       stateAfter: number
+      waits: Array<{
+        index: number
+        value: number
+        timeout: number
+        result: string
+      }>
     }>((resolve, reject) => {
       worker.on('message', (msg: any) => {
-        if (msg?.type === 'ready') {
-          resolveReady()
+        if (msg?.type === 'waiting') {
+          resolveWaiting()
           return
         }
         if (msg?.type === 'done' && !doneSettled) {
           doneSettled = true
+          // A writer that returns without waiting fails the asserts below
+          // instead of leaving the test waiting for 'waiting'.
+          resolveWaiting()
           resolve(msg)
         }
       })
       worker.once('error', (err) => {
-        rejectReady(err)
+        rejectWaiting(err)
         if (!doneSettled) {
           doneSettled = true
           reject(err)
@@ -6231,7 +6247,7 @@ parentPort.postMessage({
         const err = new Error(
           `worker exited (${exitCode}) before posting completion`,
         )
-        rejectReady(err)
+        rejectWaiting(err)
         if (!doneSettled) {
           doneSettled = true
           reject(err)
@@ -6239,12 +6255,9 @@ parentPort.postMessage({
       })
     })
 
-    await readyPromise
-    // Release the worker into `__writeCrashReport` and publish the primary
-    // report shortly after so the worker wakes from `Atomics.wait(header, 0, 1, 50)`.
-    Atomics.store(syncView, 0, 2)
-    Atomics.notify(syncView, 0)
-    await new Promise((resolve) => setTimeout(resolve, 10))
+    // The worker found `header[0] === 1` and is in its bounded wait. Publish
+    // the primary report so the notify wakes it.
+    await waitingPromise
     const primaryBytes = new TextEncoder().encode(
       JSON.stringify({ name: 'Primary', message: 'first-writer' }),
     )
@@ -6256,6 +6269,10 @@ parentPort.postMessage({
 
     const result = await resultPromise
     t.is(result.stateAfter, 2)
+    t.is(result.waits.length, 1)
+    t.like(result.waits[0], { index: 0, value: 1, timeout: 50 })
+    // Woken by the notify, or the state was already `2` when it started.
+    t.not(result.waits[0].result, 'timed-out')
     t.is(Atomics.load(header, 2), 19)
     const parsed = JSON.parse(
       new TextDecoder().decode(
