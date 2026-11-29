@@ -400,11 +400,12 @@ impl FromNapiValue for BufferSlice<'_> {
     //
     // In order to guarantee that `slice::from_raw_parts` is sound, the pointer must be non-null, so
     // let's make sure it always is, even in the case of `napi_get_buffer_info` returning a null
-    // ptr.
+    // ptr. A non-empty Buffer with a null pointer is an error, see `view_data_ptr`.
+    let data = view_data_ptr::<u8>(buf, len, "Buffer")?;
     #[cfg(not(target_family = "wasm"))]
-    return Ok(unsafe { Self::from_raw(env, napi_val, buf.cast(), len) });
+    return Ok(unsafe { Self::from_raw(env, napi_val, data.as_ptr(), len) });
     #[cfg(target_family = "wasm")]
-    Ok(Self::from_raw_wasm(env, napi_val, Some(buf.cast()), len))
+    Ok(Self::from_raw_wasm(env, napi_val, Some(data.as_ptr()), len))
   }
 }
 

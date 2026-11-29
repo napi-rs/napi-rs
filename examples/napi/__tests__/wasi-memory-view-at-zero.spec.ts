@@ -10,6 +10,7 @@ import {
   appendBuffer,
   getBuffer,
   u16ArrayToArray,
+  validateBufferSlice,
 } from '../index.cjs'
 
 // emnapi reports the `byteOffset` of a view over the addon's own wasm memory
@@ -80,6 +81,11 @@ const cases: [string, string, (memory: SharedArrayBuffer) => unknown][] = [
     (memory) => acceptUint8ClampedSlice(new Uint8ClampedArray(memory, 0, 4)),
   ],
   ['Buffer', 'Buffer', (memory) => appendBuffer(Buffer.from(memory, 0, 4))],
+  [
+    'BufferSlice',
+    'Buffer',
+    (memory) => validateBufferSlice(Buffer.from(memory, 0, 4)),
+  ],
 ]
 
 for (const [argument, kind, call] of cases) {
@@ -105,6 +111,8 @@ test.skipIf(!isWasiThreads)(
     t.is(acceptUint8ArraySlice(new Uint8Array(memory, 0, 0)), 0n)
     t.is(acceptUint8ClampedSlice(new Uint8ClampedArray(memory, 0, 0)), 0n)
     t.is(appendBuffer(Buffer.from(memory, 0, 0)).length, 1)
+    t.is(validateBufferSlice(Buffer.from(memory, 0, 0)), 0)
+    t.is(validateBufferSlice(Buffer.from(memory, 8, 4)), 4)
 
     t.is(acceptSlice(new Uint8Array(memory, 8, 4)), 4n)
     t.is(acceptOptionalU8Slice(new Uint8Array(memory, 8, 4)), 4)
