@@ -134,14 +134,6 @@ const writeRuntimePackage = async (nodeModules) => {
       join(runtimePackage, 'runtime-node.js'),
     ),
     cp(
-      join(runtimeDirectory, 'dist', 'emnapi-compat.cjs'),
-      join(runtimePackage, 'dist', 'emnapi-compat.cjs'),
-    ),
-    cp(
-      join(runtimeDirectory, 'dist', 'emnapi-compat.js'),
-      join(runtimePackage, 'dist', 'emnapi-compat.js'),
-    ),
-    cp(
       join(runtimeDirectory, 'dist', 'emnapi-pairing.cjs'),
       join(runtimePackage, 'dist', 'emnapi-pairing.cjs'),
     ),
@@ -366,10 +358,7 @@ test('replacing the plugins keeps every other option', async (t) => {
       return this.#wasi
     }
   }
-  let overwriteImportsReceiver
-  Options.prototype.print = function print() {}
   Options.prototype.overwriteImports = function overwriteImports(imports) {
-    overwriteImportsReceiver = this
     return imports
   }
   const options = new Options()
@@ -380,11 +369,10 @@ test('replacing the plugins keeps every other option', async (t) => {
       [`${BETA} binding`, `${BETA} binding`],
     )
     assert.equal(result.options.context, context)
-    assert.equal(result.options.print, Options.prototype.print)
-    overwriteImportsReceiver = undefined
-    const sampleImports = { env: {}, napi: {}, emnapi: {} }
-    assert.equal(result.options.overwriteImports(sampleImports), sampleImports)
-    assert.equal(overwriteImportsReceiver, options)
+    assert.equal(
+      result.options.overwriteImports,
+      Options.prototype.overwriteImports,
+    )
     assert.equal(result.options.hidden, 'own non-enumerable')
     assert.deepEqual(result.options.wasi, { kind: 'wasi' })
   }

@@ -1,5 +1,3 @@
-import { prepareInstantiateOptions } from './emnapi-compat.js'
-
 // One emnapi copy is a pair: an `@emnapi/core` and the `@emnapi/runtime` of
 // the same version, resolved from the same place. A core must only run with
 // a context from its own pair's runtime. The two generations pass different
@@ -412,6 +410,28 @@ export function createPairedRuntime({
     return pair.plugins
   }
 
+  // The caller's options with only `plugins` replaced. emnapi reads these
+  // options by property access, so a proxy keeps every other property as it
+  // was: own, inherited, non-enumerable and accessor properties alike. A copy
+  // would drop all but the own enumerable ones. Getters run on the original
+  // object.
+  function withPlugins(options, plugins) {
+    const own = Object.getOwnPropertyDescriptor(options, 'plugins')
+    if (
+      own !== undefined &&
+      own.configurable === false &&
+      ('value' in own ? own.writable === false : own.get === undefined)
+    ) {
+      // A proxy may not report another value for this property.
+      return options
+    }
+    return new Proxy(options, {
+      get(target, key) {
+        return key === 'plugins' ? plugins : Reflect.get(target, key)
+      },
+    })
+  }
+
   function prepare(options) {
     const context = options != null ? options.context : undefined
     let pair
@@ -440,7 +460,6 @@ export function createPairedRuntime({
       )
     }
 
-    let overridePlugins
     if (options != null && Array.isArray(options.plugins)) {
       const own = pluginsOf(pair)
       if (own !== null) {
@@ -457,26 +476,16 @@ export function createPairedRuntime({
           return plugin
         })
         if (changed) {
-          overridePlugins = plugins
+          options = withPlugins(options, plugins)
         }
       }
     }
-    const wrapped = prepareInstantiateOptions(options, overridePlugins)
-    return {
-      core: pair.core,
-      options: wrapped.options,
-      captureResult: wrapped.captureResult,
-    }
+    return { core: pair.core, options }
   }
 
   function instantiateNapiModuleSync(wasmInput, options) {
     const prepared = prepare(options)
-    const result = prepared.core.instantiateNapiModuleSync(
-      wasmInput,
-      prepared.options,
-    )
-    prepared.captureResult(result)
-    return result
+    return prepared.core.instantiateNapiModuleSync(wasmInput, prepared.options)
   }
 
   function instantiateNapiModule(wasmInput, options) {
@@ -486,18 +495,7 @@ export function createPairedRuntime({
     } catch (error) {
       return Promise.reject(error)
     }
-    const result = prepared.core.instantiateNapiModule(
-      wasmInput,
-      prepared.options,
-    )
-    if (result && typeof result.then === 'function') {
-      return result.then((resolved) => {
-        prepared.captureResult(resolved)
-        return resolved
-      })
-    }
-    prepared.captureResult(result)
-    return result
+    return prepared.core.instantiateNapiModule(wasmInput, prepared.options)
   }
 
   function createContext(...args) {

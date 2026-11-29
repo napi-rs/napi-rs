@@ -71,14 +71,6 @@ const createRuntimeFixture = async (generation) => {
       join(fixtureDirectory, 'runtime-node.js'),
     ),
     cp(
-      join(runtimeDirectory, 'dist', 'emnapi-compat.cjs'),
-      join(fixtureDirectory, 'dist', 'emnapi-compat.cjs'),
-    ),
-    cp(
-      join(runtimeDirectory, 'dist', 'emnapi-compat.js'),
-      join(fixtureDirectory, 'dist', 'emnapi-compat.js'),
-    ),
-    cp(
       join(runtimeDirectory, 'dist', 'emnapi-pairing.cjs'),
       join(fixtureDirectory, 'dist', 'emnapi-pairing.cjs'),
     ),
