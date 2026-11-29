@@ -15,8 +15,9 @@ const ownCore = require('@emnapi/core')
 // option. The bundled plugins come from one v2 release and depend on private
 // core context fields; `emnapi-plugins.js` maps the 2.0.0-alpha context
 // (`napiModule`) to the beta name (`addonModule`). When the core that runs
-// the module is v2, `instantiateNapiModule(Sync)` below passes that core's
-// own `@emnapi/core/plugins` in their place (see `pluginsOf`).
+// the module is v2, the `instantiateNapiModule(Sync)` that
+// `createPairedRuntime` returns passes that core's own `@emnapi/core/plugins`
+// in their place (see `pluginsOf` in emnapi-pairing.js).
 const { createPairedRuntime } = require('./dist/emnapi-pairing.cjs')
 const {
   emnapiAsyncWorkPlugin,
