@@ -5865,7 +5865,10 @@ test('Node CJS and deferred WASI loaders only remove legacy emnapi beforeExit li
     `${generatedFunction(deferredLoader, '__supportsContextAutoDestroyOption')}\nreturn __supportsContextAutoDestroyOption`,
   )() as (ctx: unknown) => boolean
   t.false(supportsFn(undefined))
+  // @emnapi/runtime 2.0.0-beta.5: the public abort() is enough on its own.
+  t.true(supportsFn({ abort() {} }))
   t.true(supportsFn({ _removeBeforeExitListener() {} }))
+  t.false(supportsFn({ abort: undefined }))
   t.false(supportsFn({ getRuntimeVersions: () => ({ version: '1.7.1' }) }))
   t.false(
     supportsFn({ getRuntimeVersions: () => ({ version: '2.0.0-alpha.5' }) }),
