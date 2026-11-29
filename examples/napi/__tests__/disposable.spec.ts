@@ -28,6 +28,8 @@ import {
   getDisposableZstDropCount,
   intoInstanceDisposedInCallback,
   intoTwoDisposableFinalizeCallbacks,
+  objectRemoveWrappedA,
+  objectWrapWithA,
   openBorrowGate,
   openDisposableAsyncGate,
   readDisposableInstance,
@@ -36,9 +38,11 @@ import {
   readDisposableRefStrict,
   readForeignWrappedObject,
   releaseDisposableAsyncGate,
+  unwrapObjectAsARejected,
   waitDisposableAsyncGateEntered,
   waitForBorrowGateWaiters,
   wasmMemorySizeBytes,
+  withAbortController,
   withDisposableInstanceCallback,
   withTwoDisposableFinalizeCallbacks,
 } from '../index.cjs'
@@ -301,6 +305,78 @@ test('use-after-dispose throws across methods, getters, setters, fields, This, &
   renamed[Symbol.dispose]()
   t.throws(() => renamed.read(), disposedMsg('RenamedDisposable'))
   t.throws(() => renamed.value, disposedMsg('RenamedDisposable'))
+})
+
+test('a disposed instance cannot be wrapped again with another payload', (t) => {
+  // The AbortSignal conversion and `JsObjectValue::wrap` both `napi_wrap` an
+  // object that has no wrap. A disposed instance keeps its wrap (a sentinel),
+  // so no foreign payload can be attached and later read as the class.
+  const assertNotRewrappable = (res: DisposableResource) => {
+    t.throws(() => withAbortController(1, 2, res as never), {
+      message: 'Value is not an AbortSignal',
+    })
+    t.throws(() => objectWrapWithA(res))
+    t.true(unwrapObjectAsARejected(res))
+    t.throws(() => objectRemoveWrappedA(res))
+    const foreignReadErr = t.throws(() => readForeignWrappedObject(res))
+    t.false(foreignReadErr!.message.includes('has already been disposed'))
+
+    const expected = disposedMsg('DisposableResource')
+    t.throws(() => res.payloadLen(), expected)
+    t.throws(() => res.read(), expected)
+    t.throws(() => res.increment(1), expected)
+    t.throws(() => res.value, expected)
+    t.throws(() => res.tag, expected)
+    t.throws(() => {
+      res.tag = 'new'
+    }, expected)
+    t.throws(() => readDisposableRef(res), expected)
+    t.throws(() => bumpDisposableMutRef(res, 1), expected)
+    t.throws(() => readDisposableInstance(res), expected)
+    t.throws(() => res.readViaReference(), expected)
+    t.is(res[Symbol.dispose](), undefined)
+  }
+
+  // Immediate disposal.
+  const id = allocId()
+  const res = new DisposableResource(id, 2, 64)
+  t.is(res.payloadLen(), 64)
+  res[Symbol.dispose]()
+  t.is(getDisposableDropCount(id), 1)
+  assertNotRewrappable(res)
+  t.is(getDisposableDropCount(id), 1)
+
+  // Deferred disposal: `T` is still alive while the borrow lasts.
+  const deferredId = allocId()
+  const deferred = new DisposableResource(deferredId, 3, 32)
+  t.is(
+    deferred.withCallback(() => {
+      deferred[Symbol.dispose]()
+      assertNotRewrappable(deferred)
+      t.is(getDisposableDropCount(deferredId), 0)
+    }),
+    3,
+  )
+  t.is(getDisposableDropCount(deferredId), 1)
+  assertNotRewrappable(deferred)
+  t.is(getDisposableDropCount(deferredId), 1)
+})
+
+test('a disposed instance of another class is still the wrong class', (t) => {
+  const siblingId = allocId()
+  const sibling = new DisposableSibling(siblingId, 1)
+  sibling[Symbol.dispose]()
+  t.is(getDisposableDropCount(siblingId), 1)
+
+  const disposeErr = t.throws(() =>
+    DisposableResource.prototype[Symbol.dispose].call(sibling as never),
+  )
+  t.false(disposeErr!.message.includes('has already been disposed'))
+  const readErr = t.throws(() => readDisposableRef(sibling as never))
+  t.false(readErr!.message.includes('has already been disposed'))
+  t.throws(() => sibling.read(), disposedMsg('DisposableSibling'))
+  t.is(sibling[Symbol.dispose](), undefined)
+  t.is(getDisposableDropCount(siblingId), 1)
 })
 
 test('re-entrant dispose inside sync callback defers drop until borrow exits (&self, &mut self, nested, ClassInstance)', (t) => {

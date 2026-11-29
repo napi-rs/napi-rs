@@ -124,7 +124,8 @@ impl<T: 'static> Reference<T> {
   #[doc(hidden)]
   pub unsafe fn from_value_ptr(t: *mut c_void, env: crate::sys::napi_env) -> Result<Self> {
     // Reject a pointer wrapped for another class on builds without type tags
-    // (#3608). No-op on napi8 native.
+    // (#3608). On napi8 native this only rejects the sentinel of a disposed
+    // `#[napi(disposable)]` instance.
     check_class_identity::<T>(t, std::any::type_name::<T>)?;
     if let Some(RefEntry {
       info: (wrapped_value, napi_ref, finalize_callbacks_ptr),
@@ -182,17 +183,11 @@ impl<T: 'static + MaybeTypeTag> FromNapiValue for Reference<T> {
     napi_val: crate::sys::napi_value,
   ) -> Result<Self> {
     let mut value = ptr::null_mut();
-    let status = unsafe { crate::sys::napi_unwrap(env, napi_val, &mut value) };
-    if status != crate::sys::Status::napi_ok {
-      return Err(unsafe {
-        crate::bindgen_runtime::map_class_unwrap_error::<T>(env, napi_val, status, || {
-          format!(
-            "Unwrap value [{}] from class Reference failed",
-            std::any::type_name::<T>()
-          )
-        })
-      });
-    }
+    check_status!(
+      unsafe { crate::sys::napi_unwrap(env, napi_val, &mut value) },
+      "Unwrap value [{}] from class Reference failed",
+      std::any::type_name::<T>(),
+    )?;
 
     // Reject a wrong-class / prototype-spoofed object before adopting it as a
     // `Reference<T>`. Compiled only on napi8 NATIVE targets (the `T: MaybeTypeTag`

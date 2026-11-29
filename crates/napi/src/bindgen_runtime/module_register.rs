@@ -1510,10 +1510,6 @@ pub unsafe extern "C" fn napi_register_module_v1(
   // reason/cause.
   if let Some(registration) = registration {
     crate::error::cache_reflect_intrinsics_for_env(env, registration);
-    #[cfg(not(all(feature = "napi8", not(target_family = "wasm"))))]
-    if HAS_DISPOSABLE_CLASSES.load(Ordering::Acquire) {
-      crate::bindgen_runtime::cache_disposed_objects_for_env(env, registration);
-    }
   }
 
   // Registration keys are compile-time strings. Avoid `RandomState` so WASI module

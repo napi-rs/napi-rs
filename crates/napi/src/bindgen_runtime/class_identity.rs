@@ -171,6 +171,94 @@ pub(crate) fn wrong_class_error(class_name: &str) -> crate::Error {
   )
 }
 
+/// The error for a `#[napi(disposable)]` instance used after `[Symbol.dispose]()`.
+pub(crate) fn disposed_error(js_name: &str) -> crate::Error {
+  crate::Error::new(
+    crate::Status::InvalidArg,
+    format!("Instance of `{js_name}` has already been disposed"),
+  )
+}
+
+// Disposed sentinels.
+//
+// `[Symbol.dispose]()` removes the wrap of the instance (so the GC finalizer never
+// frees `T` again) and then wraps the object again with a sentinel value and no
+// finalizer. While that wrap is in place no other `napi_wrap` can attach a payload
+// to the object (another class, `JsObjectValue::wrap`, the `AbortSignal`
+// conversion), so no unwrap site can cast a foreign payload to `T`. A napi8
+// instance keeps its type tag after dispose, so without the sentinel such a
+// payload would pass the tag check.
+//
+// Sentinels are odd values in `3..=0xfff`, inside the null page. No allocation
+// lives there, and the dangling pointer of a zero-sized class is a power of two,
+// never odd, so a sentinel is never a live class value. It is also below the
+// 4096 floor `check_class_identity` requires of an unrecorded pointer.
+//
+// napi8 native builds use one value: the type tag names the class. Other builds
+// use one value per class ID, so a disposed instance still names its class.
+
+/// The largest disposed sentinel.
+const DISPOSED_SENTINEL_MAX: usize = 0xfff;
+
+/// Whether `wrapped`, a `napi_unwrap` result, is a disposed sentinel.
+#[inline(always)]
+pub(crate) fn is_disposed_sentinel(wrapped: *mut c_void) -> bool {
+  let addr = wrapped as usize;
+  addr & 1 == 1 && (3..=DISPOSED_SENTINEL_MAX).contains(&addr)
+}
+
+/// The sentinel `[Symbol.dispose]()` wraps onto a disposed instance.
+#[cfg(all(feature = "napi8", not(target_family = "wasm")))]
+pub(crate) fn disposed_sentinel() -> *mut c_void {
+  DISPOSED_SENTINEL_MAX as *mut c_void
+}
+
+/// The sentinel `[Symbol.dispose]()` wraps onto a disposed instance of the class
+/// with `class_id`: `3, 5, ..., 0xffd` for IDs `1..=2046`. Larger IDs share
+/// `0xfff`, so for those classes a disposed instance of another such class is
+/// reported as disposed instead of as the wrong class. Both are errors.
+#[cfg(not(all(feature = "napi8", not(target_family = "wasm"))))]
+pub(crate) fn disposed_sentinel(class_id: NonZeroU32) -> *mut c_void {
+  let index = class_id.get() as usize;
+  let addr = if index < DISPOSED_SENTINEL_MAX / 2 {
+    2 * index + 1
+  } else {
+    DISPOSED_SENTINEL_MAX
+  };
+  addr as *mut c_void
+}
+
+/// Whether `wrapped` is the sentinel of a disposed `T`. On napi8 native builds
+/// every caller has already checked the type tag of the object, which names the
+/// class.
+#[cfg(all(feature = "napi8", not(target_family = "wasm")))]
+#[allow(clippy::extra_unused_type_parameters)]
+pub(crate) fn is_disposed_sentinel_of<T: ?Sized>(wrapped: *mut c_void) -> bool {
+  is_disposed_sentinel(wrapped)
+}
+
+#[cfg(not(all(feature = "napi8", not(target_family = "wasm"))))]
+pub(crate) fn is_disposed_sentinel_of<T: ?Sized>(wrapped: *mut c_void) -> bool {
+  is_disposed_sentinel(wrapped)
+    && existing_class_id_of::<T>().is_some_and(|class_id| wrapped == disposed_sentinel(class_id))
+}
+
+/// The error for a `napi_unwrap` result that failed the class check: "already
+/// disposed" for the sentinel of a disposed `T`, the wrong-class error otherwise.
+#[cold]
+#[inline(never)]
+fn rejected_class_error<T: ?Sized>(
+  wrapped: *mut c_void,
+  class_name: fn() -> &'static str,
+) -> crate::Error {
+  if is_disposed_sentinel_of::<T>(wrapped) {
+    if let Some(js_name) = super::disposable_class_js_name::<T>() {
+      return disposed_error(js_name.trim_end_matches('\0'));
+    }
+  }
+  wrong_class_error(class_name())
+}
+
 /// `TypeId` of `T` without a `T: 'static` bound (same trick as the `typeid`
 /// crate). `TypeId` ignores lifetimes, so this equals `TypeId::of` of the
 /// `'static` form of `T`. Needed because the unwrap sites (`unwrap_raw<T>`,
@@ -227,6 +315,10 @@ fn check_class_identity_with<T>(
   // another instance. Disposable ZSTs always get unique `alloc_class_value`
   // keys and recorded class IDs, so check them strictly too.
   if std::mem::size_of::<T>() == 0 && !is_disposable {
+    // A disposed sentinel is odd, so it is misaligned for a ZST aligned above 1.
+    if is_disposed_sentinel(wrapped) {
+      return Err(rejected_class_error::<T>(wrapped, class_name));
+    }
     return Ok(());
   }
   let recorded = super::REFERENCE_MAP
@@ -242,7 +334,8 @@ fn check_class_identity_with<T>(
     // Not wrapped by this copy's class glue (a second loaded copy of the addon,
     // `wrap_and_tag`, hand-written `napi_wrap`): accepted as before. A live `T`
     // is never in the null page or misaligned; such a pointer is the dangling
-    // pointer of a zero-sized class whose shared entry is gone.
+    // pointer of a zero-sized class whose shared entry is gone, or the sentinel
+    // of a disposed instance.
     _ => {
       let addr = wrapped as usize;
       addr >= 4096 && addr.is_multiple_of(std::mem::align_of::<T>())
@@ -251,7 +344,7 @@ fn check_class_identity_with<T>(
   if is_t {
     Ok(())
   } else {
-    Err(wrong_class_error(class_name()))
+    Err(rejected_class_error::<T>(wrapped, class_name))
   }
 }
 
@@ -313,14 +406,18 @@ pub(crate) fn check_class_identity_for_dispose<T>(
   }
 }
 
-/// No-op on napi8 native builds: the type tag check covers these sites.
+/// On napi8 native builds the type tag, checked first at every site, names the
+/// class. A disposed instance keeps its tag, so the only payload left to reject
+/// is the sentinel its `[Symbol.dispose]()` wrapped in place of the freed `T`.
 #[cfg(all(feature = "napi8", not(target_family = "wasm")))]
 #[inline(always)]
-#[allow(clippy::extra_unused_type_parameters)]
 pub(crate) fn check_class_identity<T>(
-  _wrapped: *mut c_void,
-  _class_name: fn() -> &'static str,
+  wrapped: *mut c_void,
+  class_name: fn() -> &'static str,
 ) -> crate::Result<()> {
+  if is_disposed_sentinel(wrapped) {
+    return Err(rejected_class_error::<T>(wrapped, class_name));
+  }
   Ok(())
 }
 
@@ -557,5 +654,54 @@ mod tests {
     assert!(check_class_identity::<DisposableA>(disp_ptr, || "DisposableA").is_err());
 
     forget(disp_ptr);
+  }
+
+  #[test]
+  fn disposed_sentinels_are_never_class_values_and_name_their_class() {
+    use std::num::NonZeroU32;
+
+    use super::{disposed_sentinel, is_disposed_sentinel, is_disposed_sentinel_of};
+
+    let sentinel_of = |id: u32| disposed_sentinel(NonZeroU32::new(id).unwrap());
+    // Odd values in the null page: never an allocation, never the dangling
+    // pointer of a zero-sized class (a power of two).
+    for id in [1, 2, 2046, 2047, 65_536] {
+      let sentinel = sentinel_of(id);
+      assert!(is_disposed_sentinel(sentinel));
+      assert_eq!(sentinel as usize & 1, 1);
+      assert!((3..4096).contains(&(sentinel as usize)));
+    }
+    assert_eq!(sentinel_of(1) as usize, 3);
+    assert_eq!(sentinel_of(2046) as usize, 0xffd);
+    assert_eq!(sentinel_of(2047) as usize, 0xfff);
+    assert_eq!(sentinel_of(65_536) as usize, 0xfff);
+    for addr in [0usize, 1, 2, 8, 16, 4096, 0x1001] {
+      assert!(!is_disposed_sentinel(addr as *mut c_void));
+    }
+
+    struct SentinelA(#[allow(dead_code)] u64);
+    struct SentinelB(#[allow(dead_code)] u64);
+    crate::bindgen_runtime::register_disposable_class(TypeId::of::<SentinelA>(), "SentinelA");
+    crate::bindgen_runtime::register_disposable_class(TypeId::of::<SentinelB>(), "SentinelB");
+    let a = disposed_sentinel(class_id_of::<SentinelA>().unwrap().unwrap());
+    let b = disposed_sentinel(class_id_of::<SentinelB>().unwrap().unwrap());
+    assert_ne!(a, b);
+    assert!(is_disposed_sentinel_of::<SentinelA>(a));
+    assert!(!is_disposed_sentinel_of::<SentinelA>(b));
+
+    // A disposed `SentinelA` is reported as disposed to `SentinelA` and as the
+    // wrong class to every other class, including zero-sized ones.
+    let err = check_class_identity::<SentinelA>(a, || "SentinelA").unwrap_err();
+    assert_eq!(err.status, Status::InvalidArg);
+    assert_eq!(
+      err.reason,
+      "Instance of `SentinelA` has already been disposed"
+    );
+    let err = check_class_identity::<SentinelB>(a, || "SentinelB").unwrap_err();
+    assert_eq!(err.reason, "Value is not an instance of class `SentinelB`");
+    let err = check_class_identity::<ClassA>(a, || "ClassA").unwrap_err();
+    assert_eq!(err.reason, "Value is not an instance of class `ClassA`");
+    let err = check_class_identity::<Empty>(a, || "Empty").unwrap_err();
+    assert_eq!(err.reason, "Value is not an instance of class `Empty`");
   }
 }

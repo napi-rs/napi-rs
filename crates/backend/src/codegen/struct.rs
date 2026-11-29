@@ -174,15 +174,11 @@ fn gen_napi_value_map_impl(
       ) -> napi::bindgen_prelude::Result<&'static Self> {
         let mut wrapped_val: *mut std::ffi::c_void = std::ptr::null_mut();
 
-        let status = napi::bindgen_prelude::sys::napi_unwrap(env, napi_val, &mut wrapped_val);
-        if status != napi::bindgen_prelude::sys::Status::napi_ok {
-          return Err(napi::bindgen_prelude::map_class_unwrap_error::<Self>(
-            env,
-            napi_val,
-            status,
-            || format!("Failed to recover `{}` type from napi value", #name_str),
-          ));
-        }
+        napi::bindgen_prelude::check_status!(
+          napi::bindgen_prelude::sys::napi_unwrap(env, napi_val, &mut wrapped_val),
+          "Failed to recover `{}` type from napi value",
+          #name_str,
+        )?;
 
         // Reject a wrong-class / prototype-spoofed `&T` argument before the
         // blind cast. `validate_type_tag` is a no-op on builds without the
@@ -217,15 +213,11 @@ fn gen_napi_value_map_impl(
       ) -> napi::bindgen_prelude::Result<&'static mut Self> {
         let mut wrapped_val: *mut std::ffi::c_void = std::ptr::null_mut();
 
-        let status = napi::bindgen_prelude::sys::napi_unwrap(env, napi_val, &mut wrapped_val);
-        if status != napi::bindgen_prelude::sys::Status::napi_ok {
-          return Err(napi::bindgen_prelude::map_class_unwrap_error::<Self>(
-            env,
-            napi_val,
-            status,
-            || format!("Failed to recover `{}` type from napi value", #name_str),
-          ));
-        }
+        napi::bindgen_prelude::check_status!(
+          napi::bindgen_prelude::sys::napi_unwrap(env, napi_val, &mut wrapped_val),
+          "Failed to recover `{}` type from napi value",
+          #name_str,
+        )?;
 
         // Reject a wrong-class / prototype-spoofed `&mut T` argument before the
         // blind cast. `validate_type_tag` is a no-op on builds without the

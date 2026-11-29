@@ -251,339 +251,17 @@ impl DeferredDisposeBatch {
   }
 }
 
-#[cfg(not(all(feature = "napi8", not(target_family = "wasm"))))]
-fn has_pending_exception(env: sys::napi_env) -> bool {
-  let mut is_pending = false;
-  let status = unsafe { sys::napi_is_exception_pending(env, &mut is_pending) };
-  status != sys::Status::napi_ok || is_pending
-}
-
-#[cfg(not(all(feature = "napi8", not(target_family = "wasm"))))]
-fn clear_pending_exception(env: sys::napi_env) {
-  let mut is_pending = false;
-  if unsafe { sys::napi_is_exception_pending(env, &mut is_pending) } == sys::Status::napi_ok
-    && is_pending
-  {
-    let mut ignored = ptr::null_mut();
-    unsafe { sys::napi_get_and_clear_last_exception(env, &mut ignored) };
-  }
-}
-
-#[cfg(not(all(feature = "napi8", not(target_family = "wasm"))))]
-fn napi_value_type(env: sys::napi_env, value: sys::napi_value) -> Option<sys::napi_valuetype> {
-  let mut value_type = 0;
-  if unsafe { sys::napi_typeof(env, value, &mut value_type) } != sys::Status::napi_ok {
-    clear_pending_exception(env);
-    return None;
-  }
-  Some(value_type)
-}
-
-/// Captures and caches a private `{ map: new WeakMap(), get, set }` holder for
-/// `registration` during module registration so wasm and pre-napi8 builds can
-/// track disposed JS instances by exact object identity without invoking user
-/// JS mid-dispose or relying on forgeable `napi_instanceof`.
-#[cfg(all(
-  not(feature = "noop"),
-  not(all(feature = "napi8", not(target_family = "wasm")))
-))]
-pub(crate) fn cache_disposed_objects_for_env(
-  env: sys::napi_env,
-  registration: env_registration::RegistrationId,
-) {
-  if has_pending_exception(env) {
-    return;
-  }
-  let mut global = ptr::null_mut();
-  if unsafe { sys::napi_get_global(env, &mut global) } != sys::Status::napi_ok {
-    clear_pending_exception(env);
-    return;
-  }
-  let mut weak_map_ctor = ptr::null_mut();
-  if unsafe { sys::napi_get_named_property(env, global, c"WeakMap".as_ptr(), &mut weak_map_ctor) }
-    != sys::Status::napi_ok
-  {
-    clear_pending_exception(env);
-    return;
-  }
-  if napi_value_type(env, weak_map_ctor) != Some(sys::ValueType::napi_function) {
-    return;
-  }
-  let mut proto = ptr::null_mut();
-  if unsafe { sys::napi_get_named_property(env, weak_map_ctor, c"prototype".as_ptr(), &mut proto) }
-    != sys::Status::napi_ok
-  {
-    clear_pending_exception(env);
-    return;
-  }
-  if napi_value_type(env, proto) != Some(sys::ValueType::napi_object) {
-    return;
-  }
-  let mut get_fn = ptr::null_mut();
-  let mut set_fn = ptr::null_mut();
-  if unsafe { sys::napi_get_named_property(env, proto, c"get".as_ptr(), &mut get_fn) }
-    != sys::Status::napi_ok
-    || unsafe { sys::napi_get_named_property(env, proto, c"set".as_ptr(), &mut set_fn) }
-      != sys::Status::napi_ok
-  {
-    clear_pending_exception(env);
-    return;
-  }
-  if napi_value_type(env, get_fn) != Some(sys::ValueType::napi_function)
-    || napi_value_type(env, set_fn) != Some(sys::ValueType::napi_function)
-  {
-    return;
-  }
-  let mut map = ptr::null_mut();
-  if unsafe { sys::napi_new_instance(env, weak_map_ctor, 0, ptr::null(), &mut map) }
-    != sys::Status::napi_ok
-  {
-    clear_pending_exception(env);
-    return;
-  }
-  if napi_value_type(env, map) != Some(sys::ValueType::napi_object) {
-    return;
-  }
-  // Sanity-probe `set`/`get` on both an inserted object and a distinct absent
-  // object so a spoofed `WeakMap` whose `get` always returns a truthy number
-  // is rejected once at registration.
-  let mut probe = ptr::null_mut();
-  let mut probe_absent = ptr::null_mut();
-  let mut probe_val = ptr::null_mut();
-  let mut set_ret = ptr::null_mut();
-  let mut get_ret = ptr::null_mut();
-  let mut absent_ret = ptr::null_mut();
-  let mut got_id = 0u32;
-  let probe_ok = unsafe {
-    sys::napi_create_object(env, &mut probe) == sys::Status::napi_ok
-      && sys::napi_create_object(env, &mut probe_absent) == sys::Status::napi_ok
-      && sys::napi_create_uint32(env, 1, &mut probe_val) == sys::Status::napi_ok
-      && sys::napi_call_function(
-        env,
-        map,
-        set_fn,
-        2,
-        [probe, probe_val].as_ptr(),
-        &mut set_ret,
-      ) == sys::Status::napi_ok
-      && sys::napi_call_function(env, map, get_fn, 1, &probe, &mut get_ret) == sys::Status::napi_ok
-      && napi_value_type(env, get_ret) == Some(sys::ValueType::napi_number)
-      && sys::napi_get_value_uint32(env, get_ret, &mut got_id) == sys::Status::napi_ok
-      && got_id == 1
-      && sys::napi_call_function(env, map, get_fn, 1, &probe_absent, &mut absent_ret)
-        == sys::Status::napi_ok
-      && napi_value_type(env, absent_ret) == Some(sys::ValueType::napi_undefined)
-  };
-  if !probe_ok {
-    clear_pending_exception(env);
-    return;
-  }
-  let mut holder = ptr::null_mut();
-  if unsafe { sys::napi_create_object(env, &mut holder) } != sys::Status::napi_ok {
-    clear_pending_exception(env);
-    return;
-  }
-  let properties = [
-    sys::napi_property_descriptor {
-      utf8name: c"map".as_ptr().cast(),
-      name: ptr::null_mut(),
-      method: None,
-      getter: None,
-      setter: None,
-      value: map,
-      attributes: sys::PropertyAttributes::default,
-      data: ptr::null_mut(),
-    },
-    sys::napi_property_descriptor {
-      utf8name: c"get".as_ptr().cast(),
-      name: ptr::null_mut(),
-      method: None,
-      getter: None,
-      setter: None,
-      value: get_fn,
-      attributes: sys::PropertyAttributes::default,
-      data: ptr::null_mut(),
-    },
-    sys::napi_property_descriptor {
-      utf8name: c"set".as_ptr().cast(),
-      name: ptr::null_mut(),
-      method: None,
-      getter: None,
-      setter: None,
-      value: set_fn,
-      attributes: sys::PropertyAttributes::default,
-      data: ptr::null_mut(),
-    },
-  ];
-  if unsafe { sys::napi_define_properties(env, holder, properties.len(), properties.as_ptr()) }
-    != sys::Status::napi_ok
-  {
-    clear_pending_exception(env);
-    return;
-  }
-  let mut reference = ptr::null_mut();
-  if unsafe { sys::napi_create_reference(env, holder, 1, &mut reference) } != sys::Status::napi_ok {
-    clear_pending_exception(env);
-    return;
-  }
-  if !env_registration::set_disposed_objects(registration, reference) {
-    let _ = unsafe { sys::napi_delete_reference(env, reference) };
-    clear_pending_exception(env);
-  }
-}
-
-#[cfg(not(all(feature = "napi8", not(target_family = "wasm"))))]
-unsafe fn record_disposed_class_instance(
-  env: sys::napi_env,
-  val: sys::napi_value,
-  class_id: std::num::NonZeroU32,
-) {
-  if has_pending_exception(env) {
-    return;
-  }
-  let Some(holder_ref) = env_registration::disposed_objects(env) else {
-    return;
-  };
-  let mut holder = ptr::null_mut();
-  if unsafe { sys::napi_get_reference_value(env, holder_ref, &mut holder) } != sys::Status::napi_ok
-    || holder.is_null()
-  {
-    clear_pending_exception(env);
-    return;
-  }
-  let mut map = ptr::null_mut();
-  let mut set_fn = ptr::null_mut();
-  let mut id_val = ptr::null_mut();
-  let mut ignored = ptr::null_mut();
-  let ok = unsafe {
-    sys::napi_get_named_property(env, holder, c"map".as_ptr(), &mut map) == sys::Status::napi_ok
-      && sys::napi_get_named_property(env, holder, c"set".as_ptr(), &mut set_fn)
-        == sys::Status::napi_ok
-      && sys::napi_create_uint32(env, class_id.get(), &mut id_val) == sys::Status::napi_ok
-      && sys::napi_call_function(env, map, set_fn, 2, [val, id_val].as_ptr(), &mut ignored)
-        == sys::Status::napi_ok
-  };
-  if !ok {
-    clear_pending_exception(env);
-  }
-}
-
-/// Checks whether an unwrapped/detached JS value `val` is a previously disposed
-/// instance of class `T`.
-///
-/// On napi8 native builds this verifies the unforgeable object type tag (which
-/// survives `napi_remove_wrap` and `Object.setPrototypeOf(res, null)`, and is
-/// absent on `Object.create(Cls.prototype)`). On wasm and pre-napi8 builds this
-/// checks the per-env `WeakMap` recorded at disposal time by exact JS object
-/// identity.
-unsafe fn is_disposed_class_instance<T: MaybeTypeTag>(
-  env: sys::napi_env,
-  val: sys::napi_value,
-) -> Result<bool> {
-  let mut value_type = 0;
-  check_status!(
-    unsafe { sys::napi_typeof(env, val, &mut value_type) },
-    "Failed to check value type"
-  )?;
-  if value_type != sys::ValueType::napi_object {
-    return Ok(false);
-  }
-  #[cfg(all(feature = "napi8", not(target_family = "wasm")))]
-  {
-    let mut matches = false;
-    check_status!(
-      unsafe { sys::napi_check_object_type_tag(env, val, &T::type_tag(), &mut matches) },
-      "type tag check failed"
-    )?;
-    Ok(matches)
-  }
-  #[cfg(not(all(feature = "napi8", not(target_family = "wasm"))))]
-  {
-    if has_pending_exception(env) {
-      return Err(Error::from_status(Status::PendingException));
-    }
-    let Some(expected_id) = class_identity::existing_class_id_of::<T>() else {
-      return Ok(false);
-    };
-    let Some(holder_ref) = env_registration::disposed_objects(env) else {
-      return Ok(false);
-    };
-    let mut holder = ptr::null_mut();
-    if unsafe { sys::napi_get_reference_value(env, holder_ref, &mut holder) }
-      != sys::Status::napi_ok
-      || holder.is_null()
-    {
-      clear_pending_exception(env);
-      return Ok(false);
-    }
-    let mut map = ptr::null_mut();
-    let mut get_fn = ptr::null_mut();
-    let mut result = ptr::null_mut();
-    let ok = unsafe {
-      sys::napi_get_named_property(env, holder, c"map".as_ptr(), &mut map) == sys::Status::napi_ok
-        && sys::napi_get_named_property(env, holder, c"get".as_ptr(), &mut get_fn)
-          == sys::Status::napi_ok
-        && sys::napi_call_function(env, map, get_fn, 1, &val, &mut result) == sys::Status::napi_ok
-    };
-    if !ok {
-      clear_pending_exception(env);
-      return Ok(false);
-    }
-    if napi_value_type(env, result) != Some(sys::ValueType::napi_number) {
-      return Ok(false);
-    }
-    let mut actual_id = 0u32;
-    if unsafe { sys::napi_get_value_uint32(env, result, &mut actual_id) } != sys::Status::napi_ok {
-      clear_pending_exception(env);
-      return Ok(false);
-    }
-    Ok(actual_id == expected_id.get())
-  }
-}
-
-/// Maps a `napi_unwrap` failure to a disposed-instance error when `T` is a
-/// `#[napi(disposable)]` class and `napi_val` is a disposed instance of `T`.
-/// Non-disposable classes preserve their exact existing error message.
-///
-/// # Safety
-///
-/// `env` must be a valid `napi_env` and `napi_val` a valid `napi_value` in `env`.
-#[doc(hidden)]
-#[cold]
-pub unsafe fn map_class_unwrap_error<T: MaybeTypeTag>(
-  env: sys::napi_env,
-  napi_val: sys::napi_value,
-  status: sys::napi_status,
-  fallback_reason: impl FnOnce() -> String,
-) -> Error {
-  if status != sys::Status::napi_pending_exception {
-    if let Some(js_name_nul) = disposable_class_js_name::<T>() {
-      match unsafe { is_disposed_class_instance::<T>(env, napi_val) } {
-        Ok(true) => {
-          return Error::new(
-            Status::InvalidArg,
-            format!(
-              "Instance of `{}` has already been disposed",
-              js_name_nul.trim_end_matches('\0')
-            ),
-          );
-        }
-        Ok(false) => {}
-        Err(err) if err.status == Status::PendingException => return err,
-        Err(_) => {}
-      }
-    }
-  }
-  Error::new(Status::from(status), fallback_reason())
-}
-
 /// `[Symbol.dispose]()` implementation generated for `#[napi(disposable)]` classes.
 ///
-/// Detaches the JS wrapper immediately via `napi_remove_wrap` (preventing both
-/// future JS unwraps and double-drop at GC). If no Rust borrows, `ClassInstance`
-/// pins, or `Reference<T>` handles are live, runs `ObjectFinalize::finalize` and
-/// drops `T` synchronously; otherwise marks the `REFERENCE_MAP` entry disposed
-/// and defers finalization until the last active hold releases.
+/// Detaches the JS wrapper immediately via `napi_remove_wrap` (so GC never runs
+/// the finalizer), then wraps the object again with a disposed sentinel and no
+/// finalizer (see `class_identity.rs`). The sentinel marks the instance as
+/// disposed for every later unwrap and `[Symbol.dispose]()` call, and it stops
+/// any other `napi_wrap` from attaching a payload that would then be read as `T`.
+/// If no Rust borrows, `ClassInstance` pins, or `Reference<T>` handles are live,
+/// runs `ObjectFinalize::finalize` and drops `T` synchronously; otherwise marks
+/// the `REFERENCE_MAP` entry disposed and defers finalization until the last
+/// active hold releases.
 ///
 /// # Safety
 ///
@@ -623,27 +301,41 @@ unsafe fn dispose_class_instance_inner<T: ObjectFinalize + MaybeTypeTag + 'stati
     if unwrap_status == sys::Status::napi_pending_exception {
       return Ok(ptr::null_mut());
     }
-    if unsafe { is_disposed_class_instance::<T>(env, this)? } {
-      // Already disposed: `[Symbol.dispose]()` is idempotent.
-      let mut undef = ptr::null_mut();
-      check_status!(
-        unsafe { sys::napi_get_undefined(env, &mut undef) },
-        "Failed to get undefined"
-      )?;
-      return Ok(undef);
-    }
+    // A disposed instance is still wrapped (with its sentinel).
     return Err(class_identity::wrong_class_error(js_name));
+  }
+
+  if class_identity::is_disposed_sentinel(wrapped_val) {
+    // Disposed already. Check the class first, so a disposed instance of another
+    // class is still rejected as the wrong receiver.
+    #[cfg(all(feature = "napi8", not(target_family = "wasm")))]
+    unsafe {
+      validate_type_tag(env, this, &T::type_tag(), js_name)?;
+    }
+    #[cfg(not(all(feature = "napi8", not(target_family = "wasm"))))]
+    if !class_identity::is_disposed_sentinel_of::<T>(wrapped_val) {
+      return Err(class_identity::wrong_class_error(js_name));
+    }
+    // `[Symbol.dispose]()` is idempotent.
+    let mut undef = ptr::null_mut();
+    check_status!(
+      unsafe { sys::napi_get_undefined(env, &mut undef) },
+      "Failed to get undefined"
+    )?;
+    return Ok(undef);
   }
 
   // Validate class identity before detaching so a spoofed receiver of another
   // class or an untracked `env.wrap` object can never be removed or finalized as `T`.
   #[cfg(all(feature = "napi8", not(target_family = "wasm")))]
-  unsafe {
+  let sentinel = unsafe {
     validate_type_tag(env, this, &T::type_tag(), js_name)?;
-  }
+    class_identity::disposed_sentinel()
+  };
   #[cfg(not(all(feature = "napi8", not(target_family = "wasm"))))]
-  let disposed_class_id =
-    class_identity::check_class_identity_for_dispose::<T>(wrapped_val, js_name)?;
+  let sentinel = class_identity::disposed_sentinel(
+    class_identity::check_class_identity_for_dispose::<T>(wrapped_val, js_name)?,
+  );
 
   // Detach wrapper and reset the GC finalizer so GC will never run
   // `raw_finalize_unchecked` later, while preserving `object_ref` if any
@@ -655,12 +347,14 @@ unsafe fn dispose_class_instance_inner<T: ObjectFinalize + MaybeTypeTag + 'stati
     js_name
   )?;
 
-  // Record exact JS object identity as disposed immediately after detaching
-  // so re-entrant calls inside `ObjectFinalize::finalize` also observe it.
-  #[cfg(not(all(feature = "napi8", not(target_family = "wasm"))))]
-  unsafe {
-    record_disposed_class_instance(env, this, disposed_class_id);
-  }
+  // Wrap the sentinel at once, before any JS can run (re-entrant calls inside
+  // `ObjectFinalize::finalize` must see the instance as disposed too). No
+  // finalizer: the sentinel owns nothing. Right after a successful
+  // `napi_remove_wrap` this cannot fail (no pending exception, not wrapped); if
+  // it does, the disposal still finishes so `T` is not leaked, and the error is
+  // reported after it.
+  let sentinel_status =
+    unsafe { sys::napi_wrap(env, this, sentinel, None, ptr::null_mut(), ptr::null_mut()) };
 
   let has_live_refs = REFERENCE_MAP.with(|cell| {
     cell.borrow_mut(|map| {
@@ -689,6 +383,12 @@ unsafe fn dispose_class_instance_inner<T: ObjectFinalize + MaybeTypeTag + 'stati
   } else {
     unsafe { finalize_class_instance::<T>(env, wrapped_val) }?;
   }
+
+  check_status!(
+    sentinel_status,
+    "Failed to mark disposed instance of class `{}`",
+    js_name
+  )?;
 
   let mut undef = ptr::null_mut();
   check_status!(
