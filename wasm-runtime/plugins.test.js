@@ -52,11 +52,17 @@ const createTestContext = (runtime, t) => {
   return context
 }
 
-for (const format of ['cjs', 'esm']) {
+// `node-esm` is the Node `import` entry, which pairs each call with its own
+// emnapi copy the way `runtime.cjs` does.
+const esmEntries = { esm: 'runtime.js', 'node-esm': 'runtime-node.js' }
+
+for (const format of ['cjs', 'esm', 'node-esm']) {
   const runtime =
     format === 'cjs'
       ? require(join(runtimeDirectory, 'runtime.cjs'))
-      : await import(pathToFileURL(join(runtimeDirectory, 'runtime.js')).href)
+      : await import(
+          pathToFileURL(join(runtimeDirectory, esmEntries[format])).href
+        )
 
   for (const async of [false, true]) {
     for (const workerMode of [false, true]) {
