@@ -339,6 +339,8 @@ impl<T: 'static> WeakReference<T> {
   /// Panics for `#[napi(disposable)]` classes because returning `&T` without
   /// pinning cannot prevent re-entrant `[Symbol.dispose]()` from freeing `T`
   /// while the reference is live. Call [`WeakReference::upgrade`] instead.
+  /// Inside a `#[napi]` callback without `catch_unwind` this panic aborts the
+  /// process, so use `upgrade(env)` for disposable classes.
   pub fn get(&self) -> Option<&T> {
     assert!(
       !crate::bindgen_runtime::is_disposable_class::<T>(),
@@ -358,6 +360,8 @@ impl<T: 'static> WeakReference<T> {
   /// Panics for `#[napi(disposable)]` classes because returning `&mut T` without
   /// pinning cannot prevent re-entrant `[Symbol.dispose]()` from freeing `T`
   /// while the reference is live. Call [`WeakReference::upgrade`] instead.
+  /// Inside a `#[napi]` callback without `catch_unwind` this panic aborts the
+  /// process, so use `upgrade(env)` for disposable classes.
   pub fn get_mut(&mut self) -> Option<&mut T> {
     assert!(
       !crate::bindgen_runtime::is_disposable_class::<T>(),
