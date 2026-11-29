@@ -150,42 +150,65 @@ pub(crate) enum DeferredBatchError {
   RustError(sys::napi_env, Error),
 }
 
-/// Runs a batch of deferred `#[napi(disposable)]` finalizers while ensuring an
-/// error or JS exception thrown by an earlier finalizer does not leave a pending
-/// JS exception on `env` that would fail later finalizers' Node-API calls with
-/// `Status::PendingException`.
+/// Runs a batch of deferred `#[napi(disposable)]` finalizers so that each one
+/// starts with no JS exception pending on `env`. A pending exception fails the
+/// finalizers' Node-API calls with `Status::PendingException`: the exception of
+/// the callback whose borrows held the values (its glue throws before the
+/// deferred finalizers run), or one an earlier finalizer threw.
 pub(crate) struct DeferredDisposeBatch {
   throw_on_err: bool,
-  had_preexisting_exception: Option<(sys::napi_env, bool)>,
+  /// The first non-null env the batch ran on, and the exception that was
+  /// pending on it then. That exception is taken off `env` before the first
+  /// finalizer runs and thrown again by `finish`, over any finalizer error.
+  first_env: Option<(sys::napi_env, Option<sys::napi_value>)>,
   first_err: Option<DeferredBatchError>,
+}
+
+fn is_exception_pending(env: sys::napi_env) -> bool {
+  let mut is_pending = false;
+  let status = unsafe { sys::napi_is_exception_pending(env, &mut is_pending) };
+  status == sys::Status::napi_ok && is_pending
 }
 
 impl DeferredDisposeBatch {
   pub(crate) fn new(throw_on_err: bool) -> Self {
     Self {
       throw_on_err,
-      had_preexisting_exception: None,
+      first_env: None,
       first_err: None,
     }
   }
 
-  fn env_had_preexisting_exception(&mut self, env: sys::napi_env) -> bool {
+  /// On the first non-null env, takes the exception pending on it, if any, off
+  /// `env` and keeps it for `finish`. Probes once per batch, and only when a
+  /// deferred finalizer runs, so a call without a deferred disposal never does.
+  fn take_pending_exception(&mut self, env: sys::napi_env) {
+    if env.is_null() || self.first_env.is_some() {
+      return;
+    }
+    let mut saved = None;
+    if is_exception_pending(env) {
+      let mut exc = ptr::null_mut();
+      if unsafe { sys::napi_get_and_clear_last_exception(env, &mut exc) } != sys::Status::napi_ok {
+        // Left in place: `env_keeps_pending_exception` reports it.
+        return;
+      }
+      saved = Some(exc);
+    }
+    self.first_env = Some((env, saved));
+  }
+
+  /// Whether `env` has a pending exception the batch did not take, which the
+  /// isolation below must leave alone: the first env's was taken (or there was
+  /// none), so only another env, or one whose exception could not be taken.
+  fn env_keeps_pending_exception(&self, env: sys::napi_env) -> bool {
     if env.is_null() {
       return false;
     }
-    if let Some((cached_env, had)) = self.had_preexisting_exception {
-      if cached_env == env {
-        return had;
-      }
+    if matches!(self.first_env, Some((first, _)) if first == env) {
+      return false;
     }
-    let mut is_pending = false;
-    let had = unsafe { sys::napi_is_exception_pending(env, &mut is_pending) }
-      == sys::Status::napi_ok
-      && is_pending;
-    if self.had_preexisting_exception.is_none() {
-      self.had_preexisting_exception = Some((env, had));
-    }
-    had
+    is_exception_pending(env)
   }
 
   pub(crate) unsafe fn run(
@@ -195,32 +218,32 @@ impl DeferredDisposeBatch {
     finalize: unsafe fn(sys::napi_env, *mut c_void) -> Result<()>,
     has_more: bool,
   ) {
-    // Only probe `napi_is_exception_pending` when clearing a JS exception may
-    // actually be needed (multi-item batches, teardown, or after an earlier
-    // batch error). This keeps single-item batches overhead-free and preserves
-    // unit tests that use fake `napi_env` handles without a Node host.
-    let need_js_exception_isolation = has_more || !self.throw_on_err || self.first_err.is_some();
+    self.take_pending_exception(env);
+    let has_saved_exception = matches!(self.first_env, Some((_, Some(_))));
+    // Clear what a finalizer throws when a later finalizer still has to run, at
+    // teardown, after an earlier error, or when `finish` has to throw the saved
+    // exception again.
+    let need_js_exception_isolation =
+      has_more || !self.throw_on_err || self.first_err.is_some() || has_saved_exception;
     let had_preexisting = if need_js_exception_isolation {
-      self.env_had_preexisting_exception(env)
+      self.env_keeps_pending_exception(env)
     } else {
       false
     };
 
     let result = unsafe { finalize(env, ptr) };
 
-    if need_js_exception_isolation && !had_preexisting && !env.is_null() {
-      let mut is_pending = false;
-      if unsafe { sys::napi_is_exception_pending(env, &mut is_pending) } == sys::Status::napi_ok
-        && is_pending
-      {
-        let mut exc = ptr::null_mut();
-        if unsafe { sys::napi_get_and_clear_last_exception(env, &mut exc) } == sys::Status::napi_ok
-        {
-          if self.throw_on_err && self.first_err.is_none() {
-            self.first_err = Some(DeferredBatchError::JsException(env, exc));
-          }
-          return;
+    if need_js_exception_isolation
+      && !had_preexisting
+      && !env.is_null()
+      && is_exception_pending(env)
+    {
+      let mut exc = ptr::null_mut();
+      if unsafe { sys::napi_get_and_clear_last_exception(env, &mut exc) } == sys::Status::napi_ok {
+        if self.throw_on_err && self.first_err.is_none() {
+          self.first_err = Some(DeferredBatchError::JsException(env, exc));
         }
+        return;
       }
     }
 
@@ -232,15 +255,16 @@ impl DeferredDisposeBatch {
   }
 
   pub(crate) fn finish(self) {
+    if let Some((env, Some(exc))) = self.first_env {
+      // The exception that was pending before the batch wins over the
+      // finalizers' errors, as it did when it was left in place.
+      unsafe { sys::napi_throw(env, exc) };
+      return;
+    }
     match self.first_err {
       Some(DeferredBatchError::JsException(env, exc)) => {
-        if !env.is_null() {
-          let mut is_pending = false;
-          if unsafe { sys::napi_is_exception_pending(env, &mut is_pending) } == sys::Status::napi_ok
-            && !is_pending
-          {
-            unsafe { sys::napi_throw(env, exc) };
-          }
+        if !env.is_null() && !is_exception_pending(env) {
+          unsafe { sys::napi_throw(env, exc) };
         }
       }
       Some(DeferredBatchError::RustError(env, err)) => {

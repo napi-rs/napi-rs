@@ -734,6 +734,61 @@ test('custom_finalize runs once, propagates error on dispose, and never clobbers
   t.is(getDisposableFinalizeCount(id5), 1)
   t.is(getDisposableDropCount(id5), 1)
 
+  // The callback's exception is still pending when its deferred finalizer
+  // runs. The finalizer's own Node-API calls must still work, and the
+  // callback's exception surfaces afterwards, over any finalizer error.
+  const pendingId = allocId()
+  const pendingOtherId = allocId()
+  let pendingRan = 0
+  const pendingObj = new DisposableFinalizeCallback(pendingId, false, () => {
+    pendingRan += 1
+  })
+  const pendingOther = new DisposableFinalizeCallback(pendingOtherId, false)
+  t.throws(
+    () =>
+      withTwoDisposableFinalizeCallbacks(pendingObj, pendingOther, () => {
+        pendingObj[Symbol.dispose]()
+        t.is(getDisposableFinalizeCount(pendingId), 0)
+        throw new Error('callback threw before finalize')
+      }),
+    { message: 'callback threw before finalize' },
+  )
+  t.is(pendingRan, 1)
+  t.is(getDisposableFinalizeCount(pendingId), 1)
+  t.is(getDisposableDropCount(pendingId), 1)
+
+  const pendingFirstId = allocId()
+  const pendingSecondId = allocId()
+  let pendingSecondRan = 0
+  const pendingFirst = new DisposableFinalizeCallback(
+    pendingFirstId,
+    false,
+    () => {
+      throw new Error('finalizer threw')
+    },
+  )
+  const pendingSecond = new DisposableFinalizeCallback(
+    pendingSecondId,
+    true,
+    () => {
+      pendingSecondRan += 1
+    },
+  )
+  t.throws(
+    () =>
+      withTwoDisposableFinalizeCallbacks(pendingFirst, pendingSecond, () => {
+        pendingFirst[Symbol.dispose]()
+        pendingSecond[Symbol.dispose]()
+        throw new Error('callback threw before two finalizers')
+      }),
+    { message: 'callback threw before two finalizers' },
+  )
+  t.is(pendingSecondRan, 1)
+  t.is(getDisposableFinalizeCount(pendingFirstId), 1)
+  t.is(getDisposableDropCount(pendingFirstId), 1)
+  t.is(getDisposableFinalizeCount(pendingSecondId), 1)
+  t.is(getDisposableDropCount(pendingSecondId), 1)
+
   // Batch deferred finalizers (NativeBorrowScope): first error must be thrown
   // AFTER all finalizers run so the second finalizer's JS calls do not fail
   // with Status::PendingException.
