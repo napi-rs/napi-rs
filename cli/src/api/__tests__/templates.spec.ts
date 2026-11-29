@@ -2926,6 +2926,10 @@ test('node WASI crash release clears the host timeouts without settling them', a
   t.true(stateStart > 0)
   const { track, release } = new Function(`
 ${state}
+// No thread died in this test: see the crash-before-dispose test below.
+function __hasWasiThreadCrashed() {
+  return false
+}
 ${generatedFunction(code, '__isThenable')}
 ${generatedFunction(code, '__scheduleCurrentThreadHostTimer')}
 ${generatedFunction(code, '__trackCurrentThreadHostTimers')}
@@ -3033,6 +3037,128 @@ return {
   t.deepEqual(log, ['clear 4', 'clear 5'])
   await new Promise((resolve) => setImmediate(resolve))
   t.deepEqual(settled, [])
+})
+
+// The crash latch is up as soon as a worker raises the shared flag, reports an
+// 'error', or emnapi records a fatal error, which is often well before the app
+// calls dispose(). A CurrentThread sleep that fired in that window still
+// settled the addon's promise, so its wasm callback ran on this thread after a
+// thread died. Both threaded asyncRuntime loaders (Node and browser) now treat
+// the latch as a release: the timeout is dropped when it settles, and a sleep
+// armed after the crash is never armed.
+test('threaded WASI loaders drop CurrentThread host timers once a thread crashed, before dispose()', async (t) => {
+  const browserAsyncRuntime = asyncRuntimeLoaderCases.find(
+    ({ name }) => name === 'browser esm',
+  )
+  t.truthy(browserAsyncRuntime)
+  for (const [label, code] of [
+    ['node cjs + asyncRuntime', threadedAsyncRuntimeCode],
+    ['browser esm + asyncRuntime', browserAsyncRuntime!.code],
+  ] as const) {
+    for (const crash of [
+      { flag: true },
+      { errorEvent: true },
+      { fatalError: true },
+    ]) {
+      const name = `${label} ${JSON.stringify(crash)}`
+      const latchStart = code.indexOf('const __wasiThreadCrashFlag = ')
+      const latchState = code.slice(
+        latchStart,
+        code.indexOf('let __wasiThreadCrashed = false\n', latchStart) +
+          'let __wasiThreadCrashed = false\n'.length,
+      )
+      const stateStart = code.indexOf(
+        'const __currentThreadHostTimerCancels = ',
+      )
+      const timerState = code.slice(
+        stateStart,
+        code.indexOf(
+          'let __currentThreadHostTimersReleased = false\n',
+          stateStart,
+        ) + 'let __currentThreadHostTimersReleased = false\n'.length,
+      )
+      t.true(latchStart > 0 && stateStart > 0, name)
+      const sandbox = new Function(
+        'crash',
+        `
+${latchState}
+${timerState}
+const manager = { terminateWorker() {}, _fatalError: undefined }
+function __getWasiThreadManager() {
+  return manager
+}
+${generatedFunction(code, '__isThenable')}
+${generatedFunction(code, '__hasWasiThreadCrashed')}
+${generatedFunction(code, '__scheduleCurrentThreadHostTimer')}
+${generatedFunction(code, '__trackCurrentThreadHostTimers')}
+${generatedFunction(code, '__releaseCurrentThreadHostTimers')}
+return {
+  track: __trackCurrentThreadHostTimers,
+  release: __releaseCurrentThreadHostTimers,
+  crash() {
+    if (crash.flag) Atomics.store(__wasiThreadCrashFlag, 0, 1)
+    if (crash.errorEvent) __wasiThreadCrashed = true
+    if (crash.fatalError) manager._fatalError = new Error('worker died')
+  },
+}
+`,
+      )(crash) as {
+        track: (binding: object) => any
+        release: () => void
+        crash: () => void
+      }
+
+      let addonSchedule: any
+      // A host whose timeouts the test fires by hand.
+      const armed = new Map<
+        number,
+        { resolve: () => void; reject: (e: Error) => void }
+      >()
+      const log: string[] = []
+      const schedule = (id: number) =>
+        new Promise<void>((resolve, reject) => {
+          log.push(`arm ${id}`)
+          armed.set(id, { resolve, reject })
+        })
+      const cancel = (id: number) => {
+        log.push(`clear ${id}`)
+        armed.get(id)?.resolve()
+        armed.delete(id)
+      }
+      sandbox
+        .track({
+          registerTimerHost(...args: any[]) {
+            addonSchedule = args[2]
+          },
+        })
+        .registerTimerHost(1, 2, schedule, cancel)
+      t.is(typeof addonSchedule, 'function', name)
+
+      const settled: string[] = []
+      const record = (promise: Promise<unknown>, id: number) =>
+        promise.then(
+          () => settled.push(`${id} fulfilled`),
+          () => settled.push(`${id} rejected`),
+        )
+      // Armed before the crash; they fire after it, with no dispose() yet.
+      record(addonSchedule(1, 10), 1)
+      record(addonSchedule(2, 10), 2)
+      t.deepEqual(log, ['arm 1', 'arm 2'], name)
+      sandbox.crash()
+      armed.get(1)!.resolve()
+      armed.get(2)!.reject(new Error('host failed'))
+      // Armed after the crash: the host is never asked.
+      record(addonSchedule(3, 10), 3)
+      await new Promise((resolve) => setImmediate(resolve))
+      t.deepEqual(settled, [], name)
+      t.deepEqual(log, ['arm 1', 'arm 2'], name)
+      // The fired timeouts left the set, so the later release clears nothing.
+      sandbox.release()
+      t.deepEqual(log, ['arm 1', 'arm 2'], name)
+      await new Promise((resolve) => setImmediate(resolve))
+      t.deepEqual(settled, [], name)
+    }
+  }
 })
 
 /**

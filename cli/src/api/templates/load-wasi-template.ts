@@ -229,12 +229,17 @@ function __disposeCurrentThreadHosts() {
  * promise. The promise the addon holds is the one below, and once released it
  * never settles, so nothing is handed back to wasm. A sleep armed after that
  * is never armed at all.
+ *
+ * A crash counts as a release on its own, before any dispose(): the crash
+ * latch is up from the moment a worker raises the flag, and a timer that
+ * fires in between must not settle into wasm either, the same way
+ * \`__wasiSetImmediate\` drops emnapi's deferred calls then.
  */
 const __currentThreadHostTimerCancels = new Set()
 let __currentThreadHostTimersReleased = false
 
 function __scheduleCurrentThreadHostTimer(schedule, cancel, id, ms) {
-  if (__currentThreadHostTimersReleased) {
+  if (__currentThreadHostTimersReleased || __hasWasiThreadCrashed()) {
     return new Promise(() => {})
   }
   const scheduled = schedule(id, ms)
@@ -245,7 +250,7 @@ function __scheduleCurrentThreadHostTimer(schedule, cancel, id, ms) {
   __currentThreadHostTimerCancels.add(release)
   const settle = (settleUnreleased) => (outcome) => {
     __currentThreadHostTimerCancels.delete(release)
-    return __currentThreadHostTimersReleased
+    return __currentThreadHostTimersReleased || __hasWasiThreadCrashed()
       ? new Promise(() => {})
       : settleUnreleased(outcome)
   }
