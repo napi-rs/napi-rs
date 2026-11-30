@@ -63,6 +63,36 @@ pub fn path_parent(path: PathBuf) -> Option<PathBuf> {
   path.parent().map(Path::to_path_buf)
 }
 
+/// Bytes of an `OsString`. On Unix and WASI these are the raw path bytes.
+/// On other platforms they are the lossy UTF-8 of the string.
+#[napi]
+pub fn os_string_into_bytes(s: OsString) -> Buffer {
+  os_string_bytes(&s).into()
+}
+
+fn os_string_bytes(s: &std::ffi::OsStr) -> Vec<u8> {
+  #[cfg(any(unix, target_os = "wasi"))]
+  {
+    os_str_bytes(s)
+  }
+  #[cfg(not(any(unix, target_os = "wasi")))]
+  {
+    s.to_string_lossy().into_owned().into_bytes()
+  }
+}
+
+#[cfg(unix)]
+fn os_str_bytes(s: &std::ffi::OsStr) -> Vec<u8> {
+  use std::os::unix::ffi::OsStrExt;
+  s.as_bytes().to_vec()
+}
+
+#[cfg(target_os = "wasi")]
+fn os_str_bytes(s: &std::ffi::OsStr) -> Vec<u8> {
+  use std::os::wasi::ffi::OsStrExt;
+  s.as_bytes().to_vec()
+}
+
 #[napi]
 pub fn return_c_string() -> RawCString {
   let mock_c_string = b"Hello from C string!\0";

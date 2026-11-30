@@ -226,9 +226,9 @@ export declare class ClosableStreamRead {
    * returns right away. The Promise resolves with `null` when the cancel settled as
    * fulfilled, or with the error message.
    */
-  close(reason?: string | undefined | null): Promise<string | undefined | null>
+  close(reason?: string | undefined | null): Promise<string | null>
   /** Same as `close`, with the queued `ReaderCancelHandle::cancel`. */
-  closeQueued(reason?: string | undefined | null): Promise<string | undefined | null>
+  closeQueued(reason?: string | undefined | null): Promise<string | null>
   /**
    * Keeps a clone of the cancel handle in a global, so that `cancelStashedOnJsThread` can
    * use it from another environment (a worker).
@@ -946,7 +946,7 @@ export interface AllOptionalObject {
 
 export declare function appendBuffer(buf: Buffer): Buffer
 
-export declare function appendToOsString(s: string): string
+export declare function appendToOsString(s: string | Buffer | URL): string
 
 export declare function apply0(ctx: Animal, callback: () => void): void
 
@@ -1996,7 +1996,7 @@ export declare function issue3655RejectedCallsCalleeHandled(callback: () => void
  */
 export declare function issue3655RejectedPayloadLocksHandle(callback: () => void): number
 
-export declare function joinPath(path: string, segment: string): string
+export declare function joinPath(path: string | Buffer | URL, segment: string): string
 
 export declare function jsErrorCallback(value: unknown): Array<Error>
 
@@ -2168,6 +2168,12 @@ export declare function optionStart(callback: (arg0: string | undefined | null, 
 
 export declare function optionStartEnd(callback: (arg0: string | undefined | null, arg1: string, arg2?: string | undefined | null) => void): void
 
+/**
+ * Bytes of an `OsString`. On Unix and WASI these are the raw path bytes.
+ * On other platforms they are the lossy UTF-8 of the string.
+ */
+export declare function osStringIntoBytes(s: string | Buffer | URL): Buffer
+
 export declare function overrideIndividualArgOnFunction(notOverridden: string, f: () => string, notOverridden2: number): string
 
 export declare function overrideIndividualArgOnFunctionWithCbArg(callback: (town: string, name?: string | undefined | null) => string, notOverridden: number): object
@@ -2193,7 +2199,7 @@ export declare function passSetToRust(set: Set<string>): void
 
 export declare function passSetWithHasherToJs(): Set<string>
 
-export declare function pathParent(path: string): string | null
+export declare function pathParent(path: string | Buffer | URL): string | null
 
 export interface Pet {
   name: string
@@ -2248,7 +2254,7 @@ export interface PropertyNameValidTest {
  * with `null` when it resolved to `Ok`, the error message when it resolved to `Err`, or
  * `"still pending"`.
  */
-export declare function queuedCancelAtTeardownOutcome(ms: number): Promise<string | undefined | null>
+export declare function queuedCancelAtTeardownOutcome(ms: number): Promise<string | null>
 
 /**
  * Free-function variant: the `&BorrowedCache` argument wrapper must stay

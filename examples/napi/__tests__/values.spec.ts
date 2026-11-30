@@ -1,7 +1,7 @@
 import { Buffer } from 'node:buffer'
 import { exec } from 'node:child_process'
 import { join, dirname } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, parse as parseLegacyUrl } from 'node:url'
 import { createReadStream } from 'node:fs'
 import { readFile as nodeReadFile } from 'node:fs/promises'
 import { Readable } from 'node:stream'
@@ -49,6 +49,7 @@ import {
   roundtripStr,
   appendToOsString,
   joinPath,
+  osStringIntoBytes,
   pathParent,
   getNums,
   getWords,
@@ -512,6 +513,50 @@ test('PathBuf / Path', (t) => {
   const nested = join('tmp', 'dir', 'baz.txt')
   t.is(pathParent(nested), dirname(nested))
   t.is(pathParent('baz.txt'), '')
+})
+
+const pathSuffix = ' + Rust 🦀 string!'
+
+test('PathLike buffer input', (t) => {
+  t.is(appendToOsString(Buffer.from('foo')), 'foo' + pathSuffix)
+  t.is(appendToOsString(Buffer.alloc(0)), pathSuffix)
+  t.is(joinPath(Buffer.from('foo'), 'bar'), join('foo', 'bar'))
+  t.is(appendToOsString(Buffer.from('xxfoo').subarray(2)), 'foo' + pathSuffix)
+
+  t.throws(() => appendToOsString(new Uint8Array(Buffer.from('foo'))))
+  t.throws(() => appendToOsString(new Uint16Array([1])))
+  t.throws(() => appendToOsString(1 as unknown as string))
+
+  const raw = Buffer.from([0xff, 0xfe])
+  if (process.platform === 'win32') {
+    t.throws(() => appendToOsString(raw))
+  } else {
+    t.deepEqual(osStringIntoBytes(raw), raw)
+  }
+})
+
+test('PathLike file URL input', (t) => {
+  const fileUrl =
+    process.platform === 'win32'
+      ? new URL('file:///C:/foo/bar')
+      : new URL('file:///tmp/foo%20bar')
+  t.is(appendToOsString(fileUrl), fileURLToPath(fileUrl) + pathSuffix)
+  t.is(joinPath(fileUrl, 'baz.txt'), join(fileURLToPath(fileUrl), 'baz.txt'))
+
+  t.throws(() => appendToOsString(new URL('http://example.com/')))
+  t.throws(() =>
+    appendToOsString(
+      process.platform === 'win32'
+        ? new URL('file:///C:/foo%2Fbar')
+        : new URL('file:///tmp/a%2Fb'),
+    ),
+  )
+  if (process.platform === 'win32') {
+    t.throws(() => appendToOsString(new URL('file:///C:/foo%5Cbar')))
+  }
+  t.throws(() =>
+    appendToOsString(parseLegacyUrl('file:///tmp/a') as unknown as string),
+  )
 })
 
 test('JsStringLatin1::from_external tests', (t) => {

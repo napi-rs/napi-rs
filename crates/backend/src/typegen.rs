@@ -820,6 +820,12 @@ fn handle_known_type(
     return Some(("void".to_owned(), false));
   }
 
+  // `OsString` and `PathBuf` accept `string | Buffer | URL`, but
+  // `ToNapiValue` still returns a JavaScript string.
+  if is_return_ty && (rust_ty == "OsString" || rust_ty == "PathBuf") {
+    return Some(("string".to_owned(), false));
+  }
+
   if !known_ty.contains("{}") {
     return Some((known_ty.to_owned(), false));
   }
@@ -893,7 +899,11 @@ fn handle_generic_type(rust_ty: &str, args: &[(String, bool)]) -> Option<(String
 }
 
 /// Processes generic arguments for a type path
-fn process_generic_arguments(arguments: &syn::PathArguments, rust_ty: &str) -> Vec<(String, bool)> {
+fn process_generic_arguments(
+  arguments: &syn::PathArguments,
+  rust_ty: &str,
+  parent_is_return: bool,
+) -> Vec<(String, bool)> {
   let is_ts_union_type = is_ts_union_type(rust_ty);
   let mut is_function_with_lifetime = false;
   // Only `FnArgs<T>` unpacks an inner tuple `T` into variadic positional
@@ -909,7 +919,10 @@ fn process_generic_arguments(arguments: &syn::PathArguments, rust_ty: &str) -> V
       .enumerate()
       .filter_map(|(index, arg)| match arg {
         syn::GenericArgument::Type(generic_ty) => {
-          let mut is_return_type = false;
+          // A returned `Option<PathBuf>` (and `Vec` / `Result`) carries the
+          // output form of the inner type. Function generics keep their own
+          // parameter-versus-return slots.
+          let mut is_return_type = if is_fn_like { false } else { parent_is_return };
           if index == 1 && is_fn_like {
             is_return_type = true;
           }
@@ -1001,7 +1014,7 @@ fn handle_type_path(
 
   let ts_ty = if let Some(syn::PathSegment { ident, arguments }) = path.segments.last() {
     let rust_ty = ident.to_string();
-    let args = process_generic_arguments(arguments, &rust_ty);
+    let args = process_generic_arguments(arguments, &rust_ty, is_return_ty);
 
     // A type parameter in scope (`type List<Item> = Vec<Item>`) is written as
     // itself, never as a `#[napi]` type of the same Rust name.
@@ -1780,6 +1793,27 @@ mod tests {
     assert_eq!(ts, "((err: Error | null) => void)");
     assert!(!ts.contains(", )"));
     assert!(!ts.contains(",)"));
+  }
+
+  #[test]
+  fn path_like_input_is_union_and_return_stays_string() {
+    for rust_ty in ["PathBuf", "OsString"] {
+      let ty: syn::Type = syn::parse_str(rust_ty).expect("path type must parse");
+      let (arg, _) = ty_to_ts_type(&ty, false, false, false);
+      assert_eq!(arg, format!("string | {BUFFER_TYPE_IMPORT_SENTINEL} | URL"));
+      let (ret, _) = ty_to_ts_type(&ty, true, false, false);
+      assert_eq!(ret, "string");
+    }
+
+    let optional: syn::Type =
+      syn::parse_str("Option<PathBuf>").expect("Option<PathBuf> must parse");
+    let (ret, _) = ty_to_ts_type(&optional, true, false, false);
+    assert_eq!(ret, "string | null");
+    let (arg, _) = ty_to_ts_type(&optional, false, false, false);
+    assert_eq!(
+      arg,
+      format!("string | {BUFFER_TYPE_IMPORT_SENTINEL} | URL | undefined | null")
+    );
   }
 
   #[test]
