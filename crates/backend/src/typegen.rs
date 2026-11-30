@@ -898,6 +898,22 @@ fn handle_generic_type(rust_ty: &str, args: &[(String, bool)]) -> Option<(String
   }
 }
 
+fn is_os_string_or_path_buf(ty: &syn::Type) -> bool {
+  match ty {
+    syn::Type::Reference(reference) => is_os_string_or_path_buf(&reference.elem),
+    syn::Type::Group(group) => is_os_string_or_path_buf(&group.elem),
+    syn::Type::Paren(paren) => is_os_string_or_path_buf(&paren.elem),
+    syn::Type::Path(syn::TypePath {
+      qself: None, path, ..
+    }) => path.segments.last().is_some_and(|segment| {
+      let name = segment.ident.to_string();
+      matches!(segment.arguments, syn::PathArguments::None)
+        && (name == "OsString" || name == "PathBuf")
+    }),
+    _ => false,
+  }
+}
+
 /// Processes generic arguments for a type path
 fn process_generic_arguments(
   arguments: &syn::PathArguments,
@@ -919,10 +935,7 @@ fn process_generic_arguments(
       .enumerate()
       .filter_map(|(index, arg)| match arg {
         syn::GenericArgument::Type(generic_ty) => {
-          // A returned `Option<PathBuf>` (and `Vec` / `Result`) carries the
-          // output form of the inner type. Function generics keep their own
-          // parameter-versus-return slots.
-          let mut is_return_type = if is_fn_like { false } else { parent_is_return };
+          let mut is_return_type = false;
           if index == 1 && is_fn_like {
             is_return_type = true;
           }
@@ -931,6 +944,12 @@ fn process_generic_arguments(
           // if not and just keep the origin's logic
           if is_function_with_lifetime {
             is_return_type = index != 1;
+          }
+          // Only `OsString` and `PathBuf` change shape between an argument and
+          // a return. Other generics, including `Option` nested in `Promise`,
+          // keep the argument form they had before path inputs.
+          if !is_fn_like && parent_is_return && is_os_string_or_path_buf(generic_ty) {
+            is_return_type = true;
           }
           Some(ty_to_ts_type(generic_ty, is_return_type, false, is_fn_args)).map(
             |(mut ty, is_optional)| {
@@ -1814,6 +1833,11 @@ mod tests {
       arg,
       format!("string | {BUFFER_TYPE_IMPORT_SENTINEL} | URL | undefined | null")
     );
+
+    let nested: syn::Type =
+      syn::parse_str("Promise<Option<String>>").expect("Promise<Option<String>> must parse");
+    let (ret, _) = ty_to_ts_type(&nested, true, false, false);
+    assert_eq!(ret, "Promise<string | undefined | null>");
   }
 
   #[test]

@@ -226,9 +226,9 @@ export declare class ClosableStreamRead {
    * returns right away. The Promise resolves with `null` when the cancel settled as
    * fulfilled, or with the error message.
    */
-  close(reason?: string | undefined | null): Promise<string | null>
+  close(reason?: string | undefined | null): Promise<string | undefined | null>
   /** Same as `close`, with the queued `ReaderCancelHandle::cancel`. */
-  closeQueued(reason?: string | undefined | null): Promise<string | null>
+  closeQueued(reason?: string | undefined | null): Promise<string | undefined | null>
   /**
    * Keeps a clone of the cancel handle in a global, so that `cancelStashedOnJsThread` can
    * use it from another environment (a worker).
@@ -2254,7 +2254,7 @@ export interface PropertyNameValidTest {
  * with `null` when it resolved to `Ok`, the error message when it resolved to `Err`, or
  * `"still pending"`.
  */
-export declare function queuedCancelAtTeardownOutcome(ms: number): Promise<string | null>
+export declare function queuedCancelAtTeardownOutcome(ms: number): Promise<string | undefined | null>
 
 /**
  * Free-function variant: the `&BorrowedCache` argument wrapper must stay
