@@ -1099,6 +1099,17 @@ impl Drop for NativeBorrowScopeRelease {
   }
 }
 
+/// The JS value appended by the registration that created a guard.
+///
+/// The index is into `roots` or `borrowed_values` at the moment of that push.
+/// A later `pin_disposable_in_collecting_scope` may append an unrelated entry after
+/// it, so a copy-borrow release removes this index instead of the last entry.
+enum GuardedJsValue {
+  None,
+  Borrowed(usize),
+  Root(usize),
+}
+
 #[doc(hidden)]
 pub struct NativeBorrowGuard {
   key: usize,
@@ -1106,9 +1117,8 @@ pub struct NativeBorrowGuard {
   /// The live env a ready disposal completes against when this guard drops, or null
   /// (no env known: the disposal is handed to the custom-GC delegate).
   release_env: sys::napi_env,
-  /// `register_native_borrow_with_value` also pushed a root or a recorded JS value
-  /// for this guard. A copy-borrow release pops that entry with the guard.
-  tracked_js_value: bool,
+  /// JS value this registration appended, if any.
+  js_value: GuardedJsValue,
 }
 
 impl NativeBorrowGuard {
@@ -1162,7 +1172,7 @@ impl NativeBorrowGuard {
       key,
       kind,
       release_env,
-      tracked_js_value: false,
+      js_value: GuardedJsValue::None,
     })
   }
 
@@ -1348,17 +1358,19 @@ unsafe fn register_native_borrow_with_value_in_scope<T>(
       ));
     }
     storage.capture_custom_gc(env);
+    let index = storage.roots.len();
     storage.roots.push(NativeBorrowRoot { env, reference });
-    guard.tracked_js_value = true;
+    guard.js_value = GuardedJsValue::Root(index);
   } else if !napi_val.is_null() {
     // Synchronous scopes only record the source value: the pair costs two stores and no
     // napi call, and is upgraded into a real `napi_ref` root only if an async sink claims
     // a lease on the deferred scope during return-value conversion.
+    let index = storage.borrowed_values.len();
     storage.borrowed_values.push(NativeBorrowedValue {
       env,
       value: napi_val,
     });
-    guard.tracked_js_value = true;
+    guard.js_value = GuardedJsValue::Borrowed(index);
   }
   storage.guards.push(guard);
   Ok(())
@@ -1397,8 +1409,10 @@ pub(crate) fn copy_borrow_registration() -> CopyBorrowRegistration {
 /// `registered` is the snapshot from before `from_napi_ref`. The last guard is
 /// released only when this conversion appended it and its key is `ptr`. A manual
 /// `FromNapiRef` that returns an already-guarded pointer therefore leaves that
-/// earlier guard, and any JS value it owns, in place. A JS value is removed only
-/// when this same conversion appended it for the released guard.
+/// earlier guard, and any JS value it owns, in place. The released guard removes
+/// only the root or borrowed value recorded on it. A disposable pin may have
+/// appended a later, unrelated entry, so the matching entry is not assumed to be
+/// last.
 pub(crate) fn release_registered_copy_borrow(ptr: *const (), registered: CopyBorrowRegistration) {
   let Ok(scope) = current_native_borrow_scope() else {
     return;
@@ -1414,15 +1428,17 @@ pub(crate) fn release_registered_copy_borrow(ptr: *const (), registered: CopyBor
       return;
     }
     let guard = storage.guards.pop().expect("last guard");
-    let root = if !guard.tracked_js_value {
-      None
-    } else if storage.root_values && storage.roots.len() > registered.roots {
-      storage.roots.pop()
-    } else if !storage.root_values && storage.borrowed_values.len() > registered.borrowed_values {
-      storage.borrowed_values.pop();
-      None
-    } else {
-      None
+    let root = match guard.js_value {
+      GuardedJsValue::Root(index) if index >= registered.roots && index < storage.roots.len() => {
+        Some(storage.roots.remove(index))
+      }
+      GuardedJsValue::Borrowed(index)
+        if index >= registered.borrowed_values && index < storage.borrowed_values.len() =>
+      {
+        storage.borrowed_values.remove(index);
+        None
+      }
+      GuardedJsValue::None | GuardedJsValue::Root(_) | GuardedJsValue::Borrowed(_) => None,
     };
     (guard, root)
   };
@@ -1698,7 +1714,10 @@ mod tests {
     {
       let storage = lock_storage(&scope);
       assert_eq!(storage.guards.len(), 1);
-      assert!(storage.guards[0].tracked_js_value);
+      assert!(matches!(
+        storage.guards[0].js_value,
+        GuardedJsValue::Borrowed(0)
+      ));
       assert_eq!(storage.borrowed_values.len(), 1);
     }
 
@@ -1707,6 +1726,41 @@ mod tests {
       let storage = lock_storage(&scope);
       assert!(storage.guards.is_empty());
       assert!(storage.borrowed_values.is_empty());
+    }
+    assert!(acquire_native_borrow(value_ptr, true).is_ok());
+  }
+
+  #[test]
+  fn copy_borrow_keeps_a_pin_appended_after_its_borrowed_value() {
+    let mut value = 7u32;
+    let value_ptr = &mut value as *mut u32;
+    let _scope = unsafe { NativeBorrowScope::new() };
+    let registered = copy_borrow_registration();
+    let scope = current_native_borrow_scope().unwrap();
+    unsafe {
+      register_native_borrow_with_value(
+        0x1000usize as sys::napi_env,
+        0x2000usize as sys::napi_value,
+        value_ptr,
+        false,
+      )
+      .unwrap();
+      pin_disposable_in_collecting_scope(
+        scope.clone(),
+        0x1000usize as sys::napi_env,
+        0x3000usize as sys::napi_value,
+        0x4000usize as *mut std::ffi::c_void,
+      )
+      .unwrap();
+    }
+
+    release_registered_copy_borrow(value_ptr as *const (), registered);
+    {
+      let storage = lock_storage(&scope);
+      assert!(storage.guards.is_empty());
+      assert_eq!(storage.borrowed_values.len(), 1);
+      assert_eq!(storage.borrowed_values[0].value as usize, 0x3000);
+      assert_eq!(storage.dispose_pins.len(), 1);
     }
     assert!(acquire_native_borrow(value_ptr, true).is_ok());
   }
@@ -1751,7 +1805,10 @@ mod tests {
     {
       let storage = lock_storage(&scope);
       assert_eq!(storage.guards.len(), 1);
-      assert!(storage.guards[0].tracked_js_value);
+      assert!(matches!(
+        storage.guards[0].js_value,
+        GuardedJsValue::Borrowed(0)
+      ));
       assert_eq!(storage.guards[0].key, value_ptr as usize);
       assert_eq!(storage.borrowed_values.len(), 1);
     }
