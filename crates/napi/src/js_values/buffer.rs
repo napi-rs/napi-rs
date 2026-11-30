@@ -65,6 +65,8 @@ impl JsBuffer {
     check_status!(unsafe {
       sys::napi_get_buffer_info(self.0.env, self.0.value, &mut data, &mut len)
     })?;
+    // `as_ref` / `as_mut` build a slice from `data` for a non-empty Buffer.
+    crate::bindgen_runtime::view_data_ptr::<u8>(data, len, "Buffer")?;
     Ok(JsBufferValue {
       value: self,
       len,

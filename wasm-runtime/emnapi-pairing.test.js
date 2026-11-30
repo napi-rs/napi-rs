@@ -375,9 +375,67 @@ test('replacing the plugins keeps every other option', async (t) => {
     )
     assert.equal(result.options.hidden, 'own non-enumerable')
     assert.deepEqual(result.options.wasi, { kind: 'wasi' })
+    // emnapi also checks some options with `in`.
+    assert.equal('hidden' in result.options, true)
+    assert.equal('overwriteImports' in result.options, true)
+    assert.equal('nodeBinding' in result.options, false)
+    assert.deepEqual(Object.keys(result.options), ['context', 'plugins'])
+    assert.equal(Object.getPrototypeOf(result.options), Options.prototype)
   }
   // The caller's object is not changed.
   assert.equal(options.plugins[0], runtime.emnapiAsyncWorkPlugin)
+})
+
+test('frozen options still get the paired plugins', async (t) => {
+  const { binding } = await createNpmFixture(t)
+  const loader = createRequire(import.meta.url)(join(binding, 'loader.cjs'))
+  const { runtime } = loader
+  const context = loader.ownContext()
+  const bundled = [runtime.emnapiAsyncWorkPlugin, runtime.emnapiTSFNPlugin]
+  const paired = [`${BETA} binding`, `${BETA} binding`]
+  const pluginsOf = (result) =>
+    result.options.plugins.map((plugin) => plugin.copy)
+
+  // Frozen before the call, or only `plugins` read-only.
+  for (const options of [
+    Object.freeze({ context, plugins: bundled }),
+    Object.defineProperty({ context }, 'plugins', {
+      value: bundled,
+      enumerable: true,
+    }),
+  ]) {
+    for (const result of [loader.sync(options), await loader.async(options)]) {
+      assert.equal(result.copy, `${BETA} binding`)
+      assert.equal(result.options.context, context)
+      assert.deepEqual(pluginsOf(result), paired)
+      assert.equal(
+        Object.getOwnPropertyDescriptor(result.options, 'plugins').value,
+        result.options.plugins,
+      )
+    }
+  }
+
+  // Frozen by a getter while the core reads the options, the way emnapi reads
+  // `printErr` before `plugins`.
+  const options = {
+    context,
+    plugins: bundled,
+    get printErr() {
+      Object.freeze(this)
+      return undefined
+    },
+  }
+  const result = loader.sync(options)
+  assert.equal(result.options.printErr, undefined)
+  assert.equal(Object.isFrozen(options), true)
+  assert.deepEqual(pluginsOf(result), paired)
+  assert.equal('printErr' in result.options, true)
+  assert.deepEqual(Object.keys(result.options), [
+    'context',
+    'plugins',
+    'printErr',
+  ])
+  assert.equal(options.plugins, bundled)
 })
 
 test('a worker of a binding runs on the binding copy', async (t) => {

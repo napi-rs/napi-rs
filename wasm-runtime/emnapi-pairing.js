@@ -411,23 +411,60 @@ export function createPairedRuntime({
   }
 
   // The caller's options with only `plugins` replaced. emnapi reads these
-  // options by property access, so a proxy keeps every other property as it
-  // was: own, inherited, non-enumerable and accessor properties alike. A copy
-  // would drop all but the own enumerable ones. Getters run on the original
-  // object.
+  // options by property access and `in`, so a proxy keeps every other property
+  // as it was: own, inherited, non-enumerable and accessor properties alike. A
+  // copy would drop all but the own enumerable ones. Getters run on the
+  // original object.
+  //
+  // The proxy target is an empty object that no trap changes, not the options
+  // object itself. A proxy must report the real value of a frozen property of
+  // its target, so a target frozen before the call, or by one of its getters
+  // while emnapi reads it, would make the `plugins` read throw. Every trap
+  // acts on the original object instead, and writes go there too.
   function withPlugins(options, plugins) {
-    const own = Object.getOwnPropertyDescriptor(options, 'plugins')
-    if (
-      own !== undefined &&
-      own.configurable === false &&
-      ('value' in own ? own.writable === false : own.get === undefined)
-    ) {
-      // A proxy may not report another value for this property.
-      return options
-    }
-    return new Proxy(options, {
-      get(target, key) {
-        return key === 'plugins' ? plugins : Reflect.get(target, key)
+    return new Proxy(Object.create(null), {
+      get(_target, key) {
+        return key === 'plugins' ? plugins : Reflect.get(options, key, options)
+      },
+      has(_target, key) {
+        return Reflect.has(options, key)
+      },
+      ownKeys() {
+        return Reflect.ownKeys(options)
+      },
+      getOwnPropertyDescriptor(_target, key) {
+        const descriptor = Reflect.getOwnPropertyDescriptor(options, key)
+        if (descriptor === undefined) return undefined
+        // Reported as configurable: the target does not have the property.
+        return key === 'plugins'
+          ? {
+              value: plugins,
+              writable: true,
+              enumerable: descriptor.enumerable,
+              configurable: true,
+            }
+          : { ...descriptor, configurable: true }
+      },
+      getPrototypeOf() {
+        return Reflect.getPrototypeOf(options)
+      },
+      set(_target, key, value) {
+        return Reflect.set(options, key, value, options)
+      },
+      // A property defined as non-configurable would have to exist on the
+      // target too, so it is refused.
+      defineProperty(_target, key, descriptor) {
+        return (
+          descriptor.configurable !== false &&
+          Reflect.defineProperty(options, key, descriptor)
+        )
+      },
+      deleteProperty(_target, key) {
+        return Reflect.deleteProperty(options, key)
+      },
+      // The target must stay extensible to report the properties above.
+      preventExtensions() {
+        return false
       },
     })
   }
