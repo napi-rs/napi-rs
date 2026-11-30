@@ -1364,31 +1364,64 @@ unsafe fn register_native_borrow_with_value_in_scope<T>(
   Ok(())
 }
 
-/// Drops the shared borrow `FromNapiRef` just registered for a `Copy` by-value argument.
+/// Lengths of the active scope's borrow lists before a `Copy` `from_napi_ref`.
+#[derive(Clone, Copy)]
+pub(crate) struct CopyBorrowRegistration {
+  guards: usize,
+  borrowed_values: usize,
+  roots: usize,
+}
+
+/// Records how many guards and owned JS values the active scope already has.
 ///
-/// Only the last guard is released, and only when its key is `ptr`, so a manual
-/// `FromNapiRef` that did not register a borrow is left alone. A JS value recorded
-/// with that guard is dropped with it.
-pub(crate) fn release_registered_copy_borrow(ptr: *const ()) {
+/// `FromNapiValue` for a `Copy` class snapshots this before `from_napi_ref`, then
+/// releases only what that call appended.
+pub(crate) fn copy_borrow_registration() -> CopyBorrowRegistration {
+  let Ok(scope) = current_native_borrow_scope() else {
+    return CopyBorrowRegistration {
+      guards: 0,
+      borrowed_values: 0,
+      roots: 0,
+    };
+  };
+  let storage = lock_storage(&scope);
+  CopyBorrowRegistration {
+    guards: storage.guards.len(),
+    borrowed_values: storage.borrowed_values.len(),
+    roots: storage.roots.len(),
+  }
+}
+
+/// Drops the shared borrow a `Copy` by-value conversion just registered.
+///
+/// `registered` is the snapshot from before `from_napi_ref`. The last guard is
+/// released only when this conversion appended it and its key is `ptr`. A manual
+/// `FromNapiRef` that returns an already-guarded pointer therefore leaves that
+/// earlier guard, and any JS value it owns, in place. A JS value is removed only
+/// when this same conversion appended it for the released guard.
+pub(crate) fn release_registered_copy_borrow(ptr: *const (), registered: CopyBorrowRegistration) {
   let Ok(scope) = current_native_borrow_scope() else {
     return;
   };
   let (guard, root) = {
     let mut storage = lock_storage(&scope);
-    let is_last = storage
-      .guards
-      .last()
-      .is_some_and(|guard| guard.key == ptr as usize);
-    if !is_last {
+    let added_guard = storage.guards.len() > registered.guards
+      && storage
+        .guards
+        .last()
+        .is_some_and(|guard| guard.key == ptr as usize);
+    if !added_guard {
       return;
     }
     let guard = storage.guards.pop().expect("last guard");
     let root = if !guard.tracked_js_value {
       None
-    } else if storage.root_values {
+    } else if storage.root_values && storage.roots.len() > registered.roots {
       storage.roots.pop()
-    } else {
+    } else if !storage.root_values && storage.borrowed_values.len() > registered.borrowed_values {
       storage.borrowed_values.pop();
+      None
+    } else {
       None
     };
     (guard, root)
@@ -1636,11 +1669,12 @@ mod tests {
     let value_ptr = &mut value as *mut u32;
     let _scope = unsafe { NativeBorrowScope::new() };
 
+    let registered = copy_borrow_registration();
     register_native_borrow(value_ptr, false).unwrap();
-    release_registered_copy_borrow(std::ptr::null());
+    release_registered_copy_borrow(std::ptr::null(), registered);
     assert!(acquire_native_borrow(value_ptr, true).is_err());
 
-    release_registered_copy_borrow(value_ptr as *const ());
+    release_registered_copy_borrow(value_ptr as *const (), registered);
     let exclusive = acquire_native_borrow(value_ptr, true).unwrap();
     drop(exclusive);
   }
@@ -1650,6 +1684,7 @@ mod tests {
     let mut value = 7u32;
     let value_ptr = &mut value as *mut u32;
     let _scope = unsafe { NativeBorrowScope::new() };
+    let registered = copy_borrow_registration();
     unsafe {
       register_native_borrow_with_value(
         0x1000usize as sys::napi_env,
@@ -1667,13 +1702,102 @@ mod tests {
       assert_eq!(storage.borrowed_values.len(), 1);
     }
 
-    release_registered_copy_borrow(value_ptr as *const ());
+    release_registered_copy_borrow(value_ptr as *const (), registered);
     {
       let storage = lock_storage(&scope);
       assert!(storage.guards.is_empty());
       assert!(storage.borrowed_values.is_empty());
     }
     assert!(acquire_native_borrow(value_ptr, true).is_ok());
+  }
+
+  #[test]
+  fn copy_from_napi_ref_keeps_an_earlier_exclusive_guard() {
+    #[derive(Clone, Copy)]
+    struct ManualCopy(u32);
+
+    impl crate::bindgen_runtime::FromNapiRef for ManualCopy {
+      unsafe fn from_napi_ref(
+        _env: sys::napi_env,
+        napi_val: sys::napi_value,
+      ) -> Result<&'static Self> {
+        Ok(unsafe { &*(napi_val as *const Self) })
+      }
+    }
+
+    let mut value = ManualCopy(9);
+    let value_ptr = &mut value as *mut ManualCopy;
+    let _scope = unsafe { NativeBorrowScope::new() };
+    unsafe {
+      register_native_borrow_with_value(
+        0x1000usize as sys::napi_env,
+        0x2000usize as sys::napi_value,
+        value_ptr,
+        true,
+      )
+      .unwrap();
+    }
+
+    let copied = unsafe {
+      <ManualCopy as crate::bindgen_runtime::FromNapiValue>::from_napi_value(
+        0x1000usize as sys::napi_env,
+        value_ptr as sys::napi_value,
+      )
+    }
+    .unwrap();
+    assert_eq!(copied.0, 9);
+
+    let scope = current_native_borrow_scope().unwrap();
+    {
+      let storage = lock_storage(&scope);
+      assert_eq!(storage.guards.len(), 1);
+      assert!(storage.guards[0].tracked_js_value);
+      assert_eq!(storage.guards[0].key, value_ptr as usize);
+      assert_eq!(storage.borrowed_values.len(), 1);
+    }
+    assert!(acquire_native_borrow(value_ptr, false).is_err());
+  }
+
+  #[test]
+  fn copy_from_napi_ref_releases_only_the_guard_it_registers() {
+    #[derive(Clone, Copy)]
+    struct RegisteredCopy(u32);
+
+    impl crate::bindgen_runtime::FromNapiRef for RegisteredCopy {
+      unsafe fn from_napi_ref(
+        _env: sys::napi_env,
+        napi_val: sys::napi_value,
+      ) -> Result<&'static Self> {
+        let value = napi_val as *mut Self;
+        register_native_borrow(value, false)?;
+        Ok(unsafe { &*value })
+      }
+    }
+
+    let mut value = RegisteredCopy(4);
+    let value_ptr = &mut value as *mut RegisteredCopy;
+    let mut earlier = 1u32;
+    let earlier_ptr = &mut earlier as *mut u32;
+    let _scope = unsafe { NativeBorrowScope::new() };
+    register_native_borrow(earlier_ptr, true).unwrap();
+
+    let copied = unsafe {
+      <RegisteredCopy as crate::bindgen_runtime::FromNapiValue>::from_napi_value(
+        std::ptr::null_mut(),
+        value_ptr as sys::napi_value,
+      )
+    }
+    .unwrap();
+    assert_eq!(copied.0, 4);
+
+    let scope = current_native_borrow_scope().unwrap();
+    {
+      let storage = lock_storage(&scope);
+      assert_eq!(storage.guards.len(), 1);
+      assert_eq!(storage.guards[0].key, earlier_ptr as usize);
+    }
+    assert!(acquire_native_borrow(value_ptr, true).is_ok());
+    assert!(acquire_native_borrow(earlier_ptr, false).is_err());
   }
 
   #[test]

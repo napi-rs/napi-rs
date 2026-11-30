@@ -152,12 +152,18 @@ where
   T: FromNapiRef + Copy + 'static,
 {
   unsafe fn from_napi_value(env: sys::napi_env, napi_val: sys::napi_value) -> Result<Self> {
+    // Snapshot before `from_napi_ref`. A manual impl may return a pointer an
+    // earlier argument already guards and register nothing of its own.
+    let registered = super::native_borrow::copy_borrow_registration();
     let reference = unsafe { T::from_napi_ref(env, napi_val)? };
     let copied = *reference;
-    // `from_napi_ref` keeps a shared borrow for the rest of the callback. The
-    // owned copy does not alias that allocation, so drop the registration and
-    // leave a later `&mut T` of the same object free to proceed.
-    super::native_borrow::release_registered_copy_borrow(reference as *const T as *const ());
+    // A generated class keeps a shared borrow for the rest of the callback. The
+    // owned copy does not alias that allocation, so drop only the guard this
+    // conversion added and leave a later `&mut T` of the same object free.
+    super::native_borrow::release_registered_copy_borrow(
+      reference as *const T as *const (),
+      registered,
+    );
     Ok(copied)
   }
 }
