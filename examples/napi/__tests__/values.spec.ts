@@ -68,6 +68,16 @@ import {
   getCwd,
   Animal,
   Kind,
+  CopyPoint,
+  ManualCopyPoint,
+  acceptCopyPoint,
+  acceptCopyPointOption,
+  acceptCopyPointStrict,
+  sumCopyPoints,
+  copyThenAdd,
+  mutThenCopy,
+  acceptManualCopyPoint,
+  acceptCopyPointAsync,
   NinjaTurtle,
   ClassWithFactory,
   CustomNumEnum,
@@ -786,6 +796,32 @@ test('function call', async (t) => {
   // Verify the generated types
   t.notThrows(() => optionalCallbackTypes())
   t.notThrows(() => optionalCallbackTypes((arg) => arg))
+})
+
+test('copy class is accepted by value', async (t) => {
+  const point = new CopyPoint(1, 2)
+  t.is(acceptCopyPoint(point), 3)
+  t.is(acceptCopyPointStrict(point), 3)
+  t.is(acceptCopyPointOption(null), -1)
+  t.is(acceptCopyPointOption(undefined), -1)
+  t.is(acceptCopyPointOption(new CopyPoint(3, 4)), 7)
+  t.is(sumCopyPoints([new CopyPoint(1, 1), new CopyPoint(2, 3)]), 7)
+  t.is(await acceptCopyPointAsync(new CopyPoint(8, 1)), 9)
+  t.is(acceptManualCopyPoint(new ManualCopyPoint(5, 6)), 11)
+
+  const shared = new CopyPoint(1, 2)
+  t.is(copyThenAdd(shared, shared), 6)
+  t.is(shared.x, 2)
+  t.is(shared.y, 4)
+
+  const left = new CopyPoint(1, 2)
+  const right = new CopyPoint(3, 4)
+  t.is(mutThenCopy(left, right), 4)
+
+  const aliased = new CopyPoint(1, 2)
+  t.throws(() => mutThenCopy(aliased, aliased))
+  t.throws(() => acceptCopyPoint(1 as any))
+  t.throws(() => acceptCopyPointStrict('nope' as any))
 })
 
 test('class', (t) => {

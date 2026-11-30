@@ -141,15 +141,24 @@ pub trait FromNapiMutRef {
   ) -> Result<&'static mut Self>;
 }
 
-impl<T: FromNapiRef + 'static> FromNapiValue for &T {
+/// Owned `Copy` value of a `#[napi]` class (or any other `FromNapiRef` type).
+///
+/// A blanket `FromNapiValue` for `&T` / `&mut T` overlaps this impl: `&T` is
+/// always `Copy`, and rustc treats `&mut T` as a type a downstream crate might
+/// implement `Copy` for. Those reference impls are therefore concrete
+/// (`&External<T>`, and the `#[napi]` derive for each class) instead of blankets.
+impl<T> FromNapiValue for T
+where
+  T: FromNapiRef + Copy + 'static,
+{
   unsafe fn from_napi_value(env: sys::napi_env, napi_val: sys::napi_value) -> Result<Self> {
-    unsafe { T::from_napi_ref(env, napi_val) }
-  }
-}
-
-impl<T: FromNapiMutRef + 'static> FromNapiValue for &mut T {
-  unsafe fn from_napi_value(env: sys::napi_env, napi_val: sys::napi_value) -> Result<Self> {
-    unsafe { T::from_napi_mut_ref(env, napi_val) }
+    let reference = unsafe { T::from_napi_ref(env, napi_val)? };
+    let copied = *reference;
+    // `from_napi_ref` keeps a shared borrow for the rest of the callback. The
+    // owned copy does not alias that allocation, so drop the registration and
+    // leave a later `&mut T` of the same object free to proceed.
+    super::native_borrow::release_registered_copy_borrow(reference as *const T as *const ());
+    Ok(copied)
   }
 }
 

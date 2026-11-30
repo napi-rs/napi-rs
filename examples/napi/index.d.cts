@@ -253,6 +253,13 @@ export declare class Context {
   method(): string
 }
 
+/** `Copy` is enough: no extra attribute. The class can be taken by value. */
+export declare class CopyPoint {
+  x: number
+  y: number
+  constructor(x: number, y: number)
+}
+
 /**
  * This type implements JavaScript's async iterable protocol.
  * It can be used with `for await...of` loops.
@@ -621,6 +628,12 @@ export declare class JsRepo {
   remote(): JsRemote
 }
 
+export declare class ManualCopyPoint {
+  constructor(x: number, y: number)
+  get x(): number
+  get y(): number
+}
+
 export declare class MyJsNamedClass {
   constructor(value: string)
   getValue(): string
@@ -841,6 +854,16 @@ export interface A {
 }
 
 export declare function acceptArraybuffer(fixture: ArrayBuffer): bigint
+
+export declare function acceptCopyPoint(point: CopyPoint): number
+
+export declare function acceptCopyPointAsync(point: CopyPoint): Promise<number>
+
+export declare function acceptCopyPointOption(point?: CopyPoint | undefined | null): number
+
+export declare function acceptCopyPointStrict(point: CopyPoint): number
+
+export declare function acceptManualCopyPoint(point: ManualCopyPoint): number
 
 /** `Option<&[u8]>` converts through `FromNapiValue for &[u8]`. */
 export declare function acceptOptionalU8Slice(input?: Uint8Array | undefined | null): number | null
@@ -1353,6 +1376,8 @@ export declare function concatUtf16(s: string): string
 export declare function contains(source: string, target: string): boolean
 
 export declare function convertU32Array(input: Uint32Array): Array<number>
+
+export declare function copyThenAdd(delta: CopyPoint, point: CopyPoint): number
 
 export declare function createArraybuffer(): ArrayBuffer
 
@@ -2048,6 +2073,8 @@ export declare function mutateOptionalExternal(external: ExternalObject<number> 
 
 export declare function mutateTypedArray(input: Float32Array): void
 
+export declare function mutThenCopy(point: CopyPoint, delta: CopyPoint): number
+
 export type MyPromise = string | Promise<string>
 
 export type MyVec = Array<number | string>
@@ -2530,6 +2557,8 @@ export type StructuredKindLowercase =
   | { type: 'tuple'; field0: number; field1: number }
 
 export declare function sumBtreeMapping(nums: Record<string, number>): number
+
+export declare function sumCopyPoints(points: Array<CopyPoint>): number
 
 export declare function sumIndexMapping(nums: Record<string, number>): number
 

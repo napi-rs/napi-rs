@@ -822,6 +822,96 @@ impl EagerReleaseHolder {
   }
 }
 
+/// `Copy` is enough: no extra attribute. The class can be taken by value.
+#[napi]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CopyPoint {
+  pub x: i32,
+  pub y: i32,
+}
+
+#[napi]
+impl CopyPoint {
+  #[napi(constructor)]
+  pub fn new(x: i32, y: i32) -> Self {
+    Self { x, y }
+  }
+}
+
+#[napi]
+pub struct ManualCopyPoint {
+  x: i32,
+  y: i32,
+}
+
+impl Copy for ManualCopyPoint {}
+
+impl Clone for ManualCopyPoint {
+  fn clone(&self) -> Self {
+    *self
+  }
+}
+
+#[napi]
+impl ManualCopyPoint {
+  #[napi(constructor)]
+  pub fn new(x: i32, y: i32) -> Self {
+    Self { x, y }
+  }
+
+  #[napi(getter)]
+  pub fn get_x(&self) -> i32 {
+    self.x
+  }
+
+  #[napi(getter)]
+  pub fn get_y(&self) -> i32 {
+    self.y
+  }
+}
+
+#[napi]
+pub fn accept_copy_point(point: CopyPoint) -> i32 {
+  point.x + point.y
+}
+
+#[napi]
+pub fn accept_copy_point_option(point: Option<CopyPoint>) -> i32 {
+  point.map(|p| p.x + p.y).unwrap_or(-1)
+}
+
+#[napi(strict)]
+pub fn accept_copy_point_strict(point: CopyPoint) -> i32 {
+  point.x + point.y
+}
+
+#[napi]
+pub fn sum_copy_points(points: Vec<CopyPoint>) -> i32 {
+  points.into_iter().map(|point| point.x + point.y).sum()
+}
+
+#[napi]
+pub fn copy_then_add(delta: CopyPoint, point: &mut CopyPoint) -> i32 {
+  point.x += delta.x;
+  point.y += delta.y;
+  point.x + point.y
+}
+
+#[napi]
+pub fn mut_then_copy(point: &mut CopyPoint, delta: CopyPoint) -> i32 {
+  point.x + delta.x
+}
+
+#[napi]
+pub fn accept_manual_copy_point(point: ManualCopyPoint) -> i32 {
+  point.x + point.y
+}
+
+#[napi]
+pub async fn accept_copy_point_async(point: CopyPoint) -> i32 {
+  point.x + point.y
+}
+
 #[napi(
   ts_return_type = r#"typeof DynamicRustClass\n\ndeclare class DynamicRustClass {
   constructor(value: number)

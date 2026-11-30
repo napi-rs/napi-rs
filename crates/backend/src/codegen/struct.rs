@@ -84,10 +84,76 @@ fn gen_napi_value_map_impl(
       ))
     },
   };
+  let ident = name;
   let name = if has_lifetime {
-    quote! { #name<'_> }
+    quote! { #ident<'_> }
   } else {
-    quote! { #name }
+    quote! { #ident }
+  };
+  // `FromNapiValue` for `&T` / `&mut T` used to be a blanket next to `FromNapiRef`.
+  // That blanket overlaps `FromNapiValue` for an owned `Copy` class, so each class
+  // implements the reference conversions itself. `from_napi_ref` returns `&'static`,
+  // which is only a valid reference when the class type is `'static` — the same
+  // bound the old blanket had. A class with a lifetime still implements
+  // `FromNapiRef` directly; this impl is only the `FromNapiValue` wrapper.
+  let from_napi_value_for_refs = if has_lifetime {
+    quote! {
+      #[automatically_derived]
+      impl<'a, 'b> napi::bindgen_prelude::FromNapiValue for &'a #ident<'b>
+      where
+        #ident<'b>: 'static,
+      {
+        unsafe fn from_napi_value(
+          env: napi::sys::napi_env,
+          napi_val: napi::sys::napi_value,
+        ) -> napi::Result<Self> {
+          unsafe { <#ident<'b> as napi::bindgen_prelude::FromNapiRef>::from_napi_ref(env, napi_val) }
+        }
+      }
+
+      #[automatically_derived]
+      impl<'a, 'b> napi::bindgen_prelude::FromNapiValue for &'a mut #ident<'b>
+      where
+        #ident<'b>: 'static,
+      {
+        unsafe fn from_napi_value(
+          env: napi::sys::napi_env,
+          napi_val: napi::sys::napi_value,
+        ) -> napi::Result<Self> {
+          unsafe {
+            <#ident<'b> as napi::bindgen_prelude::FromNapiMutRef>::from_napi_mut_ref(env, napi_val)
+          }
+        }
+      }
+    }
+  } else {
+    quote! {
+      #[automatically_derived]
+      impl<'a> napi::bindgen_prelude::FromNapiValue for &'a #ident
+      where
+        #ident: 'static,
+      {
+        unsafe fn from_napi_value(
+          env: napi::sys::napi_env,
+          napi_val: napi::sys::napi_value,
+        ) -> napi::Result<Self> {
+          unsafe { <#ident as napi::bindgen_prelude::FromNapiRef>::from_napi_ref(env, napi_val) }
+        }
+      }
+
+      #[automatically_derived]
+      impl<'a> napi::bindgen_prelude::FromNapiValue for &'a mut #ident
+      where
+        #ident: 'static,
+      {
+        unsafe fn from_napi_value(
+          env: napi::sys::napi_env,
+          napi_val: napi::sys::napi_value,
+        ) -> napi::Result<Self> {
+          unsafe { <#ident as napi::bindgen_prelude::FromNapiMutRef>::from_napi_mut_ref(env, napi_val) }
+        }
+      }
+    }
   };
   let js_name_str = format!("{js_name}\0");
   let validate = quote! {
@@ -251,6 +317,15 @@ fn gen_napi_value_map_impl(
 
     #[automatically_derived]
     impl napi::bindgen_prelude::ValidateNapiValue for &mut #name {
+      #validate
+    }
+
+    #from_napi_value_for_refs
+
+    // Same `instanceof` check as `&T`, so a `Copy` class passed by value works
+    // with `#[napi(strict)]`, `Option<T>` and `Either`.
+    #[automatically_derived]
+    impl napi::bindgen_prelude::ValidateNapiValue for #name {
       #validate
     }
   }

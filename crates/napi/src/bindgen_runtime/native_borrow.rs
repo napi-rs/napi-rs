@@ -1106,6 +1106,9 @@ pub struct NativeBorrowGuard {
   /// The live env a ready disposal completes against when this guard drops, or null
   /// (no env known: the disposal is handed to the custom-GC delegate).
   release_env: sys::napi_env,
+  /// `register_native_borrow_with_value` also pushed a root or a recorded JS value
+  /// for this guard. A copy-borrow release pops that entry with the guard.
+  tracked_js_value: bool,
 }
 
 impl NativeBorrowGuard {
@@ -1159,6 +1162,7 @@ impl NativeBorrowGuard {
       key,
       kind,
       release_env,
+      tracked_js_value: false,
     })
   }
 
@@ -1324,7 +1328,7 @@ unsafe fn register_native_borrow_with_value_in_scope<T>(
   value: *mut T,
   mutable: bool,
 ) -> Result<()> {
-  let guard = NativeBorrowGuard::acquire_with_env(env, value, native_borrow_kind(mutable))?;
+  let mut guard = NativeBorrowGuard::acquire_with_env(env, value, native_borrow_kind(mutable))?;
   let mut storage = lock_storage(&scope);
   if storage.root_values {
     // Async callbacks root eagerly: their scope leaves this thread inside the generated
@@ -1345,6 +1349,7 @@ unsafe fn register_native_borrow_with_value_in_scope<T>(
     }
     storage.capture_custom_gc(env);
     storage.roots.push(NativeBorrowRoot { env, reference });
+    guard.tracked_js_value = true;
   } else if !napi_val.is_null() {
     // Synchronous scopes only record the source value: the pair costs two stores and no
     // napi call, and is upgraded into a real `napi_ref` root only if an async sink claims
@@ -1353,9 +1358,45 @@ unsafe fn register_native_borrow_with_value_in_scope<T>(
       env,
       value: napi_val,
     });
+    guard.tracked_js_value = true;
   }
   storage.guards.push(guard);
   Ok(())
+}
+
+/// Drops the shared borrow `FromNapiRef` just registered for a `Copy` by-value argument.
+///
+/// Only the last guard is released, and only when its key is `ptr`, so a manual
+/// `FromNapiRef` that did not register a borrow is left alone. A JS value recorded
+/// with that guard is dropped with it.
+pub(crate) fn release_registered_copy_borrow(ptr: *const ()) {
+  let Ok(scope) = current_native_borrow_scope() else {
+    return;
+  };
+  let (guard, root) = {
+    let mut storage = lock_storage(&scope);
+    let is_last = storage
+      .guards
+      .last()
+      .is_some_and(|guard| guard.key == ptr as usize);
+    if !is_last {
+      return;
+    }
+    let guard = storage.guards.pop().expect("last guard");
+    let root = if !guard.tracked_js_value {
+      None
+    } else if storage.root_values {
+      storage.roots.pop()
+    } else {
+      storage.borrowed_values.pop();
+      None
+    };
+    (guard, root)
+  };
+  drop(guard);
+  if let Some(root) = root {
+    release_roots_direct(vec![root], Some(thread::current().id()), None);
+  }
 }
 
 unsafe fn pin_disposable_in_collecting_scope(
@@ -1586,6 +1627,52 @@ mod tests {
     assert!(acquire_native_borrow(value_ptr, true).is_err());
     drop(exclusive);
 
+    assert!(acquire_native_borrow(value_ptr, true).is_ok());
+  }
+
+  #[test]
+  fn copy_borrow_releases_only_the_matching_guard() {
+    let mut value = 1u32;
+    let value_ptr = &mut value as *mut u32;
+    let _scope = unsafe { NativeBorrowScope::new() };
+
+    register_native_borrow(value_ptr, false).unwrap();
+    release_registered_copy_borrow(std::ptr::null());
+    assert!(acquire_native_borrow(value_ptr, true).is_err());
+
+    release_registered_copy_borrow(value_ptr as *const ());
+    let exclusive = acquire_native_borrow(value_ptr, true).unwrap();
+    drop(exclusive);
+  }
+
+  #[test]
+  fn copy_borrow_drops_the_recorded_js_value() {
+    let mut value = 7u32;
+    let value_ptr = &mut value as *mut u32;
+    let _scope = unsafe { NativeBorrowScope::new() };
+    unsafe {
+      register_native_borrow_with_value(
+        0x1000usize as sys::napi_env,
+        0x2000usize as sys::napi_value,
+        value_ptr,
+        false,
+      )
+      .unwrap();
+    }
+    let scope = current_native_borrow_scope().unwrap();
+    {
+      let storage = lock_storage(&scope);
+      assert_eq!(storage.guards.len(), 1);
+      assert!(storage.guards[0].tracked_js_value);
+      assert_eq!(storage.borrowed_values.len(), 1);
+    }
+
+    release_registered_copy_borrow(value_ptr as *const ());
+    {
+      let storage = lock_storage(&scope);
+      assert!(storage.guards.is_empty());
+      assert!(storage.borrowed_values.is_empty());
+    }
     assert!(acquire_native_borrow(value_ptr, true).is_ok());
   }
 
