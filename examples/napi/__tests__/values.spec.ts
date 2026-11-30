@@ -523,8 +523,10 @@ test('PathLike buffer input', (t) => {
   t.is(joinPath(Buffer.from('foo'), 'bar'), join('foo', 'bar'))
   t.is(appendToOsString(Buffer.from('xxfoo').subarray(2)), 'foo' + pathSuffix)
 
-  t.throws(() => appendToOsString(new Uint8Array(Buffer.from('foo'))))
-  t.throws(() => appendToOsString(new Uint16Array([1])))
+  t.throws(() =>
+    appendToOsString(new Uint8Array(Buffer.from('foo')) as unknown as string),
+  )
+  t.throws(() => appendToOsString(new Uint16Array([1]) as unknown as string))
   t.throws(() => appendToOsString(1 as unknown as string))
 
   const raw = Buffer.from([0xff, 0xfe])
