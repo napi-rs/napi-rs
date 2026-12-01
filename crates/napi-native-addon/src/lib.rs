@@ -156,7 +156,7 @@ pub fn resolve_self(self_path: &Path) -> Option<std::path::PathBuf> {
     None => {
       // Another process may have replaced the carrier after this one loaded it.
       let cache = write_cache_from_file(self_path)?;
-      if let Some(dir) = self_path.parent() {
+      if let Some(dir) = cache.parent() {
         sweep_old(dir);
       }
       return Some(cache);
@@ -178,7 +178,7 @@ pub fn resolve_self(self_path: &Path) -> Option<std::path::PathBuf> {
       Some(section) => section,
       None => {
         let cache = write_cache_from_file(self_path)?;
-        if let Some(dir) = self_path.parent() {
+        if let Some(dir) = cache.parent() {
           sweep_old(dir);
         }
         return Some(cache);
@@ -206,7 +206,7 @@ pub fn resolve_self(self_path: &Path) -> Option<std::path::PathBuf> {
   );
   let cache = write_cache(self_path, section.content_hash, &section.payload)?;
 
-  if let Some(dir) = self_path.parent() {
+  if let Some(dir) = cache.parent() {
     sweep_old(dir);
   }
   if replace_for_btrfs {
@@ -587,23 +587,51 @@ pub fn cleanup_after_load(path: &Path) {
   windows_delete_on_close(path);
 }
 
+/// Prefer a per-user cache directory (avoiding `noexec` `/tmp` on hardened Linux),
+/// falling back to the OS temp directory if no user cache dir is available.
+fn default_cache_base() -> std::path::PathBuf {
+  #[cfg(target_os = "macos")]
+  {
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+      return std::path::PathBuf::from(home).join("Library").join("Caches");
+    }
+  }
+  #[cfg(all(unix, not(target_os = "macos")))]
+  {
+    if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+      return std::path::PathBuf::from(xdg);
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+      return std::path::PathBuf::from(home).join(".cache");
+    }
+  }
+  #[cfg(windows)]
+  {
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+      return std::path::PathBuf::from(local);
+    }
+  }
+  std::env::temp_dir()
+}
+
 /// Resolve the fallback cache directory from `NAPI_RS_NATIVE_CACHE`:
-/// unset / `tmpdir` → OS temp; `node_modules` → nearest `node_modules/.cache`;
-/// `workspace` → workspace-root `node_modules/.cache`; `0`/`false`/`none` → OS temp
-/// (per-process file); any other value → that path. Only the FALLBACK uses this;
-/// the OS path overwrites the payload in place and never touches the cache.
+/// unset → per-user cache dir (falling back to OS temp); `tmpdir` → OS temp;
+/// `node_modules` → nearest `node_modules/.cache`;
+/// `workspace` → workspace-root `node_modules/.cache`; `0`/`false`/`none` → per-user
+/// cache dir (per-process file); any other value → that path.
 fn resolve_cache_dir(payload: &Path) -> Option<std::path::PathBuf> {
   let subdir = cache_subdir();
   match std::env::var("NAPI_RS_NATIVE_CACHE").as_deref() {
-    Ok("0") | Ok("false") | Ok("none") => Some(std::env::temp_dir().join(&subdir)),
+    Ok("0") | Ok("false") | Ok("none") => Some(default_cache_base().join(&subdir)),
+    Ok("tmpdir") => Some(std::env::temp_dir().join(&subdir)),
     Ok("node_modules") => Some(nearest_node_modules(payload)?.join(".cache").join(&subdir)),
     Ok("workspace") => Some(
       workspace_node_modules(payload)?
         .join(".cache")
         .join(&subdir),
     ),
-    Ok(path) if !path.is_empty() && path != "tmpdir" => Some(Path::new(path).join(&subdir)),
-    _ => Some(std::env::temp_dir().join(&subdir)),
+    Ok(path) if !path.is_empty() => Some(Path::new(path).join(&subdir)),
+    _ => Some(default_cache_base().join(&subdir)),
   }
 }
 
@@ -1189,7 +1217,7 @@ mod tests {
     std::env::remove_var("NAPI_RS_NATIVE_CACHE");
     assert_eq!(
       resolve_cache_dir(p),
-      Some(std::env::temp_dir().join(cache_subdir()))
+      Some(default_cache_base().join(cache_subdir()))
     );
     std::env::set_var("NAPI_RS_NATIVE_CACHE", "tmpdir");
     assert_eq!(
@@ -1201,14 +1229,14 @@ mod tests {
       resolve_cache_dir(p),
       Some(std::path::PathBuf::from("/custom/dir").join(cache_subdir()))
     );
-    // The /tmp subdir is per-uid, so users never share a cache there.
+    // The cache subdir is per-uid, so users never share a cache there.
     assert!(cache_subdir().contains("napi-rs-native"));
-    // 0 / false / none → a private per-user temp subdir.
+    // 0 / false / none → a private per-user cache subdir.
     for off in ["0", "false", "none"] {
       std::env::set_var("NAPI_RS_NATIVE_CACHE", off);
       assert_eq!(
         resolve_cache_dir(p),
-        Some(std::env::temp_dir().join(cache_subdir())),
+        Some(default_cache_base().join(cache_subdir())),
         "{off}"
       );
     }

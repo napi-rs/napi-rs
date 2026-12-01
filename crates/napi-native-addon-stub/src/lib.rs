@@ -70,6 +70,14 @@ unsafe fn trampoline() -> Result<RegisterFn, ()> {
   // Resolve the embedded payload to a cached addon. On Btrfs, the carrier is also
   // replaced for future processes.
   let loadable = napi_native_addon::resolve_self(&stub).ok_or(())?;
+  if let Some(register) = load_register(&loadable) {
+    napi_native_addon::cleanup_after_load(&loadable);
+    return Ok(register);
+  }
+  // Self-heal: if a cached file was truncated or corrupted, unlink it and
+  // re-extract once before failing.
+  let _ = std::fs::remove_file(&loadable);
+  let loadable = napi_native_addon::resolve_self(&stub).ok_or(())?;
   let register = load_register(&loadable).ok_or(())?;
   napi_native_addon::cleanup_after_load(&loadable);
   Ok(register)
