@@ -647,6 +647,12 @@ fn napi_fn_from_decl(
       "#[napi(disposable)] can only be applied to a class struct",
     ));
   }
+  if let Some(span) = opts.copy() {
+    return Err(Diagnostic::span_error(
+      *span,
+      "#[napi(copy)] can only be applied to a class struct",
+    ));
+  }
   let symbol_for = opts
     .symbol_for()
     .map(|(name, span)| (name.to_owned(), span));
@@ -1123,6 +1129,27 @@ impl ParseNapi for syn::ItemStruct {
         ));
       }
     }
+    if let Some(span) = opts.copy() {
+      if opts.object().is_some()
+        || opts.array().is_some()
+        || opts.transparent().is_some()
+        || opts.iterator().is_some()
+        || opts.async_iterator().is_some()
+        || opts.custom_finalize().is_some()
+        || opts.disposable().is_some()
+      {
+        return Err(Diagnostic::span_error(
+          *span,
+          "#[napi(copy)] can only be applied to a class struct without object, array, transparent, iterator, async_iterator, custom_finalize, or disposable",
+        ));
+      }
+      if !self.generics.params.is_empty() {
+        return Err(Diagnostic::span_error(
+          *span,
+          "#[napi(copy)] cannot be applied to a struct with lifetime or generic parameters",
+        ));
+      }
+    }
     let napi = self.convert_to_ast(opts);
     self.to_tokens(tokens);
 
@@ -1147,6 +1174,12 @@ impl ParseNapi for syn::ItemImpl {
       return Err(Diagnostic::span_error(
         *span,
         "#[napi(disposable)] can only be applied to a class struct",
+      ));
+    }
+    if let Some(span) = opts.copy() {
+      return Err(Diagnostic::span_error(
+        *span,
+        "#[napi(copy)] can only be applied to a class struct",
       ));
     }
     if opts.return_if_invalid().is_some() {
@@ -1193,6 +1226,12 @@ impl ParseNapi for syn::ItemEnum {
         "#[napi(disposable)] can only be applied to a class struct",
       ));
     }
+    if let Some(span) = opts.copy() {
+      return Err(Diagnostic::span_error(
+        *span,
+        "#[napi(copy)] can only be applied to a class struct",
+      ));
+    }
     if opts.return_if_invalid().is_some() {
       bail_span!(
         self,
@@ -1235,6 +1274,12 @@ impl ParseNapi for syn::ItemConst {
         "#[napi(disposable)] can only be applied to a class struct",
       ));
     }
+    if let Some(span) = opts.copy() {
+      return Err(Diagnostic::span_error(
+        *span,
+        "#[napi(copy)] can only be applied to a class struct",
+      ));
+    }
     if opts.return_if_invalid().is_some() {
       bail_span!(
         self,
@@ -1274,6 +1319,12 @@ impl ParseNapi for syn::ItemType {
       return Err(Diagnostic::span_error(
         *span,
         "#[napi(disposable)] can only be applied to a class struct",
+      ));
+    }
+    if let Some(span) = opts.copy() {
+      return Err(Diagnostic::span_error(
+        *span,
+        "#[napi(copy)] can only be applied to a class struct",
       ));
     }
     if opts.return_if_invalid().is_some() {
@@ -1357,6 +1408,12 @@ fn convert_fields(
       return Err(Diagnostic::span_error(
         *span,
         "#[napi(disposable)] can only be applied to a class struct",
+      ));
+    }
+    if let Some(span) = field_opts.copy() {
+      return Err(Diagnostic::span_error(
+        *span,
+        "#[napi(copy)] can only be applied to a class struct",
       ));
     }
 
@@ -1599,6 +1656,7 @@ impl ConvertToAST for syn::ItemStruct {
         is_tuple,
         use_custom_finalize: opts.custom_finalize().is_some(),
         disposable,
+        copy: opts.copy().is_some(),
       })
     };
 

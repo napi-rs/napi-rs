@@ -28,6 +28,12 @@ pub fn expand(attr: TokenStream, input: TokenStream) -> BindgenResult<TokenStrea
         "#[napi(disposable)] can only be applied to a class struct",
       ));
     }
+    if let Some(span) = opts.copy() {
+      return Err(napi_derive_backend::Diagnostic::span_error(
+        *span,
+        "#[napi(copy)] can only be applied to a class struct",
+      ));
+    }
     let (js_name, js_name_span) = opts.js_name().map_or_else(
       || (js_mod.ident.to_string(), js_mod.ident.span()),
       |(js_name, span)| (js_name.to_owned(), span),

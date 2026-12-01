@@ -42,6 +42,7 @@ fn gen_napi_value_map_impl(
   to_napi_val_impl: TokenStream,
   has_lifetime: bool,
   type_tag: Option<&str>,
+  copy: bool,
 ) -> TokenStream {
   let name_str = name.to_string();
   // The per-class type tag is content-derived from the class's identity string
@@ -89,6 +90,11 @@ fn gen_napi_value_map_impl(
   } else {
     quote! { #name }
   };
+  let value_type = if copy {
+    quote! { napi::ValueType::Object }
+  } else {
+    quote! { napi::ValueType::Function }
+  };
   let js_name_str = format!("{js_name}\0");
   let validate = quote! {
     unsafe fn validate(env: napi::sys::napi_env, napi_val: napi::sys::napi_value) -> napi::Result<napi::sys::napi_value> {
@@ -121,6 +127,46 @@ fn gen_napi_value_map_impl(
       }
     }
   };
+  let copy_impls = if copy {
+    quote! {
+      #[automatically_derived]
+      impl napi::bindgen_prelude::ToNapiValue for &#name {
+        unsafe fn to_napi_value(
+          env: napi::bindgen_prelude::sys::napi_env,
+          val: Self,
+        ) -> napi::bindgen_prelude::Result<napi::bindgen_prelude::sys::napi_value> {
+          unsafe { napi::bindgen_prelude::to_napi_value_copy(env, val) }
+        }
+      }
+
+      #[automatically_derived]
+      impl napi::bindgen_prelude::ToNapiValue for &mut #name {
+        unsafe fn to_napi_value(
+          env: napi::bindgen_prelude::sys::napi_env,
+          val: Self,
+        ) -> napi::bindgen_prelude::Result<napi::bindgen_prelude::sys::napi_value> {
+          unsafe { napi::bindgen_prelude::to_napi_value_copy(env, val) }
+        }
+      }
+
+      #[automatically_derived]
+      impl napi::bindgen_prelude::FromNapiValue for #name {
+        unsafe fn from_napi_value(
+          env: napi::bindgen_prelude::sys::napi_env,
+          napi_val: napi::bindgen_prelude::sys::napi_value,
+        ) -> napi::bindgen_prelude::Result<Self> {
+          unsafe { napi::bindgen_prelude::unwrap_copy_class_value::<#name>(env, napi_val) }
+        }
+      }
+
+      #[automatically_derived]
+      impl napi::bindgen_prelude::ValidateNapiValue for #name {
+        #validate
+      }
+    }
+  } else {
+    quote! {}
+  };
   quote! {
     #[automatically_derived]
     impl napi::bindgen_prelude::TypeName for #name {
@@ -129,7 +175,7 @@ fn gen_napi_value_map_impl(
       }
 
       fn value_type() -> napi::ValueType {
-        napi::ValueType::Function
+        #value_type
       }
     }
 
@@ -253,6 +299,8 @@ fn gen_napi_value_map_impl(
     impl napi::bindgen_prelude::ValidateNapiValue for &mut #name {
       #validate
     }
+
+    #copy_impls
   }
 }
 
@@ -472,6 +520,7 @@ impl NapiStruct {
         self.gen_to_napi_value_ctor_impl_for_non_default_constructor_struct(class),
         self.has_lifetime,
         self.type_tag.as_deref(),
+        class.copy,
       ),
       NapiStructKind::Class(class) => gen_napi_value_map_impl(
         &self.name,
@@ -479,6 +528,7 @@ impl NapiStruct {
         self.gen_to_napi_value_ctor_impl(class),
         self.has_lifetime,
         self.type_tag.as_deref(),
+        class.copy,
       ),
       NapiStructKind::Object(obj) => self.gen_to_napi_value_obj_impl(obj),
       NapiStructKind::StructuredEnum(structured_enum) => {

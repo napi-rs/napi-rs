@@ -253,6 +253,20 @@ export declare class Context {
   method(): string
 }
 
+/** `#[napi(copy)]` opts a `Copy` class into by-value conversion. */
+export declare class CopyPoint {
+  x: number
+  y: number
+  constructor(x: number, y: number)
+  addAssign(other: CopyPoint): number
+}
+
+export declare class CopySegment {
+  start: CopyPoint
+  end: CopyPoint
+  constructor(start: CopyPoint, end: CopyPoint)
+}
+
 /**
  * This type implements JavaScript's async iterable protocol.
  * It can be used with `for await...of` loops.
@@ -621,6 +635,12 @@ export declare class JsRepo {
   remote(): JsRemote
 }
 
+export declare class ManualCopyPoint {
+  constructor(x: number, y: number)
+  get x(): number
+  get y(): number
+}
+
 export declare class MyJsNamedClass {
   constructor(value: string)
   getValue(): string
@@ -841,6 +861,20 @@ export interface A {
 }
 
 export declare function acceptArraybuffer(fixture: ArrayBuffer): bigint
+
+export declare function acceptCopyPoint(point: CopyPoint): number
+
+export declare function acceptCopyPointAsync(point: CopyPoint): Promise<number>
+
+export declare function acceptCopyPointEither(input: CopyPoint | number): number
+
+export declare function acceptCopyPointOption(point?: CopyPoint | undefined | null): number
+
+export declare function acceptCopyPointOptionStrict(point?: CopyPoint | undefined | null): number
+
+export declare function acceptCopyPointStrict(point: CopyPoint): number
+
+export declare function acceptManualCopyPoint(point: ManualCopyPoint): number
 
 /** `Option<&[u8]>` converts through `FromNapiValue for &[u8]`. */
 export declare function acceptOptionalU8Slice(input?: Uint8Array | undefined | null): number | null
@@ -1085,6 +1119,8 @@ export declare function asyncTaskThrowInResolve(): Promise<number>
 
 export declare function asyncTaskVoidReturn(): Promise<void>
 
+export declare function awaitCopyPointPromise(promise: Promise<CopyPoint>): Promise<number>
+
 /**
  * Awaits `promise` on the async runtime; a rejection materializes as an
  * `Error` carrying a `napi_ref` and is dropped here, off the JS thread.
@@ -1284,6 +1320,8 @@ export declare function cleanupReentrantBorrowOrderTestTargets(): number
  */
 export declare function clearStashedProperties(): void
 
+export declare function cloneCopySegment(segment: CopySegment): CopySegment
+
 /**
  * Open the gate: every task currently waiting — and any queued behind it —
  * passes through.
@@ -1353,6 +1391,8 @@ export declare function concatUtf16(s: string): string
 export declare function contains(source: string, target: string): boolean
 
 export declare function convertU32Array(input: Uint32Array): Array<number>
+
+export declare function copyThenAdd(delta: CopyPoint, point: CopyPoint): number
 
 export declare function createArraybuffer(): ArrayBuffer
 
@@ -2042,11 +2082,15 @@ export declare function moduleRetentionRequests(): number
 
 export declare function mutateArraybuffer(buf: ArrayBuffer): void
 
+export declare function mutateCopyPointWithCallback(point: CopyPoint, cb: () => void): number
+
 export declare function mutateExternal(external: ExternalObject<number>, newVal: number): void
 
 export declare function mutateOptionalExternal(external: ExternalObject<number> | undefined | null, newVal: number): void
 
 export declare function mutateTypedArray(input: Float32Array): void
+
+export declare function mutThenCopy(point: CopyPoint, delta: CopyPoint): number
 
 export type MyPromise = string | Promise<string>
 
@@ -2271,6 +2315,12 @@ export declare function readBorrowedExternalAsyncFn(ext: ExternalObject<number>,
 
 export declare function readBorrowedExternalTask(ext: ExternalObject<number>, gate: number): Promise<number>
 
+export declare function readCopyPointFromArray(arr: unknown[]): number
+
+export declare function readCopyPointFromCallback(cb: () => CopyPoint): number
+
+export declare function readCopyPointFromObject(obj: object): number
+
 export declare function readDisposableInstance(inst: DisposableResource): number
 
 export declare function readDisposableInstanceFromObjectProperty(obj: object): number
@@ -2367,6 +2417,8 @@ export declare function referenceWithTupleArg(callback: (arg: [number, number]) 
  * exactly one.
  */
 export declare function reflectRefsDeletedAtTeardown(): number
+
+export declare function refThenCopy(point: CopyPoint, delta: CopyPoint): number
 
 export declare function releaseDisposableAsyncGate(gateId: number): void
 
@@ -2530,6 +2582,8 @@ export type StructuredKindLowercase =
   | { type: 'tuple'; field0: number; field1: number }
 
 export declare function sumBtreeMapping(nums: Record<string, number>): number
+
+export declare function sumCopyPoints(points: Array<CopyPoint>): number
 
 export declare function sumIndexMapping(nums: Record<string, number>): number
 

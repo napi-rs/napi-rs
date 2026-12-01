@@ -2,8 +2,9 @@ use std::{cell::RefCell, ffi::c_void, ptr};
 
 use napi::{
   bindgen_prelude::{
-    Buffer, ClassInstance, FromNapiValue, Function, JavaScriptClassExt, JsObjectValue, JsValue,
-    Object, ObjectFinalize, This, TypeName, Uint8Array, Unknown, ValidateNapiValue, ValueType,
+    Array, Buffer, ClassInstance, Either, FromNapiValue, Function, JavaScriptClassExt,
+    JsObjectValue, JsValue, Object, ObjectFinalize, Promise, This, TypeName, Uint8Array, Unknown,
+    ValidateNapiValue, ValueType,
   },
   Env, Property, PropertyAttributes, Result,
 };
@@ -820,6 +821,166 @@ impl EagerReleaseHolder {
         .collect(),
     )
   }
+}
+
+/// `#[napi(copy)]` opts a `Copy` class into by-value conversion.
+#[napi(copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CopyPoint {
+  pub x: i32,
+  pub y: i32,
+}
+
+#[napi]
+impl CopyPoint {
+  #[napi(constructor)]
+  pub fn new(x: i32, y: i32) -> Self {
+    Self { x, y }
+  }
+
+  #[napi]
+  pub fn add_assign(&mut self, other: CopyPoint) -> i32 {
+    self.x += other.x;
+    self.y += other.y;
+    self.x + self.y
+  }
+}
+
+#[napi(copy)]
+pub struct ManualCopyPoint {
+  x: i32,
+  y: i32,
+}
+
+impl Copy for ManualCopyPoint {}
+
+impl Clone for ManualCopyPoint {
+  fn clone(&self) -> Self {
+    *self
+  }
+}
+
+#[napi]
+impl ManualCopyPoint {
+  #[napi(constructor)]
+  pub fn new(x: i32, y: i32) -> Self {
+    Self { x, y }
+  }
+
+  #[napi(getter)]
+  pub fn get_x(&self) -> i32 {
+    self.x
+  }
+
+  #[napi(getter)]
+  pub fn get_y(&self) -> i32 {
+    self.y
+  }
+}
+
+#[napi(copy, constructor)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CopySegment {
+  pub start: CopyPoint,
+  pub end: CopyPoint,
+}
+
+#[napi]
+pub fn accept_copy_point(point: CopyPoint) -> i32 {
+  point.x + point.y
+}
+
+#[napi]
+pub fn accept_copy_point_option(point: Option<CopyPoint>) -> i32 {
+  point.map(|p| p.x + p.y).unwrap_or(-1)
+}
+
+#[napi(strict)]
+pub fn accept_copy_point_strict(point: CopyPoint) -> i32 {
+  point.x + point.y
+}
+
+#[napi(strict)]
+pub fn accept_copy_point_option_strict(point: Option<CopyPoint>) -> i32 {
+  point.map(|p| p.x + p.y).unwrap_or(-1)
+}
+
+#[napi]
+pub fn accept_copy_point_either(input: Either<CopyPoint, i32>) -> i32 {
+  match input {
+    Either::A(point) => point.x + point.y,
+    Either::B(n) => n,
+  }
+}
+
+#[napi]
+pub fn sum_copy_points(points: Vec<CopyPoint>) -> i32 {
+  points.into_iter().map(|point| point.x + point.y).sum()
+}
+
+#[napi]
+pub fn copy_then_add(delta: CopyPoint, point: &mut CopyPoint) -> i32 {
+  point.x += delta.x;
+  point.y += delta.y;
+  point.x + point.y
+}
+
+#[napi]
+pub fn mut_then_copy(point: &mut CopyPoint, delta: CopyPoint) -> i32 {
+  point.x + delta.x
+}
+
+#[napi]
+pub fn ref_then_copy(point: &CopyPoint, delta: CopyPoint) -> i32 {
+  point.x + point.y + delta.x + delta.y
+}
+
+#[napi]
+pub fn accept_manual_copy_point(point: ManualCopyPoint) -> i32 {
+  point.x + point.y
+}
+
+#[napi]
+pub async fn accept_copy_point_async(point: CopyPoint) -> i32 {
+  point.x + point.y
+}
+
+#[napi]
+pub fn read_copy_point_from_object(obj: Object) -> Result<i32> {
+  let point: CopyPoint = obj.get_named_property("point")?;
+  Ok(point.x + point.y)
+}
+
+#[napi]
+pub fn read_copy_point_from_array(arr: Array) -> Result<i32> {
+  let point: CopyPoint = arr
+    .get::<CopyPoint>(0)?
+    .ok_or_else(|| napi::Error::from_reason("Missing element 0"))?;
+  Ok(point.x + point.y)
+}
+
+#[napi]
+pub fn read_copy_point_from_callback(cb: Function<(), CopyPoint>) -> Result<i32> {
+  let point = cb.call(())?;
+  Ok(point.x + point.y)
+}
+
+#[napi]
+pub async fn await_copy_point_promise(promise: Promise<CopyPoint>) -> Result<i32> {
+  let point = promise.await?;
+  Ok(point.x + point.y)
+}
+
+#[napi]
+pub fn mutate_copy_point_with_callback(point: &mut CopyPoint, cb: Function<(), ()>) -> Result<i32> {
+  cb.call(())?;
+  point.x += 1;
+  Ok(point.x + point.y)
+}
+
+#[napi]
+pub fn clone_copy_segment(segment: CopySegment) -> CopySegment {
+  segment
 }
 
 #[napi(

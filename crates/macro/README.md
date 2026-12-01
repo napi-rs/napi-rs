@@ -204,3 +204,47 @@ APIs that cannot keep such a hold are rejected for disposable classes:
 - `WeakReference::get` and `get_mut` panic. Inside a `#[napi]` callback without
   `catch_unwind` that aborts the process, so use `WeakReference::upgrade(env)`,
   which returns `None` once the instance is disposed.
+
+## Copy classes
+
+`#[napi(copy)]` on a `Copy` class struct lets JS instances be passed into Rust
+by value (`FromNapiValue` and `ValidateNapiValue` for the owned type, plus
+`ToNapiValue` for `&T` and `&mut T` so the class can also be used as a `pub`
+field on another class):
+
+```rust
+#[napi(copy)]
+#[derive(Clone, Copy)]
+pub struct CopyPoint {
+  pub x: i32,
+  pub y: i32,
+}
+
+#[napi]
+impl CopyPoint {
+  #[napi(constructor)]
+  pub fn new(x: i32, y: i32) -> Self {
+    Self { x, y }
+  }
+}
+
+#[napi]
+pub fn sum_point(point: CopyPoint) -> i32 {
+  point.x + point.y
+}
+```
+
+Both `#[derive(Copy)]` and handwritten `impl Copy` work, as does
+`#[napi(copy, constructor)]`. By-value conversion reads `*ptr` without keeping
+a borrow in the callback scope, so:
+
+- It works in direct arguments, `Option<T>`, `Vec<T>`, `Either`, `#[napi(strict)]`,
+  `async fn`, `Object::get`, `Promise<T>`, `Function::call`, default constructors,
+  and default field setters.
+- A copy before `&mut T` (e.g. `(CopyPoint, &mut CopyPoint)` or
+  `fn add_assign(&mut self, other: CopyPoint)`) succeeds on the same instance.
+- A copy while an exclusive `&mut T` borrow is already active throws.
+
+`#[napi(copy)]` cannot be combined with `object`, `array`, `transparent`,
+`iterator`, `async_iterator`, `custom_finalize`, `disposable`, or structs with
+lifetime/generic parameters.

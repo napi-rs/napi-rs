@@ -284,6 +284,52 @@ pub trait JavaScriptClassExt: Sized {
   fn instance_of<'env, V: JsValue<'env>>(env: &Env, value: &V) -> Result<bool>;
 }
 
+/// Convert a `&T` reference to a `#[napi(copy)]` class into a JS instance by copying `*val`.
+///
+/// # Safety
+///
+/// `env` must be a valid Node-API environment handle.
+#[doc(hidden)]
+#[inline]
+pub unsafe fn to_napi_value_copy<T>(env: sys::napi_env, val: &T) -> Result<sys::napi_value>
+where
+  T: Copy + crate::bindgen_runtime::ToNapiValue,
+{
+  unsafe { <T as crate::bindgen_runtime::ToNapiValue>::to_napi_value(env, *val) }
+}
+
+/// Unwrap and copy a `#[napi(copy)]` class instance by value.
+///
+/// Unlike `FromNapiRef`, this does not register a borrow in a
+/// `NativeBorrowScope`, so it works both in generated callback arguments and
+/// behind `NativeBorrowBarrier` (default constructors, field setters,
+/// `Object::get`, `Promise<T>`, `Function::call`, `ThreadsafeFunction`, etc.).
+///
+/// # Safety
+///
+/// `env` and `napi_val` must be a valid Node-API environment and value handle.
+#[doc(hidden)]
+#[inline]
+pub unsafe fn unwrap_copy_class_value<T>(env: sys::napi_env, napi_val: sys::napi_value) -> Result<T>
+where
+  T: Copy + TypeName + MaybeTypeTag,
+{
+  let mut wrapped_val: *mut std::ffi::c_void = ptr::null_mut();
+
+  check_status!(
+    unsafe { sys::napi_unwrap(env, napi_val, &mut wrapped_val) },
+    "Failed to recover `{}` type from napi value",
+    T::type_name(),
+  )?;
+
+  #[cfg(all(feature = "napi8", not(target_family = "wasm")))]
+  unsafe {
+    crate::bindgen_runtime::validate_type_tag(env, napi_val, &T::type_tag(), T::type_name())?
+  };
+
+  unsafe { crate::bindgen_runtime::read_native_copy::<T>(wrapped_val.cast(), T::type_name) }
+}
+
 /// Heap-allocate a wrapped class value, substituting a unique properly-aligned
 /// placeholder allocation for zero-sized types so distinct ZST instances never
 /// collide on the dangling pointer in `REFERENCE_MAP` or `NATIVE_BORROWS` and

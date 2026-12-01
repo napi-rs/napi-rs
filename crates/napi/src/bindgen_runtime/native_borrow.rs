@@ -1358,6 +1358,46 @@ unsafe fn register_native_borrow_with_value_in_scope<T>(
   Ok(())
 }
 
+/// Copies a `#[napi(copy)]` class instance without entering a `NativeBorrowScope`.
+///
+/// Verifies class identity (and rejects disposed sentinels), ensures `value` is
+/// non-null and aligned for `T`, and checks under the shard lock that no active
+/// exclusive (`&mut`) borrow exists while reading `*value`.
+///
+/// # Safety
+///
+/// `value` must come from a validated `napi_unwrap` of a live `T` instance
+/// (after `validate_type_tag` on `napi8` native builds).
+pub(crate) unsafe fn read_native_copy<T: Copy>(
+  value: *const T,
+  class_name: fn() -> &'static str,
+) -> Result<T> {
+  super::check_class_identity_strict::<T>(value.cast_mut().cast(), class_name)?;
+  let addr = value as usize;
+  if addr == 0 || (addr & (std::mem::align_of::<T>() - 1)) != 0 {
+    return Err(Error::new(
+      Status::InvalidArg,
+      format!("Failed to recover `{}` type from napi value", class_name()),
+    ));
+  }
+  let borrows = native_borrows(addr);
+  if borrows.get(&addr).is_some_and(|state| state.exclusive) {
+    return Err(Error::new(
+      Status::InvalidArg,
+      "The same native value cannot be borrowed mutably while another borrow is active".to_owned(),
+    ));
+  }
+  // Safety:
+  // - `value` is non-null and aligned for `T`.
+  // - `validate_type_tag` (on `napi8` native) and `check_class_identity_strict`
+  //   verified that `value` points to a live `T` (not another class, foreign
+  //   wrap, or disposed sentinel).
+  // - Holding `borrows` prevents concurrent threads from acquiring an
+  //   exclusive borrow or starting disposal while `*value` is read.
+  // - `T: Copy` performs a pure bitwise read with no user code or re-entrancy.
+  Ok(unsafe { *value })
+}
+
 unsafe fn pin_disposable_in_collecting_scope(
   scope: SharedStorage,
   env: sys::napi_env,
@@ -1587,6 +1627,190 @@ mod tests {
     drop(exclusive);
 
     assert!(acquire_native_borrow(value_ptr, true).is_ok());
+  }
+
+  struct TestRecordedClassGuard {
+    #[cfg(not(all(feature = "napi8", not(target_family = "wasm"))))]
+    ptr: *mut c_void,
+  }
+
+  impl TestRecordedClassGuard {
+    fn register<T: 'static>(ptr: *mut T) -> Self {
+      #[cfg(not(all(feature = "napi8", not(target_family = "wasm"))))]
+      {
+        let raw = ptr.cast::<c_void>();
+        let class_id = crate::bindgen_runtime::class_id_of::<T>().unwrap();
+        crate::bindgen_runtime::REFERENCE_MAP.with(|cell| {
+          cell.borrow_mut(|map| {
+            map.insert(
+              raw,
+              crate::bindgen_runtime::RefEntry {
+                info: (raw, ptr::null_mut(), ptr::null()),
+                class_id,
+                disposed: false,
+              },
+            );
+          });
+        });
+        Self { ptr: raw }
+      }
+      #[cfg(all(feature = "napi8", not(target_family = "wasm")))]
+      {
+        let _ = ptr;
+        Self {}
+      }
+    }
+  }
+
+  impl Drop for TestRecordedClassGuard {
+    fn drop(&mut self) {
+      #[cfg(not(all(feature = "napi8", not(target_family = "wasm"))))]
+      crate::bindgen_runtime::REFERENCE_MAP.with(|cell| {
+        cell.borrow_mut(|map| {
+          map.remove(&self.ptr);
+        });
+      });
+    }
+  }
+
+  #[test]
+  fn read_native_copy_works_without_scope_and_behind_barrier() {
+    let mut value = 42u32;
+    let value_ptr = &mut value as *mut u32;
+    let _recorded = TestRecordedClassGuard::register(value_ptr);
+
+    // Empty TLS stack (outside any callback scope).
+    let copied = unsafe { read_native_copy(value_ptr, || "CopyU32") }.unwrap();
+    assert_eq!(copied, 42);
+
+    // Behind a NativeBorrowBarrier (default ctor, field setter, callback body, Promise, etc.).
+    let _barrier = NativeBorrowBarrier::new();
+    let copied = unsafe { read_native_copy(value_ptr, || "CopyU32") }.unwrap();
+    assert_eq!(copied, 42);
+    // Leaves no borrow active, so an exclusive borrow succeeds immediately.
+    let exclusive = acquire_native_borrow(value_ptr, true).unwrap();
+    drop(exclusive);
+  }
+
+  #[test]
+  fn read_native_copy_respects_borrows_and_does_not_mutate_scope() {
+    let mut value = 17u32;
+    let value_ptr = &mut value as *mut u32;
+    let _recorded = TestRecordedClassGuard::register(value_ptr);
+
+    // Sync scope: does not allocate storage or register any guard/value.
+    {
+      let _sync_scope = unsafe { NativeBorrowScope::new() };
+      let copied = unsafe { read_native_copy(value_ptr, || "CopyU32") }.unwrap();
+      assert_eq!(copied, 17);
+      let storage_is_unallocated = NATIVE_BORROW_SCOPES
+        .with(|scopes| matches!(scopes.borrow().last(), Some(ScopeEntry::Collecting(None))));
+      assert!(storage_is_unallocated);
+    }
+
+    // Async scope: does not register a guard, root, or capture custom_gc.
+    let _scope = unsafe { NativeBorrowScope::new_async() };
+    let copied = unsafe { read_native_copy(value_ptr, || "CopyU32") }.unwrap();
+    assert_eq!(copied, 17);
+    {
+      let scope = current_native_borrow_scope().unwrap();
+      let storage = lock_storage(&scope);
+      assert!(storage.guards.is_empty());
+      assert!(storage.borrowed_values.is_empty());
+      assert!(storage.roots.is_empty());
+    }
+
+    // Works alongside an existing shared borrow and leaves that shared borrow active.
+    let shared = acquire_native_borrow(value_ptr, false).unwrap();
+    let copied = unsafe { read_native_copy(value_ptr, || "CopyU32") }.unwrap();
+    assert_eq!(copied, 17);
+    assert!(acquire_native_borrow(value_ptr, true).is_err());
+    drop(shared);
+
+    // Rejects when an exclusive borrow is active, then succeeds after release.
+    let exclusive = acquire_native_borrow(value_ptr, true).unwrap();
+    let err = unsafe { read_native_copy(value_ptr, || "CopyU32") }.unwrap_err();
+    assert_eq!(err.status, Status::InvalidArg);
+    assert!(err.reason.contains("cannot be borrowed mutably"));
+    drop(exclusive);
+
+    let copied = unsafe { read_native_copy(value_ptr, || "CopyU32") }.unwrap();
+    assert_eq!(copied, 17);
+  }
+
+  #[test]
+  fn read_native_copy_rejects_null_misaligned_and_disposed_sentinel() {
+    #[repr(align(16))]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct AlignedZst;
+
+    let err = unsafe { read_native_copy(ptr::null::<u32>(), || "CopyU32") }.unwrap_err();
+    assert_eq!(err.status, Status::InvalidArg);
+
+    let err = unsafe { read_native_copy(ptr::null::<AlignedZst>(), || "AlignedZst") }.unwrap_err();
+    assert_eq!(err.status, Status::InvalidArg);
+
+    let misaligned = ptr::without_provenance::<u32>(0x1002);
+    let err = unsafe { read_native_copy(misaligned, || "CopyU32") }.unwrap_err();
+    assert_eq!(err.status, Status::InvalidArg);
+
+    let misaligned_zst = ptr::without_provenance::<AlignedZst>(0x1004);
+    let err = unsafe { read_native_copy(misaligned_zst, || "AlignedZst") }.unwrap_err();
+    assert_eq!(err.status, Status::InvalidArg);
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct UnitZst;
+
+    // Odd pointer in 3..=0xfff is a disposed sentinel; rejected by
+    // `check_class_identity_strict` even for an align-1 ZST (where alignment passes).
+    let sentinel = ptr::without_provenance::<UnitZst>(3);
+    let err = unsafe { read_native_copy(sentinel, || "UnitZst") }.unwrap_err();
+    assert_eq!(err.status, Status::InvalidArg);
+    assert!(err.reason.contains("Value is not an instance of class"));
+
+    // Valid heap placeholder from `alloc_class_value` succeeds for an over-aligned ZST.
+    let placeholder = crate::bindgen_runtime::alloc_class_value(AlignedZst);
+    let recorded = TestRecordedClassGuard::register(placeholder);
+    let copied = unsafe { read_native_copy(placeholder, || "AlignedZst") }.unwrap();
+    assert_eq!(copied, AlignedZst);
+    drop(recorded);
+    unsafe { crate::bindgen_runtime::drop_unadopted_class_value::<AlignedZst>(placeholder.cast()) };
+  }
+
+  #[cfg(not(all(feature = "napi8", not(target_family = "wasm"))))]
+  #[test]
+  fn read_native_copy_rejects_untracked_and_wrong_recorded_class() {
+    #[derive(Debug, Clone, Copy)]
+    #[allow(dead_code)]
+    struct ExpectedCopy(u32);
+    #[derive(Debug, Clone, Copy)]
+    struct ExpectedZst;
+    #[allow(dead_code)]
+    struct OtherClass(u32);
+
+    // Untracked non-ZST wrap (e.g. `Object::wrap` or foreign addon) is rejected.
+    let untracked = ExpectedCopy(11);
+    let err = unsafe { read_native_copy(&untracked, || "ExpectedCopy") }.unwrap_err();
+    assert_eq!(err.status, Status::InvalidArg);
+    assert!(err.reason.contains("ExpectedCopy"));
+
+    // Untracked ZST wrap is also rejected.
+    let untracked_zst = crate::bindgen_runtime::alloc_class_value(ExpectedZst);
+    let err = unsafe { read_native_copy(untracked_zst, || "ExpectedZst") }.unwrap_err();
+    unsafe {
+      crate::bindgen_runtime::drop_unadopted_class_value::<ExpectedZst>(untracked_zst.cast())
+    };
+    assert_eq!(err.status, Status::InvalidArg);
+    assert!(err.reason.contains("ExpectedZst"));
+
+    // Pointer recorded under another class is rejected.
+    let mut other = OtherClass(99);
+    let other_ptr = &mut other as *mut OtherClass;
+    let _recorded_other = TestRecordedClassGuard::register(other_ptr);
+    let err =
+      unsafe { read_native_copy(other_ptr.cast::<ExpectedCopy>(), || "ExpectedCopy") }.unwrap_err();
+    assert_eq!(err.status, Status::InvalidArg);
+    assert!(err.reason.contains("ExpectedCopy"));
   }
 
   #[test]
