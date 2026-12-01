@@ -935,6 +935,8 @@ fn process_generic_arguments(
       .enumerate()
       .filter_map(|(index, arg)| match arg {
         syn::GenericArgument::Type(generic_ty) => {
+          // Which slot of a callback this argument occupies. This still decides
+          // `()` → `void` versus an empty parameter list, and `arg: T` wrapping.
           let mut is_return_type = false;
           if index == 1 && is_fn_like {
             is_return_type = true;
@@ -951,17 +953,29 @@ fn process_generic_arguments(
           if !is_fn_like && parent_is_return && is_os_string_or_path_buf(generic_ty) {
             is_return_type = true;
           }
-          Some(ty_to_ts_type(generic_ty, is_return_type, false, is_fn_args)).map(
-            |(mut ty, is_optional)| {
-              if is_fn_like && !is_fn_args {
-                ty = wrap_fn_like_arg(ty, generic_ty, is_return_type);
-              }
-              if is_ts_union_type && is_ts_function_type_notation(generic_ty) {
-                ty = format!("({ty})");
-              }
-              (ty, is_optional)
-            },
-          )
+          // A callback parameter is sent to JavaScript (`ToNapiValue` → string).
+          // A callback return is read back (`FromNapiValue` → `string | Buffer | URL`).
+          // That direction is the opposite of `is_return_type`, which only names the slot.
+          let renders_as_js_string = if is_fn_like && is_os_string_or_path_buf(generic_ty) {
+            !is_return_type
+          } else {
+            is_return_type
+          };
+          Some(ty_to_ts_type(
+            generic_ty,
+            renders_as_js_string,
+            false,
+            is_fn_args,
+          ))
+          .map(|(mut ty, is_optional)| {
+            if is_fn_like && !is_fn_args {
+              ty = wrap_fn_like_arg(ty, generic_ty, is_return_type);
+            }
+            if is_ts_union_type && is_ts_function_type_notation(generic_ty) {
+              ty = format!("({ty})");
+            }
+            (ty, is_optional)
+          })
         }
         // const Generic for `ThreadsafeFunction` generic
         syn::GenericArgument::Const(syn::Expr::Lit(syn::ExprLit {
@@ -1838,6 +1852,25 @@ mod tests {
       syn::parse_str("Promise<Option<String>>").expect("Promise<Option<String>> must parse");
     let (ret, _) = ty_to_ts_type(&nested, true, false, false);
     assert_eq!(ret, "Promise<string | undefined | null>");
+  }
+
+  #[test]
+  fn function_path_buf_follows_callback_conversion_direction() {
+    let path_like = format!("string | {BUFFER_TYPE_IMPORT_SENTINEL} | URL");
+    let parameter: syn::Type =
+      syn::parse_str("Function<'_, PathBuf, ()>").expect("Function<'_, PathBuf, ()> must parse");
+    let (ts, _) = ty_to_ts_type(&parameter, false, false, false);
+    assert_eq!(ts, "(arg: string) => void");
+
+    let result: syn::Type =
+      syn::parse_str("Function<'_, (), PathBuf>").expect("Function<'_, (), PathBuf> must parse");
+    let (ts, _) = ty_to_ts_type(&result, false, false, false);
+    assert_eq!(ts, format!("() => {path_like}"));
+
+    let number: syn::Type =
+      syn::parse_str("Function<'_, i32, i32>").expect("Function<'_, i32, i32> must parse");
+    let (ts, _) = ty_to_ts_type(&number, false, false, false);
+    assert_eq!(ts, "(arg: number) => number");
   }
 
   #[test]
