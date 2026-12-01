@@ -8,7 +8,7 @@ publish = false
 noop = ["napi/noop", "napi-derive/noop"]
 
 [dependencies]
-napi = { path = "../../crates/napi", features = ["napi10"] }
+napi = { path = "../../crates/napi", features = ["napi10", "async"] }
 napi-derive = { path = "../../crates/macro", features = ["type-def"] }
 
 [lints]

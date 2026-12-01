@@ -14,5 +14,7 @@ pub mod ts_arg_type_4;
 mod copy_invalid;
 mod copy_pass;
 mod disposable_invalid;
+mod receiver_lifetime_pass;
+mod static_receiver_invalid;
 mod symbol_for_invalid;
 mod well_known_symbol_invalid;

@@ -738,7 +738,22 @@ fn napi_fn_from_decl(
         if parent.is_some() {
           assert!(fn_self.is_none());
           match &r.kind {
-            syn::ReceiverKind::Reference(_, _, mutability) => {
+            syn::ReceiverKind::Reference(_, lifetime, mutability) => {
+              if let Some(lifetime) = lifetime {
+                if lifetime.ident == "static" {
+                  if mutability.is_some() {
+                    errors.push(err_span!(
+                      lifetime,
+                      "`&'static mut self` is not allowed in `#[napi]` methods because the JS object may be garbage-collected; use `&mut self` instead"
+                    ));
+                  } else {
+                    errors.push(err_span!(
+                      lifetime,
+                      "`&'static self` is not allowed in `#[napi]` methods because the JS object may be garbage-collected; use `&self` instead"
+                    ));
+                  }
+                }
+              }
               if mutability.is_some() {
                 fn_self = Some(FnSelf::MutRef);
               } else {

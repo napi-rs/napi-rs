@@ -19,4 +19,6 @@ fn run_build_error_tests() {
   t.compile_fail("tests/build_error_tests/mod_invalid_attr.rs");
   t.compile_fail("tests/build_error_tests/namespace_invalid.rs");
   t.pass("tests/build_error_tests/mod_qualified_attrs_pass.rs");
+  t.compile_fail("tests/build_error_tests/static_receiver_invalid.rs");
+  t.pass("tests/build_error_tests/receiver_lifetime_pass.rs");
 }
