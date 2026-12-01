@@ -27,7 +27,7 @@ mod promise;
 mod promise_raw;
 mod scope;
 #[cfg(feature = "serde-json")]
-mod serde;
+pub(crate) mod serde;
 mod set;
 #[cfg(feature = "web_stream")]
 mod stream;

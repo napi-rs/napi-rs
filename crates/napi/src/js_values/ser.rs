@@ -3,7 +3,9 @@ use std::{marker::PhantomData, result::Result as StdResult};
 use serde::{ser, Serialize, Serializer};
 
 use crate::{
-  bindgen_runtime::{Array, BufferSlice, JsObjectValue, Null, Object, ToNapiValue},
+  bindgen_runtime::{
+    js_values::serde::MAX_SAFE_INT, Array, BufferSlice, JsObjectValue, Null, Object, ToNapiValue,
+  },
   Env, Error, JsString, JsValue, Result, Unknown, Value, ValueType,
 };
 
@@ -133,6 +135,8 @@ impl<'env> Serializer for Ser<'env> {
   fn serialize_u64(self, v: u64) -> Result<Self::Ok> {
     if v <= u32::MAX.into() {
       self.serialize_u32(v as u32)
+    } else if v <= MAX_SAFE_INT as u64 {
+      self.serialize_i64(v as i64)
     } else {
       Err(Error::new(
         crate::Status::InvalidArg,
@@ -144,16 +148,17 @@ impl<'env> Serializer for Ser<'env> {
   #[cfg(feature = "napi6")]
   fn serialize_u64(self, v: u64) -> Result<Self::Ok> {
     // https://github.com/napi-rs/napi-rs/issues/1470
-    // serde_json::Value by default uses u64 for positive integers. This results in napirs using a BigInt instead of a number when converting to a js value.
-    // To avoid this, we need to check if the value fits into a smaller number type.
-    // If this is the case, we use the smaller type instead.
+    // serde_json::Value by default uses u64 for positive integers. This results in napi-rs using a BigInt instead of a number when converting to a js value.
+    // To avoid this, convert values within JS's safe integer range to a JS number instead of a BigInt.
     if v <= u32::MAX.into() {
       self.serialize_u32(v as u32)
+    } else if v <= MAX_SAFE_INT as u64 {
+      self.serialize_i64(v as i64)
     } else {
       Ok(Value {
         env: self.0.raw(),
         value: unsafe { ToNapiValue::to_napi_value(self.0 .0, v)? },
-        value_type: ValueType::Number,
+        value_type: ValueType::BigInt,
       })
     }
   }
