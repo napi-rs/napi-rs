@@ -837,6 +837,9 @@ export interface A {
 
 export declare function acceptArraybuffer(fixture: ArrayBuffer): bigint
 
+/** `Option<&[u8]>` converts through `FromNapiValue for &[u8]`. */
+export declare function acceptOptionalU8Slice(input?: Uint8Array | undefined | null): number | null
+
 export declare function acceptPromiseExternal(p: Promise<ExternalObject<number>>): Promise<number>
 
 export declare function acceptSlice(fixture: Uint8Array): bigint
@@ -850,6 +853,12 @@ export declare function acceptThreadsafeFunctionFatal(func: ((arg: number) => vo
 export declare function acceptThreadsafeFunctionTupleArgs(func: ((err: Error | null, arg0: number, arg1: boolean, arg2: string) => any)): void
 
 export declare function acceptThreadsafeFunctionTupleNoFnArgs(func: ((err: Error | null, arg: [number, boolean, string]) => any)): void
+
+/**
+ * Takes a `*ArraySlice` argument (the `acceptSlice` `&[u8]` argument goes
+ * through a different `FromNapiValue` impl).
+ */
+export declare function acceptUint8ArraySlice(input: Uint8Array): bigint
 
 export declare function acceptUint8ClampedSlice(input: Uint8ClampedArray): bigint
 
@@ -943,6 +952,12 @@ export declare function arrayBufferLenAsync(buf: Uint8Array): Promise<number>
 export declare function arrayBufferPassThrough(buf: Uint8Array): Promise<Uint8Array>
 
 export declare function arrayParams(arr: Array<number>): number
+
+/**
+ * Sets `this.clamped` to `input` and returns it. `assign_to_this` ties the
+ * slice it returns to `This`, not to `input`, so it can be returned here.
+ */
+export declare function assignUint8ClampedSliceToThis(input: Uint8ClampedArray): Uint8ClampedArray
 
 export declare function asyncBufferToArray(buf: ArrayBuffer): Array<number>
 

@@ -380,6 +380,19 @@ fn accept_uint8_clamped_slice_and_buffer_slice(a: BufferSlice, b: Uint8ClampedSl
   a.len() + b.len()
 }
 
+/// Takes a `*ArraySlice` argument (the `acceptSlice` `&[u8]` argument goes
+/// through a different `FromNapiValue` impl).
+#[napi]
+fn accept_uint8_array_slice(input: Uint8ArraySlice) -> usize {
+  input.len()
+}
+
+/// `Option<&[u8]>` converts through `FromNapiValue for &[u8]`.
+#[napi]
+fn accept_optional_u8_slice(input: Option<&[u8]>) -> Option<u32> {
+  input.map(|input| input.len() as u32)
+}
+
 struct AsyncBuffer {
   buf: Buffer,
 }
@@ -454,6 +467,16 @@ impl Reader {
 #[napi]
 pub fn create_uint8_clamped_array_from_data(env: &Env) -> Result<Uint8ClampedSlice<'_>> {
   Uint8ClampedSlice::from_data(env, b"Hello world")
+}
+
+/// Sets `this.clamped` to `input` and returns it. `assign_to_this` ties the
+/// slice it returns to `This`, not to `input`, so it can be returned here.
+#[napi]
+pub fn assign_uint8_clamped_slice_to_this<'this>(
+  this: This<'this>,
+  input: Uint8ClampedSlice,
+) -> Result<Uint8ClampedSlice<'this>> {
+  input.assign_to_this(this, "clamped")
 }
 
 #[napi]

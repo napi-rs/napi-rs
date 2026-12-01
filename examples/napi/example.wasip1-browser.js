@@ -1484,6 +1484,7 @@ export const UseNullableClass = __napiModule.exports.UseNullableClass;
 export const WellKnownSymbolClass = __napiModule.exports.WellKnownSymbolClass;
 export const Width = __napiModule.exports.Width;
 export const acceptArraybuffer = __napiModule.exports.acceptArraybuffer;
+export const acceptOptionalU8Slice = __napiModule.exports.acceptOptionalU8Slice;
 export const acceptPromiseExternal = __napiModule.exports.acceptPromiseExternal;
 export const acceptSlice = __napiModule.exports.acceptSlice;
 export const acceptStream = __napiModule.exports.acceptStream;
@@ -1493,6 +1494,7 @@ export const acceptThreadsafeFunctionTupleArgs =
   __napiModule.exports.acceptThreadsafeFunctionTupleArgs;
 export const acceptThreadsafeFunctionTupleNoFnArgs =
   __napiModule.exports.acceptThreadsafeFunctionTupleNoFnArgs;
+export const acceptUint8ArraySlice = __napiModule.exports.acceptUint8ArraySlice;
 export const acceptUint8ClampedSlice = __napiModule.exports.acceptUint8ClampedSlice;
 export const acceptUint8ClampedSliceAndBufferSlice =
   __napiModule.exports.acceptUint8ClampedSliceAndBufferSlice;
@@ -1528,6 +1530,7 @@ export const arrayBufferFromExternalReadBack = __napiModule.exports.arrayBufferF
 export const arrayBufferLenAsync = __napiModule.exports.arrayBufferLenAsync;
 export const arrayBufferPassThrough = __napiModule.exports.arrayBufferPassThrough;
 export const arrayParams = __napiModule.exports.arrayParams;
+export const assignUint8ClampedSliceToThis = __napiModule.exports.assignUint8ClampedSliceToThis;
 export const asyncBufferToArray = __napiModule.exports.asyncBufferToArray;
 export const asyncFnPendingForever = __napiModule.exports.asyncFnPendingForever;
 export const asyncFnResolveNow = __napiModule.exports.asyncFnResolveNow;

@@ -171,6 +171,7 @@ import {
   f64ArrayToArray,
   acceptUint8ClampedSlice,
   acceptUint8ClampedSliceAndBufferSlice,
+  assignUint8ClampedSliceToThis,
   convertU32Array,
   createExternalTypedArray,
   mutateTypedArray,
@@ -2055,6 +2056,15 @@ test('TypedArray', (t) => {
     ),
     6n,
   )
+})
+
+test('Uint8ClampedSlice::assign_to_this sets the property on this', (t) => {
+  const target: { clamped?: Uint8ClampedArray } = {}
+  const input = new Uint8ClampedArray([1, 2, 255])
+  const result = assignUint8ClampedSliceToThis.call(target, input)
+  t.is(result, input)
+  t.is(target.clamped, input)
+  t.deepEqual(Array.from(target.clamped ?? []), [1, 2, 255])
 })
 
 test('emptybuffer', (t) => {
