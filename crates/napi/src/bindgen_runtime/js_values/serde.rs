@@ -373,6 +373,10 @@ impl ToNapiValue for Number {
   }
 }
 
+// Aligns with JS `Number.isSafeInteger` and `ToNapiValue for &Number`:
+// storing safe integers as integer `Number`s enables `i64`/`u64` deserialization,
+// while keeping `±2^53` and beyond as floats preserves JS `number` roundtrips
+// (instead of promoting them to `BigInt` under `napi6`).
 fn number_from_f64(n: f64) -> Option<Number> {
   const MAX_SAFE_INT_F64: f64 = MAX_SAFE_INT as f64;
   if n.trunc() == n && (-MAX_SAFE_INT_F64..=MAX_SAFE_INT_F64).contains(&n) {
@@ -414,13 +418,32 @@ mod number_from_f64_tests {
       let n = number_from_f64(value as f64).unwrap();
       assert_eq!(n.as_i64(), Some(value), "expected i64 for {value}");
       assert_eq!(
-        serde_json::from_value::<i64>(Value::Number(n)).unwrap(),
+        serde_json::from_value::<i64>(Value::Number(n.clone())).unwrap(),
         value
       );
+      if value >= 0 {
+        let expected_u64 = value as u64;
+        assert_eq!(n.as_u64(), Some(expected_u64), "expected u64 for {value}");
+        assert_eq!(
+          serde_json::from_value::<u64>(Value::Number(n)).unwrap(),
+          expected_u64
+        );
+      } else {
+        assert_eq!(n.as_u64(), None, "expected no u64 for {value}");
+        assert!(serde_json::from_value::<u64>(Value::Number(n)).is_err());
+      }
     }
 
     let neg_zero = number_from_f64(-0.0).unwrap();
     assert_eq!(neg_zero.as_u64(), Some(0));
+    assert_eq!(
+      serde_json::from_value::<u64>(Value::Number(neg_zero.clone())).unwrap(),
+      0
+    );
+    assert_eq!(
+      serde_json::from_value::<i64>(Value::Number(neg_zero)).unwrap(),
+      0
+    );
   }
 
   #[test]
@@ -430,12 +453,23 @@ mod number_from_f64_tests {
       -((MAX_SAFE_INT + 1) as f64),
       1e18,
       1e300,
+      f64::MAX,
+      f64::MIN,
       1.5,
+      4503599627370495.5,
+      -4503599627370495.5,
       1e-20,
+      f64::MIN_POSITIVE,
+      f64::from_bits(1),
     ] {
       let n = number_from_f64(value).unwrap();
       assert!(n.is_f64(), "expected f64 for {value}");
-      assert!(serde_json::from_value::<i64>(Value::Number(n)).is_err());
+      assert!(serde_json::from_value::<i64>(Value::Number(n.clone())).is_err());
+      assert!(serde_json::from_value::<u64>(Value::Number(n.clone())).is_err());
+      assert_eq!(
+        serde_json::from_value::<f64>(Value::Number(n)).unwrap(),
+        value
+      );
     }
 
     for non_finite in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {

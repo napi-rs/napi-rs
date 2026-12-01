@@ -1665,6 +1665,7 @@ test('serde-roundtrip', (t) => {
   t.is(testSerdeRoundtrip(1), 1)
   t.is(testSerdeRoundtrip(1.2), 1.2)
   t.is(testSerdeRoundtrip(-1), -1)
+  t.is(testSerdeRoundtrip(-0), 0)
   t.is(testSerdeRoundtrip(2 ** 32), 2 ** 32)
   t.is(testSerdeRoundtrip(-(2 ** 31) - 1), -(2 ** 31) - 1)
   t.is(testSerdeRoundtrip(Number.MAX_SAFE_INTEGER), Number.MAX_SAFE_INTEGER)
@@ -1680,6 +1681,14 @@ test('serde-roundtrip', (t) => {
   t.is(testSerdeValueToString(-(2 ** 31) - 1), '-2147483649')
   t.is(testSerdeValueToString(Number.MAX_SAFE_INTEGER), '9007199254740991')
   t.is(testSerdeValueToString(Number.MIN_SAFE_INTEGER), '-9007199254740991')
+  t.is(
+    testSerdeValueToString({
+      a: -(2 ** 31) - 1,
+      b: [Number.MAX_SAFE_INTEGER, Number.MIN_SAFE_INTEGER],
+      c: 2 ** 32,
+    }),
+    '{"a":-2147483649,"b":[9007199254740991,-9007199254740991],"c":4294967296}',
+  )
   for (const value of [2 ** 53, -(2 ** 53), 1e18, 1.5, Number.MIN_VALUE]) {
     const serialized = testSerdeValueToString(value)
     t.regex(serialized, /[.eE]/)
@@ -1692,7 +1701,10 @@ test('serde-roundtrip', (t) => {
     b: 1.2,
     c: -1,
   })
-  t.throws(() => testSerdeRoundtrip(NaN))
+  for (const nonFinite of [NaN, Infinity, -Infinity]) {
+    t.throws(() => testSerdeRoundtrip(nonFinite))
+    t.throws(() => testSerdeValueToString(nonFinite))
+  }
 
   t.is(testSerdeRoundtrip(null), null)
   // `undefined` properties are dropped, as `JSON.stringify` drops them.
