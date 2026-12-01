@@ -1,8 +1,8 @@
 import { Buffer } from 'node:buffer'
-import { exec } from 'node:child_process'
+import { exec, spawnSync } from 'node:child_process'
 import { join, dirname } from 'node:path'
 import { fileURLToPath, parse as parseLegacyUrl } from 'node:url'
-import { createReadStream } from 'node:fs'
+import { createReadStream, existsSync } from 'node:fs'
 import { readFile as nodeReadFile } from 'node:fs/promises'
 import { Readable } from 'node:stream'
 import {
@@ -559,6 +559,63 @@ test('PathLike file URL input', (t) => {
   t.throws(() =>
     appendToOsString(parseLegacyUrl('file:///tmp/a') as unknown as string),
   )
+})
+
+test('PathLike file URL works without process.getBuiltinModule', (t) => {
+  const root = join(__dirname, '..')
+  const loader = join(root, 'index.cjs')
+  const check = `
+    const { pathToFileURL, fileURLToPath } = require('url')
+    const url = pathToFileURL('/tmp/napi path')
+    const expected = fileURLToPath(url) + ' + Rust 🦀 string!'
+    if (appendToOsString(url) !== expected) {
+      throw new Error(JSON.stringify(appendToOsString(url)))
+    }
+  `
+  const run = (args: string[]) =>
+    spawnSync(process.execPath, args, {
+      encoding: 'utf8',
+      env: { ...process.env },
+    })
+  const viaLoader = run([
+    '-e',
+    `
+    delete process.getBuiltinModule
+    const { appendToOsString } = require(${JSON.stringify(loader)})
+    ${check}
+  `,
+  ])
+  t.is(viaLoader.status, 0, viaLoader.stderr || viaLoader.stdout)
+
+  const viaEsm = run([
+    '--input-type=module',
+    '-e',
+    `
+    delete process.getBuiltinModule
+    const { pathToFileURL: toFileURL, fileURLToPath: toPath } = await import('url')
+    const { appendToOsString } = await import(toFileURL(${JSON.stringify(loader)}).href)
+    const url = toFileURL('/tmp/napi path')
+    const expected = toPath(url) + ' + Rust 🦀 string!'
+    if (appendToOsString(url) !== expected) {
+      throw new Error(JSON.stringify(appendToOsString(url)))
+    }
+  `,
+  ])
+  t.is(viaEsm.status, 0, viaEsm.stderr || viaEsm.stdout)
+
+  const nodeFile = join(root, 'example.linux-x64-gnu.node')
+  if (!existsSync(nodeFile)) {
+    return
+  }
+  const viaMainModule = run([
+    '-e',
+    `
+    delete process.getBuiltinModule
+    const { appendToOsString } = require(${JSON.stringify(nodeFile)})
+    ${check}
+  `,
+  ])
+  t.is(viaMainModule.status, 0, viaMainModule.stderr || viaMainModule.stdout)
 })
 
 test('JsStringLatin1::from_external tests', (t) => {
