@@ -2160,6 +2160,12 @@ export declare function optionStart(callback: (arg0: string | undefined | null, 
 
 export declare function optionStartEnd(callback: (arg0: string | undefined | null, arg1: string, arg2?: string | undefined | null) => void): void
 
+/**
+ * Bytes of an `OsString`. On Unix and WASI these are the raw path bytes.
+ * On other platforms they are the lossy UTF-8 of the string.
+ */
+export declare function osStringIntoBytes(s: string | import("buffer").Buffer | URL): import("buffer").Buffer
+
 export declare function overrideIndividualArgOnFunction(notOverridden: string, f: () => string, notOverridden2: number): string
 
 export declare function overrideIndividualArgOnFunctionWithCbArg(callback: (town: string, name?: string | undefined | null) => string, notOverridden: number): object
