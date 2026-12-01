@@ -188,6 +188,30 @@ pub fn buffer_slice_copy_from_mutated(env: &Env) -> Result<BufferSlice<'_>> {
 }
 
 #[napi]
+pub fn create_buffer_slice_of_size(env: &Env, kind: String, size: u32) -> Result<BufferSlice<'_>> {
+  let len = size as usize;
+  let data = vec![0x5au8; len];
+  match kind.as_str() {
+    "copy_from" => BufferSlice::copy_from(env, &data),
+    "from_data" => BufferSlice::from_data(env, data),
+    "from_external" => {
+      let mut data = data;
+      let ptr = data.as_mut_ptr();
+      std::mem::forget(data);
+      unsafe {
+        BufferSlice::from_external(env, ptr, len, ptr, move |_, ptr| {
+          std::mem::drop(Vec::from_raw_parts(ptr, len, len));
+        })
+      }
+    }
+    _ => Err(Error::new(
+      Status::InvalidArg,
+      format!("Unknown kind: {kind}"),
+    )),
+  }
+}
+
+#[napi]
 fn get_empty_typed_array() -> Uint8Array {
   vec![].into()
 }
@@ -356,6 +380,19 @@ fn accept_uint8_clamped_slice_and_buffer_slice(a: BufferSlice, b: Uint8ClampedSl
   a.len() + b.len()
 }
 
+/// Takes a `*ArraySlice` argument (the `acceptSlice` `&[u8]` argument goes
+/// through a different `FromNapiValue` impl).
+#[napi]
+fn accept_uint8_array_slice(input: Uint8ArraySlice) -> usize {
+  input.len()
+}
+
+/// `Option<&[u8]>` converts through `FromNapiValue for &[u8]`.
+#[napi]
+fn accept_optional_u8_slice(input: Option<&[u8]>) -> Option<u32> {
+  input.map(|input| input.len() as u32)
+}
+
 struct AsyncBuffer {
   buf: Buffer,
 }
@@ -430,6 +467,16 @@ impl Reader {
 #[napi]
 pub fn create_uint8_clamped_array_from_data(env: &Env) -> Result<Uint8ClampedSlice<'_>> {
   Uint8ClampedSlice::from_data(env, b"Hello world")
+}
+
+/// Sets `this.clamped` to `input` and returns it. `assign_to_this` ties the
+/// slice it returns to `This`, not to `input`, so it can be returned here.
+#[napi]
+pub fn assign_uint8_clamped_slice_to_this<'this>(
+  this: This<'this>,
+  input: Uint8ClampedSlice,
+) -> Result<Uint8ClampedSlice<'this>> {
+  input.assign_to_this(this, "clamped")
 }
 
 #[napi]

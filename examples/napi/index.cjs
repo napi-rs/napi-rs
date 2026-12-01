@@ -14,6 +14,13 @@ let __napiLoadedBindingTarget = 'native'
 // this loader loaded from one that code outside it put in its place.
 let __napiRequiredNativeBinding = null
 const loadErrors = []
+const __napiStripBuildMetadata = (version) => {
+  if (typeof version !== 'string') {
+    return version
+  }
+  const plusIndex = version.indexOf('+')
+  return plusIndex > 0 ? version.slice(0, plusIndex) : version
+}
 
 const isMusl = () => {
   let musl = false
@@ -94,7 +101,7 @@ function requireNative() {
       try {
         const binding = require('@examples/napi-android-arm64')
         const bindingPackageVersion = require('@examples/napi-android-arm64/package.json').version
-        if (bindingPackageVersion !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+        if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
           throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
         return binding
@@ -110,7 +117,7 @@ function requireNative() {
       try {
         const binding = require('@examples/napi-android-arm-eabi')
         const bindingPackageVersion = require('@examples/napi-android-arm-eabi/package.json').version
-        if (bindingPackageVersion !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+        if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
           throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
         return binding
@@ -131,7 +138,7 @@ function requireNative() {
         try {
           const binding = require('@examples/napi-win32-x64-gnu')
           const bindingPackageVersion = require('@examples/napi-win32-x64-gnu/package.json').version
-          if (bindingPackageVersion !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
             throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
           return binding
@@ -147,7 +154,7 @@ function requireNative() {
         try {
           const binding = require('@examples/napi-win32-x64-msvc')
           const bindingPackageVersion = require('@examples/napi-win32-x64-msvc/package.json').version
-          if (bindingPackageVersion !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
             throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
           return binding
@@ -164,7 +171,7 @@ function requireNative() {
       try {
         const binding = require('@examples/napi-win32-ia32-msvc')
         const bindingPackageVersion = require('@examples/napi-win32-ia32-msvc/package.json').version
-        if (bindingPackageVersion !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+        if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
           throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
         return binding
@@ -180,7 +187,7 @@ function requireNative() {
       try {
         const binding = require('@examples/napi-win32-arm64-msvc')
         const bindingPackageVersion = require('@examples/napi-win32-arm64-msvc/package.json').version
-        if (bindingPackageVersion !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+        if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
           throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
         return binding
@@ -199,7 +206,7 @@ function requireNative() {
     try {
       const binding = require('@examples/napi-darwin-universal')
       const bindingPackageVersion = require('@examples/napi-darwin-universal/package.json').version
-      if (bindingPackageVersion !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+      if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
         throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
       }
       return binding
@@ -215,7 +222,7 @@ function requireNative() {
       try {
         const binding = require('@examples/napi-darwin-x64')
         const bindingPackageVersion = require('@examples/napi-darwin-x64/package.json').version
-        if (bindingPackageVersion !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+        if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
           throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
         return binding
@@ -231,7 +238,7 @@ function requireNative() {
       try {
         const binding = require('@examples/napi-darwin-arm64')
         const bindingPackageVersion = require('@examples/napi-darwin-arm64/package.json').version
-        if (bindingPackageVersion !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+        if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
           throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
         return binding
@@ -251,7 +258,7 @@ function requireNative() {
       try {
         const binding = require('@examples/napi-freebsd-x64')
         const bindingPackageVersion = require('@examples/napi-freebsd-x64/package.json').version
-        if (bindingPackageVersion !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+        if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
           throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
         return binding
@@ -267,7 +274,7 @@ function requireNative() {
       try {
         const binding = require('@examples/napi-freebsd-arm64')
         const bindingPackageVersion = require('@examples/napi-freebsd-arm64/package.json').version
-        if (bindingPackageVersion !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+        if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
           throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
         return binding
@@ -283,7 +290,7 @@ function requireNative() {
       try {
         const binding = require('@examples/napi-freebsd-ppc64')
         const bindingPackageVersion = require('@examples/napi-freebsd-ppc64/package.json').version
-        if (bindingPackageVersion !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+        if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
           throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
         return binding
@@ -304,7 +311,7 @@ function requireNative() {
         try {
           const binding = require('@examples/napi-linux-x64-musl')
           const bindingPackageVersion = require('@examples/napi-linux-x64-musl/package.json').version
-          if (bindingPackageVersion !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
             throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
           return binding
@@ -320,7 +327,7 @@ function requireNative() {
         try {
           const binding = require('@examples/napi-linux-x64-gnu')
           const bindingPackageVersion = require('@examples/napi-linux-x64-gnu/package.json').version
-          if (bindingPackageVersion !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
             throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
           return binding
@@ -338,7 +345,7 @@ function requireNative() {
         try {
           const binding = require('@examples/napi-linux-arm64-musl')
           const bindingPackageVersion = require('@examples/napi-linux-arm64-musl/package.json').version
-          if (bindingPackageVersion !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
             throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
           return binding
@@ -354,7 +361,7 @@ function requireNative() {
         try {
           const binding = require('@examples/napi-linux-arm64-gnu')
           const bindingPackageVersion = require('@examples/napi-linux-arm64-gnu/package.json').version
-          if (bindingPackageVersion !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
             throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
           return binding
@@ -372,7 +379,7 @@ function requireNative() {
         try {
           const binding = require('@examples/napi-linux-arm-musleabihf')
           const bindingPackageVersion = require('@examples/napi-linux-arm-musleabihf/package.json').version
-          if (bindingPackageVersion !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
             throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
           return binding
@@ -388,7 +395,7 @@ function requireNative() {
         try {
           const binding = require('@examples/napi-linux-arm-gnueabihf')
           const bindingPackageVersion = require('@examples/napi-linux-arm-gnueabihf/package.json').version
-          if (bindingPackageVersion !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
             throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
           return binding
@@ -406,7 +413,7 @@ function requireNative() {
         try {
           const binding = require('@examples/napi-linux-loong64-musl')
           const bindingPackageVersion = require('@examples/napi-linux-loong64-musl/package.json').version
-          if (bindingPackageVersion !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
             throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
           return binding
@@ -422,7 +429,7 @@ function requireNative() {
         try {
           const binding = require('@examples/napi-linux-loong64-gnu')
           const bindingPackageVersion = require('@examples/napi-linux-loong64-gnu/package.json').version
-          if (bindingPackageVersion !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
             throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
           return binding
@@ -440,7 +447,7 @@ function requireNative() {
         try {
           const binding = require('@examples/napi-linux-riscv64-musl')
           const bindingPackageVersion = require('@examples/napi-linux-riscv64-musl/package.json').version
-          if (bindingPackageVersion !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
             throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
           return binding
@@ -456,7 +463,7 @@ function requireNative() {
         try {
           const binding = require('@examples/napi-linux-riscv64-gnu')
           const bindingPackageVersion = require('@examples/napi-linux-riscv64-gnu/package.json').version
-          if (bindingPackageVersion !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
             throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
           return binding
@@ -473,7 +480,7 @@ function requireNative() {
       try {
         const binding = require('@examples/napi-linux-ppc64-gnu')
         const bindingPackageVersion = require('@examples/napi-linux-ppc64-gnu/package.json').version
-        if (bindingPackageVersion !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+        if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
           throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
         return binding
@@ -489,7 +496,7 @@ function requireNative() {
       try {
         const binding = require('@examples/napi-linux-s390x-gnu')
         const bindingPackageVersion = require('@examples/napi-linux-s390x-gnu/package.json').version
-        if (bindingPackageVersion !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+        if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
           throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
         return binding
@@ -509,7 +516,7 @@ function requireNative() {
       try {
         const binding = require('@examples/napi-openharmony-arm64')
         const bindingPackageVersion = require('@examples/napi-openharmony-arm64/package.json').version
-        if (bindingPackageVersion !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+        if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
           throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
         return binding
@@ -525,7 +532,7 @@ function requireNative() {
       try {
         const binding = require('@examples/napi-openharmony-x64')
         const bindingPackageVersion = require('@examples/napi-openharmony-x64/package.json').version
-        if (bindingPackageVersion !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+        if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
           throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
         return binding
@@ -541,7 +548,7 @@ function requireNative() {
       try {
         const binding = require('@examples/napi-openharmony-arm')
         const bindingPackageVersion = require('@examples/napi-openharmony-arm/package.json').version
-        if (bindingPackageVersion !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+        if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
           throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
         return binding
@@ -704,7 +711,7 @@ if (!nativeBinding || forceWasi) {
       if (!candidateFailed) {
         if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
           const bindingPackageVersion = require('@examples/napi-wasm32-wasi/package.json').version
-          if (bindingPackageVersion !== '0.0.0') {
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0') {
             throw new Error(`WASI binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
         }
@@ -731,7 +738,7 @@ if (!nativeBinding || forceWasi) {
       if (!candidateFailed) {
         if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
           const bindingPackageVersion = require('@examples/napi-wasm32-wasip1/package.json').version
-          if (bindingPackageVersion !== '0.0.0') {
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0') {
             throw new Error(`WASI binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
         }
@@ -920,8 +927,23 @@ module.exports.CustomFinalize = nativeBinding.CustomFinalize
 module.exports.CustomStruct = nativeBinding.CustomStruct
 module.exports.DefaultUseNullableClass = nativeBinding.DefaultUseNullableClass
 module.exports.DelayedCounter = nativeBinding.DelayedCounter
+module.exports.DisposableAlignedZst = nativeBinding.DisposableAlignedZst
+module.exports.DisposableCustomFinalize = nativeBinding.DisposableCustomFinalize
+module.exports.DisposableDefaultCtor = nativeBinding.DisposableDefaultCtor
+module.exports.DisposableFieldHook = nativeBinding.DisposableFieldHook
+module.exports.DisposableFinalizeCallback = nativeBinding.DisposableFinalizeCallback
+module.exports.DisposableNonDisposable = nativeBinding.DisposableNonDisposable
+module.exports.DisposableRefHolder = nativeBinding.DisposableRefHolder
+module.exports.DisposableResource = nativeBinding.DisposableResource
+module.exports.DisposableSharedHolder = nativeBinding.DisposableSharedHolder
+module.exports.DisposableSibling = nativeBinding.DisposableSibling
+module.exports.DisposableWeakHolder = nativeBinding.DisposableWeakHolder
+module.exports.DisposableWithLifetime = nativeBinding.DisposableWithLifetime
+module.exports.DisposableZst = nativeBinding.DisposableZst
 module.exports.Dog = nativeBinding.Dog
 module.exports.EagerReleaseHolder = nativeBinding.EagerReleaseHolder
+module.exports.FailingAsyncGenerator = nativeBinding.FailingAsyncGenerator
+module.exports.FailingGenerator = nativeBinding.FailingGenerator
 module.exports.Fib = nativeBinding.Fib
 module.exports.Fib2 = nativeBinding.Fib2
 module.exports.Fib3 = nativeBinding.Fib3
@@ -951,6 +973,8 @@ module.exports.OptionalConditionalBeforeRequiredClass = nativeBinding.OptionalCo
 module.exports.PackageJsonReader = nativeBinding.PackageJsonReader
 module.exports.Reader = nativeBinding.Reader
 module.exports.ReentrantBorrowOrderTest = nativeBinding.ReentrantBorrowOrderTest
+module.exports.RenamedDisposable = nativeBinding.RenamedDisposable
+module.exports.DisposableCustomJsName = nativeBinding.DisposableCustomJsName
 module.exports.RenamedForIssue3427 = nativeBinding.RenamedForIssue3427
 module.exports.RenamedForIssue3427Rust = nativeBinding.RenamedForIssue3427Rust
 module.exports.Selector = nativeBinding.Selector
@@ -968,12 +992,15 @@ module.exports.UseNullableClass = nativeBinding.UseNullableClass
 module.exports.WellKnownSymbolClass = nativeBinding.WellKnownSymbolClass
 module.exports.Width = nativeBinding.Width
 module.exports.acceptArraybuffer = nativeBinding.acceptArraybuffer
+module.exports.acceptOptionalU8Slice = nativeBinding.acceptOptionalU8Slice
+module.exports.acceptPromiseExternal = nativeBinding.acceptPromiseExternal
 module.exports.acceptSlice = nativeBinding.acceptSlice
 module.exports.acceptStream = nativeBinding.acceptStream
 module.exports.acceptThreadsafeFunction = nativeBinding.acceptThreadsafeFunction
 module.exports.acceptThreadsafeFunctionFatal = nativeBinding.acceptThreadsafeFunctionFatal
 module.exports.acceptThreadsafeFunctionTupleArgs = nativeBinding.acceptThreadsafeFunctionTupleArgs
 module.exports.acceptThreadsafeFunctionTupleNoFnArgs = nativeBinding.acceptThreadsafeFunctionTupleNoFnArgs
+module.exports.acceptUint8ArraySlice = nativeBinding.acceptUint8ArraySlice
 module.exports.acceptUint8ClampedSlice = nativeBinding.acceptUint8ClampedSlice
 module.exports.acceptUint8ClampedSliceAndBufferSlice = nativeBinding.acceptUint8ClampedSliceAndBufferSlice
 module.exports.acceptUntypedTypedArray = nativeBinding.acceptUntypedTypedArray
@@ -981,10 +1008,22 @@ module.exports.acceptUntypedTypedArrayBytes = nativeBinding.acceptUntypedTypedAr
 module.exports.add = nativeBinding.add
 module.exports.ALIAS = nativeBinding.ALIAS
 module.exports.AliasedEnum = nativeBinding.AliasedEnum
+module.exports.aliasEitherMutExternal = nativeBinding.aliasEitherMutExternal
+module.exports.aliasExternalRefAndMut = nativeBinding.aliasExternalRefAndMut
+module.exports.aliasExternalRefAndRef = nativeBinding.aliasExternalRefAndRef
+module.exports.aliasExternalRefPair = nativeBinding.aliasExternalRefPair
+module.exports.aliasMutMutExternal = nativeBinding.aliasMutMutExternal
+module.exports.aliasMutRefExternal = nativeBinding.aliasMutRefExternal
+module.exports.aliasOptionalMutExternal = nativeBinding.aliasOptionalMutExternal
+module.exports.aliasRefMutExternal = nativeBinding.aliasRefMutExternal
+module.exports.aliasRefRefExternal = nativeBinding.aliasRefRefExternal
+module.exports.aliasVecMutExternal = nativeBinding.aliasVecMutExternal
 module.exports.appendBuffer = nativeBinding.appendBuffer
 module.exports.appendToOsString = nativeBinding.appendToOsString
 module.exports.apply0 = nativeBinding.apply0
 module.exports.apply1 = nativeBinding.apply1
+module.exports.applyStashedProperties = nativeBinding.applyStashedProperties
+module.exports.applyStashedPropertyValue = nativeBinding.applyStashedPropertyValue
 module.exports.argRefCounters = nativeBinding.argRefCounters
 module.exports.argRefsPendingForever = nativeBinding.argRefsPendingForever
 module.exports.argRefsResolveNow = nativeBinding.argRefsResolveNow
@@ -996,6 +1035,7 @@ module.exports.arrayBufferFromExternalReadBack = nativeBinding.arrayBufferFromEx
 module.exports.arrayBufferLenAsync = nativeBinding.arrayBufferLenAsync
 module.exports.arrayBufferPassThrough = nativeBinding.arrayBufferPassThrough
 module.exports.arrayParams = nativeBinding.arrayParams
+module.exports.assignUint8ClampedSliceToThis = nativeBinding.assignUint8ClampedSliceToThis
 module.exports.asyncBufferToArray = nativeBinding.asyncBufferToArray
 module.exports.asyncFnPendingForever = nativeBinding.asyncFnPendingForever
 module.exports.asyncFnResolveNow = nativeBinding.asyncFnResolveNow
@@ -1045,6 +1085,7 @@ module.exports.bufferValueBinding = nativeBinding.bufferValueBinding
 module.exports.bufferWithAsyncBlock = nativeBinding.bufferWithAsyncBlock
 module.exports.buildThreadsafeFunctionFromFunction = nativeBinding.buildThreadsafeFunctionFromFunction
 module.exports.buildThreadsafeFunctionFromFunctionCalleeHandle = nativeBinding.buildThreadsafeFunctionFromFunctionCalleeHandle
+module.exports.bumpDisposableMutRef = nativeBinding.bumpDisposableMutRef
 module.exports.call0 = nativeBinding.call0
 module.exports.call1 = nativeBinding.call1
 module.exports.call2 = nativeBinding.call2
@@ -1083,6 +1124,7 @@ module.exports.chronoUtcDateToMillis = nativeBinding.chronoUtcDateToMillis
 module.exports.churnGlobalHandles = nativeBinding.churnGlobalHandles
 module.exports.classRefsDeletedAtTeardown = nativeBinding.classRefsDeletedAtTeardown
 module.exports.cleanupReentrantBorrowOrderTestTargets = nativeBinding.cleanupReentrantBorrowOrderTestTargets
+module.exports.clearStashedProperties = nativeBinding.clearStashedProperties
 module.exports.closeBorrowGate = nativeBinding.closeBorrowGate
 module.exports.closureDropCount = nativeBinding.closureDropCount
 module.exports.compressSync = nativeBinding.compressSync
@@ -1095,7 +1137,13 @@ module.exports.createArraybuffer = nativeBinding.createArraybuffer
 module.exports.createBigInt = nativeBinding.createBigInt
 module.exports.createBigIntI64 = nativeBinding.createBigIntI64
 module.exports.createBufferSliceFromCopiedData = nativeBinding.createBufferSliceFromCopiedData
+module.exports.createBufferSliceOfSize = nativeBinding.createBufferSliceOfSize
+module.exports.createClosureReadingExternal = nativeBinding.createClosureReadingExternal
 module.exports.createDeferredThenFail = nativeBinding.createDeferredThenFail
+module.exports.createDisposableAlignedZst = nativeBinding.createDisposableAlignedZst
+module.exports.createDisposableByValue = nativeBinding.createDisposableByValue
+module.exports.createDisposableZst = nativeBinding.createDisposableZst
+module.exports.createDuplicateExternalRef = nativeBinding.createDuplicateExternalRef
 module.exports.createErrorFromRetainedValue = nativeBinding.createErrorFromRetainedValue
 module.exports.createErroringReadableStream = nativeBinding.createErroringReadableStream
 module.exports.createExternal = nativeBinding.createExternal
@@ -1111,6 +1159,7 @@ module.exports.createExternalString = nativeBinding.createExternalString
 module.exports.createExternalTypedArray = nativeBinding.createExternalTypedArray
 module.exports.createExternalUtf16String = nativeBinding.createExternalUtf16String
 module.exports.createForeignExternal = nativeBinding.createForeignExternal
+module.exports.createForeignWrappedObject = nativeBinding.createForeignWrappedObject
 module.exports.createFunction = nativeBinding.createFunction
 module.exports.createI32ArrayFromExternal = nativeBinding.createI32ArrayFromExternal
 module.exports.createNotUseNullableStruct = nativeBinding.createNotUseNullableStruct
@@ -1143,6 +1192,7 @@ module.exports.CustomNumEnum = nativeBinding.CustomNumEnum
 module.exports.customStatusCode = nativeBinding.customStatusCode
 module.exports.CustomStringEnum = nativeBinding.CustomStringEnum
 module.exports.dateToNumber = nativeBinding.dateToNumber
+module.exports.deep = nativeBinding.deep
 module.exports.DEFAULT_COST = nativeBinding.DEFAULT_COST
 module.exports.deferredDropCounters = nativeBinding.deferredDropCounters
 module.exports.defineClass = nativeBinding.defineClass
@@ -1181,6 +1231,7 @@ module.exports.eitherUint16OrFloat64Array = nativeBinding.eitherUint16OrFloat64A
 module.exports.Empty = nativeBinding.Empty
 module.exports.enumToI32 = nativeBinding.enumToI32
 module.exports.errorMessageContainsNullByte = nativeBinding.errorMessageContainsNullByte
+module.exports.escapeExternalFromObject = nativeBinding.escapeExternalFromObject
 module.exports.esmResolve = nativeBinding.esmResolve
 module.exports.extendsJavascriptError = nativeBinding.extendsJavascriptError
 module.exports.f32ArrayToArray = nativeBinding.f32ArrayToArray
@@ -1198,6 +1249,12 @@ module.exports.getBuffer = nativeBinding.getBuffer
 module.exports.getBufferSlice = nativeBinding.getBufferSlice
 module.exports.getClassFromArray = nativeBinding.getClassFromArray
 module.exports.getCwd = nativeBinding.getCwd
+module.exports.getDisposableAlignedZstDropCount = nativeBinding.getDisposableAlignedZstDropCount
+module.exports.getDisposableDropCount = nativeBinding.getDisposableDropCount
+module.exports.getDisposableFinalizeCount = nativeBinding.getDisposableFinalizeCount
+module.exports.getDisposableSharedViewDropCount = nativeBinding.getDisposableSharedViewDropCount
+module.exports.getDisposableSharedViewDropObservation = nativeBinding.getDisposableSharedViewDropObservation
+module.exports.getDisposableZstDropCount = nativeBinding.getDisposableZstDropCount
 module.exports.getEmptyBuffer = nativeBinding.getEmptyBuffer
 module.exports.getEmptyTypedArray = nativeBinding.getEmptyTypedArray
 module.exports.getExternal = nativeBinding.getExternal
@@ -1229,6 +1286,8 @@ module.exports.i8ArrayToArray = nativeBinding.i8ArrayToArray
 module.exports.indexmapPassthrough = nativeBinding.indexmapPassthrough
 module.exports.indexSetToJs = nativeBinding.indexSetToJs
 module.exports.indexSetToRust = nativeBinding.indexSetToRust
+module.exports.intoInstanceDisposedInCallback = nativeBinding.intoInstanceDisposedInCallback
+module.exports.intoTwoDisposableFinalizeCallbacks = nativeBinding.intoTwoDisposableFinalizeCallbacks
 module.exports.intoUtf8 = nativeBinding.intoUtf8
 module.exports.issue3427Either = nativeBinding.issue3427Either
 module.exports.issue3427Option = nativeBinding.issue3427Option
@@ -1285,6 +1344,7 @@ module.exports.objectWrapMismatchKeepsWrap = nativeBinding.objectWrapMismatchKee
 module.exports.objectWrapRoundtrip = nativeBinding.objectWrapRoundtrip
 module.exports.objectWrapWithA = nativeBinding.objectWrapWithA
 module.exports.openBorrowGate = nativeBinding.openBorrowGate
+module.exports.openDisposableAsyncGate = nativeBinding.openDisposableAsyncGate
 module.exports.optionalCallbackTypes = nativeBinding.optionalCallbackTypes
 module.exports.optionEnd = nativeBinding.optionEnd
 module.exports.optionOnly = nativeBinding.optionOnly
@@ -1312,9 +1372,17 @@ module.exports.readBorrowedCacheSpawnInside = nativeBinding.readBorrowedCacheSpa
 module.exports.readBorrowedCacheVec = nativeBinding.readBorrowedCacheVec
 module.exports.readBorrowedCacheWithReentry = nativeBinding.readBorrowedCacheWithReentry
 module.exports.readBorrowedCacheWithSignal = nativeBinding.readBorrowedCacheWithSignal
+module.exports.readBorrowedExternalAsyncFn = nativeBinding.readBorrowedExternalAsyncFn
+module.exports.readBorrowedExternalTask = nativeBinding.readBorrowedExternalTask
+module.exports.readDisposableInstance = nativeBinding.readDisposableInstance
+module.exports.readDisposableInstanceFromObjectProperty = nativeBinding.readDisposableInstanceFromObjectProperty
+module.exports.readDisposableRef = nativeBinding.readDisposableRef
+module.exports.readDisposableRefStrict = nativeBinding.readDisposableRefStrict
 module.exports.readerWakerClonesAfterRead = nativeBinding.readerWakerClonesAfterRead
 module.exports.readFile = nativeBinding.readFile
 module.exports.readFileAsync = nativeBinding.readFileAsync
+module.exports.readForeignWrappedObject = nativeBinding.readForeignWrappedObject
+module.exports.readOptionalExternalAsyncFn = nativeBinding.readOptionalExternalAsyncFn
 module.exports.readPackageJson = nativeBinding.readPackageJson
 module.exports.readThenCancel = nativeBinding.readThenCancel
 module.exports.receiveAllOptionalObject = nativeBinding.receiveAllOptionalObject
@@ -1327,10 +1395,14 @@ module.exports.receiveObjectOnlyFromJs = nativeBinding.receiveObjectOnlyFromJs
 module.exports.receiveObjectWithClassField = nativeBinding.receiveObjectWithClassField
 module.exports.receiveStrictObject = nativeBinding.receiveStrictObject
 module.exports.receiveString = nativeBinding.receiveString
+module.exports.reenterDuringExternalArgConversion = nativeBinding.reenterDuringExternalArgConversion
+module.exports.reenterExternalCallback = nativeBinding.reenterExternalCallback
+module.exports.reenterMutExternalCallback = nativeBinding.reenterMutExternalCallback
 module.exports.REENTRY_GATE = nativeBinding.REENTRY_GATE
 module.exports.referenceAsCallback = nativeBinding.referenceAsCallback
 module.exports.referenceWithTupleArg = nativeBinding.referenceWithTupleArg
 module.exports.reflectRefsDeletedAtTeardown = nativeBinding.reflectRefsDeletedAtTeardown
+module.exports.releaseDisposableAsyncGate = nativeBinding.releaseDisposableAsyncGate
 module.exports.removeWrappedObjectAsU8Rejected = nativeBinding.removeWrappedObjectAsU8Rejected
 module.exports.returnCString = nativeBinding.returnCString
 module.exports.returnEither = nativeBinding.returnEither
@@ -1341,6 +1413,7 @@ module.exports.returnObjectOnlyToJs = nativeBinding.returnObjectOnlyToJs
 module.exports.returnUndefined = nativeBinding.returnUndefined
 module.exports.returnUndefinedIfInvalid = nativeBinding.returnUndefinedIfInvalid
 module.exports.returnUndefinedIfInvalidPromise = nativeBinding.returnUndefinedIfInvalidPromise
+module.exports.reuseStashedPropertyOnObjectsAndClasses = nativeBinding.reuseStashedPropertyOnObjectsAndClasses
 module.exports.roundtripStr = nativeBinding.roundtripStr
 module.exports.runScript = nativeBinding.runScript
 module.exports.setNullByteProperty = nativeBinding.setNullByteProperty
@@ -1355,6 +1428,11 @@ module.exports.spawnFutureLifetime = nativeBinding.spawnFutureLifetime
 module.exports.spawnThreadInThread = nativeBinding.spawnThreadInThread
 module.exports.stashBufferInThreadLocal = nativeBinding.stashBufferInThreadLocal
 module.exports.stashErrorInThreadLocal = nativeBinding.stashErrorInThreadLocal
+module.exports.stashPropertiesUntilExit = nativeBinding.stashPropertiesUntilExit
+module.exports.stashPropertiesWithNames = nativeBinding.stashPropertiesWithNames
+module.exports.stashPropertiesWithNapiValues = nativeBinding.stashPropertiesWithNapiValues
+module.exports.stashPropertyValue = nativeBinding.stashPropertyValue
+module.exports.stashPropertyValueDuringPendingException = nativeBinding.stashPropertyValueDuringPendingException
 module.exports.stashTypedArrayInThreadLocal = nativeBinding.stashTypedArrayInThreadLocal
 module.exports.Status = nativeBinding.Status
 module.exports.StatusInValidate = nativeBinding.StatusInValidate
@@ -1367,7 +1445,13 @@ module.exports.testEscapedQuotesInComments = nativeBinding.testEscapedQuotesInCo
 module.exports.testLatin1Methods = nativeBinding.testLatin1Methods
 module.exports.testSerdeBigNumberPrecision = nativeBinding.testSerdeBigNumberPrecision
 module.exports.testSerdeBufferBytes = nativeBinding.testSerdeBufferBytes
+module.exports.testSerdeI128FromJs = nativeBinding.testSerdeI128FromJs
+module.exports.testSerdeI64FromJs = nativeBinding.testSerdeI64FromJs
+module.exports.testSerdeJsonFromJs = nativeBinding.testSerdeJsonFromJs
+module.exports.testSerdeNumberFromJs = nativeBinding.testSerdeNumberFromJs
 module.exports.testSerdeRoundtrip = nativeBinding.testSerdeRoundtrip
+module.exports.testSerdeU128FromJs = nativeBinding.testSerdeU128FromJs
+module.exports.testUtf8Methods = nativeBinding.testUtf8Methods
 module.exports.testWorkers = nativeBinding.testWorkers
 module.exports.threadsafeFunctionBuildThrowErrorWithStatus = nativeBinding.threadsafeFunctionBuildThrowErrorWithStatus
 module.exports.threadsafeFunctionClosureCapture = nativeBinding.threadsafeFunctionClosureCapture
@@ -1388,6 +1472,7 @@ module.exports.tryCloneErrorOffThreadKeepReference = nativeBinding.tryCloneError
 module.exports.tsfnAsyncCall = nativeBinding.tsfnAsyncCall
 module.exports.tsfnCallWithCallback = nativeBinding.tsfnCallWithCallback
 module.exports.tsfnInEither = nativeBinding.tsfnInEither
+module.exports.tsfnReturnExternal = nativeBinding.tsfnReturnExternal
 module.exports.tsfnReturnPromise = nativeBinding.tsfnReturnPromise
 module.exports.tsfnReturnPromiseTimeout = nativeBinding.tsfnReturnPromiseTimeout
 module.exports.tsfnThrowFromJs = nativeBinding.tsfnThrowFromJs
@@ -1439,12 +1524,15 @@ module.exports.validateTypedArray = nativeBinding.validateTypedArray
 module.exports.validateTypedArraySlice = nativeBinding.validateTypedArraySlice
 module.exports.validateUint8ClampedSlice = nativeBinding.validateUint8ClampedSlice
 module.exports.validateUndefined = nativeBinding.validateUndefined
+module.exports.waitDisposableAsyncGateEntered = nativeBinding.waitDisposableAsyncGateEntered
 module.exports.waitForBorrowGateWaiters = nativeBinding.waitForBorrowGateWaiters
 module.exports.wasmMemorySizeBytes = nativeBinding.wasmMemorySizeBytes
 module.exports.withAbortController = nativeBinding.withAbortController
 module.exports.withAbortSignalHandle = nativeBinding.withAbortSignalHandle
+module.exports.withDisposableInstanceCallback = nativeBinding.withDisposableInstanceCallback
 module.exports.withinAsyncRuntimeIfAvailable = nativeBinding.withinAsyncRuntimeIfAvailable
 module.exports.withoutAbortController = nativeBinding.withoutAbortController
+module.exports.withTwoDisposableFinalizeCallbacks = nativeBinding.withTwoDisposableFinalizeCallbacks
 module.exports.xxh64Alias = nativeBinding.xxh64Alias
 module.exports.xxh2 = nativeBinding.xxh2
 module.exports.xxh3 = nativeBinding.xxh3

@@ -129,6 +129,7 @@ pub struct NapiClass {
   pub implement_async_iterator: bool,
   pub is_tuple: bool,
   pub use_custom_finalize: bool,
+  pub disposable: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -257,6 +258,8 @@ pub struct NapiMod {
 pub struct NapiType {
   pub name: Ident,
   pub js_name: String,
+  /// The alias's type parameter names (`T` of `type List<T> = Vec<T>`).
+  pub type_params: Vec<String>,
   pub value: Type,
   pub register_name: Ident,
   pub skip_typescript: bool,

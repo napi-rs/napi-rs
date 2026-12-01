@@ -71,9 +71,19 @@ export abstract class BaseBuildCommand extends Command {
       'Whether to disable the generation JS binding file. Only works with `--platform` flag.',
   })
 
+  binaryOnly?: boolean = Option.Boolean('--binary-only', {
+    description:
+      'Only emit compiled binary artifacts (`.node`, `.wasm`, `.debug.wasm`) and skip generating or modifying JS, TypeScript declaration, and WASI loader files',
+  })
+
   dts?: string = Option.String('--dts', {
     description:
       'Path and filename of generated type def file. Relative to `--output-dir`',
+  })
+
+  noRootDts?: boolean = Option.Boolean('--no-root-dts', {
+    description:
+      'Skip writing the root TypeScript declaration file while still generating type definitions and WASI target declaration files',
   })
 
   dtsHeader?: string = Option.String('--dts-header', {
@@ -196,7 +206,9 @@ export abstract class BaseBuildCommand extends Command {
       runtimeStringEnum: this.runtimeStringEnum,
       jsBinding: this.jsBinding,
       noJsBinding: this.noJsBinding,
+      binaryOnly: this.binaryOnly,
       dts: this.dts,
+      noRootDts: this.noRootDts,
       dtsHeader: this.dtsHeader,
       noDtsHeader: this.noDtsHeader,
       dtsCache: this.dtsCache,
@@ -280,9 +292,17 @@ export interface BuildOptions {
    */
   noJsBinding?: boolean
   /**
+   * Only emit compiled binary artifacts (`.node`, `.wasm`, `.debug.wasm`) and skip generating or modifying JS, TypeScript declaration, and WASI loader files
+   */
+  binaryOnly?: boolean
+  /**
    * Path and filename of generated type def file. Relative to `--output-dir`
    */
   dts?: string
+  /**
+   * Skip writing the root TypeScript declaration file while still generating type definitions and WASI target declaration files
+   */
+  noRootDts?: boolean
   /**
    * Custom file header for generated type def file. Only works when `typedef` feature enabled.
    */

@@ -16,6 +16,7 @@ import {
   stat,
   writeFile,
 } from 'node:fs/promises'
+import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join, dirname, resolve } from 'node:path'
 import { join as posixJoin, sep as posixSep } from 'node:path/posix'
@@ -33,17 +34,21 @@ import {
   EMNAPI_WASI_SDK_34_LINK_DIR,
   ensureBindingTargetDeclaration,
   generateTypeDef,
+  inspectWasiBinaryMemory,
   napiCrossToolchainEnvs,
   resolveNapiCrossHostTriple,
   prepareWasiBindingTypeDef,
   resolveBuildFormat,
   resolveWasmMemory,
+  resolveWasmStackSize,
   selectEmnapiLinkDir,
   validateCrossCompileFlags,
   validateNapiCrossSupport,
+  verifyWasiReactor,
   writeJsBinding,
 } from '../build.js'
 import { getSystemDefaultTarget, scanExportedName } from '../../utils/index.js'
+import { createBuildCommand } from '../../index.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const repoRoot = resolve(__dirname, '../../../..')
@@ -4424,6 +4429,560 @@ test('resolveWasmMemory rejects non-page values', (t) => {
   })
 })
 
+test('resolveWasmStackSize leaves defaults untouched when unset or empty env', (t) => {
+  t.deepEqual(resolveWasmStackSize(undefined, true), {
+    stackSizeBytes: undefined,
+    source: undefined,
+  })
+  t.deepEqual(resolveWasmStackSize({}, false, ''), {
+    stackSizeBytes: undefined,
+    source: undefined,
+  })
+  // Empty string env falls back to napi.wasm.stackSizeBytes
+  t.deepEqual(resolveWasmStackSize({ stackSizeBytes: 1048576 }, false, ''), {
+    stackSizeBytes: 1048576,
+    source: 'napi.wasm.stackSizeBytes',
+  })
+})
+
+test('resolveWasmStackSize prioritizes non-empty env over config while still validating config', (t) => {
+  t.deepEqual(
+    resolveWasmStackSize({ stackSizeBytes: 1048576 }, true, '2097152'),
+    {
+      stackSizeBytes: 2097152,
+      source: 'NAPI_WASI_STACK_SIZE',
+    },
+  )
+  // Invalid config must still fail even when a valid env var is set
+  t.throws(
+    () => resolveWasmStackSize({ stackSizeBytes: 15 }, true, '1048576'),
+    {
+      message: /napi\.wasm\.stackSizeBytes/,
+    },
+  )
+})
+
+test('resolveWasmStackSize rejects invalid config and env values', (t) => {
+  for (const value of [0, -16, 15, 1.5, Number.NaN, 4294967296]) {
+    t.throws(() => resolveWasmStackSize({ stackSizeBytes: value }, false), {
+      message: /napi\.wasm\.stackSizeBytes/,
+    })
+  }
+  for (const envValue of [
+    '0',
+    '-16',
+    '15',
+    '1.5',
+    '4294967296',
+    '+16',
+    ' 16',
+    '16 ',
+    'abc',
+  ]) {
+    t.throws(() => resolveWasmStackSize({}, false, envValue), {
+      message: /NAPI_WASI_STACK_SIZE/,
+    })
+  }
+})
+
+test('resolveWasmStackSize cross-checks maximumMemory and initial memory floors', (t) => {
+  // stackSizeBytes must be strictly smaller than maximumMemory * 65536
+  t.throws(
+    () =>
+      resolveWasmStackSize(
+        { maximumMemory: 16, stackSizeBytes: 16 * 65536 },
+        false,
+      ),
+    {
+      message:
+        /napi\.wasm\.stackSizeBytes \(1048576 bytes\) must be smaller than napi\.wasm\.maximumMemory \(16 pages = 1048576 bytes\)/,
+    },
+  )
+  t.notThrows(() =>
+    resolveWasmStackSize(
+      { maximumMemory: 16, stackSizeBytes: 16 * 65536 - 16 },
+      false,
+    ),
+  )
+  t.throws(
+    () => resolveWasmStackSize({ maximumMemory: 16 }, true, String(16 * 65536)),
+    {
+      message:
+        /NAPI_WASI_STACK_SIZE \(1048576 bytes\) must be smaller than napi\.wasm\.maximumMemory \(16 pages = 1048576 bytes\)/,
+    },
+  )
+
+  // Config stackSizeBytes checks BOTH initialMemory and threadlessInitialMemory
+  t.throws(
+    () =>
+      resolveWasmStackSize(
+        {
+          initialMemory: 4000,
+          threadlessInitialMemory: 100,
+          stackSizeBytes: 8 * 1024 * 1024, // 128 pages
+        },
+        true,
+      ),
+    {
+      message:
+        /napi\.wasm\.threadlessInitialMemory \(100 pages = 6553600 bytes\) is smaller than napi\.wasm\.stackSizeBytes \(8388608 bytes, requires at least 128 pages\)/,
+    },
+  )
+  t.throws(
+    () =>
+      resolveWasmStackSize(
+        {
+          initialMemory: 100,
+          threadlessInitialMemory: 4000,
+          stackSizeBytes: 8 * 1024 * 1024,
+        },
+        false,
+      ),
+    {
+      message:
+        /napi\.wasm\.initialMemory \(100 pages = 6553600 bytes\) is smaller than napi\.wasm\.stackSizeBytes \(8388608 bytes, requires at least 128 pages\)/,
+    },
+  )
+
+  // Env override checks only the active target's explicit initialMemory
+  t.deepEqual(
+    resolveWasmStackSize(
+      {
+        initialMemory: 4000,
+        threadlessInitialMemory: 100,
+      },
+      true,
+      String(8 * 1024 * 1024),
+    ),
+    {
+      stackSizeBytes: 8 * 1024 * 1024,
+      source: 'NAPI_WASI_STACK_SIZE',
+    },
+  )
+  t.throws(
+    () =>
+      resolveWasmStackSize(
+        {
+          initialMemory: 4000,
+          threadlessInitialMemory: 100,
+        },
+        false,
+        String(8 * 1024 * 1024),
+      ),
+    {
+      message:
+        /napi\.wasm\.threadlessInitialMemory \(100 pages = 6553600 bytes\) is smaller than NAPI_WASI_STACK_SIZE \(8388608 bytes, requires at least 128 pages\)/,
+    },
+  )
+  t.throws(
+    () =>
+      resolveWasmStackSize(
+        {
+          initialMemory: 100,
+        },
+        false,
+        String(8 * 1024 * 1024),
+      ),
+    {
+      message:
+        /napi\.wasm\.initialMemory \(100 pages = 6553600 bytes\) is smaller than NAPI_WASI_STACK_SIZE \(8388608 bytes, requires at least 128 pages\)/,
+    },
+  )
+})
+
+function encodeWasmU32(value: number): number[] {
+  const bytes: number[] = []
+  let v = value >>> 0
+  do {
+    let byte = v & 0x7f
+    v >>>= 7
+    if (v !== 0) {
+      byte |= 0x80
+    }
+    bytes.push(byte)
+  } while (v !== 0)
+  return bytes
+}
+
+function encodeWasmI32(value: number): number[] {
+  const bytes: number[] = []
+  let v = value | 0
+  while (true) {
+    const byte = v & 0x7f
+    v >>= 7
+    if ((v === 0 && (byte & 0x40) === 0) || (v === -1 && (byte & 0x40) !== 0)) {
+      bytes.push(byte)
+      break
+    }
+    bytes.push(byte | 0x80)
+  }
+  return bytes
+}
+
+function encodeWasmStr(str: string): number[] {
+  const utf8 = [...Buffer.from(str, 'utf8')]
+  return [...encodeWasmU32(utf8.length), ...utf8]
+}
+
+function encodeWasmSection(id: number, body: number[]): number[] {
+  return [id, ...encodeWasmU32(body.length), ...body]
+}
+
+function buildSyntheticWasiWasm(options: {
+  memoryMinPages?: number
+  memoryMaxPages?: number
+  memoryShared?: boolean
+  importedGlobalName?: string
+  stackPointer?: number
+  stackPointerMutable?: boolean
+  exportInitialize?: boolean
+  exportStart?: boolean
+  customSections?: Array<{ name: string; payload: number[] }>
+}): Uint8Array {
+  const sections: number[] = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
+  const exportInitialize = options.exportInitialize ?? true
+  const exportedFuncs: string[] = []
+  if (exportInitialize) {
+    exportedFuncs.push('_initialize')
+  }
+  if (options.exportStart) {
+    exportedFuncs.push('_start')
+  }
+
+  if (exportedFuncs.length > 0) {
+    // Type section: 1 type () -> ()
+    sections.push(...encodeWasmSection(1, [0x01, 0x60, 0x00, 0x00]))
+  }
+
+  // Import section
+  const imports: number[][] = []
+  if (options.memoryMinPages !== undefined) {
+    const hasMax =
+      options.memoryMaxPages !== undefined || Boolean(options.memoryShared)
+    const flags = (hasMax ? 0x01 : 0x00) | (options.memoryShared ? 0x02 : 0x00)
+    const limits = [flags, ...encodeWasmU32(options.memoryMinPages)]
+    if (hasMax) {
+      limits.push(...encodeWasmU32(options.memoryMaxPages ?? 65536))
+    }
+    imports.push([
+      ...encodeWasmStr('env'),
+      ...encodeWasmStr('memory'),
+      0x02,
+      ...limits,
+    ])
+  }
+  if (options.importedGlobalName) {
+    imports.push([
+      ...encodeWasmStr('env'),
+      ...encodeWasmStr(options.importedGlobalName),
+      0x03,
+      0x7f,
+      0x01,
+    ])
+  }
+  if (imports.length > 0) {
+    sections.push(
+      ...encodeWasmSection(2, [
+        ...encodeWasmU32(imports.length),
+        ...imports.flat(),
+      ]),
+    )
+  }
+
+  if (exportedFuncs.length > 0) {
+    // Function section: one () -> () func per exported entry point
+    sections.push(
+      ...encodeWasmSection(3, [
+        ...encodeWasmU32(exportedFuncs.length),
+        ...exportedFuncs.map(() => 0x00),
+      ]),
+    )
+  }
+
+  if (options.stackPointer !== undefined) {
+    const mut = options.stackPointerMutable === false ? 0x00 : 0x01
+    sections.push(
+      ...encodeWasmSection(6, [
+        0x01,
+        0x7f,
+        mut,
+        0x41,
+        ...encodeWasmI32(options.stackPointer),
+        0x0b,
+      ]),
+    )
+  }
+
+  if (exportedFuncs.length > 0) {
+    // Export section
+    sections.push(
+      ...encodeWasmSection(7, [
+        ...encodeWasmU32(exportedFuncs.length),
+        ...exportedFuncs.flatMap((name, index) => [
+          ...encodeWasmStr(name),
+          0x00,
+          ...encodeWasmU32(index),
+        ]),
+      ]),
+    )
+    // Code section: empty body per function
+    sections.push(
+      ...encodeWasmSection(10, [
+        ...encodeWasmU32(exportedFuncs.length),
+        ...exportedFuncs.flatMap(() => [0x02, 0x00, 0x0b]),
+      ]),
+    )
+  }
+
+  for (const customSection of options.customSections ?? []) {
+    sections.push(
+      ...encodeWasmSection(0, [
+        ...encodeWasmStr(customSection.name),
+        ...customSection.payload,
+      ]),
+    )
+  }
+
+  return new Uint8Array(sections)
+}
+
+test('inspectWasiBinaryMemory parses env.memory and mutable i32 stack pointer', (t) => {
+  const wasm = buildSyntheticWasiWasm({
+    memoryMinPages: 260,
+    memoryMaxPages: 65536,
+    memoryShared: true,
+    stackPointer: 16_777_216,
+  })
+  t.deepEqual(inspectWasiBinaryMemory(wasm), {
+    memoryMinPages: 260,
+    stackPointer: 16_777_216,
+    importsStackPointer: false,
+  })
+})
+
+test('inspectWasiBinaryMemory decodes >= 2^31 signed LEB128 stack pointers as unsigned u32', (t) => {
+  const wasm = buildSyntheticWasiWasm({
+    memoryMinPages: 32768,
+    stackPointer: 2_147_483_648,
+  })
+  t.deepEqual(inspectWasiBinaryMemory(wasm), {
+    memoryMinPages: 32768,
+    stackPointer: 2_147_483_648,
+    importsStackPointer: false,
+  })
+})
+
+test('inspectWasiBinaryMemory handles imported globals, immutable globals, and malformed bytes', (t) => {
+  const immutable = buildSyntheticWasiWasm({
+    memoryMinPages: 64,
+    stackPointer: 1_048_576,
+    stackPointerMutable: false,
+  })
+  t.deepEqual(inspectWasiBinaryMemory(immutable), {
+    memoryMinPages: 64,
+    stackPointer: undefined,
+    importsStackPointer: false,
+  })
+
+  // Unrelated imported global: Section 6 entry 0 is still `__stack_pointer`.
+  const unrelatedImported = buildSyntheticWasiWasm({
+    memoryMinPages: 64,
+    importedGlobalName: 'other',
+    stackPointer: 1_048_576,
+  })
+  t.deepEqual(inspectWasiBinaryMemory(unrelatedImported), {
+    memoryMinPages: 64,
+    stackPointer: 1_048_576,
+    importsStackPointer: false,
+  })
+
+  // Imported `env.__stack_pointer`: suppress Section 6 stack pointer reading.
+  const importedStackPointer = buildSyntheticWasiWasm({
+    memoryMinPages: 64,
+    importedGlobalName: '__stack_pointer',
+    stackPointer: 1_048_576,
+  })
+  t.deepEqual(inspectWasiBinaryMemory(importedStackPointer), {
+    memoryMinPages: 64,
+    stackPointer: undefined,
+    importsStackPointer: true,
+  })
+
+  t.deepEqual(inspectWasiBinaryMemory(new Uint8Array([1, 2, 3])), {
+    memoryMinPages: undefined,
+    stackPointer: undefined,
+    importsStackPointer: false,
+  })
+  t.deepEqual(
+    inspectWasiBinaryMemory(
+      new Uint8Array([
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x02, 0xff,
+      ]),
+    ),
+    {
+      memoryMinPages: undefined,
+      stackPointer: undefined,
+      importsStackPointer: false,
+    },
+  )
+})
+
+test('verifyWasiReactor checks stack pointer, maximumMemory, and explicit initialMemory floor', async (t) => {
+  const { projectDir } = t.context
+  const wasmPath = join(projectDir, 'module.wasm')
+
+  await writeFile(
+    wasmPath,
+    buildSyntheticWasiWasm({
+      memoryMinPages: 260,
+      stackPointer: 16_777_216,
+    }),
+  )
+
+  await t.notThrowsAsync(() =>
+    verifyWasiReactor(wasmPath, {
+      expectedStackSizeBytes: 16_777_216,
+      stackSizeSource: 'napi.wasm.stackSizeBytes',
+      initialMemoryPages: 260,
+      initialMemorySource: 'napi.wasm.threadlessInitialMemory',
+      maximumMemoryPages: 260,
+    }),
+  )
+
+  // Stack pointer mismatch -> version-skew error
+  await t.throwsAsync(
+    () =>
+      verifyWasiReactor(wasmPath, {
+        expectedStackSizeBytes: 8_388_608,
+        stackSizeSource: 'napi.wasm.stackSizeBytes',
+      }),
+    {
+      message:
+        /has stack pointer 16777216 bytes, but napi\.wasm\.stackSizeBytes requested 8388608 bytes\. Upgrade `napi-build` to >= 2\.7\.0/,
+    },
+  )
+
+  // Explicit maximumMemory exceeded by env.memory minimum (even when initialMemoryPages is undefined)
+  await t.throwsAsync(
+    () =>
+      verifyWasiReactor(wasmPath, {
+        maximumMemoryPages: 259,
+      }),
+    {
+      message:
+        /env\.memory minimum \(260 pages\) exceeds napi\.wasm\.maximumMemory \(259 pages\)\. Increase napi\.wasm\.maximumMemory to at least 260 pages, or lower napi\.wasm\.stackSizeBytes\./,
+    },
+  )
+
+  // Explicit initialMemory below env.memory minimum -> floor error
+  await t.throwsAsync(
+    () =>
+      verifyWasiReactor(wasmPath, {
+        initialMemoryPages: 256,
+        initialMemorySource: 'napi.wasm.threadlessInitialMemory',
+      }),
+    {
+      message:
+        /napi\.wasm\.threadlessInitialMemory \(256 pages\) is below WASI artifact .* env\.memory minimum \(260 pages\)/,
+    },
+  )
+
+  // Unset initialMemory (template default) still passes even with large memoryMinPages
+  await t.notThrowsAsync(() => verifyWasiReactor(wasmPath, {}))
+
+  // Unrelated imported global still reads Section 6 entry 0 and catches mismatch
+  const unrelatedGlobalPath = join(projectDir, 'unrelated-global.wasm')
+  await writeFile(
+    unrelatedGlobalPath,
+    buildSyntheticWasiWasm({
+      memoryMinPages: 260,
+      importedGlobalName: 'other',
+      stackPointer: 16_777_216,
+    }),
+  )
+  await t.throwsAsync(
+    () =>
+      verifyWasiReactor(unrelatedGlobalPath, {
+        expectedStackSizeBytes: 8_388_608,
+        stackSizeSource: 'napi.wasm.stackSizeBytes',
+      }),
+    {
+      message:
+        /has stack pointer 16777216 bytes, but napi\.wasm\.stackSizeBytes requested 8388608 bytes/,
+    },
+  )
+
+  // Imported env.__stack_pointer fails clearly when stack size is explicitly requested
+  const importedStackPtrPath = join(projectDir, 'imported-stack-pointer.wasm')
+  await writeFile(
+    importedStackPtrPath,
+    buildSyntheticWasiWasm({
+      memoryMinPages: 260,
+      importedGlobalName: '__stack_pointer',
+      stackPointer: 16_777_216,
+    }),
+  )
+  await t.throwsAsync(
+    () =>
+      verifyWasiReactor(importedStackPtrPath, {
+        expectedStackSizeBytes: 16_777_216,
+        stackSizeSource: 'NAPI_WASI_STACK_SIZE',
+      }),
+    {
+      message:
+        /imports env\.__stack_pointer, so NAPI_WASI_STACK_SIZE \(16777216 bytes\) cannot be verified against the module's stack pointer\./,
+    },
+  )
+
+  // Fallback when stackPointer is unavailable (e.g. GC'd): check memoryMinPages against requested stack
+  const noStackGlobalPath = join(projectDir, 'no-stack-global.wasm')
+  await writeFile(
+    noStackGlobalPath,
+    buildSyntheticWasiWasm({
+      memoryMinPages: 16,
+      stackPointer: 1_048_576,
+      stackPointerMutable: false,
+    }),
+  )
+  await t.throwsAsync(
+    () =>
+      verifyWasiReactor(noStackGlobalPath, {
+        expectedStackSizeBytes: 2 * 1024 * 1024, // 32 pages > 16 pages
+        stackSizeSource: 'NAPI_WASI_STACK_SIZE',
+      }),
+    {
+      message:
+        /imports env\.memory with minimum 16 pages, which is smaller than NAPI_WASI_STACK_SIZE \(2097152 bytes\)\. Upgrade `napi-build` to >= 2\.7\.0/,
+    },
+  )
+
+  // Command module (`_start` without `_initialize`) is rejected
+  const commandModulePath = join(projectDir, 'command-module.wasm')
+  await writeFile(
+    commandModulePath,
+    buildSyntheticWasiWasm({
+      exportInitialize: false,
+      exportStart: true,
+    }),
+  )
+  await t.throwsAsync(() => verifyWasiReactor(commandModulePath), {
+    message: /does not export _initialize and exports _start/,
+  })
+
+  // Hybrid module exporting both `_initialize` and `_start` is rejected
+  const hybridModulePath = join(projectDir, 'hybrid-module.wasm')
+  await writeFile(
+    hybridModulePath,
+    buildSyntheticWasiWasm({
+      exportInitialize: true,
+      exportStart: true,
+    }),
+  )
+  await t.throwsAsync(() => verifyWasiReactor(hybridModulePath), {
+    message: /exports _start/,
+  })
+})
+
 // The `cargo` shim below has to actually run, and `spawn`/`execSync` cannot
 // execute a POSIX shell script on Windows.
 const posixOnly = process.platform === 'win32' ? test.serial.skip : test.serial
@@ -4433,6 +4992,12 @@ interface RecordingCargoProject {
   run: (options: {
     target?: string
     crossCompile?: boolean
+    binaryOnly?: boolean
+    noRootDts?: boolean
+    targetDir?: string
+    jsBinding?: string
+    dts?: string
+    dtsHeader?: string
     env?: Record<string, string>
     /** Serve a canned `cargo metadata` response instead of real cargo. */
     cannedMetadata?: boolean
@@ -4535,7 +5100,18 @@ exit 0
   return {
     argsDir,
     restoreEnv,
-    run: async ({ target, crossCompile, env, cannedMetadata }) => {
+    run: async ({
+      target,
+      crossCompile,
+      binaryOnly,
+      noRootDts,
+      targetDir,
+      jsBinding,
+      dts,
+      dtsHeader,
+      env,
+      cannedMetadata,
+    }) => {
       if (cannedMetadata) {
         // A real `cargo metadata` snapshot: every field `Builder` reads is
         // genuine for this crate. `--manifest-path` is passed the way
@@ -4570,6 +5146,12 @@ exit 0
           cwd: projectDir,
           target,
           crossCompile,
+          binaryOnly,
+          noRootDts,
+          targetDir,
+          jsBinding,
+          dts,
+          dtsHeader,
           platform: true,
           release: true,
           outputDir: 'dist',
@@ -4860,5 +5442,759 @@ posixOnly(
     )
     // A bare `4\.1` false-positives on CI env values like `yarn/4.18.1`.
     t.notRegex(buildCalls[0].env, /linux-ohos\.4\.1/)
+  },
+)
+
+posixOnly(
+  'WASI build forwards napi.wasm.stackSizeBytes via NAPI_WASI_STACK_SIZE with env override and empty-string fallback',
+  async (t) => {
+    const { projectDir } = t.context
+    const target = 'wasm32-wasip1'
+    const shim = await setupRecordingCargoProject(
+      t,
+      'wasi_stack_artifact',
+      'wasi-stack-artifact',
+    )
+
+    // Match the installed emnapi version so `Builder#setWasiEnv` passes its
+    // version consistency check against the temp project's node_modules.
+    const cliRequire = createRequire(import.meta.url)
+    const emnapiVersion: string = cliRequire('emnapi/package.json').version
+    for (const pkg of ['@emnapi/core', '@emnapi/runtime']) {
+      const pkgDir = join(projectDir, 'node_modules', pkg)
+      await mkdir(pkgDir, { recursive: true })
+      await writeFile(
+        join(pkgDir, 'package.json'),
+        JSON.stringify({ name: pkg, version: emnapiVersion }),
+      )
+    }
+
+    await writeFile(
+      join(projectDir, 'package.json'),
+      JSON.stringify({
+        name: 'wasi-stack-artifact',
+        version: '0.1.0',
+        napi: {
+          binaryName: 'wasi-stack-artifact',
+          targets: [target],
+          wasm: {
+            stackSizeBytes: 16_777_216,
+            threadlessInitialMemory: 260,
+          },
+        },
+      }),
+    )
+
+    const artifactDir = join(projectDir, 'target', target, 'release')
+    await mkdir(artifactDir, { recursive: true })
+    const artifactPath = join(artifactDir, 'wasi_stack_artifact.wasm')
+
+    const originalStackSize = process.env.NAPI_WASI_STACK_SIZE
+    try {
+      delete process.env.NAPI_WASI_STACK_SIZE
+
+      // 1. Config `napi.wasm.stackSizeBytes` sets `NAPI_WASI_STACK_SIZE`
+      await writeFile(
+        artifactPath,
+        buildSyntheticWasiWasm({
+          memoryMinPages: 260,
+          stackPointer: 16_777_216,
+        }),
+      )
+      await t.notThrowsAsync(async () => {
+        await (
+          await shim.run({ target, cannedMetadata: true })
+        ).task
+      })
+      let { buildCalls } = await readRecordedCargoCalls(shim.argsDir)
+      t.is(buildCalls.length, 1)
+      t.regex(buildCalls[0].env, /^NAPI_WASI_STACK_SIZE=16777216$/m)
+
+      // 2. Non-empty shell `NAPI_WASI_STACK_SIZE` overrides `napi.wasm.stackSizeBytes`
+      await writeFile(
+        artifactPath,
+        buildSyntheticWasiWasm({
+          memoryMinPages: 132,
+          stackPointer: 8_388_608,
+        }),
+      )
+      process.env.NAPI_WASI_STACK_SIZE = '8388608'
+      await t.notThrowsAsync(async () => {
+        await (
+          await shim.run({ target, cannedMetadata: true })
+        ).task
+      })
+      ;({ buildCalls } = await readRecordedCargoCalls(shim.argsDir))
+      t.is(buildCalls.length, 2)
+      t.regex(buildCalls[1].env, /^NAPI_WASI_STACK_SIZE=8388608$/m)
+
+      // 3. Empty shell `NAPI_WASI_STACK_SIZE=""` falls back to `napi.wasm.stackSizeBytes`
+      await writeFile(
+        artifactPath,
+        buildSyntheticWasiWasm({
+          memoryMinPages: 260,
+          stackPointer: 16_777_216,
+        }),
+      )
+      process.env.NAPI_WASI_STACK_SIZE = ''
+      await t.notThrowsAsync(async () => {
+        await (
+          await shim.run({ target, cannedMetadata: true })
+        ).task
+      })
+      ;({ buildCalls } = await readRecordedCargoCalls(shim.argsDir))
+      t.is(buildCalls.length, 3)
+      t.regex(buildCalls[2].env, /^NAPI_WASI_STACK_SIZE=16777216$/m)
+    } finally {
+      if (originalStackSize === undefined) {
+        delete process.env.NAPI_WASI_STACK_SIZE
+      } else {
+        process.env.NAPI_WASI_STACK_SIZE = originalStackSize
+      }
+      shim.restoreEnv()
+    }
+  },
+)
+
+test('createBuildCommand parses --binary-only into build options', (t) => {
+  const command = createBuildCommand(['--binary-only'])
+  t.is(command.getOptions().binaryOnly, true)
+})
+
+posixOnly(
+  'WASI build validates .debug.wasm alongside .wasm and rejects modules exporting _start',
+  async (t) => {
+    const { projectDir } = t.context
+    const target = 'wasm32-wasip1'
+    const shim = await setupRecordingCargoProject(
+      t,
+      'wasi_debug_verify',
+      'wasi-debug-verify',
+    )
+
+    const cliRequire = createRequire(import.meta.url)
+    const emnapiVersion: string = cliRequire('emnapi/package.json').version
+    for (const pkg of ['@emnapi/core', '@emnapi/runtime']) {
+      const pkgDir = join(projectDir, 'node_modules', pkg)
+      await mkdir(pkgDir, { recursive: true })
+      await writeFile(
+        join(pkgDir, 'package.json'),
+        JSON.stringify({ name: pkg, version: emnapiVersion }),
+      )
+    }
+
+    await writeFile(
+      join(projectDir, 'package.json'),
+      JSON.stringify({
+        name: 'wasi-debug-verify',
+        version: '0.1.0',
+        napi: {
+          binaryName: 'wasi-debug-verify',
+          targets: [target],
+        },
+      }),
+    )
+
+    const targetDir = join(projectDir, 'target')
+    const artifactDir = join(targetDir, target, 'release')
+    await mkdir(artifactDir, { recursive: true })
+    const srcWasmPath = join(artifactDir, 'wasi_debug_verify.wasm')
+    const originalStackSize = process.env.NAPI_WASI_STACK_SIZE
+
+    try {
+      delete process.env.NAPI_WASI_STACK_SIZE
+
+      // A valid reactor emits both .wasm and .debug.wasm and passes verification
+      await writeFile(
+        srcWasmPath,
+        buildSyntheticWasiWasm({
+          memoryMinPages: 32,
+          stackPointer: 1_048_576,
+        }),
+      )
+      await t.notThrowsAsync(async () => {
+        await (
+          await shim.run({
+            target,
+            targetDir,
+            cannedMetadata: true,
+            binaryOnly: true,
+          })
+        ).task
+      })
+      const distWasm = join(
+        projectDir,
+        'dist',
+        'wasi-debug-verify.wasm32-wasip1.wasm',
+      )
+      const distDebugWasm = join(
+        projectDir,
+        'dist',
+        'wasi-debug-verify.wasm32-wasip1.debug.wasm',
+      )
+      t.true(existsSync(distWasm))
+      t.true(existsSync(distDebugWasm))
+      await t.notThrowsAsync(() => verifyWasiReactor(distDebugWasm))
+
+      // A module exporting both _initialize and _start fails verification and
+      // cleans up staged outputs without overwriting the previous valid files
+      await writeFile(
+        srcWasmPath,
+        buildSyntheticWasiWasm({
+          memoryMinPages: 32,
+          stackPointer: 1_048_576,
+          exportInitialize: true,
+          exportStart: true,
+        }),
+      )
+      const err = await t.throwsAsync(async () => {
+        await (
+          await shim.run({
+            target,
+            targetDir,
+            cannedMetadata: true,
+            binaryOnly: true,
+          })
+        ).task
+      })
+      t.regex(
+        String((err?.cause as Error | undefined)?.message ?? ''),
+        /exports _start/,
+      )
+    } finally {
+      if (originalStackSize === undefined) {
+        delete process.env.NAPI_WASI_STACK_SIZE
+      } else {
+        process.env.NAPI_WASI_STACK_SIZE = originalStackSize
+      }
+      shim.restoreEnv()
+    }
+  },
+)
+
+posixOnly(
+  'binaryOnly emits only binary artifacts and preserves existing JS, DTS, and WASI loader files untouched',
+  async (t) => {
+    const { projectDir } = t.context
+    const target = 'x86_64-unknown-linux-gnu'
+    const shim = await setupRecordingCargoProject(
+      t,
+      'binary_only_crate',
+      'binary-only-crate',
+    )
+
+    // Add a local offline `napi-derive` path dependency with `type-def` enabled
+    // so `enableTypeDef` is genuinely active for non-`binaryOnly` builds and
+    // suppressing `NAPI_TYPE_DEF_TMP_FOLDER` under `binaryOnly` is load-bearing.
+    const deriveStubDir = join(projectDir, 'napi-derive-stub')
+    await mkdir(join(deriveStubDir, 'src'), { recursive: true })
+    await writeFile(
+      join(deriveStubDir, 'Cargo.toml'),
+      `[package]
+name = "napi-derive"
+version = "3.0.0"
+edition = "2021"
+
+[features]
+default = ["type-def"]
+type-def = []
+`,
+    )
+    await writeFile(join(deriveStubDir, 'src', 'lib.rs'), '')
+    const cargoTomlPath = join(projectDir, 'Cargo.toml')
+    await writeFile(
+      cargoTomlPath,
+      `${await readFile(cargoTomlPath, 'utf8')}
+[dependencies]
+napi-derive = { path = "napi-derive-stub" }
+`,
+    )
+
+    const cliRequire = createRequire(import.meta.url)
+    const emnapiVersion: string = cliRequire('emnapi/package.json').version
+    for (const pkg of ['@emnapi/core', '@emnapi/runtime']) {
+      const pkgDir = join(projectDir, 'node_modules', pkg)
+      await mkdir(pkgDir, { recursive: true })
+      await writeFile(
+        join(pkgDir, 'package.json'),
+        JSON.stringify({ name: pkg, version: emnapiVersion }),
+      )
+    }
+
+    await writeFile(
+      join(projectDir, 'package.json'),
+      JSON.stringify({
+        name: 'binary-only-crate',
+        version: '0.1.0',
+        napi: {
+          binaryName: 'binary-only-crate',
+          targets: [target, 'wasm32-wasip1-threads', 'wasm32-wasip1'],
+        },
+      }),
+    )
+
+    const distDir = join(projectDir, 'dist')
+    await mkdir(distDir, { recursive: true })
+
+    const targetDir = join(projectDir, 'target')
+    const nativeArtifactDir = join(targetDir, target, 'release')
+    await mkdir(nativeArtifactDir, { recursive: true })
+    await writeFile(
+      join(nativeArtifactDir, 'libbinary_only_crate.so'),
+      'fake native binary',
+    )
+
+    const wasiTarget = 'wasm32-wasip1'
+    const wasiArtifactDir = join(targetDir, wasiTarget, 'release')
+    await mkdir(wasiArtifactDir, { recursive: true })
+    await writeFile(
+      join(wasiArtifactDir, 'binary_only_crate.wasm'),
+      buildSyntheticWasiWasm({
+        memoryMinPages: 32,
+        stackPointer: 1_048_576,
+      }),
+    )
+
+    const preservedFiles = new Map<string, string>([
+      ['binding.cjs', '// sentinel root binding.cjs\n'],
+      ['binding.d.cts', '// sentinel root binding.d.cts\n'],
+      ['browser.js', '// sentinel browser.js\n'],
+      [
+        'binary-only-crate.wasi.cjs',
+        '// napi-rs-artifact-metadata:{"version":2,"rootEntry":"binding.cjs","exports":["foo"],"managedRootEntries":["browser.js","binding.cjs"]}\n// sentinel wasi.cjs\n',
+      ],
+      ['binary-only-crate.wasi.d.cts', '// sentinel wasi.d.cts\n'],
+      ['binary-only-crate.wasi-browser.js', '// sentinel wasi-browser.js\n'],
+      ['wasi-worker.mjs', '// sentinel wasi-worker.mjs\n'],
+      ['wasi-worker-browser.mjs', '// sentinel wasi-worker-browser.mjs\n'],
+      [
+        'binary-only-crate.wasip1.cjs',
+        '// napi-rs-artifact-metadata:{"version":2,"rootEntry":"binding.cjs","exports":["foo"],"managedRootEntries":["browser.js","binding.cjs"]}\n// sentinel wasip1.cjs\n',
+      ],
+      ['binary-only-crate.wasip1.d.cts', '// sentinel wasip1.d.cts\n'],
+      [
+        'binary-only-crate.wasip1-browser.js',
+        '// sentinel wasip1-browser.js\n',
+      ],
+      [
+        'binary-only-crate.wasip1-deferred.js',
+        '// sentinel wasip1-deferred.js\n',
+      ],
+      [
+        'binary-only-crate.wasip1-deferred.d.ts',
+        '// sentinel wasip1-deferred.d.ts\n',
+      ],
+    ])
+
+    const originalTypeDefFolder = process.env.NAPI_TYPE_DEF_TMP_FOLDER
+    const originalEnvSentinel = process.env.NAPI_BINARY_ONLY_ENV_SENTINEL
+    const originalStackSize = process.env.NAPI_WASI_STACK_SIZE
+
+    try {
+      delete process.env.NAPI_WASI_STACK_SIZE
+
+      // 0. Baseline non-binaryOnly build proves `enableTypeDef` is active for
+      //    this fixture and passes `NAPI_TYPE_DEF_TMP_FOLDER` to Cargo.
+      await (
+        await shim.run({
+          target,
+          targetDir,
+          jsBinding: 'binding.cjs',
+          dts: 'binding.d.cts',
+          cannedMetadata: true,
+        })
+      ).task
+      const baselineCalls = (await readRecordedCargoCalls(shim.argsDir))
+        .buildCalls
+      t.is(baselineCalls.length, 1)
+      t.regex(baselineCalls[0].env, /^NAPI_TYPE_DEF_TMP_FOLDER=.+/m)
+
+      for (const [name, content] of preservedFiles) {
+        await writeFile(join(distDir, name), content)
+      }
+
+      // Replace the source native artifact bytes after the baseline build so
+      // step 1 proves `--binary-only` actually publishes the fresh binary.
+      await writeFile(
+        join(nativeArtifactDir, 'libbinary_only_crate.so'),
+        'updated native binary',
+      )
+
+      // Keep both env vars active across `await task` (unlike `shim.run({ env })`,
+      // which restores before `task` spawns Cargo) so we prove the parent env is
+      // live at Cargo spawn time while `NAPI_TYPE_DEF_TMP_FOLDER` is stripped.
+      process.env.NAPI_TYPE_DEF_TMP_FOLDER = join(
+        projectDir,
+        'inherited-type-def',
+      )
+      process.env.NAPI_BINARY_ONLY_ENV_SENTINEL = 'active'
+
+      // 1. Native binary-only build
+      const nativeOutputs = await (
+        await shim.run({
+          target,
+          targetDir,
+          binaryOnly: true,
+          jsBinding: 'binding.cjs',
+          dts: 'binding.d.cts',
+        })
+      ).task
+      const nativeDest = join(distDir, 'binary-only-crate.linux-x64-gnu.node')
+      t.deepEqual(nativeOutputs, [{ kind: 'node', path: nativeDest }])
+      t.is(await readFile(nativeDest, 'utf8'), 'updated native binary')
+
+      // 2. WASI binary-only build
+      const wasiOutputs = await (
+        await shim.run({
+          target: wasiTarget,
+          targetDir,
+          binaryOnly: true,
+          jsBinding: 'binding.cjs',
+          dts: 'binding.d.cts',
+        })
+      ).task
+      const wasiDest = join(distDir, 'binary-only-crate.wasm32-wasip1.wasm')
+      const wasiDebugDest = join(
+        distDir,
+        'binary-only-crate.wasm32-wasip1.debug.wasm',
+      )
+      t.deepEqual(wasiOutputs, [{ kind: 'wasm', path: wasiDest }])
+      t.true(existsSync(wasiDest))
+      t.true(existsSync(wasiDebugDest))
+
+      // Every pre-existing JS/DTS/WASI loader file must remain completely untouched
+      for (const [name, expectedContent] of preservedFiles) {
+        t.is(
+          await readFile(join(distDir, name), 'utf8'),
+          expectedContent,
+          `${name} must remain untouched under --binary-only`,
+        )
+      }
+
+      // Cargo must not receive NAPI_TYPE_DEF_TMP_FOLDER under --binary-only
+      // even when the parent environment defines it.
+      const { buildCalls } = await readRecordedCargoCalls(shim.argsDir)
+      t.is(buildCalls.length, 3)
+      for (const call of buildCalls.slice(1)) {
+        t.regex(call.env, /^NAPI_BINARY_ONLY_ENV_SENTINEL=active$/m)
+        t.notRegex(call.env, /^NAPI_TYPE_DEF_TMP_FOLDER=/m)
+      }
+
+      // 3. A subsequent --binary-only WASI fallback (when wasm-tools fails on a
+      //    valid reactor with malformed DWARF) must retire the previous
+      //    .debug.wasm atomically while keeping JS/DTS/WASI loaders untouched.
+      const fallbackReactor = buildSyntheticWasiWasm({
+        memoryMinPages: 32,
+        stackPointer: 1_048_576,
+        customSections: [{ name: '.debug_info', payload: [0xff, 0xff] }],
+      })
+      await writeFile(
+        join(wasiArtifactDir, 'binary_only_crate.wasm'),
+        fallbackReactor,
+      )
+      const fallbackOutputs = await (
+        await shim.run({
+          target: wasiTarget,
+          targetDir,
+          binaryOnly: true,
+          jsBinding: 'binding.cjs',
+          dts: 'binding.d.cts',
+        })
+      ).task
+      t.deepEqual(fallbackOutputs, [{ kind: 'wasm', path: wasiDest }])
+      t.deepEqual(await readFile(wasiDest), Buffer.from(fallbackReactor))
+      t.false(
+        existsSync(wasiDebugDest),
+        'stale .debug.wasm must be retired when fallback emits raw .wasm only',
+      )
+      for (const [name, expectedContent] of preservedFiles) {
+        t.is(
+          await readFile(join(distDir, name), 'utf8'),
+          expectedContent,
+          `${name} must remain untouched after --binary-only WASI fallback`,
+        )
+      }
+      const afterFallbackCalls = (await readRecordedCargoCalls(shim.argsDir))
+        .buildCalls
+      t.is(afterFallbackCalls.length, 4)
+      t.regex(
+        afterFallbackCalls[3].env,
+        /^NAPI_BINARY_ONLY_ENV_SENTINEL=active$/m,
+      )
+      t.notRegex(afterFallbackCalls[3].env, /^NAPI_TYPE_DEF_TMP_FOLDER=/m)
+    } finally {
+      if (originalStackSize === undefined) {
+        delete process.env.NAPI_WASI_STACK_SIZE
+      } else {
+        process.env.NAPI_WASI_STACK_SIZE = originalStackSize
+      }
+      if (originalTypeDefFolder === undefined) {
+        delete process.env.NAPI_TYPE_DEF_TMP_FOLDER
+      } else {
+        process.env.NAPI_TYPE_DEF_TMP_FOLDER = originalTypeDefFolder
+      }
+      if (originalEnvSentinel === undefined) {
+        delete process.env.NAPI_BINARY_ONLY_ENV_SENTINEL
+      } else {
+        process.env.NAPI_BINARY_ONLY_ENV_SENTINEL = originalEnvSentinel
+      }
+      shim.restoreEnv()
+    }
+  },
+)
+
+test('--no-root-dts parses as boolean build option', (t) => {
+  const command = createBuildCommand(['--no-root-dts'])
+  t.is(command.getOptions().noRootDts, true)
+})
+
+posixOnly(
+  'noRootDts skips writing root declaration while preserving WASI declarations and loaders identically',
+  async (t) => {
+    const { projectDir } = t.context
+    const nativeTarget = 'x86_64-unknown-linux-gnu'
+    const wasiTarget = 'wasm32-wasip1'
+    const shim = await setupRecordingCargoProject(
+      t,
+      'no_root_dts_crate',
+      'no-root-dts-crate',
+    )
+
+    // Add a local offline `napi-derive` stub with `type-def` enabled so
+    // `enableTypeDef` is genuinely active.
+    const deriveStubDir = join(projectDir, 'napi-derive-stub')
+    await mkdir(join(deriveStubDir, 'src'), { recursive: true })
+    await writeFile(
+      join(deriveStubDir, 'Cargo.toml'),
+      `[package]
+name = "napi-derive"
+version = "3.0.0"
+edition = "2021"
+
+[features]
+default = ["type-def"]
+type-def = []
+`,
+    )
+    await writeFile(join(deriveStubDir, 'src', 'lib.rs'), '')
+    const cargoTomlPath = join(projectDir, 'Cargo.toml')
+    await writeFile(
+      cargoTomlPath,
+      `${await readFile(cargoTomlPath, 'utf8')}
+[dependencies]
+napi-derive = { path = "napi-derive-stub" }
+`,
+    )
+
+    // Teach the recorded cargo shim to emit a real `.type` file into
+    // `$NAPI_TYPE_DEF_TMP_FOLDER` so typegen generates non-empty `.d.ts` files.
+    const cargoPath = join(projectDir, 'bin', 'cargo')
+    const cargoScript = await readFile(cargoPath, 'utf8')
+    const patchedCargoScript = cargoScript.replace(
+      /\nexit 0\n$/,
+      `\nif [ -n "$NAPI_TYPE_DEF_TMP_FOLDER" ]; then
+  mkdir -p "$NAPI_TYPE_DEF_TMP_FOLDER"
+  printf '%s\\n' '{"kind":"fn","name":"sum","def":"function sum(a: number, b: number): number"}' > "$NAPI_TYPE_DEF_TMP_FOLDER/no_root_dts_crate"
+fi
+exit 0
+`,
+    )
+    t.not(
+      patchedCargoScript,
+      cargoScript,
+      'cargo shim must patch the final build exit 0',
+    )
+    await writeFile(cargoPath, patchedCargoScript)
+
+    const cliRequire = createRequire(import.meta.url)
+    const emnapiVersion: string = cliRequire('emnapi/package.json').version
+    for (const pkg of ['@emnapi/core', '@emnapi/runtime']) {
+      const pkgDir = join(projectDir, 'node_modules', pkg)
+      await mkdir(pkgDir, { recursive: true })
+      await writeFile(
+        join(pkgDir, 'package.json'),
+        JSON.stringify({ name: pkg, version: emnapiVersion }),
+      )
+    }
+
+    await writeFile(
+      join(projectDir, 'package.json'),
+      JSON.stringify({
+        name: 'no-root-dts-crate',
+        version: '0.1.0',
+        napi: {
+          binaryName: 'no-root-dts-crate',
+          targets: [nativeTarget, wasiTarget],
+          fallbackBinding: {
+            specifier: './webcontainer-fallback.cjs',
+            processVersion: 'webcontainer',
+          },
+        },
+      }),
+    )
+
+    const targetDir = join(projectDir, 'target')
+    const nativeArtifactDir = join(targetDir, nativeTarget, 'release')
+    const wasiArtifactDir = join(targetDir, wasiTarget, 'release')
+    await Promise.all([
+      mkdir(nativeArtifactDir, { recursive: true }),
+      mkdir(wasiArtifactDir, { recursive: true }),
+    ])
+    await Promise.all([
+      writeFile(
+        join(nativeArtifactDir, 'libno_root_dts_crate.so'),
+        'fake native binary',
+      ),
+      writeFile(
+        join(wasiArtifactDir, 'no_root_dts_crate.wasm'),
+        buildSyntheticWasiWasm({
+          memoryMinPages: 32,
+          stackPointer: 1_048_576,
+        }),
+      ),
+    ])
+
+    const distDir = join(projectDir, 'dist')
+    const dtsHeader = `import type { Helper } from './types.js'\n`
+    const nestedDts = 'nested/binding.d.cts'
+    const rootDtsPath = join(distDir, nestedDts)
+
+    try {
+      // 1. Baseline WASI build WITH root dts written.
+      const baselineOutputs = await (
+        await shim.run({
+          target: wasiTarget,
+          targetDir,
+          jsBinding: 'binding.cjs',
+          dts: nestedDts,
+          dtsHeader,
+          cannedMetadata: true,
+        })
+      ).task
+      t.true(
+        baselineOutputs.some(
+          (output) => output.kind === 'dts' && output.path === rootDtsPath,
+        ),
+      )
+
+      const wasiFiles = [
+        'no-root-dts-crate.wasip1.d.cts',
+        'no-root-dts-crate.wasip1-deferred.d.ts',
+        'no-root-dts-crate.wasip1.cjs',
+        'no-root-dts-crate.wasip1-browser.js',
+        'no-root-dts-crate.wasip1-deferred.js',
+        'binding.cjs',
+      ]
+      const baselineContents = new Map<string, string>()
+      for (const file of wasiFiles) {
+        baselineContents.set(file, await readFile(join(distDir, file), 'utf8'))
+      }
+      // Verify emitted type definitions (`export declare function sum`), relative
+      // import rebasing (`./nested/types.js`), and fallbackBinding in binding.cjs.
+      t.true(
+        baselineContents
+          .get('no-root-dts-crate.wasip1.d.cts')!
+          .includes(
+            'export declare function sum(a: number, b: number): number',
+          ),
+      )
+      t.true(
+        baselineContents
+          .get('binding.cjs')!
+          .includes('module.exports.sum = nativeBinding.sum'),
+      )
+      t.true(
+        baselineContents
+          .get('no-root-dts-crate.wasip1.d.cts')!
+          .includes('./nested/types.js'),
+      )
+      t.true(
+        baselineContents
+          .get('binding.cjs')!
+          .includes("process.versions['webcontainer']"),
+      )
+      t.true(
+        baselineContents
+          .get('binding.cjs')!
+          .includes("require('./webcontainer-fallback.cjs')"),
+      )
+
+      // 2. Delete all baseline generated WASI/binding files, replace root dts
+      //    with a sentinel, and run WASI build with `noRootDts: true` so the
+      //    parity check proves every file was genuinely re-emitted without root dts.
+      const sentinel = '// preserved root binding.d.cts\n'
+      await Promise.all([
+        ...wasiFiles.map((file) => rm(join(distDir, file), { force: true })),
+        rm(join(distDir, 'wasi-worker.mjs'), { force: true }),
+        rm(join(distDir, 'wasi-worker-browser.mjs'), { force: true }),
+      ])
+      await writeFile(rootDtsPath, sentinel)
+
+      const noRootDtsWasiOutputs = await (
+        await shim.run({
+          target: wasiTarget,
+          targetDir,
+          jsBinding: 'binding.cjs',
+          dts: nestedDts,
+          dtsHeader,
+          noRootDts: true,
+        })
+      ).task
+
+      t.false(
+        noRootDtsWasiOutputs.some((output) => output.path === rootDtsPath),
+        'root dts must be omitted from outputs under --no-root-dts',
+      )
+      t.is(
+        await readFile(rootDtsPath, 'utf8'),
+        sentinel,
+        'existing root dts must remain untouched under --no-root-dts',
+      )
+      for (const file of wasiFiles) {
+        t.is(
+          await readFile(join(distDir, file), 'utf8'),
+          baselineContents.get(file),
+          `${file} must match baseline byte-for-byte under --no-root-dts`,
+        )
+      }
+
+      // 3. Native build with `noRootDts: true` also leaves root dts untouched and omitted.
+      const noRootDtsNativeOutputs = await (
+        await shim.run({
+          target: nativeTarget,
+          targetDir,
+          jsBinding: 'binding.cjs',
+          dts: nestedDts,
+          dtsHeader,
+          noRootDts: true,
+        })
+      ).task
+      t.false(
+        noRootDtsNativeOutputs.some((output) => output.path === rootDtsPath),
+        'root dts must be omitted from native outputs under --no-root-dts',
+      )
+      t.true(
+        noRootDtsNativeOutputs.some(
+          (output) =>
+            output.kind === 'node' &&
+            output.path ===
+              join(distDir, 'no-root-dts-crate.linux-x64-gnu.node'),
+        ),
+      )
+      t.true(
+        noRootDtsNativeOutputs.some(
+          (output) =>
+            output.kind === 'js' &&
+            output.path === join(distDir, 'binding.cjs'),
+        ),
+      )
+      t.is(
+        await readFile(rootDtsPath, 'utf8'),
+        sentinel,
+        'existing root dts must remain untouched after native build with --no-root-dts',
+      )
+    } finally {
+      shim.restoreEnv()
+    }
   },
 )

@@ -8,11 +8,27 @@ name = "napi-async-runtime"
 readme = "README.md"
 repository = "https://github.com/napi-rs/napi-rs"
 rust-version.workspace = true
-version = "0.2.10"
+version = "0.2.11"
 
 [features]
 default = ["napi"]
-napi = ["dep:napi", "dep:napi-derive"]
+napi = ["napi-backend", "napi-task-host", "napi-timer-host", "napi-js-config"]
+napi-backend = ["dep:napi", "dep:napi-derive"]
+# Exports contract version 4's task-host functions WITHOUT `registerTimerHost`
+# or `unregisterTimerHost`. Standard contract-v4 tooling requires all 7 exports:
+# `@napi-rs/cli`'s `napi.wasm.asyncRuntime` build check rejects missing timer
+# exports when generating WASI loaders with `type-def` metadata (and defers to
+# load-time checks without `type-def` or under `--binary-only`),
+# `@napi-rs/async-runtime`'s `installCurrentThreadHosts` throws
+# `BindingMismatchError`, and the deferred workerd loader's
+# `registerWorkerdTimerHost` throws `TypeError` when host timers are available.
+# Addons using standard loaders must pair `napi-task-host` with either
+# `napi-timer-host` (full JS timer relay) or `napi-timer-host-stub` (record-only
+# stub); enable `napi-task-host` alone only for custom/manual task-host wiring.
+napi-task-host = ["napi-backend"]
+napi-timer-host = ["napi-task-host"]
+napi-timer-host-stub = ["napi-task-host"]
+napi-js-config = ["napi-backend"]
 
 [dependencies]
 arc-swap = "1"
@@ -22,14 +38,14 @@ rustc-hash = "2"
 
 [dependencies.napi]
 path = "../napi"
-version = "3.16.2"
+version = "3.16.3"
 default-features = false
 features = ["napi4", "async-runtime"]
 optional = true
 
 [dependencies.napi-derive]
 path = "../macro"
-version = "3.7.1"
+version = "3.7.2"
 default-features = false
 features = ["type-def"]
 optional = true
@@ -60,6 +76,6 @@ napi-sys = { path = "../sys", version = "3.4.1", default-features = false }
 # never reference this crate, so it is excluded there rather than compiled and
 # then dropped by the linker.
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
-napi = { path = "../napi", version = "3.16.2", default-features = false, features = [
+napi = { path = "../napi", version = "3.16.3", default-features = false, features = [
   "dyn-symbols",
 ] }

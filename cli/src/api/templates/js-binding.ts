@@ -1,4 +1,8 @@
-import { wasiLoaderSuffix } from '../../utils/index.js'
+import {
+  type FallbackBindingConfig,
+  normalizeFallbackBinding,
+  wasiLoaderSuffix,
+} from '../../utils/index.js'
 
 import {
   assertBindingTargetIdentFree,
@@ -6,6 +10,18 @@ import {
   NAPI_BINDING_TARGET_EXPORT,
   NAPI_BINDING_TARGET_STAMP_FN,
 } from './binding-target.js'
+
+/**
+ * Strip SemVer 2.0 build metadata (`+...`) before version equality checks.
+ *
+ * Per SemVer 2.0 §10, build metadata does not affect version equality, and
+ * `npm pack` / `pnpm pack` strip `+...` metadata from published `package.json`
+ * manifests.
+ */
+export function stripSemverBuildMetadata(version: string): string {
+  const plusIndex = version.indexOf('+')
+  return plusIndex > 0 ? version.slice(0, plusIndex) : version
+}
 
 function resolveWasiFlavors(wasiFlavors?: string[]): string[] {
   return wasiFlavors && wasiFlavors.length > 0 ? wasiFlavors : ['wasm32-wasi']
@@ -61,7 +77,7 @@ function createWasiFallbackChain(
           ? `
         if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
           const bindingPackageVersion = require('${specifier}/package.json').version
-          if (bindingPackageVersion !== '${packageVersion}') {
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '${packageVersion}') {
             throw new Error(\`WASI binding package version mismatch, expected ${packageVersion} but got \${bindingPackageVersion}. You can reinstall dependencies to fix this issue.\`)
           }
         }`
@@ -126,6 +142,41 @@ function createWasiFallbackChain(
 ${chain}`
 }
 
+function escapeSingleQuotedJsString(value: string): string {
+  return value
+    .replaceAll('\\', '\\\\')
+    .replaceAll("'", "\\'")
+    .replaceAll('\n', '\\n')
+    .replaceAll('\r', '\\r')
+    .replaceAll('\u2028', '\\u2028')
+    .replaceAll('\u2029', '\\u2029')
+}
+
+function createFallbackBindingHook(
+  fallbackBinding?: string | FallbackBindingConfig,
+): string {
+  const normalized = normalizeFallbackBinding(fallbackBinding)
+  if (!normalized) {
+    return ''
+  }
+  const escapedSpecifier = escapeSingleQuotedJsString(normalized.specifier)
+  const condition = normalized.processVersion
+    ? `!nativeBinding && typeof process === 'object' && process !== null && process.versions && process.versions['${escapeSingleQuotedJsString(normalized.processVersion)}']`
+    : 'nativeBinding == null'
+  return `
+if (${condition}) {
+  try {
+    const __napiFallbackBinding = require('${escapedSpecifier}')
+    if (__napiFallbackBinding) {
+      nativeBinding = __napiFallbackBinding
+    }
+  } catch (e) {
+    loadErrors.push(e)
+  }
+}
+`
+}
+
 export function createCjsBinding(
   localName: string,
   pkgName: string,
@@ -133,6 +184,7 @@ export function createCjsBinding(
   packageVersion?: string,
   wasiFlavors?: string[],
   localWasiName?: string,
+  fallbackBinding?: string | FallbackBindingConfig,
 ): string {
   assertBindingTargetIdentFree(idents)
   return `${bindingHeader}
@@ -142,6 +194,7 @@ ${createCommonBinding(
   packageVersion,
   wasiFlavors,
   localWasiName,
+  fallbackBinding,
 )}
 ${BINDING_TARGET_STAMP_HELPER}
 // Stamp before the alias, not after. The guard only reads \`nativeBinding\`
@@ -174,6 +227,7 @@ export function createEsmBinding(
   packageVersion?: string,
   wasiFlavors?: string[],
   localWasiName?: string,
+  fallbackBinding?: string | FallbackBindingConfig,
 ): string {
   assertBindingTargetIdentFree(idents)
   // Both branches must carry it, or a zero-ident package silently loses the
@@ -196,6 +250,7 @@ ${createCommonBinding(
   packageVersion,
   wasiFlavors,
   localWasiName,
+  fallbackBinding,
 )}
 ${exportsCode}
 `
@@ -212,7 +267,12 @@ function createCommonBinding(
   packageVersion?: string,
   wasiFlavors?: string[],
   localWasiName?: string,
+  fallbackBinding?: string | FallbackBindingConfig,
 ): string {
+  const expectedVersion = packageVersion
+    ? stripSemverBuildMetadata(packageVersion)
+    : undefined
+
   function requireTuple(tuple: string, identSize = 8) {
     const identLow = ' '.repeat(identSize - 2)
     const ident = ' '.repeat(identSize)
@@ -221,11 +281,12 @@ function createCommonBinding(
     const localLoad = `return require('./${localName}.${tuple}.node')`
     const pkgLoad = `return require('${pkgName}-${tuple}')`
     const versionCheck = packageVersion
+    const versionCheck = expectedVersion
       ? `
 ${identLow}try {
 ${ident}const bindingPackageVersion = require('${pkgName}-${tuple}/package.json').version
-${ident}if (bindingPackageVersion !== '${packageVersion}' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-${ident}  throw new Error(\`Native binding package version mismatch, expected ${packageVersion} but got \${bindingPackageVersion}. You can reinstall dependencies to fix this issue.\`)
+${ident}if (__napiStripBuildMetadata(bindingPackageVersion) !== '${expectedVersion}' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+${ident}  throw new Error(\`Native binding package version mismatch, expected ${expectedVersion} but got \${bindingPackageVersion}. You can reinstall dependencies to fix this issue.\`)
 ${ident}}
 ${ident}${pkgLoad}
 ${identLow}} catch (e) {
@@ -245,7 +306,18 @@ ${identLow}}${versionCheck}`
   }
 
   const flavors = resolveWasiFlavors(wasiFlavors)
+  const stripBuildMetadataHelper = expectedVersion
+    ? `
+const __napiStripBuildMetadata = (version) => {
+  if (typeof version !== 'string') {
+    return version
+  }
+  const plusIndex = version.indexOf('+')
+  return plusIndex > 0 ? version.slice(0, plusIndex) : version
+}`
+    : ''
 
+  const fallbackBindingHook = createFallbackBindingHook(fallbackBinding)
   return `const { readFileSync } = require('fs')
 let nativeBinding = null
 // Which artifact actually loaded. The WASI fallback chain overwrites it with
@@ -257,7 +329,7 @@ let __napiLoadedBindingTarget = 'native'
 // the load-failure block compares it with \`nativeBinding\` to tell a binding
 // this loader loaded from one that code outside it put in its place.
 let __napiRequiredNativeBinding = null
-const loadErrors = []
+const loadErrors = []${stripBuildMetadataHelper}
 
 const isMusl = () => {
   let musl = false
@@ -483,7 +555,7 @@ ${createWasiFallbackChain(
   localName,
   pkgName,
   flavors,
-  packageVersion,
+  expectedVersion,
   localWasiName,
 )}
   if (
@@ -505,7 +577,7 @@ ${createWasiFallbackChain(
     throw error
   }
 }
-
+${fallbackBindingHook}
 if (!nativeBinding) {
   if (loadErrors.length > 0) {
     const error = new Error(

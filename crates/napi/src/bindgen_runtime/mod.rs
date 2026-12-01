@@ -1,4 +1,5 @@
 use std::ffi::c_void;
+use std::ptr;
 use std::sync::Arc;
 
 pub use callback_info::*;
@@ -16,7 +17,7 @@ pub use native_borrow::*;
 pub use type_tag::*;
 
 use super::sys;
-use crate::{Error, JsError, Result, Status};
+use crate::{check_status, Error, JsError, Result, Status};
 
 #[cfg(any(feature = "tokio_rt", feature = "async-runtime"))]
 pub mod async_iterator;
@@ -63,26 +64,28 @@ pub(crate) fn catch_unwind_safely(f: impl FnOnce()) {
   }
 }
 
+/// Shared teardown for a wrapped `#[napi]` class instance, used by both the GC
+/// finalizer (`raw_finalize_unchecked`) and explicit disposal (`dispose_class_instance`).
+///
+/// Removes the `REFERENCE_MAP` entry, runs `finalize_callbacks` (dropping any
+/// `SharedReference` child views `S` while `T` is still alive), runs
+/// `ObjectFinalize::finalize(self, env)` (dropping `T`), deletes `object_ref`,
+/// and frees any ZST placeholder last.
+///
 /// # Safety
 ///
-/// called when node wrapper objects destroyed
-#[doc(hidden)]
-pub(crate) unsafe extern "C" fn raw_finalize_unchecked<T: ObjectFinalize>(
+/// `finalize_data` must be a live wrapped class pointer for `T` that will not be
+/// finalized again, and `env` must be its live owning `napi_env` on the JS thread.
+pub(crate) unsafe fn finalize_class_instance<T: ObjectFinalize>(
   env: sys::napi_env,
   finalize_data: *mut c_void,
-  _finalize_hint: *mut c_void,
-) {
-  let data: Box<T> = unsafe { Box::from_raw(finalize_data.cast()) };
-  // Remove the `REFERENCE_MAP` entry and run the reference bookkeeping
-  // *regardless* of whether the user `finalize()` returns `Err`, so an errored
-  // finalize can never leave a stale entry keyed on the just-freed pointer. The
-  // finalize error (if any) is thrown last, after cleanup. The success path is
-  // unchanged.
+) -> Result<()> {
+  // Remove the `REFERENCE_MAP` entry first so neither child finalizers nor
+  // `ObjectFinalize::finalize` can observe a stale entry keyed on `finalize_data`.
   let ref_entry = REFERENCE_MAP
     .with(|cell| cell.borrow_mut(|reference_map| reference_map.remove(&finalize_data)));
-  let finalize_result = data.finalize(Env::from_raw(env));
 
-  if let Some(RefEntry {
+  let ref_val = if let Some(RefEntry {
     info: (_, ref_val, finalize_callbacks_ptr),
     ..
   }) = ref_entry
@@ -92,15 +95,27 @@ pub(crate) unsafe extern "C" fn raw_finalize_unchecked<T: ObjectFinalize>(
     #[cfg(all(debug_assertions, not(target_family = "wasm")))]
     {
       let rc_strong_count = Arc::strong_count(&finalize_callbacks_rc);
-      // If `Arc` strong count is 2, it means the finalize of referenced `Object` is called before the `fn drop` of the `Reference`
-      // It always happened on exiting process
-      // In general, the `fn drop` would happen first
+      // If `Arc` strong count is 2, either the finalize of a referenced `Object`
+      // ran before `Reference::drop` (process exit), or `Reference::drop` is
+      // completing a deferred disposal and its own `Arc` field drops next.
       if rc_strong_count != 1 && rc_strong_count != 2 {
         eprintln!("Arc strong count is: {rc_strong_count}, it should be 1 or 2");
       }
     }
+    // Drop `SharedReference` child views `S` (which borrow `&T`) BEFORE
+    // reconstructing `Box<T>` and dropping `T`.
     let finalize = unsafe { Box::from_raw(finalize_callbacks_rc.get()) };
     finalize();
+    drop(finalize_callbacks_rc);
+    Some(ref_val)
+  } else {
+    None
+  };
+
+  let data: Box<T> = unsafe { Box::from_raw(finalize_data.cast()) };
+  let finalize_result = data.finalize(Env::from_raw(env));
+
+  if let Some(ref_val) = ref_val {
     let delete_reference_status = unsafe { sys::napi_delete_reference(env, ref_val) };
     debug_assert!(
       delete_reference_status == sys::Status::napi_ok,
@@ -109,14 +124,317 @@ pub(crate) unsafe extern "C" fn raw_finalize_unchecked<T: ObjectFinalize>(
     );
   }
 
-  if let Err(err) = finalize_result {
-    let e: JsError = err.into();
-    unsafe { e.throw_into(env) };
-  }
-
   // Released last so the address cannot be reused while the `REFERENCE_MAP`
   // entry keyed on it is still being torn down.
   unsafe { free_empty_class_placeholder::<T>(finalize_data) };
+
+  finalize_result
+}
+
+/// Throws `err` from a deferred `ObjectFinalize::finalize` call only when `env`
+/// does not already have a pending exception, so a method's own error is never
+/// clobbered.
+pub(crate) fn throw_deferred_finalize_error(env: sys::napi_env, err: Error) {
+  if env.is_null() {
+    return;
+  }
+  let mut is_pending = false;
+  let check = unsafe { sys::napi_is_exception_pending(env, &mut is_pending) };
+  if check == sys::Status::napi_ok && !is_pending {
+    unsafe { JsError::from(err).throw_into(env) };
+  }
+}
+
+pub(crate) enum DeferredBatchError {
+  JsException(sys::napi_env, sys::napi_value),
+  RustError(sys::napi_env, Error),
+}
+
+/// Runs a batch of deferred `#[napi(disposable)]` finalizers so that each one
+/// starts with no JS exception pending on `env`. A pending exception fails the
+/// finalizers' Node-API calls with `Status::PendingException`: the exception of
+/// the callback whose borrows held the values (its glue throws before the
+/// deferred finalizers run), or one an earlier finalizer threw.
+pub(crate) struct DeferredDisposeBatch {
+  throw_on_err: bool,
+  /// The first non-null env the batch ran on, and the exception that was
+  /// pending on it then. That exception is taken off `env` before the first
+  /// finalizer runs and thrown again by `finish`, over any finalizer error.
+  first_env: Option<(sys::napi_env, Option<sys::napi_value>)>,
+  first_err: Option<DeferredBatchError>,
+}
+
+fn is_exception_pending(env: sys::napi_env) -> bool {
+  let mut is_pending = false;
+  let status = unsafe { sys::napi_is_exception_pending(env, &mut is_pending) };
+  status == sys::Status::napi_ok && is_pending
+}
+
+impl DeferredDisposeBatch {
+  pub(crate) fn new(throw_on_err: bool) -> Self {
+    Self {
+      throw_on_err,
+      first_env: None,
+      first_err: None,
+    }
+  }
+
+  /// On the first non-null env, takes the exception pending on it, if any, off
+  /// `env` and keeps it for `finish`. Probes once per batch, and only when a
+  /// deferred finalizer runs, so a call without a deferred disposal never does.
+  fn take_pending_exception(&mut self, env: sys::napi_env) {
+    if env.is_null() || self.first_env.is_some() {
+      return;
+    }
+    let mut saved = None;
+    if is_exception_pending(env) {
+      let mut exc = ptr::null_mut();
+      if unsafe { sys::napi_get_and_clear_last_exception(env, &mut exc) } != sys::Status::napi_ok {
+        // Left in place: `env_keeps_pending_exception` reports it.
+        return;
+      }
+      saved = Some(exc);
+    }
+    self.first_env = Some((env, saved));
+  }
+
+  /// Whether `env` has a pending exception the batch did not take, which the
+  /// isolation below must leave alone: the first env's was taken (or there was
+  /// none), so only another env, or one whose exception could not be taken.
+  fn env_keeps_pending_exception(&self, env: sys::napi_env) -> bool {
+    if env.is_null() {
+      return false;
+    }
+    if matches!(self.first_env, Some((first, _)) if first == env) {
+      return false;
+    }
+    is_exception_pending(env)
+  }
+
+  pub(crate) unsafe fn run(
+    &mut self,
+    env: sys::napi_env,
+    ptr: *mut c_void,
+    finalize: unsafe fn(sys::napi_env, *mut c_void) -> Result<()>,
+    has_more: bool,
+  ) {
+    self.take_pending_exception(env);
+    let has_saved_exception = matches!(self.first_env, Some((_, Some(_))));
+    // Clear what a finalizer throws when a later finalizer still has to run, at
+    // teardown, after an earlier error, or when `finish` has to throw the saved
+    // exception again.
+    let need_js_exception_isolation =
+      has_more || !self.throw_on_err || self.first_err.is_some() || has_saved_exception;
+    let had_preexisting = if need_js_exception_isolation {
+      self.env_keeps_pending_exception(env)
+    } else {
+      false
+    };
+
+    let result = unsafe { finalize(env, ptr) };
+
+    if need_js_exception_isolation
+      && !had_preexisting
+      && !env.is_null()
+      && is_exception_pending(env)
+    {
+      let mut exc = ptr::null_mut();
+      if unsafe { sys::napi_get_and_clear_last_exception(env, &mut exc) } == sys::Status::napi_ok {
+        if self.throw_on_err && self.first_err.is_none() {
+          self.first_err = Some(DeferredBatchError::JsException(env, exc));
+        }
+        return;
+      }
+    }
+
+    if self.throw_on_err && self.first_err.is_none() {
+      if let Err(err) = result {
+        self.first_err = Some(DeferredBatchError::RustError(env, err));
+      }
+    }
+  }
+
+  pub(crate) fn finish(self) {
+    if let Some((env, Some(exc))) = self.first_env {
+      // The exception that was pending before the batch wins over the
+      // finalizers' errors, as it did when it was left in place.
+      unsafe { sys::napi_throw(env, exc) };
+      return;
+    }
+    match self.first_err {
+      Some(DeferredBatchError::JsException(env, exc)) => {
+        if !env.is_null() && !is_exception_pending(env) {
+          unsafe { sys::napi_throw(env, exc) };
+        }
+      }
+      Some(DeferredBatchError::RustError(env, err)) => {
+        throw_deferred_finalize_error(env, err);
+      }
+      None => {}
+    }
+  }
+}
+
+/// `[Symbol.dispose]()` implementation generated for `#[napi(disposable)]` classes.
+///
+/// Detaches the JS wrapper immediately via `napi_remove_wrap` (so GC never runs
+/// the finalizer), then wraps the object again with a disposed sentinel and no
+/// finalizer (see `class_identity.rs`). The sentinel marks the instance as
+/// disposed for every later unwrap and `[Symbol.dispose]()` call, and it stops
+/// any other `napi_wrap` from attaching a payload that would then be read as `T`.
+/// If no Rust borrows, `ClassInstance` pins, or `Reference<T>` handles are live,
+/// runs `ObjectFinalize::finalize` and drops `T` synchronously; otherwise marks
+/// the `REFERENCE_MAP` entry disposed and defers finalization until the last
+/// active hold releases.
+///
+/// # Safety
+///
+/// Must only be registered as the `[Symbol.dispose]` method of the `#[napi(disposable)]`
+/// class `T`.
+#[doc(hidden)]
+pub unsafe fn dispose_class_instance<T: ObjectFinalize + MaybeTypeTag + 'static>(
+  env: sys::napi_env,
+  cb: sys::napi_callback_info,
+  js_name_nul: &'static str,
+) -> sys::napi_value {
+  let _napi_native_borrow_barrier = NativeBorrowBarrier::new();
+  match unsafe { dispose_class_instance_inner::<T>(env, cb, js_name_nul) } {
+    Ok(val) => val,
+    Err(err) => {
+      unsafe { JsError::from(err).throw_into(env) };
+      ptr::null_mut()
+    }
+  }
+}
+
+unsafe fn dispose_class_instance_inner<T: ObjectFinalize + MaybeTypeTag + 'static>(
+  env: sys::napi_env,
+  cb: sys::napi_callback_info,
+  js_name_nul: &'static str,
+) -> Result<sys::napi_value> {
+  let mut this = ptr::null_mut();
+  check_status!(
+    unsafe { sys::napi_get_cb_info(env, cb, &mut 0, ptr::null_mut(), &mut this, ptr::null_mut()) },
+    "Failed to initialize [Symbol.dispose] call"
+  )?;
+
+  let js_name = js_name_nul.trim_end_matches('\0');
+  let mut wrapped_val: *mut c_void = ptr::null_mut();
+  let unwrap_status = unsafe { sys::napi_unwrap(env, this, &mut wrapped_val) };
+  if unwrap_status != sys::Status::napi_ok {
+    if unwrap_status == sys::Status::napi_pending_exception {
+      return Ok(ptr::null_mut());
+    }
+    // A disposed instance is still wrapped (with its sentinel).
+    return Err(class_identity::wrong_class_error(js_name));
+  }
+
+  if class_identity::is_disposed_sentinel(wrapped_val) {
+    // Disposed already. Check the class first, so a disposed instance of another
+    // class is still rejected as the wrong receiver.
+    #[cfg(all(feature = "napi8", not(target_family = "wasm")))]
+    unsafe {
+      validate_type_tag(env, this, &T::type_tag(), js_name)?;
+    }
+    #[cfg(not(all(feature = "napi8", not(target_family = "wasm"))))]
+    if !class_identity::is_disposed_sentinel_of::<T>(wrapped_val) {
+      return Err(class_identity::wrong_class_error(js_name));
+    }
+    // `[Symbol.dispose]()` is idempotent.
+    let mut undef = ptr::null_mut();
+    check_status!(
+      unsafe { sys::napi_get_undefined(env, &mut undef) },
+      "Failed to get undefined"
+    )?;
+    return Ok(undef);
+  }
+
+  // Validate class identity before detaching so a spoofed receiver of another
+  // class or an untracked `env.wrap` object can never be removed or finalized as `T`.
+  #[cfg(all(feature = "napi8", not(target_family = "wasm")))]
+  let sentinel = unsafe {
+    validate_type_tag(env, this, &T::type_tag(), js_name)?;
+    class_identity::disposed_sentinel()
+  };
+  #[cfg(not(all(feature = "napi8", not(target_family = "wasm"))))]
+  let sentinel = class_identity::disposed_sentinel(
+    class_identity::check_class_identity_for_dispose::<T>(wrapped_val, js_name)?,
+  );
+
+  // Detach wrapper and reset the GC finalizer so GC will never run
+  // `raw_finalize_unchecked` later, while preserving `object_ref` if any
+  // `Reference<T>` still exists.
+  let mut detached: *mut c_void = ptr::null_mut();
+  check_status!(
+    unsafe { sys::napi_remove_wrap(env, this, &mut detached) },
+    "Failed to detach disposed instance of class `{}`",
+    js_name
+  )?;
+
+  // Wrap the sentinel at once, before any JS can run (re-entrant calls inside
+  // `ObjectFinalize::finalize` must see the instance as disposed too). No
+  // finalizer: the sentinel owns nothing. Right after a successful
+  // `napi_remove_wrap` this cannot fail (no pending exception, not wrapped); if
+  // it does, the disposal still finishes so `T` is not leaked, and the error is
+  // reported after it.
+  let sentinel_status =
+    unsafe { sys::napi_wrap(env, this, sentinel, None, ptr::null_mut(), ptr::null_mut()) };
+
+  let has_live_refs = REFERENCE_MAP.with(|cell| {
+    cell.borrow_mut(|map| {
+      map.get(&wrapped_val).is_some_and(|entry| {
+        let arc = std::mem::ManuallyDrop::new(unsafe { Arc::from_raw(entry.info.2) });
+        Arc::strong_count(&arc) > 1
+      })
+    })
+  });
+
+  if native_borrow::schedule_or_defer_dispose(
+    env,
+    wrapped_val,
+    has_live_refs,
+    finalize_class_instance::<T>,
+  ) {
+    // Prevent `WeakReference<T>` from resurrecting the dying instance while
+    // active borrows, `ClassInstance` pins, or `Reference<T>` handles remain.
+    REFERENCE_MAP.with(|cell| {
+      cell.borrow_mut(|map| {
+        if let Some(entry) = map.get_mut(&wrapped_val) {
+          entry.disposed = true;
+        }
+      })
+    });
+  } else {
+    unsafe { finalize_class_instance::<T>(env, wrapped_val) }?;
+  }
+
+  check_status!(
+    sentinel_status,
+    "Failed to mark disposed instance of class `{}`",
+    js_name
+  )?;
+
+  let mut undef = ptr::null_mut();
+  check_status!(
+    unsafe { sys::napi_get_undefined(env, &mut undef) },
+    "Failed to get undefined"
+  )?;
+  Ok(undef)
+}
+
+/// # Safety
+///
+/// called when node wrapper objects destroyed
+#[doc(hidden)]
+pub(crate) unsafe extern "C" fn raw_finalize_unchecked<T: ObjectFinalize>(
+  env: sys::napi_env,
+  finalize_data: *mut c_void,
+  _finalize_hint: *mut c_void,
+) {
+  if let Err(err) = unsafe { finalize_class_instance::<T>(env, finalize_data) } {
+    let e: JsError = err.into();
+    unsafe { e.throw_into(env) };
+  }
 }
 
 /// # Safety

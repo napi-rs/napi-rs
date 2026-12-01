@@ -1,13 +1,18 @@
 use std::{
-  cell::RefCell,
-  collections::HashMap,
+  cell::{Cell, RefCell},
+  collections::{hash_map::Entry, HashMap},
+  ffi::c_void,
   ptr,
-  sync::{Arc, LazyLock, Mutex, MutexGuard},
+  sync::{Arc, Mutex, MutexGuard},
   thread::{self, ThreadId},
 };
 
 #[cfg(all(feature = "napi4", not(feature = "noop")))]
-use crate::bindgen_runtime::module_register::{custom_gc_handle_for_env, CustomGcHandle};
+use crate::bindgen_runtime::module_register::{
+  custom_gc_handle_for_env, CustomGcHandle, DeferredDisposeItem,
+};
+use rustc_hash::FxBuildHasher;
+
 use crate::{sys, Error, Result, Status};
 
 #[derive(Clone, Copy)]
@@ -16,25 +21,155 @@ enum NativeBorrowKind {
   Exclusive,
 }
 
+struct PendingDispose {
+  ptr: *mut c_void,
+  finalize: unsafe fn(sys::napi_env, *mut c_void) -> Result<()>,
+  owner_env: sys::napi_env,
+  owner_thread: ThreadId,
+  #[cfg(all(feature = "napi4", not(feature = "noop")))]
+  custom_gc: Option<Arc<CustomGcHandle>>,
+}
+
+// SAFETY: `ptr` and `owner_env` are only ever passed to `finalize` on `owner_thread`
+// with a verified-live `owner_env`, or delegated to `custom_gc` which runs `finalize`
+// on `owner_thread` with the live env from its TSFN / cleanup / sentinel callback.
+unsafe impl Send for PendingDispose {}
+
 #[derive(Default)]
 struct NativeBorrowState {
   shared: usize,
   exclusive: bool,
+  dispose_pins: usize,
+  has_live_refs: bool,
+  // Boxed: every borrow of every class inserts and removes one state, and only a
+  // deferred `#[napi(disposable)]` disposal sets this.
+  pending_dispose: Option<Box<PendingDispose>>,
 }
 
-static NATIVE_BORROWS: LazyLock<Mutex<HashMap<usize, NativeBorrowState>>> =
-  LazyLock::new(|| Mutex::new(HashMap::new()));
+impl NativeBorrowState {
+  fn release_borrow(&mut self, kind: NativeBorrowKind) {
+    match kind {
+      NativeBorrowKind::Shared => {
+        self.shared = self
+          .shared
+          .checked_sub(1)
+          .expect("native shared borrow count underflow");
+      }
+      NativeBorrowKind::Exclusive => self.exclusive = false,
+    }
+  }
+
+  fn release_dispose_pin(&mut self) {
+    self.dispose_pins = self
+      .dispose_pins
+      .checked_sub(1)
+      .expect("native dispose pin count underflow");
+  }
+
+  fn is_unheld(&self) -> bool {
+    self.shared == 0 && !self.exclusive && self.dispose_pins == 0 && !self.has_live_refs
+  }
+}
+
+type NativeBorrowMap = HashMap<usize, NativeBorrowState, FxBuildHasher>;
+
+const NATIVE_BORROW_SHARDS: usize = 64;
+
+#[repr(align(128))]
+struct NativeBorrowShard(Mutex<NativeBorrowMap>);
+
+static NATIVE_BORROWS: [NativeBorrowShard; NATIVE_BORROW_SHARDS] =
+  [const { NativeBorrowShard(Mutex::new(HashMap::with_hasher(FxBuildHasher))) };
+    NATIVE_BORROW_SHARDS];
+
+fn native_borrows(key: usize) -> MutexGuard<'static, NativeBorrowMap> {
+  // Hash in u64 so the 64-bit constant also fits on 32-bit targets; the shard
+  // index is below `NATIVE_BORROW_SHARDS`, so the cast back cannot truncate.
+  let shard = (((key as u64) >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    >> (u64::BITS - NATIVE_BORROW_SHARDS.trailing_zeros())) as usize;
+  NATIVE_BORROWS[shard]
+    .0
+    .lock()
+    .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+type SharedStorage = Arc<Mutex<NativeBorrowStorage>>;
+
+enum ScopeEntry {
+  // Boxed so the entry, pushed and popped by every callback, stays two words;
+  // only a disposable `into_instance` pin allocates it.
+  #[allow(clippy::box_collection)]
+  Barrier(Option<Box<Vec<(sys::napi_env, DisposePinGuard)>>>),
+  Collecting(Option<SharedStorage>),
+}
 
 thread_local! {
-  static NATIVE_BORROW_SCOPES: RefCell<Vec<*const Mutex<NativeBorrowStorage>>> =
+  static NATIVE_BORROW_SCOPES: RefCell<Vec<ScopeEntry>> = const { RefCell::new(Vec::new()) };
+  static DEFERRED_NATIVE_BORROW_SCOPES: RefCell<Vec<DeferredNativeBorrowScope>> =
     const { RefCell::new(Vec::new()) };
-  static DEFERRED_NATIVE_BORROW_SCOPES: RefCell<Vec<FinishedNativeBorrowScope>> =
+  /// Next id for [`DeferredNativeBorrowScope::id`]. A deferred scope that registered no
+  /// borrow owns no storage, so its storage pointer cannot identify it.
+  static DEFERRED_NATIVE_BORROW_NEXT_ID: Cell<u64> = const { Cell::new(0) };
+  static DEFERRED_NATIVE_BORROW_FLOOR: Cell<usize> = const { Cell::new(0) };
+  static NATIVE_BORROW_STORAGE_POOL: RefCell<Vec<SharedStorage>> =
     const { RefCell::new(Vec::new()) };
+}
+
+const NATIVE_BORROW_STORAGE_POOL_SIZE: usize = 8;
+/// A pooled storage keeps its `Vec` capacity for the life of the thread, so one that grew
+/// past this many entries (a large `&T` batch) is dropped instead of pooled.
+const NATIVE_BORROW_STORAGE_POOL_MAX_CAPACITY: usize = 64;
+
+fn new_storage() -> SharedStorage {
+  NATIVE_BORROW_STORAGE_POOL
+    .try_with(|pool| pool.borrow_mut().pop())
+    .ok()
+    .flatten()
+    .unwrap_or_default()
+}
+
+fn recycle_storage(mut storage: SharedStorage) {
+  let Some(inner) = Arc::get_mut(&mut storage) else {
+    return;
+  };
+  let inner = inner
+    .get_mut()
+    .unwrap_or_else(std::sync::PoisonError::into_inner);
+  if !inner.guards.is_empty()
+    || !inner.dispose_pins.is_empty()
+    || !inner.roots.is_empty()
+    || inner.open_leases != 0
+  {
+    return;
+  }
+  if inner.guards.capacity() > NATIVE_BORROW_STORAGE_POOL_MAX_CAPACITY
+    || inner.dispose_pins.capacity() > NATIVE_BORROW_STORAGE_POOL_MAX_CAPACITY
+    || inner.borrowed_values.capacity() > NATIVE_BORROW_STORAGE_POOL_MAX_CAPACITY
+    || inner.roots.capacity() > NATIVE_BORROW_STORAGE_POOL_MAX_CAPACITY
+  {
+    return;
+  }
+  inner.borrowed_values.clear();
+  inner.root_values = false;
+  inner.owner_thread = None;
+  inner.closed = false;
+  #[cfg(all(feature = "napi4", not(feature = "noop")))]
+  {
+    inner.custom_gc = None;
+  }
+  let _ = NATIVE_BORROW_STORAGE_POOL.try_with(|pool| {
+    if let Ok(mut pool) = pool.try_borrow_mut() {
+      if pool.len() < NATIVE_BORROW_STORAGE_POOL_SIZE {
+        pool.push(storage);
+      }
+    }
+  });
 }
 
 #[derive(Default)]
 struct NativeBorrowStorage {
   guards: Vec<NativeBorrowGuard>,
+  dispose_pins: Vec<DisposePinGuard>,
   roots: Vec<NativeBorrowRoot>,
   /// The `(env, napi_value)` pairs behind each registered borrow, recorded cheaply at
   /// conversion time. They become `roots` only when an async sink claims a lease on the
@@ -93,72 +228,183 @@ fn lock_storage(storage: &Mutex<NativeBorrowStorage>) -> MutexGuard<'_, NativeBo
     .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-impl NativeBorrowStorage {
-  /// Direct release on the JavaScript owner thread: drops the alias guards (the Rust
-  /// references captured by the async work are already gone) and unref+deletes every
-  /// root — which may run wrapper finalizers, i.e. re-entrant JavaScript.
-  fn release(&mut self, expected_env: Option<sys::napi_env>) {
-    self.guards.clear();
-    if self.roots.is_empty() {
-      return;
+#[derive(Clone, Copy)]
+enum ReleaseMode {
+  /// Caller holds a verified-live `env` on the owning JS thread.
+  LiveEnv(sys::napi_env),
+  /// Caller is dropping a `!Send` collecting `NativeBorrowScope` inside its live
+  /// callback frame on the owner thread (`close_scope_in_frame`).
+  InFrame,
+  /// Caller has no proof the owner env is live or is on a foreign thread.
+  Abandon,
+}
+
+struct TakenReleaseWork {
+  roots: Vec<NativeBorrowRoot>,
+  pending_disposals: Vec<PendingDispose>,
+  owner_thread: Option<ThreadId>,
+  #[cfg(all(feature = "napi4", not(feature = "noop")))]
+  custom_gc: Option<Arc<CustomGcHandle>>,
+}
+
+/// Releases one hold on the state of `key` with `release`, and removes the state
+/// once nothing holds the value, returning its pending disposal. One hash lookup.
+/// Panics with `missing` when `key` has no state.
+fn release_hold(
+  borrows: &mut NativeBorrowMap,
+  key: usize,
+  release: impl FnOnce(&mut NativeBorrowState),
+  missing: &'static str,
+) -> Option<PendingDispose> {
+  let Entry::Occupied(mut entry) = borrows.entry(key) else {
+    panic!("{missing}");
+  };
+  release(entry.get_mut());
+  if entry.get().is_unheld() {
+    entry.remove().pending_dispose.map(|pending| *pending)
+  } else {
+    None
+  }
+}
+
+fn complete_pending_dispose(
+  pending: PendingDispose,
+  mode: ReleaseMode,
+  batch: &mut crate::bindgen_runtime::DeferredDisposeBatch,
+  has_more: bool,
+) {
+  let sync_env = match mode {
+    ReleaseMode::LiveEnv(env)
+      if pending.owner_thread == thread::current().id() && pending.owner_env == env =>
+    {
+      Some(env)
     }
-    if self.owner_thread != Some(thread::current().id()) {
-      std::process::abort();
+    ReleaseMode::InFrame if pending.owner_thread == thread::current().id() => {
+      Some(pending.owner_env)
     }
-    for root in self.roots.drain(..) {
-      if expected_env.is_some_and(|expected_env| expected_env != root.env) {
-        std::process::abort();
+    _ => None,
+  };
+
+  if let Some(env) = sync_env {
+    unsafe { batch.run(env, pending.ptr, pending.finalize, has_more) };
+  } else {
+    #[cfg(all(feature = "napi4", not(feature = "noop")))]
+    if let Some(handle) = pending.custom_gc {
+      CustomGcHandle::defer_dispose(
+        &handle,
+        DeferredDisposeItem {
+          ptr: pending.ptr,
+          finalize: pending.finalize,
+        },
+      );
+    }
+  }
+}
+
+fn finish_release_work(work: TakenReleaseWork, mode: ReleaseMode) {
+  if work.roots.is_empty() && work.pending_disposals.is_empty() {
+    return;
+  }
+  match mode {
+    ReleaseMode::LiveEnv(expected_env) => {
+      release_roots_direct(work.roots, work.owner_thread, Some(expected_env));
+    }
+    ReleaseMode::InFrame => {
+      release_roots_direct(work.roots, work.owner_thread, None);
+    }
+    ReleaseMode::Abandon => {
+      #[cfg(all(feature = "napi4", not(feature = "noop")))]
+      if !work.roots.is_empty() {
+        if let Some(handle) = work.custom_gc {
+          for root in work.roots {
+            CustomGcHandle::defer_ref(&handle, root.reference);
+          }
+        }
       }
-      let mut ref_count = 0;
-      let unref_status =
-        unsafe { sys::napi_reference_unref(root.env, root.reference, &mut ref_count) };
-      let delete_status = unsafe { sys::napi_delete_reference(root.env, root.reference) };
-      if cfg!(debug_assertions)
-        && (unref_status != sys::Status::napi_ok || delete_status != sys::Status::napi_ok)
-      {
-        crate::bindgen_runtime::catch_unwind_safely(|| {
-          eprintln!(
-            "Failed to release generated native borrow root: unref={}, delete={}",
-            Status::from(unref_status),
-            Status::from(delete_status)
-          );
-        });
-      }
+      #[cfg(not(all(feature = "napi4", not(feature = "noop"))))]
+      let _ = work.roots;
     }
   }
 
-  /// Release reached without a known-live owner thread: the scope/lease was dropped
-  /// rather than released through a settle path — a settle callback discarded during
-  /// env teardown, an `AsyncWork` box reclaimed on a foreign thread, a runtime
-  /// shutdown dropping pending futures' `JsDeferred` clones on worker threads, or any
-  /// `JsDeferred` dropped unsettled (its settle callback is dropped without running).
+  let total = work.pending_disposals.len();
+  let mut batch = crate::bindgen_runtime::DeferredDisposeBatch::new(true);
+  for (idx, pending) in work.pending_disposals.into_iter().enumerate() {
+    complete_pending_dispose(pending, mode, &mut batch, idx + 1 < total);
+  }
+  batch.finish();
+}
+
+fn release_roots_direct(
+  roots: Vec<NativeBorrowRoot>,
+  owner_thread: Option<ThreadId>,
+  expected_env: Option<sys::napi_env>,
+) {
+  if roots.is_empty() {
+    return;
+  }
+  if owner_thread != Some(thread::current().id()) {
+    std::process::abort();
+  }
+  for root in roots {
+    if expected_env.is_some_and(|expected_env| expected_env != root.env) {
+      std::process::abort();
+    }
+    let mut ref_count = 0;
+    let unref_status =
+      unsafe { sys::napi_reference_unref(root.env, root.reference, &mut ref_count) };
+    let delete_status = unsafe { sys::napi_delete_reference(root.env, root.reference) };
+    if cfg!(debug_assertions)
+      && (unref_status != sys::Status::napi_ok || delete_status != sys::Status::napi_ok)
+    {
+      crate::bindgen_runtime::catch_unwind_safely(|| {
+        eprintln!(
+          "Failed to release generated native borrow root: unref={}, delete={}",
+          Status::from(unref_status),
+          Status::from(delete_status)
+        );
+      });
+    }
+  }
+}
+
+impl NativeBorrowStorage {
+  /// Drains all guards, dispose pins, and roots while preserving `Vec` capacities
+  /// for storage pooling. Every `NATIVE_BORROWS` shard lock is dropped before
+  /// returning, and the caller MUST drop the `storage` lock before calling
+  /// [`finish_release_work`].
   ///
-  /// Drops the alias guards (that only needs the global borrow map), then hands each
-  /// JavaScript root to the owning env's custom-GC handle — callable from any thread;
-  /// the ref is unref+deleted on the JavaScript thread (same protocol as
-  /// `Buffer`/`FunctionRef` off-thread drops). The roots are leaked only when no
-  /// handle was captured or the handle reports the env already gone. Env teardown then
-  /// resets the refs' V8 handles, so nothing stays alive in JavaScript, but Node never
-  /// frees the `napi_ref` boxes themselves (48 bytes each).
-  fn release_or_delegate(&mut self) {
-    self.guards.clear();
+  /// `None` when nothing is left to do once the guards and pins are released (no
+  /// roots and no disposal became ready): the common synchronous callback, which
+  /// then costs no more than dropping its guards.
+  fn take_release_work(&mut self) -> Option<TakenReleaseWork> {
     self.borrowed_values.clear();
-    if self.roots.is_empty() {
-      return;
+    if self.guards.is_empty() && self.dispose_pins.is_empty() && self.roots.is_empty() {
+      return None;
     }
-    #[cfg(all(feature = "napi4", not(feature = "noop")))]
-    if let Some(handle) = self.custom_gc.clone() {
-      // Even on the owner thread the handle's route is the safe one: this path runs
-      // precisely when the env may already be dying (uninvoked settle closures), and a
-      // direct `napi_reference_unref` on a dead env is a use-after-free.
-      for root in std::mem::take(&mut self.roots) {
-        CustomGcHandle::defer_ref(&handle, root.reference);
+    let mut pending_disposals = Vec::new();
+    for guard in self.guards.drain(..) {
+      if let Some(pending) = guard.release_inner() {
+        pending_disposals.push(pending);
       }
-      return;
     }
-    // No handle captured (pre-napi4/noop build, or the scope rooted before module
-    // registration): the owner env is unreachable, so the roots leak.
-    self.roots.clear();
+    if !self.dispose_pins.is_empty() {
+      for pin in self.dispose_pins.drain(..) {
+        if let Some(pending) = pin.release_inner() {
+          pending_disposals.push(pending);
+        }
+      }
+    }
+    if pending_disposals.is_empty() && self.roots.is_empty() {
+      return None;
+    }
+    let roots = std::mem::take(&mut self.roots);
+    Some(TakenReleaseWork {
+      roots,
+      pending_disposals,
+      owner_thread: self.owner_thread,
+      #[cfg(all(feature = "napi4", not(feature = "noop")))]
+      custom_gc: self.custom_gc.clone(),
+    })
   }
 
   /// Upgrades the recorded borrowed values into `napi_ref` roots.
@@ -171,27 +417,57 @@ impl NativeBorrowStorage {
   /// for the references. Idempotent: the first claim roots, later claims see
   /// `root_values` already set.
   fn ensure_rooted(&mut self) -> Result<()> {
+    self.ensure_rooted_with(
+      |env, value| {
+        let mut reference = ptr::null_mut();
+        let status = unsafe { sys::napi_create_reference(env, value, 1, &mut reference) };
+        if status != sys::Status::napi_ok {
+          Err(Error::new(
+            Status::from(status),
+            "Failed to root JavaScript value for a native borrow".to_owned(),
+          ))
+        } else {
+          Ok(reference)
+        }
+      },
+      |root| {
+        let mut ref_count = 0;
+        let _ = unsafe { sys::napi_reference_unref(root.env, root.reference, &mut ref_count) };
+        let _ = unsafe { sys::napi_delete_reference(root.env, root.reference) };
+      },
+    )
+  }
+
+  fn ensure_rooted_with(
+    &mut self,
+    mut create_ref: impl FnMut(sys::napi_env, sys::napi_value) -> Result<sys::napi_ref>,
+    mut rollback_ref: impl FnMut(NativeBorrowRoot),
+  ) -> Result<()> {
     if self.root_values {
       return Ok(());
     }
+    let mut created = Vec::with_capacity(self.borrowed_values.len());
+    for borrowed in &self.borrowed_values {
+      match create_ref(borrowed.env, borrowed.value) {
+        Ok(reference) => created.push(NativeBorrowRoot {
+          env: borrowed.env,
+          reference,
+        }),
+        Err(err) => {
+          for root in created {
+            rollback_ref(root);
+          }
+          return Err(err);
+        }
+      }
+    }
+    for root in &created {
+      self.capture_custom_gc(root.env);
+    }
     self.root_values = true;
     self.owner_thread = Some(thread::current().id());
-    for borrowed in std::mem::take(&mut self.borrowed_values) {
-      let mut reference = ptr::null_mut();
-      let status =
-        unsafe { sys::napi_create_reference(borrowed.env, borrowed.value, 1, &mut reference) };
-      if status != sys::Status::napi_ok {
-        return Err(Error::new(
-          Status::from(status),
-          "Failed to root JavaScript value for a native borrow".to_owned(),
-        ));
-      }
-      self.capture_custom_gc(borrowed.env);
-      self.roots.push(NativeBorrowRoot {
-        env: borrowed.env,
-        reference,
-      });
-    }
+    self.borrowed_values.clear();
+    self.roots.extend(created);
     Ok(())
   }
 
@@ -212,16 +488,23 @@ impl NativeBorrowStorage {
 /// the env a settle path runs against (live, on the owner thread); `None` marks a drop
 /// on an unknown thread, which delegates or leaks the roots instead of calling napi.
 fn close_scope(storage: &Mutex<NativeBorrowStorage>, settle_env: Option<sys::napi_env>) {
-  let mut storage = lock_storage(storage);
-  storage.closed = true;
-  if storage.open_leases != 0 {
-    // Outstanding leases own the release: the last one out performs it.
-    return;
-  }
-  match settle_env {
-    Some(env) => storage.release(Some(env)),
-    None => storage.release_or_delegate(),
-  }
+  let work = {
+    let mut storage = lock_storage(storage);
+    storage.closed = true;
+    if storage.open_leases != 0 {
+      // Outstanding leases own the release: the last one out performs it.
+      return;
+    }
+    let Some(work) = storage.take_release_work() else {
+      return;
+    };
+    work
+  };
+  let mode = match settle_env {
+    Some(env) => ReleaseMode::LiveEnv(env),
+    None => ReleaseMode::Abandon,
+  };
+  finish_release_work(work, mode);
 }
 
 /// Closes a scope dropped while still collecting — reachable only on the owner thread
@@ -230,33 +513,46 @@ fn close_scope(storage: &Mutex<NativeBorrowStorage>, settle_env: Option<sys::nap
 /// unref+delete directly instead of leaking on pre-napi4 builds, which have no
 /// custom-GC delegate to offload the release to.
 fn close_scope_in_frame(storage: &Mutex<NativeBorrowStorage>) {
-  let mut storage = lock_storage(storage);
-  storage.closed = true;
-  if storage.open_leases != 0 {
-    // Defensive: a collecting scope should never hold a lease — claims happen only on
-    // deferred (finished) scopes.
-    return;
-  }
-  storage.release(None);
+  let work = {
+    let mut storage = lock_storage(storage);
+    storage.closed = true;
+    if storage.open_leases != 0 {
+      // Defensive: a collecting scope should never hold a lease — claims happen only on
+      // deferred (finished) scopes.
+      return;
+    }
+    let Some(work) = storage.take_release_work() else {
+      return;
+    };
+    work
+  };
+  finish_release_work(work, ReleaseMode::InFrame);
 }
 
 /// Releases one lease; the transition to zero leases on a closed scope performs the
 /// scope's release — directly when `settle_env` names the live env on the owner
 /// thread, through the custom-GC delegate otherwise.
 fn release_lease(storage: &Mutex<NativeBorrowStorage>, settle_env: Option<sys::napi_env>) {
-  let mut storage = lock_storage(storage);
-  debug_assert!(
-    storage.open_leases != 0,
-    "native borrow lease released more times than it was claimed"
-  );
-  storage.open_leases = storage.open_leases.saturating_sub(1);
-  if !storage.closed || storage.open_leases != 0 {
-    return;
-  }
-  match settle_env {
-    Some(env) => storage.release(Some(env)),
-    None => storage.release_or_delegate(),
-  }
+  let work = {
+    let mut storage = lock_storage(storage);
+    debug_assert!(
+      storage.open_leases != 0,
+      "native borrow lease released more times than it was claimed"
+    );
+    storage.open_leases = storage.open_leases.saturating_sub(1);
+    if !storage.closed || storage.open_leases != 0 {
+      return;
+    }
+    let Some(work) = storage.take_release_work() else {
+      return;
+    };
+    work
+  };
+  let mode = match settle_env {
+    Some(env) => ReleaseMode::LiveEnv(env),
+    None => ReleaseMode::Abandon,
+  };
+  finish_release_work(work, mode);
 }
 
 /// Prevents a reentrant callback from registering native references in an outer
@@ -269,20 +565,20 @@ fn release_lease(storage: &Mutex<NativeBorrowStorage>, settle_env: Option<sys::n
 /// conversion (a `Function`/`Promise`/container conversion that ran JavaScript).
 #[doc(hidden)]
 pub struct NativeBorrowBarrier {
-  // The outer callback's deferred scopes, parked while this frame runs. Claims inside
-  // the barrier observe only deferred scopes the reentrant frame itself pushed.
-  saved_deferred: Vec<FinishedNativeBorrowScope>,
+  // The outer callback's deferred scopes stay below the floor while this frame runs.
+  // Claims inside the barrier observe only deferred scopes the reentrant frame itself
+  // pushed.
+  saved_floor: usize,
   _not_send: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
 impl NativeBorrowBarrier {
   #[doc(hidden)]
   pub fn new() -> Self {
-    NATIVE_BORROW_SCOPES.with(|scopes| scopes.borrow_mut().push(ptr::null()));
-    let saved_deferred =
-      DEFERRED_NATIVE_BORROW_SCOPES.with(|scopes| std::mem::take(&mut *scopes.borrow_mut()));
+    NATIVE_BORROW_SCOPES.with(|scopes| scopes.borrow_mut().push(ScopeEntry::Barrier(None)));
+    let len = DEFERRED_NATIVE_BORROW_SCOPES.with(|scopes| scopes.borrow().len());
     Self {
-      saved_deferred,
+      saved_floor: DEFERRED_NATIVE_BORROW_FLOOR.with(|floor| floor.replace(len)),
       _not_send: std::marker::PhantomData,
     }
   }
@@ -290,25 +586,55 @@ impl NativeBorrowBarrier {
 
 impl Drop for NativeBorrowBarrier {
   fn drop(&mut self) {
-    NATIVE_BORROW_SCOPES.with(|scopes| {
+    let barrier_pins = NATIVE_BORROW_SCOPES.with(|scopes| {
       let barrier = scopes
         .borrow_mut()
         .pop()
         .expect("native borrow barriers must be dropped in stack order");
-      assert!(
-        barrier.is_null(),
-        "native borrow barriers must not overlap conversion scopes"
-      );
+      match barrier {
+        ScopeEntry::Barrier(pins) => pins,
+        ScopeEntry::Collecting(_) => {
+          panic!("native borrow barriers must not overlap conversion scopes")
+        }
+      }
     });
-    DEFERRED_NATIVE_BORROW_SCOPES.with(|scopes| {
+    let floor = DEFERRED_NATIVE_BORROW_FLOOR.with(|floor| floor.replace(self.saved_floor));
+    // A well-formed reentrant frame pops every scope it deferred through its own
+    // reclaim guards. Anything left belongs to a frame that unwound past them;
+    // dropping it takes the teardown-safe abandon path rather than leaking it back
+    // into the restored outer stack.
+    let leftover = DEFERRED_NATIVE_BORROW_SCOPES.with(|scopes| {
       let mut scopes = scopes.borrow_mut();
-      // A well-formed reentrant frame pops every scope it deferred through its own
-      // reclaim guards. Anything left belongs to a frame that unwound past them;
-      // dropping it takes the teardown-safe abandon path rather than leaking it back
-      // into the restored outer stack.
-      scopes.clear();
-      *scopes = std::mem::take(&mut self.saved_deferred);
+      if scopes.len() > floor {
+        scopes.split_off(floor)
+      } else {
+        Vec::new()
+      }
     });
+    drop(leftover);
+    // Release any disposable `into_instance` pins acquired in this callback frame
+    // AFTER popping the barrier from TLS so deferred finalizers can freely re-enter.
+    // Throw only after running the whole batch so an earlier error cannot fail
+    // later finalizers' Node-API calls with `PendingException`.
+    if let Some(pins) = barrier_pins {
+      let mut pending_disposals = Vec::new();
+      for (env, pin) in *pins {
+        if let Some(pending) = pin.release_inner() {
+          pending_disposals.push((env, pending));
+        }
+      }
+      let total = pending_disposals.len();
+      let mut batch = crate::bindgen_runtime::DeferredDisposeBatch::new(true);
+      for (idx, (env, pending)) in pending_disposals.into_iter().enumerate() {
+        complete_pending_dispose(
+          pending,
+          ReleaseMode::LiveEnv(env),
+          &mut batch,
+          idx + 1 < total,
+        );
+      }
+      batch.finish();
+    }
   }
 }
 
@@ -316,19 +642,20 @@ impl Drop for NativeBorrowBarrier {
 ///
 /// The scope is collecting — and `!Send` — until [`NativeBorrowScope::finish`] pops it
 /// from this thread's conversion stack. Collecting ties the scope to the creating
-/// thread: the stack entry is a raw pointer into that thread's TLS, so moving a
-/// collecting scope to another thread would let `finish`/`Drop` pop a foreign stack
-/// (panic) and leave the source thread's TLS pointing at freed storage for the next
-/// `register_native_borrow` to dereference. Only the finished form,
-/// [`FinishedNativeBorrowScope`], is allowed to travel.
+/// thread: its storage is owned by the `ScopeEntry::Collecting` entry at `depth` in that
+/// thread's TLS stack, and `finish` takes it back from there. `!Send` is what stops
+/// `finish`/`Drop` from running on another thread, where they would pop that thread's
+/// stack (a panic, or another scope's entry when the depths happen to match). Only the
+/// finished form, [`FinishedNativeBorrowScope`], is allowed to travel.
 #[doc(hidden)]
 pub struct NativeBorrowScope {
-  // `Arc` because the TLS conversion stack stores the storage address and deferred
-  // scopes share it with every lease claimed during conversion: the storage must
-  // outlive the callback frame and stay put whichever handle moves. The `Mutex`
-  // serializes the lease counter against scope close and release-vs-release across
-  // threads; it is never held across a napi call that can reenter this storage.
-  storage: Arc<Mutex<NativeBorrowStorage>>,
+  // `Arc` because deferred scopes share the storage with every lease claimed during
+  // conversion: the storage must outlive the callback frame and stay put whichever
+  // handle moves. The `Mutex` serializes the lease counter against scope close and
+  // release-vs-release across threads; it is never held across a napi call that can
+  // reenter this storage.
+  storage: Option<SharedStorage>,
+  depth: usize,
   collecting: bool,
   // `!Send` while collecting; `finish_sendable` is the only way to move the scope's
   // storage into a thread-crossing handle.
@@ -359,17 +686,31 @@ impl NativeBorrowScope {
   }
 
   unsafe fn new_inner(root_values: bool) -> Self {
-    let storage = Arc::new(Mutex::new(NativeBorrowStorage {
-      root_values,
-      owner_thread: root_values.then(|| thread::current().id()),
-      ..Default::default()
-    }));
-    NATIVE_BORROW_SCOPES.with(|scopes| scopes.borrow_mut().push(Arc::as_ptr(&storage)));
+    let storage = root_values.then(|| {
+      Arc::new(Mutex::new(NativeBorrowStorage {
+        root_values,
+        owner_thread: Some(thread::current().id()),
+        ..Default::default()
+      }))
+    });
+    let depth = NATIVE_BORROW_SCOPES.with(|scopes| {
+      let mut scopes = scopes.borrow_mut();
+      scopes.push(ScopeEntry::Collecting(storage));
+      scopes.len() - 1
+    });
     Self {
-      storage,
+      storage: None,
+      depth,
       collecting: true,
       _not_send: std::marker::PhantomData,
     }
+  }
+
+  fn collecting_storage(&self) -> SharedStorage {
+    NATIVE_BORROW_SCOPES.with(|scopes| match scopes.borrow_mut().get_mut(self.depth) {
+      Some(ScopeEntry::Collecting(storage)) => storage.get_or_insert_with(new_storage).clone(),
+      _ => panic!("native borrow scope is not on the conversion stack"),
+    })
   }
 
   /// Roots `value` in this async scope, with no borrow guard.
@@ -395,8 +736,15 @@ impl NativeBorrowScope {
         "referenced ptr is null".to_owned(),
       ));
     }
-    let mut storage = lock_storage(&self.storage);
-    if !self.collecting || !storage.root_values {
+    if !self.collecting {
+      return Err(Error::new(
+        Status::GenericFailure,
+        "Only a collecting async native borrow scope can root a value".to_owned(),
+      ));
+    }
+    let shared = self.collecting_storage();
+    let mut storage = lock_storage(&shared);
+    if !storage.root_values {
       return Err(Error::new(
         Status::GenericFailure,
         "Only a collecting async native borrow scope can root a value".to_owned(),
@@ -421,14 +769,21 @@ impl NativeBorrowScope {
     if !self.collecting {
       return;
     }
-    let expected = Arc::as_ptr(&self.storage);
-    NATIVE_BORROW_SCOPES.with(|scopes| {
-      let actual = scopes
-        .borrow_mut()
+    let entry = NATIVE_BORROW_SCOPES.with(|scopes| {
+      let mut scopes = scopes.borrow_mut();
+      assert_eq!(
+        scopes.len(),
+        self.depth + 1,
+        "native borrow scopes must be finished in stack order"
+      );
+      scopes
         .pop()
-        .expect("native borrow scopes must be finished in stack order");
-      assert_eq!(actual, expected, "native borrow scopes must not overlap");
+        .expect("native borrow scopes must be finished in stack order")
     });
+    let ScopeEntry::Collecting(storage) = entry else {
+      panic!("native borrow scopes must not overlap");
+    };
+    self.storage = storage;
     self.collecting = false;
   }
 
@@ -443,7 +798,7 @@ impl NativeBorrowScope {
     this.finish();
     // Move the `Arc` out wholesale — a clone + forgotten original would strand one
     // strong reference forever.
-    let storage = unsafe { ptr::read(&this.storage) };
+    let storage = this.storage.take();
     FinishedNativeBorrowScope { storage }
   }
 
@@ -456,7 +811,9 @@ impl NativeBorrowScope {
   #[doc(hidden)]
   pub fn release(mut self, env: sys::napi_env) {
     self.finish();
-    close_scope(&self.storage, Some(env));
+    if let Some(storage) = &self.storage {
+      close_scope(storage, Some(env));
+    }
     // The drop below runs `close_scope` again; it is idempotent (`closed` is already
     // set and the storage is already drained).
   }
@@ -470,7 +827,13 @@ impl NativeBorrowScope {
 /// rather than unref-ing through a possibly-dead env from a foreign thread.
 #[doc(hidden)]
 pub struct FinishedNativeBorrowScope {
-  storage: Arc<Mutex<NativeBorrowStorage>>,
+  storage: Option<SharedStorage>,
+}
+
+/// A deferred scope and the id its reclaim guard pops it by.
+struct DeferredNativeBorrowScope {
+  id: u64,
+  scope: FinishedNativeBorrowScope,
 }
 
 impl FinishedNativeBorrowScope {
@@ -479,7 +842,9 @@ impl FinishedNativeBorrowScope {
   /// performs the actual cleanup.
   #[doc(hidden)]
   pub fn release(self, env: sys::napi_env) {
-    close_scope(&self.storage, Some(env));
+    if let Some(storage) = &self.storage {
+      close_scope(storage, Some(env));
+    }
     // The drop below closes again; `closed` is already set, so it is a no-op.
   }
 
@@ -494,13 +859,18 @@ impl FinishedNativeBorrowScope {
   /// runtime worker thread. Unref-ing roots requires the owner env on its own thread,
   /// so off-thread the only options are the custom-GC delegate or a leak.
   pub(crate) fn abandon(self) {
-    close_scope(&self.storage, None);
+    if let Some(storage) = &self.storage {
+      close_scope(storage, None);
+    }
   }
 }
 
 impl Drop for FinishedNativeBorrowScope {
   fn drop(&mut self) {
-    close_scope(&self.storage, None);
+    if let Some(storage) = self.storage.take() {
+      close_scope(&storage, None);
+      recycle_storage(storage);
+    }
   }
 }
 
@@ -512,12 +882,14 @@ impl Drop for NativeBorrowScope {
       // live and roots unref+delete directly. `finish` first — it pops this thread's
       // conversion stack, and it panics if the scope is not the current top.
       self.finish();
-      close_scope_in_frame(&self.storage);
-    } else {
+      if let Some(storage) = &self.storage {
+        close_scope_in_frame(storage);
+      }
+    } else if let Some(storage) = &self.storage {
       // Finished without being deferred or wrapped: no env is in hand, so take the
       // delegate-or-leak path. Generated glue always routes finished scopes through
       // `defer_native_borrow_scope`/`NativeBorrowScopeRelease` first.
-      close_scope(&self.storage, None);
+      close_scope(storage, None);
     }
   }
 }
@@ -571,7 +943,7 @@ impl Drop for NativeBorrowLease {
 /// releases in place; with leases, the last one out performs the release.
 #[doc(hidden)]
 pub struct DeferredNativeBorrowScopeGuard {
-  storage: *const Mutex<NativeBorrowStorage>,
+  id: u64,
   env: sys::napi_env,
 }
 
@@ -599,9 +971,17 @@ pub fn defer_native_borrow_scope(
   env: sys::napi_env,
 ) -> DeferredNativeBorrowScopeGuard {
   let scope = scope.finish_sendable();
-  let storage = Arc::as_ptr(&scope.storage);
-  DEFERRED_NATIVE_BORROW_SCOPES.with(|scopes| scopes.borrow_mut().push(scope));
-  DeferredNativeBorrowScopeGuard { storage, env }
+  let id = DEFERRED_NATIVE_BORROW_NEXT_ID.with(|next| {
+    let id = next.get();
+    next.set(id.wrapping_add(1));
+    id
+  });
+  DEFERRED_NATIVE_BORROW_SCOPES.with(|scopes| {
+    scopes
+      .borrow_mut()
+      .push(DeferredNativeBorrowScope { id, scope })
+  });
+  DeferredNativeBorrowScopeGuard { id, env }
 }
 
 /// Claims a lease on the most recently deferred borrow scope, if any.
@@ -615,8 +995,21 @@ pub fn defer_native_borrow_scope(
 /// the last lease released performs the actual cleanup. A conversion with no deferred
 /// scope (the task came from `Env::spawn`, `spawn_future`, user code) yields `None`.
 pub(crate) fn claim_deferred_native_borrow_lease() -> Result<Option<NativeBorrowLease>> {
-  let storage = DEFERRED_NATIVE_BORROW_SCOPES
-    .with(|scopes| scopes.borrow().last().map(|scope| scope.storage.clone()));
+  let floor = DEFERRED_NATIVE_BORROW_FLOOR.with(Cell::get);
+  let storage = DEFERRED_NATIVE_BORROW_SCOPES.with(|scopes| {
+    let mut scopes = scopes.borrow_mut();
+    if scopes.len() > floor {
+      scopes.last_mut().map(|deferred| {
+        deferred
+          .scope
+          .storage
+          .get_or_insert_with(new_storage)
+          .clone()
+      })
+    } else {
+      None
+    }
+  });
   match storage {
     Some(storage) => {
       {
@@ -638,11 +1031,10 @@ impl Drop for DeferredNativeBorrowScopeGuard {
     // finalizers — re-entrant JavaScript that could reach this TLS again.
     let scope = DEFERRED_NATIVE_BORROW_SCOPES.with(|scopes| {
       let mut scopes = scopes.borrow_mut();
-      if scopes
-        .last()
-        .is_some_and(|scope| Arc::as_ptr(&scope.storage) == self.storage)
-      {
-        scopes.pop()
+      // Only this guard's own scope: a barrier may have dropped it already, and a later
+      // scope can sit at the same depth.
+      if scopes.last().is_some_and(|deferred| deferred.id == self.id) {
+        scopes.pop().map(|deferred| deferred.scope)
       } else {
         None
       }
@@ -711,10 +1103,29 @@ impl Drop for NativeBorrowScopeRelease {
 pub struct NativeBorrowGuard {
   key: usize,
   kind: NativeBorrowKind,
+  /// The live env a ready disposal completes against when this guard drops, or null
+  /// (no env known: the disposal is handed to the custom-GC delegate).
+  release_env: sys::napi_env,
 }
 
 impl NativeBorrowGuard {
   fn acquire<T>(value: *mut T, kind: NativeBorrowKind) -> Result<Self> {
+    Self::acquire_inner(value, kind, ptr::null_mut())
+  }
+
+  fn acquire_with_env<T>(
+    env: sys::napi_env,
+    value: *mut T,
+    kind: NativeBorrowKind,
+  ) -> Result<Self> {
+    Self::acquire_inner(value, kind, env)
+  }
+
+  fn acquire_inner<T>(
+    value: *mut T,
+    kind: NativeBorrowKind,
+    release_env: sys::napi_env,
+  ) -> Result<Self> {
     if value.is_null() {
       return Err(Error::new(
         Status::InvalidArg,
@@ -722,9 +1133,7 @@ impl NativeBorrowGuard {
       ));
     }
     let key = value as usize;
-    let mut borrows = NATIVE_BORROWS
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut borrows = native_borrows(key);
     let state = borrows.entry(key).or_default();
     let conflict = match kind {
       NativeBorrowKind::Shared => state.exclusive,
@@ -746,29 +1155,107 @@ impl NativeBorrowGuard {
       }
       NativeBorrowKind::Exclusive => state.exclusive = true,
     }
-    Ok(Self { key, kind })
+    Ok(Self {
+      key,
+      kind,
+      release_env,
+    })
+  }
+
+  fn release_inner(self) -> Option<PendingDispose> {
+    // Released here, so `Drop` must not run.
+    let this = std::mem::ManuallyDrop::new(self);
+    let (key, kind) = (this.key, this.kind);
+    if key == 0 {
+      return None;
+    }
+    release_hold(
+      &mut native_borrows(key),
+      key,
+      |state| state.release_borrow(kind),
+      "native borrow guard must have a registered state",
+    )
   }
 }
 
 impl Drop for NativeBorrowGuard {
   fn drop(&mut self) {
-    let mut borrows = NATIVE_BORROWS
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let state = borrows
-      .get_mut(&self.key)
-      .expect("native borrow guard must have a registered state");
-    match self.kind {
-      NativeBorrowKind::Shared => {
-        state.shared = state
-          .shared
-          .checked_sub(1)
-          .expect("native shared borrow count underflow");
-      }
-      NativeBorrowKind::Exclusive => state.exclusive = false,
+    let key = std::mem::replace(&mut self.key, 0);
+    if key == 0 {
+      return;
     }
-    if state.shared == 0 && !state.exclusive {
-      borrows.remove(&self.key);
+    let kind = self.kind;
+    let pending = release_hold(
+      &mut native_borrows(key),
+      key,
+      |state| state.release_borrow(kind),
+      "native borrow guard must have a registered state",
+    );
+    if let Some(pending) = pending {
+      let mode = if self.release_env.is_null() {
+        ReleaseMode::Abandon
+      } else {
+        ReleaseMode::LiveEnv(self.release_env)
+      };
+      let mut batch = crate::bindgen_runtime::DeferredDisposeBatch::new(true);
+      complete_pending_dispose(pending, mode, &mut batch, false);
+      batch.finish();
+    }
+  }
+}
+
+struct DisposePinGuard {
+  key: usize,
+}
+
+impl DisposePinGuard {
+  fn acquire(value: *mut c_void) -> Result<Self> {
+    if value.is_null() {
+      return Err(Error::new(
+        Status::InvalidArg,
+        "Cannot pin a null native value".to_owned(),
+      ));
+    }
+    let key = value as usize;
+    let mut borrows = native_borrows(key);
+    let state = borrows.entry(key).or_default();
+    state.dispose_pins = state
+      .dispose_pins
+      .checked_add(1)
+      .expect("native dispose pin count overflow");
+    Ok(Self { key })
+  }
+
+  fn release_inner(mut self) -> Option<PendingDispose> {
+    let key = std::mem::replace(&mut self.key, 0);
+    if key == 0 {
+      return None;
+    }
+    release_hold(
+      &mut native_borrows(key),
+      key,
+      NativeBorrowState::release_dispose_pin,
+      "native dispose pin guard must have a registered state",
+    )
+  }
+}
+
+impl Drop for DisposePinGuard {
+  fn drop(&mut self) {
+    let key = std::mem::replace(&mut self.key, 0);
+    if key == 0 {
+      return;
+    }
+    let pending = release_hold(
+      &mut native_borrows(key),
+      key,
+      NativeBorrowState::release_dispose_pin,
+      "native dispose pin guard must have a registered state",
+    );
+    if let Some(pending) = pending {
+      let mut batch = crate::bindgen_runtime::DeferredDisposeBatch::new(true);
+      complete_pending_dispose(pending, ReleaseMode::Abandon, &mut batch, false);
+      batch.finish();
     }
   }
 }
@@ -778,7 +1265,7 @@ impl Drop for NativeBorrowGuard {
 pub fn register_native_borrow<T>(value: *mut T, mutable: bool) -> Result<()> {
   let scope = current_native_borrow_scope()?;
   let guard = NativeBorrowGuard::acquire(value, native_borrow_kind(mutable))?;
-  lock_storage(unsafe { &*scope }).guards.push(guard);
+  lock_storage(&scope).guards.push(guard);
   Ok(())
 }
 
@@ -799,49 +1286,46 @@ pub unsafe fn register_native_borrow_with_value<T>(
   // Generated `FromNapiRef` / `FromNapiMutRef` for `#[napi]` classes call this
   // with the `napi_unwrap` result before handing out `&T` / `&mut T`. Reject a
   // pointer wrapped for another class on builds without type tags (#3608).
-  // No-op on napi8 native, where the generated code checks the type tag.
+  // On napi8 native the generated code checks the type tag, and this only
+  // rejects the sentinel of a disposed `#[napi(disposable)]` instance.
   super::check_class_identity::<T>(value.cast(), super::class_identity::short_type_name::<T>)?;
   let scope = current_native_borrow_scope()?;
   unsafe { register_native_borrow_with_value_in_scope(scope, env, napi_val, value, mutable) }
 }
 
-/// Preserves reference conversion for callbacks generated by previously released `napi-derive`.
+/// Registers a native borrow when a generated scope is active, while keeping legacy callbacks
+/// (compat-mode `#[js_function]` and older `napi-derive` output without a scope) working.
 ///
-/// Legacy callback glue does not install a native borrow scope. An explicit barrier still rejects
-/// conversion so a reentrant legacy callback cannot attach its references to an outer callback's
-/// scope. Current generated callbacks always take the scoped path.
+/// An explicit barrier still rejects conversion so a callback body, promise handler, closure
+/// trampoline, or re-entrant callback cannot bypass the borrow rules or attach local handles to
+/// an outer callback's scope. Current generated `#[napi]` callbacks always take the scoped path.
 ///
 /// # Safety
 ///
 /// `env` and `napi_val` must be a valid same-environment Node-API value, and `value` must point to
 /// the native allocation represented by that JavaScript value for the callback invocation.
-// Runtime call sites (`External` reference conversion, compat-mode `CallContext` barriers) arrive
-// with their own reworks; kept so barrier semantics stay covered by the unit tests below.
-#[allow(dead_code)]
 pub(crate) unsafe fn register_legacy_native_borrow_with_value<T>(
   env: sys::napi_env,
   napi_val: sys::napi_value,
   value: *mut T,
   mutable: bool,
 ) -> Result<()> {
-  match current_native_borrow_scope_entry() {
-    None => Ok(()),
-    Some(scope) if scope.is_null() => Err(missing_native_borrow_scope_error()),
-    Some(scope) => unsafe {
-      register_native_borrow_with_value_in_scope(scope, env, napi_val, value, mutable)
-    },
+  if current_native_borrow_scope_entry().is_none() {
+    return Ok(());
   }
+  let scope = current_native_borrow_scope()?;
+  unsafe { register_native_borrow_with_value_in_scope(scope, env, napi_val, value, mutable) }
 }
 
 unsafe fn register_native_borrow_with_value_in_scope<T>(
-  scope: *const Mutex<NativeBorrowStorage>,
+  scope: SharedStorage,
   env: sys::napi_env,
   napi_val: sys::napi_value,
   value: *mut T,
   mutable: bool,
 ) -> Result<()> {
-  let guard = NativeBorrowGuard::acquire(value, native_borrow_kind(mutable))?;
-  let mut storage = lock_storage(unsafe { &*scope });
+  let guard = NativeBorrowGuard::acquire_with_env(env, value, native_borrow_kind(mutable))?;
+  let mut storage = lock_storage(&scope);
   if storage.root_values {
     // Async callbacks root eagerly: their scope leaves this thread inside the generated
     // future's finalize closure before any claim could upgrade it.
@@ -874,14 +1358,181 @@ unsafe fn register_native_borrow_with_value_in_scope<T>(
   Ok(())
 }
 
-fn current_native_borrow_scope() -> Result<*const Mutex<NativeBorrowStorage>> {
-  current_native_borrow_scope_entry()
-    .filter(|scope| !scope.is_null())
-    .ok_or_else(missing_native_borrow_scope_error)
+unsafe fn pin_disposable_in_collecting_scope(
+  scope: SharedStorage,
+  env: sys::napi_env,
+  napi_val: sys::napi_value,
+  value: *mut c_void,
+) -> Result<()> {
+  let pin = DisposePinGuard::acquire(value)?;
+  let mut storage = lock_storage(&scope);
+  if storage.root_values {
+    if !napi_val.is_null() {
+      let mut reference = ptr::null_mut();
+      let status = unsafe { sys::napi_create_reference(env, napi_val, 1, &mut reference) };
+      if status != sys::Status::napi_ok {
+        drop(storage);
+        drop(pin);
+        return Err(Error::new(
+          Status::from(status),
+          "Failed to root JavaScript value for a disposable ClassInstance".to_owned(),
+        ));
+      }
+      storage.capture_custom_gc(env);
+      storage.roots.push(NativeBorrowRoot { env, reference });
+    }
+  } else if !napi_val.is_null() {
+    storage.borrowed_values.push(NativeBorrowedValue {
+      env,
+      value: napi_val,
+    });
+  }
+  storage.dispose_pins.push(pin);
+  Ok(())
 }
 
-fn current_native_borrow_scope_entry() -> Option<*const Mutex<NativeBorrowStorage>> {
-  NATIVE_BORROW_SCOPES.with(|scopes| scopes.borrow().last().copied())
+/// Pins a disposable class instance in the currently collecting borrow scope.
+/// Used by `ClassInstance<T>::from_napi_value` so re-entrant `[Symbol.dispose]()`
+/// defers until the callback finishes, and rejects extraction outside generated
+/// callback argument conversion (empty stack or behind a `NativeBorrowBarrier`)
+/// so no unpinned `ClassInstance` can escape.
+pub(crate) unsafe fn pin_disposable_in_scope(
+  env: sys::napi_env,
+  napi_val: sys::napi_value,
+  value: *mut c_void,
+) -> Result<()> {
+  let scope = current_native_borrow_scope().map_err(|_| {
+    Error::new(
+      Status::InvalidArg,
+      "Disposable `ClassInstance` can only be extracted during generated callback argument conversion; use `Reference<T>` instead"
+        .to_owned(),
+    )
+  })?;
+  unsafe { pin_disposable_in_collecting_scope(scope, env, napi_val, value) }
+}
+
+/// Pins a disposable class instance in the active `#[napi]` callback frame
+/// (either a collecting argument-conversion scope or the active callback's
+/// `NativeBorrowBarrier`). Used by generated `JavaScriptClassExt::into_instance`
+/// for `#[napi(disposable)]` classes so re-entrant `[Symbol.dispose]()` during
+/// the callback defers drop until the frame exits.
+///
+/// # Safety
+///
+/// `env` must be a live `napi_env` on the owning JS thread, `napi_val` must be
+/// the wrapped JS object in `env` (or null in unit tests), and `value` must be
+/// the wrapped native pointer.
+#[doc(hidden)]
+pub unsafe fn pin_disposable_in_active_frame(
+  env: sys::napi_env,
+  napi_val: sys::napi_value,
+  value: *mut c_void,
+) -> Result<()> {
+  enum ActiveFrame {
+    Collecting(SharedStorage),
+    Barrier,
+    None,
+  }
+  let frame = NATIVE_BORROW_SCOPES.with(|scopes| match scopes.borrow_mut().last_mut() {
+    Some(ScopeEntry::Collecting(storage)) => {
+      ActiveFrame::Collecting(storage.get_or_insert_with(new_storage).clone())
+    }
+    Some(ScopeEntry::Barrier(_)) => ActiveFrame::Barrier,
+    None => ActiveFrame::None,
+  });
+  match frame {
+    ActiveFrame::Collecting(scope) => {
+      unsafe { pin_disposable_in_collecting_scope(scope, env, napi_val, value) }
+    }
+    ActiveFrame::Barrier => {
+      let pin = DisposePinGuard::acquire(value)?;
+      NATIVE_BORROW_SCOPES.with(|scopes| {
+        if let Some(ScopeEntry::Barrier(pins)) = scopes.borrow_mut().last_mut() {
+          pins.get_or_insert_with(Default::default).push((env, pin));
+        } else {
+          unreachable!("active native borrow barrier disappeared during pin acquisition");
+        }
+      });
+      Ok(())
+    }
+    ActiveFrame::None => Err(Error::new(
+      Status::InvalidArg,
+      "Disposable `into_instance` requires an active `#[napi]` callback frame; return the value directly or use `into_reference` instead"
+        .to_owned(),
+    )),
+  }
+}
+
+/// Coordinates explicit `[Symbol.dispose]()` with active borrows, `ClassInstance`
+/// pins, and live `Reference<T>` handles under `NATIVE_BORROWS[shard]`.
+///
+/// Returns `false` when nothing holds `ptr` alive — the caller may finalize `ptr`
+/// immediately with no locks held. Returns `true` when disposal was deferred and
+/// `PendingDispose` has been stored under `NATIVE_BORROWS[shard]`.
+pub(crate) fn schedule_or_defer_dispose(
+  env: sys::napi_env,
+  ptr: *mut c_void,
+  has_live_refs: bool,
+  finalize: unsafe fn(sys::napi_env, *mut c_void) -> Result<()>,
+) -> bool {
+  let key = ptr as usize;
+  let mut borrows = native_borrows(key);
+  let has_active_holds = has_live_refs
+    || borrows
+      .get(&key)
+      .is_some_and(|state| state.shared > 0 || state.exclusive || state.dispose_pins > 0);
+  if !has_active_holds {
+    return false;
+  }
+  let state = borrows.entry(key).or_default();
+  state.has_live_refs = has_live_refs;
+  state.pending_dispose = Some(Box::new(PendingDispose {
+    ptr,
+    finalize,
+    owner_env: env,
+    owner_thread: thread::current().id(),
+    #[cfg(all(feature = "napi4", not(feature = "noop")))]
+    custom_gc: custom_gc_handle_for_env(env),
+  }));
+  true
+}
+
+/// Called by `Reference<T>::drop` when the last `Reference<T>` for a disposable
+/// class drops (`Arc::strong_count == 2` before dropping its `Arc` field).
+pub(crate) fn release_disposable_ref_count(env: sys::napi_env, ptr: *mut c_void) {
+  if ptr.is_null() {
+    return;
+  }
+  let key = ptr as usize;
+  let pending = {
+    let mut borrows = native_borrows(key);
+    if borrows.contains_key(&key) {
+      release_hold(
+        &mut borrows,
+        key,
+        |state| state.has_live_refs = false,
+        "native borrow state disappeared under its shard lock",
+      )
+    } else {
+      None
+    }
+  };
+  if let Some(pending) = pending {
+    let mut batch = crate::bindgen_runtime::DeferredDisposeBatch::new(true);
+    complete_pending_dispose(pending, ReleaseMode::LiveEnv(env), &mut batch, false);
+    batch.finish();
+  }
+}
+
+fn current_native_borrow_scope() -> Result<SharedStorage> {
+  NATIVE_BORROW_SCOPES.with(|scopes| match scopes.borrow_mut().last_mut() {
+    Some(ScopeEntry::Collecting(storage)) => Ok(storage.get_or_insert_with(new_storage).clone()),
+    _ => Err(missing_native_borrow_scope_error()),
+  })
+}
+
+fn current_native_borrow_scope_entry() -> Option<()> {
+  NATIVE_BORROW_SCOPES.with(|scopes| scopes.borrow().last().map(|_| ()))
 }
 
 fn missing_native_borrow_scope_error() -> Error {
@@ -902,14 +1553,18 @@ fn native_borrow_kind(mutable: bool) -> NativeBorrowKind {
 /// Acquires a native borrow for a closure-based public API.
 #[doc(hidden)]
 pub fn acquire_native_borrow<T>(value: *mut T, mutable: bool) -> Result<NativeBorrowGuard> {
-  NativeBorrowGuard::acquire(
-    value,
-    if mutable {
-      NativeBorrowKind::Exclusive
-    } else {
-      NativeBorrowKind::Shared
-    },
-  )
+  NativeBorrowGuard::acquire(value, native_borrow_kind(mutable))
+}
+
+/// Acquires a native borrow tied to a live `env` on its owning JS thread so a
+/// re-entrant `[Symbol.dispose]()` completes synchronously when this guard drops.
+#[doc(hidden)]
+pub fn acquire_native_borrow_with_env<T>(
+  env: sys::napi_env,
+  value: *mut T,
+  mutable: bool,
+) -> Result<NativeBorrowGuard> {
+  NativeBorrowGuard::acquire_with_env(env, value, native_borrow_kind(mutable))
 }
 
 #[cfg(test)]
@@ -1114,7 +1769,7 @@ mod tests {
     // ref is never dereferenced — with no captured custom-GC handle the delegate can
     // only leak it, and that must make no napi calls at all.
     {
-      let mut storage = lock_storage(&scope.storage);
+      let mut storage = lock_storage(scope.storage.as_ref().unwrap());
       storage.roots.push(NativeBorrowRoot {
         env: ptr::null_mut(),
         reference: ptr::null_mut(),
@@ -1229,7 +1884,7 @@ mod tests {
     // Simulate a claimed scope: a JavaScript root owned by this thread. The fake ref is
     // never dereferenced — abandonment must not call napi at all.
     {
-      let mut storage = lock_storage(&scope.storage);
+      let mut storage = lock_storage(scope.storage.as_ref().unwrap());
       storage.roots.push(NativeBorrowRoot {
         env: ptr::null_mut(),
         reference: ptr::null_mut(),
@@ -1280,7 +1935,7 @@ mod tests {
     register_native_borrow(&mut value, false).unwrap();
     scope.finish();
     {
-      let mut storage = lock_storage(&scope.storage);
+      let mut storage = lock_storage(scope.storage.as_ref().unwrap());
       storage.roots.push(NativeBorrowRoot {
         env: ptr::null_mut(),
         reference: ptr::null_mut(),
@@ -1312,5 +1967,526 @@ mod tests {
     drop(guard);
     drop(lease);
     assert!(acquire_native_borrow(&mut value, true).is_ok());
+  }
+
+  /// Runs `f` on a new thread, so the thread-local storage pool starts empty.
+  fn on_fresh_thread(f: impl FnOnce() + Send + 'static) {
+    std::thread::spawn(f).join().expect("test thread panicked");
+  }
+
+  fn pooled_storages() -> Vec<SharedStorage> {
+    NATIVE_BORROW_STORAGE_POOL.with(|pool| pool.borrow().clone())
+  }
+
+  /// A recorded source value; synchronous scopes never dereference it.
+  const FAKE_NAPI_VALUE: sys::napi_value = 0x1000usize as sys::napi_value;
+
+  #[test]
+  fn storage_grown_by_a_large_batch_is_not_pooled() {
+    on_fresh_thread(|| {
+      let mut values = vec![0u32; NATIVE_BORROW_STORAGE_POOL_MAX_CAPACITY * 16];
+      let mut scope = unsafe { NativeBorrowScope::new() };
+      for value in &mut values {
+        unsafe {
+          register_legacy_native_borrow_with_value(ptr::null_mut(), FAKE_NAPI_VALUE, value, false)
+        }
+        .unwrap();
+      }
+      scope.finish();
+      drop(defer_native_borrow_scope(scope, ptr::null_mut()));
+      for value in &mut values {
+        assert!(acquire_native_borrow(value, true).is_ok());
+      }
+      for storage in pooled_storages() {
+        let storage = lock_storage(&storage);
+        assert!(storage.guards.capacity() <= NATIVE_BORROW_STORAGE_POOL_MAX_CAPACITY);
+        assert!(storage.borrowed_values.capacity() <= NATIVE_BORROW_STORAGE_POOL_MAX_CAPACITY);
+        assert!(storage.roots.capacity() <= NATIVE_BORROW_STORAGE_POOL_MAX_CAPACITY);
+      }
+
+      // A small scope is still pooled.
+      let mut value = 1u32;
+      let mut scope = unsafe { NativeBorrowScope::new() };
+      register_native_borrow(&mut value, false).unwrap();
+      scope.finish();
+      drop(defer_native_borrow_scope(scope, ptr::null_mut()));
+      assert_eq!(pooled_storages().len(), 1);
+    });
+  }
+
+  #[test]
+  fn pooled_storage_is_fully_reset() {
+    on_fresh_thread(|| {
+      let mut value = 1u32;
+      let mut scope = unsafe { NativeBorrowScope::new() };
+      unsafe {
+        register_legacy_native_borrow_with_value(
+          ptr::null_mut(),
+          FAKE_NAPI_VALUE,
+          &mut value,
+          false,
+        )
+      }
+      .unwrap();
+      scope.finish();
+      #[cfg(all(feature = "napi4", not(feature = "noop")))]
+      let handle = Arc::new(CustomGcHandle::new());
+      let storage_ptr = {
+        let shared = scope.storage.as_ref().unwrap();
+        let mut storage = lock_storage(shared);
+        assert_eq!(storage.guards.len(), 1);
+        assert_eq!(storage.borrowed_values.len(), 1);
+        // A fake root: the drop below hands it to `handle`, which has no tsfn and only
+        // queues it, or leaks it without a handle. It is never dereferenced.
+        storage.roots.push(NativeBorrowRoot {
+          env: ptr::null_mut(),
+          reference: ptr::null_mut(),
+        });
+        storage.root_values = true;
+        storage.owner_thread = Some(thread::current().id());
+        #[cfg(all(feature = "napi4", not(feature = "noop")))]
+        {
+          storage.custom_gc = Some(handle.clone());
+        }
+        Arc::as_ptr(shared)
+      };
+      drop(scope.finish_sendable());
+      assert!(acquire_native_borrow(&mut value, true).is_ok());
+
+      let pool = pooled_storages();
+      assert_eq!(pool.len(), 1);
+      assert!(ptr::eq(Arc::as_ptr(&pool[0]), storage_ptr));
+      {
+        let storage = lock_storage(&pool[0]);
+        assert!(storage.guards.is_empty());
+        assert!(storage.borrowed_values.is_empty());
+        assert!(storage.roots.is_empty());
+        assert!(!storage.root_values);
+        assert!(storage.owner_thread.is_none());
+        assert!(!storage.closed);
+        assert_eq!(storage.open_leases, 0);
+        #[cfg(all(feature = "napi4", not(feature = "noop")))]
+        assert!(storage.custom_gc.is_none());
+      }
+      drop(pool);
+      #[cfg(all(feature = "napi4", not(feature = "noop")))]
+      assert_eq!(Arc::strong_count(&handle), 1);
+      // The next scope reuses it.
+      assert!(ptr::eq(Arc::as_ptr(&new_storage()), storage_ptr));
+    });
+  }
+
+  #[test]
+  fn barrier_restores_the_floor_and_releases_a_forgotten_inner_scope() {
+    on_fresh_thread(|| {
+      let mut outer_value = 1u32;
+      let mut inner_value = 2u32;
+      let mut outer_scope = unsafe { NativeBorrowScope::new() };
+      register_native_borrow(&mut outer_value, false).unwrap();
+      outer_scope.finish();
+      let outer_guard = defer_native_borrow_scope(outer_scope, ptr::null_mut());
+
+      {
+        let _barrier = NativeBorrowBarrier::new();
+        let mut inner_scope = unsafe { NativeBorrowScope::new() };
+        register_native_borrow(&mut inner_value, false).unwrap();
+        inner_scope.finish();
+        // The reentrant frame unwinds past its reclaim guard.
+        std::mem::forget(defer_native_borrow_scope(inner_scope, ptr::null_mut()));
+        assert!(acquire_native_borrow(&mut inner_value, true).is_err());
+      }
+
+      assert_eq!(DEFERRED_NATIVE_BORROW_FLOOR.with(Cell::get), 0);
+      assert!(acquire_native_borrow(&mut inner_value, true).is_ok());
+      let outer_lease = claim_deferred_native_borrow_lease()
+        .unwrap()
+        .expect("outer scope must lease after the barrier drops");
+      drop(outer_guard);
+      drop(outer_lease);
+      assert!(acquire_native_borrow(&mut outer_value, true).is_ok());
+      assert!(claim_deferred_native_borrow_lease().unwrap().is_none());
+    });
+  }
+
+  #[test]
+  fn reclaim_guard_does_not_pop_a_later_scope_at_the_same_depth() {
+    on_fresh_thread(|| {
+      let mut first_value = 1u32;
+      let mut second_value = 2u32;
+      let first_guard = {
+        let _barrier = NativeBorrowBarrier::new();
+        let mut scope = unsafe { NativeBorrowScope::new() };
+        register_native_borrow(&mut first_value, false).unwrap();
+        scope.finish();
+        // The barrier drops before this guard and takes its scope with it.
+        defer_native_borrow_scope(scope, ptr::null_mut())
+      };
+      let mut scope = unsafe { NativeBorrowScope::new() };
+      register_native_borrow(&mut second_value, false).unwrap();
+      scope.finish();
+      let second_guard = defer_native_borrow_scope(scope, ptr::null_mut());
+
+      drop(first_guard);
+      // The second scope, now at the first one's depth, still holds its borrow.
+      assert!(acquire_native_borrow(&mut second_value, true).is_err());
+      assert_eq!(
+        DEFERRED_NATIVE_BORROW_SCOPES.with(|scopes| scopes.borrow().len()),
+        1
+      );
+      drop(second_guard);
+      assert!(acquire_native_borrow(&mut second_value, true).is_ok());
+      assert_eq!(
+        DEFERRED_NATIVE_BORROW_SCOPES.with(|scopes| scopes.borrow().len()),
+        0
+      );
+    });
+  }
+
+  #[test]
+  fn failed_ensure_rooted_rolls_back_and_retries_on_later_claim() {
+    let mut storage = NativeBorrowStorage::default();
+    let val1 = 0x1000usize as sys::napi_value;
+    let val2 = 0x2000usize as sys::napi_value;
+    storage.borrowed_values.push(NativeBorrowedValue {
+      env: ptr::null_mut(),
+      value: val1,
+    });
+    storage.borrowed_values.push(NativeBorrowedValue {
+      env: ptr::null_mut(),
+      value: val2,
+    });
+
+    let mut rolled_back = Vec::new();
+    let mut attempts = 0usize;
+    let err = storage
+      .ensure_rooted_with(
+        |_, value| {
+          attempts += 1;
+          if attempts == 1 {
+            Ok(value as sys::napi_ref)
+          } else {
+            Err(Error::new(
+              Status::GenericFailure,
+              "simulated root failure".to_owned(),
+            ))
+          }
+        },
+        |root| rolled_back.push(root.reference as usize),
+      )
+      .unwrap_err();
+    assert_eq!(err.status, Status::GenericFailure);
+    assert_eq!(rolled_back, vec![val1 as usize]);
+    assert!(!storage.root_values);
+    assert!(storage.roots.is_empty());
+    assert_eq!(storage.borrowed_values.len(), 2);
+
+    // A later claim retries rooting all pending values instead of succeeding with missing roots.
+    storage
+      .ensure_rooted_with(|_, value| Ok(value as sys::napi_ref), |_| {})
+      .unwrap();
+    assert!(storage.root_values);
+    assert!(storage.borrowed_values.is_empty());
+    assert_eq!(storage.roots.len(), 2);
+    assert_eq!(storage.roots[0].reference as usize, val1 as usize);
+    assert_eq!(storage.roots[1].reference as usize, val2 as usize);
+    // Clear synthetic pointers so Drop does not invoke Node-API.
+    storage.roots.clear();
+  }
+
+  #[test]
+  fn dispose_is_immediate_without_holds_and_deferred_under_shared_or_exclusive_borrows() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    unsafe fn count_finalize(_env: sys::napi_env, ptr: *mut c_void) -> Result<()> {
+      let counter = unsafe { &*(ptr as *const AtomicUsize) };
+      counter.fetch_add(1, Ordering::SeqCst);
+      Ok(())
+    }
+
+    let env = 0x2000usize as sys::napi_env;
+    let counter = AtomicUsize::new(0);
+    let ptr = (&counter as *const AtomicUsize).cast_mut().cast::<c_void>();
+
+    // No active holds -> immediate dispose (returns false).
+    assert!(!schedule_or_defer_dispose(env, ptr, false, count_finalize));
+    assert_eq!(counter.load(Ordering::SeqCst), 0);
+
+    // Overlapping shared borrows: dispose waits until the LAST shared borrow drops.
+    let g1 = acquire_native_borrow_with_env(env, ptr, false).unwrap();
+    let g2 = acquire_native_borrow_with_env(env, ptr, false).unwrap();
+    assert!(schedule_or_defer_dispose(env, ptr, false, count_finalize));
+    assert_eq!(counter.load(Ordering::SeqCst), 0);
+    drop(g1);
+    assert_eq!(counter.load(Ordering::SeqCst), 0);
+    drop(g2);
+    assert_eq!(counter.load(Ordering::SeqCst), 1);
+
+    // Exclusive borrow (field getter/setter path): completes synchronously on guard drop.
+    let ex = acquire_native_borrow_with_env(env, ptr, true).unwrap();
+    assert!(schedule_or_defer_dispose(env, ptr, false, count_finalize));
+    assert_eq!(counter.load(Ordering::SeqCst), 1);
+    drop(ex);
+    assert_eq!(counter.load(Ordering::SeqCst), 2);
+  }
+
+  #[test]
+  fn release_work_is_skipped_only_when_nothing_is_pending() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    unsafe fn count_finalize(_env: sys::napi_env, ptr: *mut c_void) -> Result<()> {
+      let counter = unsafe { &*(ptr as *const AtomicUsize) };
+      counter.fetch_add(1, Ordering::SeqCst);
+      Ok(())
+    }
+
+    let env = 0x2000usize as sys::napi_env;
+    let mut plain = 1u32;
+    let plain_ptr = &mut plain as *mut u32;
+    let counter = AtomicUsize::new(0);
+    let disposable_ptr = (&counter as *const AtomicUsize).cast_mut().cast::<c_void>();
+    let mut storage = NativeBorrowStorage::default();
+
+    assert!(storage.take_release_work().is_none());
+
+    // Plain borrows only, as in every call on a class that is not disposable:
+    // the guards are released and no release work is built.
+    storage.guards.push(
+      NativeBorrowGuard::acquire_with_env(env, plain_ptr, NativeBorrowKind::Exclusive).unwrap(),
+    );
+    storage.borrowed_values.push(NativeBorrowedValue {
+      env,
+      value: ptr::null_mut(),
+    });
+    assert!(storage.take_release_work().is_none());
+    assert!(storage.guards.is_empty());
+    assert!(storage.borrowed_values.is_empty());
+    let key = plain_ptr as usize;
+    assert!(!native_borrows(key).contains_key(&key));
+
+    // Releasing a borrow that makes a deferred disposal ready is still release work.
+    storage.guards.push(
+      NativeBorrowGuard::acquire_with_env(env, disposable_ptr, NativeBorrowKind::Shared).unwrap(),
+    );
+    assert!(schedule_or_defer_dispose(
+      env,
+      disposable_ptr,
+      false,
+      count_finalize
+    ));
+    let work = storage
+      .take_release_work()
+      .expect("a ready disposal is release work");
+    assert_eq!(work.pending_disposals.len(), 1);
+    assert_eq!(counter.load(Ordering::SeqCst), 0);
+    finish_release_work(work, ReleaseMode::LiveEnv(env));
+    assert_eq!(counter.load(Ordering::SeqCst), 1);
+    let key = disposable_ptr as usize;
+    assert!(!native_borrows(key).contains_key(&key));
+  }
+
+  #[test]
+  fn dispose_respects_class_instance_pins_and_barriers() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    unsafe fn count_finalize(_env: sys::napi_env, ptr: *mut c_void) -> Result<()> {
+      let counter = unsafe { &*(ptr as *const AtomicUsize) };
+      counter.fetch_add(1, Ordering::SeqCst);
+      Ok(())
+    }
+
+    let env = 0x2000usize as sys::napi_env;
+    let counter = AtomicUsize::new(0);
+    let ptr = (&counter as *const AtomicUsize).cast_mut().cast::<c_void>();
+
+    // Outside a collecting scope or behind a barrier: extraction is rejected.
+    let err = unsafe { pin_disposable_in_scope(env, ptr::null_mut(), ptr) }.unwrap_err();
+    assert_eq!(err.status, Status::InvalidArg);
+    assert!(!schedule_or_defer_dispose(env, ptr, false, count_finalize));
+
+    {
+      let mut scope = unsafe { NativeBorrowScope::new() };
+      unsafe { pin_disposable_in_scope(env, ptr::null_mut(), ptr) }.unwrap();
+      scope.finish();
+
+      {
+        let _barrier = NativeBorrowBarrier::new();
+        // Inside a barrier, `ClassInstance::from_napi_value` rejects extraction instead of
+        // silently leaving an unpinned handle or pinning into the outer scope.
+        let other = AtomicUsize::new(0);
+        let other_ptr = (&other as *const AtomicUsize).cast_mut().cast::<c_void>();
+        let err = unsafe { pin_disposable_in_scope(env, ptr::null_mut(), other_ptr) }.unwrap_err();
+        assert_eq!(err.status, Status::InvalidArg);
+        assert!(!schedule_or_defer_dispose(
+          env,
+          other_ptr,
+          false,
+          count_finalize
+        ));
+      }
+
+      // Deferred while the pinned scope is alive.
+      assert!(schedule_or_defer_dispose(env, ptr, false, count_finalize));
+      assert_eq!(counter.load(Ordering::SeqCst), 0);
+
+      let guard = defer_native_borrow_scope(scope, env);
+      assert_eq!(counter.load(Ordering::SeqCst), 0);
+      drop(guard);
+      assert_eq!(counter.load(Ordering::SeqCst), 1);
+    }
+
+    // Collecting scope dropped in-frame (e.g. arg conversion `?` early return) completes synchronously.
+    {
+      let scope = unsafe { NativeBorrowScope::new() };
+      unsafe { pin_disposable_in_scope(env, ptr::null_mut(), ptr) }.unwrap();
+      assert!(schedule_or_defer_dispose(env, ptr, false, count_finalize));
+      assert_eq!(counter.load(Ordering::SeqCst), 1);
+      drop(scope);
+      assert_eq!(counter.load(Ordering::SeqCst), 2);
+    }
+  }
+
+  #[test]
+  fn pin_disposable_in_active_frame_pins_barrier_and_collecting_scope() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    unsafe fn reentrant_finalize(_env: sys::napi_env, ptr: *mut c_void) -> Result<()> {
+      // Finalizer runs after barrier is popped from TLS and locks are released.
+      let _inner = NativeBorrowBarrier::new();
+      let reentrant = acquire_native_borrow(ptr, true).unwrap();
+      let counter = unsafe { &*(ptr as *const AtomicUsize) };
+      counter.fetch_add(1, Ordering::SeqCst);
+      drop(reentrant);
+      Ok(())
+    }
+
+    let env = 0x2000usize as sys::napi_env;
+    let counter = AtomicUsize::new(0);
+    let ptr = (&counter as *const AtomicUsize).cast_mut().cast::<c_void>();
+
+    // Empty stack is rejected.
+    let err = unsafe { pin_disposable_in_active_frame(env, ptr::null_mut(), ptr) }.unwrap_err();
+    assert_eq!(err.status, Status::InvalidArg);
+
+    // Active barrier pins the instance and runs deferred finalize synchronously on barrier drop.
+    {
+      let barrier = NativeBorrowBarrier::new();
+      unsafe { pin_disposable_in_active_frame(env, ptr::null_mut(), ptr) }.unwrap();
+      assert!(schedule_or_defer_dispose(
+        env,
+        ptr,
+        false,
+        reentrant_finalize
+      ));
+      assert_eq!(counter.load(Ordering::SeqCst), 0);
+      drop(barrier);
+      assert_eq!(counter.load(Ordering::SeqCst), 1);
+    }
+
+    // Active collecting scope pins into the collecting scope.
+    {
+      let mut scope = unsafe { NativeBorrowScope::new() };
+      unsafe { pin_disposable_in_active_frame(env, ptr::null_mut(), ptr) }.unwrap();
+      scope.finish();
+      assert!(schedule_or_defer_dispose(
+        env,
+        ptr,
+        false,
+        reentrant_finalize
+      ));
+      assert_eq!(counter.load(Ordering::SeqCst), 1);
+      let guard = defer_native_borrow_scope(scope, env);
+      drop(guard);
+      assert_eq!(counter.load(Ordering::SeqCst), 2);
+    }
+  }
+
+  #[test]
+  fn dispose_coordinates_live_refs_and_borrows_in_both_completion_orders() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    unsafe fn count_finalize(_env: sys::napi_env, ptr: *mut c_void) -> Result<()> {
+      let counter = unsafe { &*(ptr as *const AtomicUsize) };
+      counter.fetch_add(1, Ordering::SeqCst);
+      Ok(())
+    }
+
+    let env = 0x2000usize as sys::napi_env;
+    let counter = AtomicUsize::new(0);
+    let ptr = (&counter as *const AtomicUsize).cast_mut().cast::<c_void>();
+
+    // Order 1: borrow drops first, then last Reference<T> drops.
+    let borrow = acquire_native_borrow_with_env(env, ptr, false).unwrap();
+    assert!(schedule_or_defer_dispose(env, ptr, true, count_finalize));
+    drop(borrow);
+    assert_eq!(counter.load(Ordering::SeqCst), 0);
+    release_disposable_ref_count(env, ptr);
+    assert_eq!(counter.load(Ordering::SeqCst), 1);
+
+    // Order 2: last Reference<T> drops first, then borrow drops.
+    let borrow = acquire_native_borrow_with_env(env, ptr, false).unwrap();
+    assert!(schedule_or_defer_dispose(env, ptr, true, count_finalize));
+    release_disposable_ref_count(env, ptr);
+    assert_eq!(counter.load(Ordering::SeqCst), 1);
+    drop(borrow);
+    assert_eq!(counter.load(Ordering::SeqCst), 2);
+
+    // Reference-only hold (no active borrows): completes on last Reference<T> drop.
+    assert!(schedule_or_defer_dispose(env, ptr, true, count_finalize));
+    assert_eq!(counter.load(Ordering::SeqCst), 2);
+    release_disposable_ref_count(env, ptr);
+    assert_eq!(counter.load(Ordering::SeqCst), 3);
+  }
+
+  #[test]
+  fn deferred_finalize_can_reenter_same_borrow_shard_without_deadlocking() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    unsafe fn reentrant_finalize(_env: sys::napi_env, ptr: *mut c_void) -> Result<()> {
+      // Touch the exact same key (and thus exact same shard) while finalizing.
+      let reentrant = acquire_native_borrow(ptr, true).unwrap();
+      let counter = unsafe { &*(ptr as *const AtomicUsize) };
+      counter.fetch_add(1, Ordering::SeqCst);
+      drop(reentrant);
+      Ok(())
+    }
+
+    let env = 0x2000usize as sys::napi_env;
+    let counter = AtomicUsize::new(0);
+    let ptr = (&counter as *const AtomicUsize).cast_mut().cast::<c_void>();
+
+    // Via standalone NativeBorrowGuard drop:
+    let guard = acquire_native_borrow_with_env(env, ptr, true).unwrap();
+    assert!(schedule_or_defer_dispose(
+      env,
+      ptr,
+      false,
+      reentrant_finalize
+    ));
+    drop(guard);
+    assert_eq!(counter.load(Ordering::SeqCst), 1);
+
+    // Via NativeBorrowScope deferred release:
+    let mut scope = unsafe { NativeBorrowScope::new() };
+    register_native_borrow(ptr, false).unwrap();
+    scope.finish();
+    assert!(schedule_or_defer_dispose(
+      env,
+      ptr,
+      false,
+      reentrant_finalize
+    ));
+    let defer_guard = defer_native_borrow_scope(scope, env);
+    drop(defer_guard);
+    assert_eq!(counter.load(Ordering::SeqCst), 2);
+
+    // Via Reference<T> release:
+    assert!(schedule_or_defer_dispose(
+      env,
+      ptr,
+      true,
+      reentrant_finalize
+    ));
+    release_disposable_ref_count(env, ptr);
+    assert_eq!(counter.load(Ordering::SeqCst), 3);
   }
 }

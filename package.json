@@ -78,7 +78,7 @@
     "lerna": "^10.0.0",
     "lint-staged": "^17.0.7",
     "npm-run-all2": "^9.0.1",
-    "oxfmt": "^0.78.0",
+    "oxfmt": "^0.80.0",
     "oxlint": "^1.81.0",
     "shx": "^0.4.0",
     "sinon": "^22.0.0",
@@ -86,7 +86,7 @@
     "tslib": "^2.8.1",
     "typescript": "^6.0.3"
   },
-  "packageManager": "yarn@4.18.1",
+  "packageManager": "yarn@4.19.0",
   "resolutions": {
     "@napi-rs/wasm-runtime": "workspace:",
     "nx/undici": "^8.0.0",

@@ -1,7 +1,5 @@
 use std::cell::RefCell;
 #[cfg(not(feature = "noop"))]
-use std::collections::HashSet;
-#[cfg(not(feature = "noop"))]
 use std::ffi::CStr;
 #[cfg(all(not(feature = "noop"), feature = "node_version_detect"))]
 use std::mem::MaybeUninit;
@@ -19,10 +17,15 @@ use std::{any::TypeId, collections::HashMap};
 #[cfg(not(feature = "noop"))]
 use rustc_hash::FxBuildHasher;
 
+#[cfg(all(
+  not(feature = "noop"),
+  any(feature = "napi4", feature = "node_version_detect")
+))]
+use crate::check_status_or_throw;
 #[cfg(all(not(feature = "noop"), feature = "node_version_detect"))]
 use crate::NodeVersion;
 #[cfg(not(feature = "noop"))]
-use crate::{check_status, check_status_or_throw, Error, JsError, Status};
+use crate::{check_status, Error, JsError, Status};
 use crate::{sys, Property, Result};
 
 // #[napi] fn
@@ -79,7 +82,7 @@ struct ClassRegistration {
 
 // Stores class metadata registered by napi macros.
 // Since class properties do not contain any napi_value, ModuleClassProperty is thread-safe.
-// `register_class` rejects accessor closures, so their non-thread-safe closure owners stay empty.
+// `register_class` rejects accessor closures and JS values/names, so their non-thread-safe owners stay empty.
 // This structure is shared between the main JS thread and worker threads.
 #[cfg(not(feature = "noop"))]
 #[derive(Default)]
@@ -116,6 +119,11 @@ static MODULE_REGISTER_HOOK_CALLBACK: LazyLock<RwLock<Option<ExportRegisterHookC
   LazyLock::new(Default::default);
 #[cfg(not(feature = "noop"))]
 static MODULE_CLASS_PROPERTIES: LazyLock<ModuleClassProperty> = LazyLock::new(Default::default);
+#[cfg(not(feature = "noop"))]
+static HAS_DISPOSABLE_CLASSES: AtomicBool = AtomicBool::new(false);
+#[cfg(not(feature = "noop"))]
+static DISPOSABLE_CLASSES: LazyLock<RwLock<HashMap<TypeId, &'static str, FxBuildHasher>>> =
+  LazyLock::new(Default::default);
 #[cfg(not(feature = "noop"))]
 static MODULE_COUNT: AtomicUsize = AtomicUsize::new(0);
 #[cfg(not(feature = "noop"))]
@@ -194,6 +202,17 @@ static ENV_CLEANUP_HOOK_COOKIE: AtomicUsize = AtomicUsize::new(1);
 // case: no value holds the handle after the hook. Otherwise every env would leak that reference
 // (48 B on Node), because Node never frees a reference the addon created, not even at teardown.
 #[cfg(all(feature = "napi4", not(feature = "noop")))]
+pub(crate) struct DeferredDisposeItem {
+  pub(crate) ptr: *mut std::ffi::c_void,
+  pub(crate) finalize: unsafe fn(sys::napi_env, *mut std::ffi::c_void) -> Result<()>,
+}
+
+// SAFETY: `DeferredDisposeItem` is only ever invoked on its owning env's JS thread
+// while that env is alive (`drain_while_running`, `close`, `finish_teardown`).
+#[cfg(all(feature = "napi4", not(feature = "noop")))]
+unsafe impl Send for DeferredDisposeItem {}
+
+#[cfg(all(feature = "napi4", not(feature = "noop")))]
 pub(crate) struct CustomGcHandle {
   /// Null once the TSFN is released.
   tsfn: std::sync::atomic::AtomicPtr<sys::napi_threadsafe_function__>,
@@ -203,6 +222,9 @@ pub(crate) struct CustomGcHandle {
   phase: RwLock<CustomGcPhase>,
   /// References released off the JS thread, as addresses, waiting for the JS thread.
   pending: std::sync::Mutex<Vec<usize>>,
+  /// Deferred disposable class finalizers released off-thread or after scope abandonment,
+  /// waiting for the env's JS thread.
+  pending_disposals: std::sync::Mutex<Vec<DeferredDisposeItem>>,
   /// Whether a wake is in flight. The callback clears it, under the `pending` lock, when it takes
   /// the last references, so a reference added after that sends a new wake.
   wake: AtomicBool,
@@ -308,11 +330,12 @@ impl Drop for CustomGcHandle {
 
 #[cfg(all(feature = "napi4", not(feature = "noop")))]
 impl CustomGcHandle {
-  fn new() -> Self {
+  pub(crate) fn new() -> Self {
     Self {
       tsfn: std::sync::atomic::AtomicPtr::new(ptr::null_mut()),
       phase: RwLock::new(CustomGcPhase::Open),
       pending: std::sync::Mutex::new(Vec::new()),
+      pending_disposals: std::sync::Mutex::new(Vec::new()),
       wake: AtomicBool::new(false),
       #[cfg(not(target_family = "wasm"))]
       sentinel_ref: std::sync::Arc::new(std::sync::atomic::AtomicPtr::new(ptr::null_mut())),
@@ -342,6 +365,13 @@ impl CustomGcHandle {
       .unwrap_or_else(std::sync::PoisonError::into_inner)
   }
 
+  fn lock_pending_disposals(&self) -> std::sync::MutexGuard<'_, Vec<DeferredDisposeItem>> {
+    self
+      .pending_disposals
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+  }
+
   /// Whether the env is not torn down yet: its cleanup hook has not run.
   #[cfg(feature = "web_stream")]
   pub(crate) fn is_open(&self) -> bool {
@@ -367,6 +397,27 @@ impl CustomGcHandle {
   pub(crate) fn defer_ref(handle: &std::sync::Arc<Self>, reference: sys::napi_ref) {
     let phase = handle.read_phase();
     handle.defer(*phase, reference);
+  }
+
+  /// Queues a deferred disposable class finalizer to run on `handle`'s JS thread while the
+  /// env is alive (`drain_while_running`, `close`, or `finish_teardown`).
+  pub(crate) fn defer_dispose(handle: &std::sync::Arc<Self>, item: DeferredDisposeItem) {
+    let phase = handle.read_phase();
+    match *phase {
+      CustomGcPhase::Open => {
+        handle.lock_pending_disposals().push(item);
+        if !handle.wake.swap(true, Ordering::SeqCst) && !handle.send_wake() {
+          handle.wake.store(false, Ordering::SeqCst);
+        }
+      }
+      CustomGcPhase::Closing if handle.has_sentinel() => {
+        handle.lock_pending_disposals().push(item);
+        handle.keep_alive_until_sentinel();
+      }
+      CustomGcPhase::Closing | CustomGcPhase::Dead => {
+        // Env is already gone / unreachable: cannot safely invoke `finalize(env)`.
+      }
+    }
   }
 
   /// The caller holds the phase read lock, and `phase` is what it read.
@@ -428,22 +479,26 @@ impl CustomGcHandle {
     true
   }
 
-  /// From the custom-GC callback: deletes up to [`MAX_DRAIN`] pending references, and wakes the
-  /// JS thread again when more are left. On `env`'s JS thread, env alive.
+  /// From the custom-GC callback: deletes up to [`MAX_DRAIN`] pending references, runs any
+  /// queued deferred disposals, and wakes the JS thread again when more are left. On `env`'s
+  /// JS thread, env alive.
   fn drain_while_running(self: &std::sync::Arc<Self>, env: sys::napi_env) {
-    let batch = {
+    let (batch, disposals) = {
       let phase = self.read_phase();
       if *phase == CustomGcPhase::Dead {
         return;
       }
       let mut pending = self.lock_pending();
-      if pending.len() <= MAX_DRAIN {
-        // Under the `pending` lock: a reference added after this sends a new wake.
+      let mut pending_disposals = self.lock_pending_disposals();
+      let disposals = std::mem::take(&mut *pending_disposals);
+      let batch = if pending.len() <= MAX_DRAIN {
+        // Under both locks: any reference or disposal added after this sends a new wake.
         self.wake.store(false, Ordering::SeqCst);
         std::mem::take(&mut *pending)
       } else {
         let keep = pending.len() - MAX_DRAIN;
         let batch = pending.split_off(keep);
+        drop(pending_disposals);
         drop(pending);
         // `wake` stays set while the next wake is in flight. In `Closing` no wake is sent; the
         // sentinel deletes the rest.
@@ -451,15 +506,16 @@ impl CustomGcHandle {
           self.wake.store(false, Ordering::SeqCst);
         }
         batch
-      }
+      };
+      (batch, disposals)
     };
-    if batch.is_empty() {
-      return;
+    if !batch.is_empty() {
+      let deleted = delete_refs(env, batch);
+      REFS_DELETED_RUNNING.fetch_add(deleted, Ordering::Relaxed);
+      DRAIN_CALLBACKS.fetch_add(1, Ordering::Relaxed);
+      LARGEST_DRAIN.fetch_max(deleted, Ordering::Relaxed);
     }
-    let deleted = delete_refs(env, batch);
-    REFS_DELETED_RUNNING.fetch_add(deleted, Ordering::Relaxed);
-    DRAIN_CALLBACKS.fetch_add(1, Ordering::Relaxed);
-    LARGEST_DRAIN.fetch_max(deleted, Ordering::Relaxed);
+    run_deferred_disposals(env, disposals, true);
   }
 
   /// Moves the phase to `Closing`, releases the TSFN's only thread count with `mode`, and
@@ -480,7 +536,7 @@ impl CustomGcHandle {
     env: sys::napi_env,
     mode: sys::napi_threadsafe_function_release_mode,
   ) -> sys::napi_status {
-    let (tsfn, refs) = {
+    let (tsfn, refs, disposals) = {
       let mut phase = self.write_phase();
       if *phase != CustomGcPhase::Dead {
         *phase = CustomGcPhase::Closing;
@@ -488,6 +544,7 @@ impl CustomGcHandle {
       (
         self.tsfn.swap(ptr::null_mut(), Ordering::SeqCst),
         std::mem::take(&mut *self.lock_pending()),
+        std::mem::take(&mut *self.lock_pending_disposals()),
       )
     };
     let status = if tsfn.is_null() {
@@ -497,6 +554,7 @@ impl CustomGcHandle {
     };
     let deleted = delete_refs(env, refs);
     REFS_DELETED_AT_TEARDOWN.fetch_add(deleted, Ordering::Relaxed);
+    run_deferred_disposals(env, disposals, false);
     status
   }
 
@@ -530,11 +588,12 @@ impl CustomGcHandle {
   /// to `Dead` and deletes every pending reference. On `env`'s JS thread, at env teardown.
   #[cfg(not(target_family = "wasm"))]
   fn finish_teardown(&self, env: sys::napi_env) {
-    let (refs, keep_alive) = {
+    let (refs, disposals, keep_alive) = {
       let mut phase = self.write_phase();
       *phase = CustomGcPhase::Dead;
       (
         std::mem::take(&mut *self.lock_pending()),
+        std::mem::take(&mut *self.lock_pending_disposals()),
         self
           .teardown_keep_alive
           .lock()
@@ -544,8 +603,23 @@ impl CustomGcHandle {
     };
     let deleted = delete_refs(env, refs);
     REFS_DELETED_AT_TEARDOWN.fetch_add(deleted, Ordering::Relaxed);
+    run_deferred_disposals(env, disposals, false);
     drop(keep_alive);
   }
+}
+
+#[cfg(all(feature = "napi4", not(feature = "noop")))]
+fn run_deferred_disposals(
+  env: sys::napi_env,
+  disposals: Vec<DeferredDisposeItem>,
+  throw_on_err: bool,
+) {
+  let total = disposals.len();
+  let mut batch = crate::bindgen_runtime::DeferredDisposeBatch::new(throw_on_err);
+  for (idx, item) in disposals.into_iter().enumerate() {
+    unsafe { batch.run(env, item.ptr, item.finalize, idx + 1 < total) };
+  }
+  batch.finish();
 }
 
 /// Deletes the sentinel's strong reference, which the caller swapped out of `sentinel_ref`, so it
@@ -700,11 +774,16 @@ pub fn register_class(
   props: Vec<Property>,
   implement_iterator: bool,
 ) {
-  // Worker threads read this registry, and closure owners are not thread-safe.
+  // Worker threads read this registry, and closure owners and retained JS values
+  // are not thread-safe.
   #[cfg(feature = "napi5")]
   assert!(
     !props.iter().any(|prop| prop.has_owned_closure()),
     "register_class does not accept closure-backed properties"
+  );
+  assert!(
+    !props.iter().any(|prop| prop.has_js_value()),
+    "register_class does not accept properties with JS values or names"
   );
   MODULE_CLASS_PROPERTIES.borrow_mut(|inner| {
     let val = inner.entry(rust_type_id).or_default();
@@ -729,6 +808,46 @@ pub fn register_class(
   props: Vec<Property>,
   implement_iterator: bool,
 ) {
+}
+
+#[cfg(not(feature = "noop"))]
+#[doc(hidden)]
+pub fn register_disposable_class(rust_type_id: TypeId, js_name: &'static str) {
+  DISPOSABLE_CLASSES
+    .write()
+    .unwrap_or_else(std::sync::PoisonError::into_inner)
+    .insert(rust_type_id, js_name);
+  HAS_DISPOSABLE_CLASSES.store(true, Ordering::Release);
+}
+
+#[cfg(feature = "noop")]
+#[doc(hidden)]
+pub fn register_disposable_class(_rust_type_id: TypeId, _js_name: &'static str) {}
+
+#[cfg(not(feature = "noop"))]
+#[inline]
+pub(crate) fn disposable_class_js_name<T: ?Sized>() -> Option<&'static str> {
+  if !HAS_DISPOSABLE_CLASSES.load(Ordering::Acquire) {
+    return None;
+  }
+  let type_id = crate::bindgen_runtime::class_identity::type_id_of::<T>();
+  DISPOSABLE_CLASSES
+    .read()
+    .unwrap_or_else(std::sync::PoisonError::into_inner)
+    .get(&type_id)
+    .copied()
+}
+
+#[cfg(feature = "noop")]
+#[allow(clippy::extra_unused_type_parameters)]
+#[inline]
+pub(crate) fn disposable_class_js_name<T: ?Sized>() -> Option<&'static str> {
+  None
+}
+
+#[inline]
+pub(crate) fn is_disposable_class<T: ?Sized>() -> bool {
+  disposable_class_js_name::<T>().is_some()
 }
 
 #[cfg(all(target_family = "wasm", not(feature = "noop")))]
@@ -1323,7 +1442,7 @@ pub unsafe extern "C" fn napi_register_module_v1(
   // are `Send`, dropping it later on a non-JS thread would fall through to a direct
   // `napi_reference_unref(env, ..)` on the WRONG thread — the cross-isolate
   // use-after-free this change exists to prevent. `create_custom_gc` only needs a
-  // valid `env` (it creates a dummy function + the per-env TSFN and never reads
+  // valid `env` (it creates the per-env TSFN with no JS callback and never reads
   // `exports`), so running it this early is safe. It must also run BEFORE
   // `env_registration::begin` below, so the record's cleanup hook (added later)
   // runs before Node's own cleanup for the TSFN (added by its creation).
@@ -1395,7 +1514,7 @@ pub unsafe extern "C" fn napi_register_module_v1(
 
   // Registration keys are compile-time strings. Avoid `RandomState` so WASI module
   // registration does not request randomness during workerd global initialization.
-  let mut exports_objects: HashSet<String, FxBuildHasher> = HashSet::with_hasher(FxBuildHasher);
+  let mut namespaces = Namespaces::default();
 
   if registration.is_some() {
     let mut register_callback = MODULE_REGISTER_CALLBACK
@@ -1420,57 +1539,11 @@ pub unsafe extern "C" fn napi_register_module_v1(
       )
       .iter()
       .for_each(|(js_mod, items)| {
-        let mut exports_js_mod = ptr::null_mut();
-        if let Some(js_mod_str) = js_mod {
-          let mod_name_c_str =
-            unsafe { CStr::from_bytes_with_nul_unchecked(js_mod_str.as_bytes()) };
-          if exports_objects.contains(*js_mod_str) {
-            check_status_or_throw!(
-              env,
-              unsafe {
-                sys::napi_get_named_property(
-                  env,
-                  exports,
-                  mod_name_c_str.as_ptr(),
-                  &mut exports_js_mod,
-                )
-              },
-              "Get mod {} from exports failed",
-              js_mod_str,
-            );
-          } else {
-            check_status_or_throw!(
-              env,
-              unsafe { sys::napi_create_object(env, &mut exports_js_mod) },
-              "Create export JavaScript Object [{}] failed",
-              js_mod_str
-            );
-            check_status_or_throw!(
-              env,
-              unsafe {
-                sys::napi_set_named_property(env, exports, mod_name_c_str.as_ptr(), exports_js_mod)
-              },
-              "Set exports Object [{}] into exports object failed",
-              js_mod_str
-            );
-            exports_objects.insert(js_mod_str.to_string());
-          }
-        }
         for (name, callback) in items {
           unsafe {
-            let js_name = CStr::from_bytes_with_nul_unchecked(name.as_bytes());
-            if let Err(e) = callback(env).and_then(|v| {
-              let exported_object = if exports_js_mod.is_null() {
-                exports
-              } else {
-                exports_js_mod
-              };
-              check_status!(
-                sys::napi_set_named_property(env, exported_object, js_name.as_ptr(), v),
-                "Failed to register export `{}`",
-                name,
-              )
-            }) {
+            if let Err(e) = callback(env)
+              .and_then(|v| namespaces.export(env, exports, *js_mod, name, v, "export"))
+            {
               JsError::from(e).throw_into(env)
             }
           }
@@ -1493,9 +1566,7 @@ pub unsafe extern "C" fn napi_register_module_v1(
   // removed the record from the lookups.
   let classes_registered = registration.is_some_and(|registration| {
     let mut ctor_refs = Vec::new();
-    if let Err(error) =
-      unsafe { register_classes(env, exports, &mut exports_objects, &mut ctor_refs) }
-    {
+    if let Err(error) = unsafe { register_classes(env, exports, &mut namespaces, &mut ctor_refs) } {
       for (_, ctor_ref) in ctor_refs {
         unsafe { sys::napi_delete_reference(env, ctor_ref) };
       }
@@ -1530,7 +1601,19 @@ pub unsafe extern "C" fn napi_register_module_v1(
     }
   });
 
-  if classes_registered {
+  // Namespaces go on after every top-level export and class, so a namespace merges into the
+  // value exported under its name instead of replacing it, whatever the registration order.
+  // Skipped when the classes failed: that path has already thrown, and the load fails.
+  let namespaces_attached = classes_registered
+    && match unsafe { namespaces.attach(env, exports) } {
+      Ok(()) => true,
+      Err(error) => {
+        unsafe { JsError::from(error).throw_into(env) };
+        false
+      }
+    };
+
+  if namespaces_attached {
     let module_register_hook_callback = MODULE_REGISTER_HOOK_CALLBACK
       .read()
       .expect("Read MODULE_REGISTER_HOOK_CALLBACK failed");
@@ -1597,7 +1680,256 @@ pub unsafe extern "C" fn napi_register_module_v1(
   exports
 }
 
-/// Defines every registered class and sets it on `exports` (or its `js_mod` object).
+/// The namespaced exports of one load, kept until every top-level export and class exists.
+#[cfg(not(feature = "noop"))]
+#[derive(Default)]
+struct Namespaces {
+  /// The members of each namespace by path (`"a.b"`, no trailing NUL), in registration order.
+  /// Member names keep their trailing NUL.
+  members: HashMap<&'static str, Vec<(&'static str, sys::napi_value)>, FxBuildHasher>,
+}
+
+#[cfg(not(feature = "noop"))]
+impl Namespaces {
+  /// Sets a top-level export (`js_mod` is `None`) on `exports` now, or keeps a namespaced one
+  /// for [`Namespaces::attach`]. `name` ends with a NUL.
+  unsafe fn export(
+    &mut self,
+    env: sys::napi_env,
+    exports: sys::napi_value,
+    js_mod: Option<&'static str>,
+    name: &'static str,
+    value: sys::napi_value,
+    kind: &str,
+  ) -> Result<()> {
+    if let Some(js_mod) = js_mod {
+      self
+        .members
+        .entry(strip_nul(js_mod))
+        .or_default()
+        .push((name, value));
+      return Ok(());
+    }
+    let js_name = unsafe { CStr::from_bytes_with_nul_unchecked(name.as_bytes()) };
+    check_status!(
+      unsafe { sys::napi_set_named_property(env, exports, js_name.as_ptr(), value) },
+      "Failed to register {} `{}`",
+      kind,
+      strip_nul(name),
+    )
+  }
+
+  /// Puts every namespace on `exports`, parents before children, and then its members.
+  ///
+  /// When the path of a namespace already holds a function or an object as an own property
+  /// (a `#[napi]` function, a class, an enum or another namespace), the namespace merges into
+  /// that value, the way TypeScript merges `function f` with `namespace f`. The generated d.ts
+  /// already declares both. These fail the load instead of dropping or replacing a value:
+  /// - the path holds a primitive, such as a `const` (TypeScript rejects it too, TS2451);
+  /// - the value is a function and the namespace or a member would replace one of its own
+  ///   properties, such as a class static or `prototype` (TS2300).
+  ///
+  /// In a plain object (a namespace or an enum), a member replaces an own property of the
+  /// same name, as a set did before. So a second load into the same `module.exports` works.
+  unsafe fn attach(&self, env: sys::napi_env, exports: sys::napi_value) -> Result<()> {
+    let paths = namespace_paths(self.members.keys().copied())?;
+    // Each namespace's object, and whether it is a function (a `#[napi]` function or a class).
+    let mut objects: HashMap<&str, (sys::napi_value, bool), FxBuildHasher> =
+      HashMap::with_capacity_and_hasher(paths.len(), FxBuildHasher);
+    for path in paths {
+      let (parent, name) = match path.rsplit_once('.') {
+        // The parent is shallower, so it is already in `objects`.
+        Some((parent_path, name)) => {
+          let (parent, parent_is_function) = objects[parent_path];
+          let key = unsafe { property_key(env, name) }?;
+          // Under a function, only a member of the parent namespace can hold this namespace.
+          // Any other own property (a class static, `prototype`, `name`) belongs to the class.
+          if parent_is_function
+            && !self.is_member(parent_path, name)
+            && unsafe { has_own(env, parent, key, path) }?
+          {
+            return Err(Error::new(
+              Status::InvalidArg,
+              format!(
+                "Cannot export namespace `{path}`: `{parent_path}` already has a property `{name}`"
+              ),
+            ));
+          }
+          (parent, name)
+        }
+        None => (exports, path),
+      };
+      let key = unsafe { property_key(env, name) }?;
+      let mut value_type = sys::ValueType::napi_object;
+      let object = if unsafe { has_own(env, parent, key, path) }? {
+        let mut value = ptr::null_mut();
+        check_status!(
+          unsafe { sys::napi_get_property(env, parent, key, &mut value) },
+          "Failed to read export `{}`",
+          path
+        )?;
+        check_status!(
+          unsafe { sys::napi_typeof(env, value, &mut value_type) },
+          "Failed to read export `{}`",
+          path
+        )?;
+        if value_type != sys::ValueType::napi_object && value_type != sys::ValueType::napi_function
+        {
+          return Err(Error::new(
+            Status::InvalidArg,
+            format!(
+              "Cannot export namespace `{path}`: `{path}` already holds a value that is not a function or an object"
+            ),
+          ));
+        }
+        value
+      } else {
+        let mut object = ptr::null_mut();
+        check_status!(
+          unsafe { sys::napi_create_object(env, &mut object) },
+          "Create export JavaScript Object [{}] failed",
+          path
+        )?;
+        unsafe { define_property(env, parent, ptr::null(), key, object, path) }?;
+        object
+      };
+      let is_function = value_type == sys::ValueType::napi_function;
+      objects.insert(path, (object, is_function));
+
+      let members = self.members.get(path).map_or(&[][..], Vec::as_slice);
+      for (i, &(member, value)) in members.iter().enumerate() {
+        let full_name = format!("{path}.{}", strip_nul(member));
+        // A member must not replace a property of a function, such as a class static or
+        // `prototype` (TypeScript rejects it too, TS2300). A repeat of a member replaces the
+        // earlier one, as it always did.
+        if is_function && !members[..i].iter().any(|(earlier, _)| *earlier == member) {
+          let member_key = unsafe { property_key(env, strip_nul(member)) }?;
+          if unsafe { has_own(env, object, member_key, &full_name) }? {
+            return Err(Error::new(
+              Status::InvalidArg,
+              format!(
+                "Cannot export `{full_name}`: `{path}` already has a property `{}`",
+                strip_nul(member)
+              ),
+            ));
+          }
+        }
+        let utf8name = unsafe { CStr::from_bytes_with_nul_unchecked(member.as_bytes()) };
+        unsafe {
+          define_property(
+            env,
+            object,
+            utf8name.as_ptr(),
+            ptr::null_mut(),
+            value,
+            &full_name,
+          )
+        }?;
+      }
+    }
+    Ok(())
+  }
+
+  fn is_member(&self, path: &str, name: &str) -> bool {
+    self
+      .members
+      .get(path)
+      .is_some_and(|members| members.iter().any(|(member, _)| strip_nul(member) == name))
+  }
+}
+
+#[cfg(not(feature = "noop"))]
+unsafe fn has_own(
+  env: sys::napi_env,
+  object: sys::napi_value,
+  key: sys::napi_value,
+  path: &str,
+) -> Result<bool> {
+  let mut has = false;
+  check_status!(
+    unsafe { sys::napi_has_own_property(env, object, key, &mut has) },
+    "Failed to read export `{}`",
+    path
+  )?;
+  Ok(has)
+}
+
+/// Every namespace path in `paths` and all of its parents, parents first. Within one depth the
+/// paths are in name order, so the first error is the same on every load.
+#[cfg(not(feature = "noop"))]
+fn namespace_paths<'a>(paths: impl IntoIterator<Item = &'a str>) -> Result<Vec<&'a str>> {
+  let mut all = Vec::new();
+  for mut path in paths {
+    loop {
+      all.push(path);
+      match path.rsplit_once('.') {
+        Some((parent, _)) => path = parent,
+        None => break,
+      }
+    }
+  }
+  all.sort_unstable_by_key(|path| (path.matches('.').count(), *path));
+  all.dedup();
+  if let Some(path) = all.iter().find(|path| path.contains('\0')) {
+    return Err(Error::new(
+      Status::InvalidArg,
+      format!("Namespace `{}` contains a NUL byte", path.escape_debug()),
+    ));
+  }
+  Ok(all)
+}
+
+#[cfg(not(feature = "noop"))]
+fn strip_nul(name: &'static str) -> &'static str {
+  name.strip_suffix('\0').unwrap_or(name)
+}
+
+#[cfg(not(feature = "noop"))]
+unsafe fn property_key(env: sys::napi_env, name: &str) -> Result<sys::napi_value> {
+  let mut key = ptr::null_mut();
+  check_status!(
+    unsafe {
+      sys::napi_create_string_utf8(env, name.as_ptr().cast(), name.len() as isize, &mut key)
+    },
+    "Failed to create the property key `{}`",
+    name
+  )?;
+  Ok(key)
+}
+
+/// Defines a writable, enumerable and configurable data property, as a set would make. A set
+/// would also run an inherited setter, such as `Function.prototype.caller` on a merged
+/// function, which drops the value. The name is `utf8name` when it is not null, else `key`.
+#[cfg(not(feature = "noop"))]
+unsafe fn define_property(
+  env: sys::napi_env,
+  object: sys::napi_value,
+  utf8name: *const std::ffi::c_char,
+  key: sys::napi_value,
+  value: sys::napi_value,
+  path: &str,
+) -> Result<()> {
+  let descriptor = sys::napi_property_descriptor {
+    utf8name,
+    name: key,
+    method: None,
+    getter: None,
+    setter: None,
+    value,
+    attributes: sys::PropertyAttributes::writable
+      | sys::PropertyAttributes::enumerable
+      | sys::PropertyAttributes::configurable,
+    data: ptr::null_mut(),
+  };
+  check_status!(
+    unsafe { sys::napi_define_properties(env, object, 1, &descriptor) },
+    "Failed to register export `{}`",
+    path
+  )
+}
+
+/// Defines every registered class and sets it on `exports`, or adds it to the members of
+/// its `js_mod` namespace for `Namespaces::attach`.
 ///
 /// Stops at the first failure and returns it without throwing. Every constructor
 /// reference made before that point is in `ctor_refs`, so the caller can delete them.
@@ -1605,43 +1937,15 @@ pub unsafe extern "C" fn napi_register_module_v1(
 unsafe fn register_classes(
   env: sys::napi_env,
   exports: sys::napi_value,
-  exports_objects: &mut HashSet<String, FxBuildHasher>,
+  namespaces: &mut Namespaces,
   ctor_refs: &mut Vec<(&'static str, sys::napi_ref)>,
 ) -> Result<()> {
   MODULE_CLASS_PROPERTIES.borrow(|inner| {
     for js_mods in inner.values() {
       for (js_mod, class_registration) in js_mods {
-        let mut exports_js_mod = ptr::null_mut();
         unsafe {
           let js_name = class_registration.js_name;
           let props = &class_registration.props;
-          if let Some(js_mod_str) = js_mod {
-            let mod_name_c_str = CStr::from_bytes_with_nul_unchecked(js_mod_str.as_bytes());
-            if exports_objects.contains(*js_mod_str) {
-              check_status!(
-                sys::napi_get_named_property(
-                  env,
-                  exports,
-                  mod_name_c_str.as_ptr(),
-                  &mut exports_js_mod,
-                ),
-                "Get mod {} from exports failed",
-                js_mod_str,
-              )?;
-            } else {
-              check_status!(
-                sys::napi_create_object(env, &mut exports_js_mod),
-                "Create export JavaScript Object [{}] failed",
-                js_mod_str
-              )?;
-              check_status!(
-                sys::napi_set_named_property(env, exports, mod_name_c_str.as_ptr(), exports_js_mod),
-                "Set exports Object [{}] into exports object failed",
-                js_mod_str
-              )?;
-              exports_objects.insert(js_mod_str.to_string());
-            }
-          }
           let (ctor, props): (Vec<_>, Vec<_>) = props.iter().partition(|prop| prop.is_ctor);
 
           let ctor = ctor
@@ -1699,20 +2003,9 @@ unsafe fn register_classes(
 
           ctor_refs.push((js_name, ctor_ref));
 
-          check_status!(
-            sys::napi_set_named_property(
-              env,
-              if exports_js_mod.is_null() {
-                exports
-              } else {
-                exports_js_mod
-              },
-              js_class_name.as_ptr(),
-              class_ptr
-            ),
-            "Failed to register class `{}`",
-            &js_name,
-          )?;
+          // A namespaced class reaches `exports` only in `Namespaces::attach`, so it is
+          // never left on `exports` when a later class fails.
+          namespaces.export(env, exports, *js_mod, js_name, class_ptr, "class")?;
         }
       }
     }
@@ -1743,24 +2036,13 @@ pub(crate) unsafe extern "C" fn noop(
 #[cfg(all(feature = "napi4", not(feature = "noop")))]
 fn create_custom_gc(env: sys::napi_env) -> Option<std::sync::Arc<CustomGcHandle>> {
   // Per-env custom-GC TSFN (#3357): created for EVERY env. It is `napi_unref`'d so it never pins
-  // the event loop (worker terminate/exit cannot hang). Its initial thread count of 1 is released
-  // by the registration record's cleanup hook; Node then closes it at env teardown and calls
-  // `custom_gc_handle_finalize`.
-  let mut custom_gc_fn = ptr::null_mut();
-  check_status_or_throw!(
-    env,
-    unsafe {
-      sys::napi_create_function(
-        env,
-        c"custom_gc".as_ptr(),
-        9,
-        Some(empty),
-        ptr::null_mut(),
-        &mut custom_gc_fn,
-      )
-    },
-    "Create Custom GC Function in napi_register_module_v1 failed"
-  );
+  // the event loop (worker terminate/exit cannot hang), and passes null for `func` because
+  // `custom_gc` never invokes a JS callback — avoiding an unused JS function allocation and
+  // strong root per load on modern runtimes (Node >= 10.17 / >= 12.6, Bun, Deno, emnapi).
+  // Early Node-API 4 hosts (Node 10.6–10.16, 12.0–12.5) reject a null `func` with
+  // `napi_invalid_arg`, so we fall back to a dummy JS function only on that error. Its initial
+  // thread count of 1 is released by the registration record's cleanup hook; Node then closes it
+  // at env teardown and calls `custom_gc_handle_finalize`.
   let mut async_resource_name = ptr::null_mut();
   check_status_or_throw!(
     env,
@@ -1770,10 +2052,10 @@ fn create_custom_gc(env: sys::napi_env) -> Option<std::sync::Arc<CustomGcHandle>
   let handle = std::sync::Arc::new(CustomGcHandle::new());
   let weak_ptr = std::sync::Arc::downgrade(&handle).into_raw();
   let mut custom_gc_tsfn = ptr::null_mut();
-  let status = unsafe {
+  let mut status = unsafe {
     sys::napi_create_threadsafe_function(
       env,
-      custom_gc_fn,
+      ptr::null_mut(),
       ptr::null_mut(),
       async_resource_name,
       0,
@@ -1785,6 +2067,42 @@ fn create_custom_gc(env: sys::napi_env) -> Option<std::sync::Arc<CustomGcHandle>
       &mut custom_gc_tsfn,
     )
   };
+  if status == sys::Status::napi_invalid_arg {
+    let mut is_pending = false;
+    if unsafe { sys::napi_is_exception_pending(env, &mut is_pending) } == sys::Status::napi_ok
+      && !is_pending
+    {
+      let mut custom_gc_fn = ptr::null_mut();
+      if unsafe {
+        sys::napi_create_function(
+          env,
+          c"custom_gc".as_ptr(),
+          9,
+          Some(empty),
+          ptr::null_mut(),
+          &mut custom_gc_fn,
+        )
+      } == sys::Status::napi_ok
+      {
+        custom_gc_tsfn = ptr::null_mut();
+        status = unsafe {
+          sys::napi_create_threadsafe_function(
+            env,
+            custom_gc_fn,
+            ptr::null_mut(),
+            async_resource_name,
+            0,
+            1,
+            weak_ptr.cast_mut().cast(),
+            Some(custom_gc_handle_finalize),
+            ptr::null_mut(),
+            Some(custom_gc),
+            &mut custom_gc_tsfn,
+          )
+        };
+      }
+    }
+  }
   if status != sys::Status::napi_ok || custom_gc_tsfn.is_null() {
     // reclaim the leaked weak count before bailing
     drop(unsafe { std::sync::Weak::from_raw(weak_ptr) });
@@ -1901,8 +2219,7 @@ unsafe extern "C" fn thread_cleanup(_data: *mut std::ffi::c_void) {
 }
 
 #[cfg(all(feature = "napi4", not(feature = "noop")))]
-#[allow(unused)]
-unsafe extern "C" fn empty(env: sys::napi_env, info: sys::napi_callback_info) -> sys::napi_value {
+unsafe extern "C" fn empty(_env: sys::napi_env, _info: sys::napi_callback_info) -> sys::napi_value {
   ptr::null_mut()
 }
 
@@ -2100,3 +2417,28 @@ fn retain_current_module() {
   ))
 ))]
 fn retain_current_module() {}
+
+#[cfg(all(test, not(feature = "noop")))]
+mod namespace_tests {
+  use super::namespace_paths;
+
+  #[test]
+  fn parents_come_first_in_name_order() {
+    assert_eq!(
+      namespace_paths(["a.b.c", "x", "a.d", "a"]).unwrap(),
+      ["a", "x", "a.b", "a.d", "a.b.c"]
+    );
+  }
+
+  #[test]
+  fn empty_segments_are_kept() {
+    assert_eq!(namespace_paths([".lead"]).unwrap(), ["", ".lead"]);
+    assert_eq!(namespace_paths(["m..n"]).unwrap(), ["m", "m.", "m..n"]);
+  }
+
+  #[test]
+  fn a_nul_byte_names_the_namespace() {
+    let error = namespace_paths(["ok", "nul\0x.y"]).unwrap_err();
+    assert_eq!(error.reason, "Namespace `nul\\0x` contains a NUL byte");
+  }
+}

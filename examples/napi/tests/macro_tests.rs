@@ -9,7 +9,12 @@ fn run_build_error_tests() {
   let t = trybuild::TestCases::new();
   t.compile_fail("tests/build_error_tests/symbol_for_invalid.rs");
   t.compile_fail("tests/build_error_tests/well_known_symbol_invalid.rs");
+  t.compile_fail("tests/build_error_tests/disposable_invalid.rs");
   t.compile_fail("tests/build_error_tests/ts_arg_type_*.rs");
   t.compile_fail("tests/build_error_tests/fn_outside_impl_factory.rs");
   t.compile_fail("tests/build_error_tests/assign_js_value_to_class.rs");
+  t.compile_fail("tests/build_error_tests/nested_mod.rs");
+  t.compile_fail("tests/build_error_tests/mod_invalid_attr.rs");
+  t.compile_fail("tests/build_error_tests/namespace_invalid.rs");
+  t.pass("tests/build_error_tests/mod_qualified_attrs_pass.rs");
 }
