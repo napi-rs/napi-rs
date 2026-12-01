@@ -1099,17 +1099,6 @@ impl Drop for NativeBorrowScopeRelease {
   }
 }
 
-/// The JS value appended by the registration that created a guard.
-///
-/// The index is into `roots` or `borrowed_values` at the moment of that push.
-/// A later `pin_disposable_in_collecting_scope` may append an unrelated entry after
-/// it, so a copy-borrow release removes this index instead of the last entry.
-enum GuardedJsValue {
-  None,
-  Borrowed(usize),
-  Root(usize),
-}
-
 #[doc(hidden)]
 pub struct NativeBorrowGuard {
   key: usize,
@@ -1117,8 +1106,6 @@ pub struct NativeBorrowGuard {
   /// The live env a ready disposal completes against when this guard drops, or null
   /// (no env known: the disposal is handed to the custom-GC delegate).
   release_env: sys::napi_env,
-  /// JS value this registration appended, if any.
-  js_value: GuardedJsValue,
 }
 
 impl NativeBorrowGuard {
@@ -1172,7 +1159,6 @@ impl NativeBorrowGuard {
       key,
       kind,
       release_env,
-      js_value: GuardedJsValue::None,
     })
   }
 
@@ -1338,7 +1324,7 @@ unsafe fn register_native_borrow_with_value_in_scope<T>(
   value: *mut T,
   mutable: bool,
 ) -> Result<()> {
-  let mut guard = NativeBorrowGuard::acquire_with_env(env, value, native_borrow_kind(mutable))?;
+  let guard = NativeBorrowGuard::acquire_with_env(env, value, native_borrow_kind(mutable))?;
   let mut storage = lock_storage(&scope);
   if storage.root_values {
     // Async callbacks root eagerly: their scope leaves this thread inside the generated
@@ -1358,94 +1344,58 @@ unsafe fn register_native_borrow_with_value_in_scope<T>(
       ));
     }
     storage.capture_custom_gc(env);
-    let index = storage.roots.len();
     storage.roots.push(NativeBorrowRoot { env, reference });
-    guard.js_value = GuardedJsValue::Root(index);
   } else if !napi_val.is_null() {
     // Synchronous scopes only record the source value: the pair costs two stores and no
     // napi call, and is upgraded into a real `napi_ref` root only if an async sink claims
     // a lease on the deferred scope during return-value conversion.
-    let index = storage.borrowed_values.len();
     storage.borrowed_values.push(NativeBorrowedValue {
       env,
       value: napi_val,
     });
-    guard.js_value = GuardedJsValue::Borrowed(index);
   }
   storage.guards.push(guard);
   Ok(())
 }
 
-/// Lengths of the active scope's borrow lists before a `Copy` `from_napi_ref`.
-#[derive(Clone, Copy)]
-pub(crate) struct CopyBorrowRegistration {
-  guards: usize,
-  borrowed_values: usize,
-  roots: usize,
-}
-
-/// Records how many guards and owned JS values the active scope already has.
+/// Copies a `#[napi(copy)]` class instance without entering a `NativeBorrowScope`.
 ///
-/// `FromNapiValue` for a `Copy` class snapshots this before `from_napi_ref`, then
-/// releases only what that call appended.
-pub(crate) fn copy_borrow_registration() -> CopyBorrowRegistration {
-  let Ok(scope) = current_native_borrow_scope() else {
-    return CopyBorrowRegistration {
-      guards: 0,
-      borrowed_values: 0,
-      roots: 0,
-    };
-  };
-  let storage = lock_storage(&scope);
-  CopyBorrowRegistration {
-    guards: storage.guards.len(),
-    borrowed_values: storage.borrowed_values.len(),
-    roots: storage.roots.len(),
-  }
-}
-
-/// Drops the shared borrow a `Copy` by-value conversion just registered.
+/// Verifies class identity (and rejects disposed sentinels), ensures `value` is
+/// non-null and aligned for `T`, and checks under the shard lock that no active
+/// exclusive (`&mut`) borrow exists while reading `*value`.
 ///
-/// `registered` is the snapshot from before `from_napi_ref`. The last guard is
-/// released only when this conversion appended it and its key is `ptr`. A manual
-/// `FromNapiRef` that returns an already-guarded pointer therefore leaves that
-/// earlier guard, and any JS value it owns, in place. The released guard removes
-/// only the root or borrowed value recorded on it. A disposable pin may have
-/// appended a later, unrelated entry, so the matching entry is not assumed to be
-/// last.
-pub(crate) fn release_registered_copy_borrow(ptr: *const (), registered: CopyBorrowRegistration) {
-  let Ok(scope) = current_native_borrow_scope() else {
-    return;
-  };
-  let (guard, root) = {
-    let mut storage = lock_storage(&scope);
-    let added_guard = storage.guards.len() > registered.guards
-      && storage
-        .guards
-        .last()
-        .is_some_and(|guard| guard.key == ptr as usize);
-    if !added_guard {
-      return;
-    }
-    let guard = storage.guards.pop().expect("last guard");
-    let root = match guard.js_value {
-      GuardedJsValue::Root(index) if index >= registered.roots && index < storage.roots.len() => {
-        Some(storage.roots.remove(index))
-      }
-      GuardedJsValue::Borrowed(index)
-        if index >= registered.borrowed_values && index < storage.borrowed_values.len() =>
-      {
-        storage.borrowed_values.remove(index);
-        None
-      }
-      GuardedJsValue::None | GuardedJsValue::Root(_) | GuardedJsValue::Borrowed(_) => None,
-    };
-    (guard, root)
-  };
-  drop(guard);
-  if let Some(root) = root {
-    release_roots_direct(vec![root], Some(thread::current().id()), None);
+/// # Safety
+///
+/// `value` must come from a validated `napi_unwrap` of a live `T` instance
+/// (after `validate_type_tag` on `napi8` native builds).
+pub(crate) unsafe fn read_native_copy<T: Copy>(
+  value: *const T,
+  class_name: fn() -> &'static str,
+) -> Result<T> {
+  super::check_class_identity_strict::<T>(value.cast_mut().cast(), class_name)?;
+  let addr = value as usize;
+  if addr == 0 || (addr & (std::mem::align_of::<T>() - 1)) != 0 {
+    return Err(Error::new(
+      Status::InvalidArg,
+      format!("Failed to recover `{}` type from napi value", class_name()),
+    ));
   }
+  let borrows = native_borrows(addr);
+  if borrows.get(&addr).is_some_and(|state| state.exclusive) {
+    return Err(Error::new(
+      Status::InvalidArg,
+      "The same native value cannot be borrowed mutably while another borrow is active".to_owned(),
+    ));
+  }
+  // Safety:
+  // - `value` is non-null and aligned for `T`.
+  // - `validate_type_tag` (on `napi8` native) and `check_class_identity_strict`
+  //   verified that `value` points to a live `T` (not another class, foreign
+  //   wrap, or disposed sentinel).
+  // - Holding `borrows` prevents concurrent threads from acquiring an
+  //   exclusive borrow or starting disposal while `*value` is read.
+  // - `T: Copy` performs a pure bitwise read with no user code or re-entrancy.
+  Ok(unsafe { *value })
 }
 
 unsafe fn pin_disposable_in_collecting_scope(
@@ -1679,182 +1629,188 @@ mod tests {
     assert!(acquire_native_borrow(value_ptr, true).is_ok());
   }
 
+  struct TestRecordedClassGuard {
+    #[cfg(not(all(feature = "napi8", not(target_family = "wasm"))))]
+    ptr: *mut c_void,
+  }
+
+  impl TestRecordedClassGuard {
+    fn register<T: 'static>(ptr: *mut T) -> Self {
+      #[cfg(not(all(feature = "napi8", not(target_family = "wasm"))))]
+      {
+        let raw = ptr.cast::<c_void>();
+        let class_id = crate::bindgen_runtime::class_id_of::<T>().unwrap();
+        crate::bindgen_runtime::REFERENCE_MAP.with(|cell| {
+          cell.borrow_mut(|map| {
+            map.insert(
+              raw,
+              crate::bindgen_runtime::RefEntry {
+                info: (raw, ptr::null_mut(), ptr::null()),
+                class_id,
+                disposed: false,
+              },
+            );
+          });
+        });
+        Self { ptr: raw }
+      }
+      #[cfg(all(feature = "napi8", not(target_family = "wasm")))]
+      {
+        let _ = ptr;
+        Self {}
+      }
+    }
+  }
+
+  impl Drop for TestRecordedClassGuard {
+    fn drop(&mut self) {
+      #[cfg(not(all(feature = "napi8", not(target_family = "wasm"))))]
+      crate::bindgen_runtime::REFERENCE_MAP.with(|cell| {
+        cell.borrow_mut(|map| {
+          map.remove(&self.ptr);
+        });
+      });
+    }
+  }
+
   #[test]
-  fn copy_borrow_releases_only_the_matching_guard() {
-    let mut value = 1u32;
+  fn read_native_copy_works_without_scope_and_behind_barrier() {
+    let mut value = 42u32;
     let value_ptr = &mut value as *mut u32;
-    let _scope = unsafe { NativeBorrowScope::new() };
+    let _recorded = TestRecordedClassGuard::register(value_ptr);
 
-    let registered = copy_borrow_registration();
-    register_native_borrow(value_ptr, false).unwrap();
-    release_registered_copy_borrow(std::ptr::null(), registered);
-    assert!(acquire_native_borrow(value_ptr, true).is_err());
+    // Empty TLS stack (outside any callback scope).
+    let copied = unsafe { read_native_copy(value_ptr, || "CopyU32") }.unwrap();
+    assert_eq!(copied, 42);
 
-    release_registered_copy_borrow(value_ptr as *const (), registered);
+    // Behind a NativeBorrowBarrier (default ctor, field setter, callback body, Promise, etc.).
+    let _barrier = NativeBorrowBarrier::new();
+    let copied = unsafe { read_native_copy(value_ptr, || "CopyU32") }.unwrap();
+    assert_eq!(copied, 42);
+    // Leaves no borrow active, so an exclusive borrow succeeds immediately.
     let exclusive = acquire_native_borrow(value_ptr, true).unwrap();
     drop(exclusive);
   }
 
   #[test]
-  fn copy_borrow_drops_the_recorded_js_value() {
-    let mut value = 7u32;
+  fn read_native_copy_respects_borrows_and_does_not_mutate_scope() {
+    let mut value = 17u32;
     let value_ptr = &mut value as *mut u32;
-    let _scope = unsafe { NativeBorrowScope::new() };
-    let registered = copy_borrow_registration();
-    unsafe {
-      register_native_borrow_with_value(
-        0x1000usize as sys::napi_env,
-        0x2000usize as sys::napi_value,
-        value_ptr,
-        false,
-      )
-      .unwrap();
-    }
-    let scope = current_native_borrow_scope().unwrap();
+    let _recorded = TestRecordedClassGuard::register(value_ptr);
+
+    // Sync scope: does not allocate storage or register any guard/value.
     {
-      let storage = lock_storage(&scope);
-      assert_eq!(storage.guards.len(), 1);
-      assert!(matches!(
-        storage.guards[0].js_value,
-        GuardedJsValue::Borrowed(0)
-      ));
-      assert_eq!(storage.borrowed_values.len(), 1);
+      let _sync_scope = unsafe { NativeBorrowScope::new() };
+      let copied = unsafe { read_native_copy(value_ptr, || "CopyU32") }.unwrap();
+      assert_eq!(copied, 17);
+      let storage_is_unallocated = NATIVE_BORROW_SCOPES
+        .with(|scopes| matches!(scopes.borrow().last(), Some(ScopeEntry::Collecting(None))));
+      assert!(storage_is_unallocated);
     }
 
-    release_registered_copy_borrow(value_ptr as *const (), registered);
+    // Async scope: does not register a guard, root, or capture custom_gc.
+    let _scope = unsafe { NativeBorrowScope::new_async() };
+    let copied = unsafe { read_native_copy(value_ptr, || "CopyU32") }.unwrap();
+    assert_eq!(copied, 17);
     {
+      let scope = current_native_borrow_scope().unwrap();
       let storage = lock_storage(&scope);
       assert!(storage.guards.is_empty());
       assert!(storage.borrowed_values.is_empty());
+      assert!(storage.roots.is_empty());
     }
-    assert!(acquire_native_borrow(value_ptr, true).is_ok());
+
+    // Works alongside an existing shared borrow and leaves that shared borrow active.
+    let shared = acquire_native_borrow(value_ptr, false).unwrap();
+    let copied = unsafe { read_native_copy(value_ptr, || "CopyU32") }.unwrap();
+    assert_eq!(copied, 17);
+    assert!(acquire_native_borrow(value_ptr, true).is_err());
+    drop(shared);
+
+    // Rejects when an exclusive borrow is active, then succeeds after release.
+    let exclusive = acquire_native_borrow(value_ptr, true).unwrap();
+    let err = unsafe { read_native_copy(value_ptr, || "CopyU32") }.unwrap_err();
+    assert_eq!(err.status, Status::InvalidArg);
+    assert!(err.reason.contains("cannot be borrowed mutably"));
+    drop(exclusive);
+
+    let copied = unsafe { read_native_copy(value_ptr, || "CopyU32") }.unwrap();
+    assert_eq!(copied, 17);
   }
 
   #[test]
-  fn copy_borrow_keeps_a_pin_appended_after_its_borrowed_value() {
-    let mut value = 7u32;
-    let value_ptr = &mut value as *mut u32;
-    let _scope = unsafe { NativeBorrowScope::new() };
-    let registered = copy_borrow_registration();
-    let scope = current_native_borrow_scope().unwrap();
+  fn read_native_copy_rejects_null_misaligned_and_disposed_sentinel() {
+    #[repr(align(16))]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct AlignedZst;
+
+    let err = unsafe { read_native_copy(ptr::null::<u32>(), || "CopyU32") }.unwrap_err();
+    assert_eq!(err.status, Status::InvalidArg);
+
+    let err = unsafe { read_native_copy(ptr::null::<AlignedZst>(), || "AlignedZst") }.unwrap_err();
+    assert_eq!(err.status, Status::InvalidArg);
+
+    let misaligned = ptr::without_provenance::<u32>(0x1002);
+    let err = unsafe { read_native_copy(misaligned, || "CopyU32") }.unwrap_err();
+    assert_eq!(err.status, Status::InvalidArg);
+
+    let misaligned_zst = ptr::without_provenance::<AlignedZst>(0x1004);
+    let err = unsafe { read_native_copy(misaligned_zst, || "AlignedZst") }.unwrap_err();
+    assert_eq!(err.status, Status::InvalidArg);
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct UnitZst;
+
+    // Odd pointer in 3..=0xfff is a disposed sentinel; rejected by
+    // `check_class_identity_strict` even for an align-1 ZST (where alignment passes).
+    let sentinel = ptr::without_provenance::<UnitZst>(3);
+    let err = unsafe { read_native_copy(sentinel, || "UnitZst") }.unwrap_err();
+    assert_eq!(err.status, Status::InvalidArg);
+    assert!(err.reason.contains("Value is not an instance of class"));
+
+    // Valid heap placeholder from `alloc_class_value` succeeds for an over-aligned ZST.
+    let placeholder = crate::bindgen_runtime::alloc_class_value(AlignedZst);
+    let recorded = TestRecordedClassGuard::register(placeholder);
+    let copied = unsafe { read_native_copy(placeholder, || "AlignedZst") }.unwrap();
+    assert_eq!(copied, AlignedZst);
+    drop(recorded);
+    unsafe { crate::bindgen_runtime::drop_unadopted_class_value::<AlignedZst>(placeholder.cast()) };
+  }
+
+  #[cfg(not(all(feature = "napi8", not(target_family = "wasm"))))]
+  #[test]
+  fn read_native_copy_rejects_untracked_and_wrong_recorded_class() {
+    #[derive(Debug, Clone, Copy)]
+    #[allow(dead_code)]
+    struct ExpectedCopy(u32);
+    #[derive(Debug, Clone, Copy)]
+    struct ExpectedZst;
+    #[allow(dead_code)]
+    struct OtherClass(u32);
+
+    // Untracked non-ZST wrap (e.g. `Object::wrap` or foreign addon) is rejected.
+    let untracked = ExpectedCopy(11);
+    let err = unsafe { read_native_copy(&untracked, || "ExpectedCopy") }.unwrap_err();
+    assert_eq!(err.status, Status::InvalidArg);
+    assert!(err.reason.contains("ExpectedCopy"));
+
+    // Untracked ZST wrap is also rejected.
+    let untracked_zst = crate::bindgen_runtime::alloc_class_value(ExpectedZst);
+    let err = unsafe { read_native_copy(untracked_zst, || "ExpectedZst") }.unwrap_err();
     unsafe {
-      register_native_borrow_with_value(
-        0x1000usize as sys::napi_env,
-        0x2000usize as sys::napi_value,
-        value_ptr,
-        false,
-      )
-      .unwrap();
-      pin_disposable_in_collecting_scope(
-        scope.clone(),
-        0x1000usize as sys::napi_env,
-        0x3000usize as sys::napi_value,
-        0x4000usize as *mut std::ffi::c_void,
-      )
-      .unwrap();
-    }
+      crate::bindgen_runtime::drop_unadopted_class_value::<ExpectedZst>(untracked_zst.cast())
+    };
+    assert_eq!(err.status, Status::InvalidArg);
+    assert!(err.reason.contains("ExpectedZst"));
 
-    release_registered_copy_borrow(value_ptr as *const (), registered);
-    {
-      let storage = lock_storage(&scope);
-      assert!(storage.guards.is_empty());
-      assert_eq!(storage.borrowed_values.len(), 1);
-      assert_eq!(storage.borrowed_values[0].value as usize, 0x3000);
-      assert_eq!(storage.dispose_pins.len(), 1);
-    }
-    assert!(acquire_native_borrow(value_ptr, true).is_ok());
-  }
-
-  #[test]
-  fn copy_from_napi_ref_keeps_an_earlier_exclusive_guard() {
-    #[derive(Clone, Copy)]
-    struct ManualCopy(u32);
-
-    impl crate::bindgen_runtime::FromNapiRef for ManualCopy {
-      unsafe fn from_napi_ref(
-        _env: sys::napi_env,
-        napi_val: sys::napi_value,
-      ) -> Result<&'static Self> {
-        Ok(unsafe { &*(napi_val as *const Self) })
-      }
-    }
-
-    let mut value = ManualCopy(9);
-    let value_ptr = &mut value as *mut ManualCopy;
-    let _scope = unsafe { NativeBorrowScope::new() };
-    unsafe {
-      register_native_borrow_with_value(
-        0x1000usize as sys::napi_env,
-        0x2000usize as sys::napi_value,
-        value_ptr,
-        true,
-      )
-      .unwrap();
-    }
-
-    let copied = unsafe {
-      <ManualCopy as crate::bindgen_runtime::FromNapiValue>::from_napi_value(
-        0x1000usize as sys::napi_env,
-        value_ptr as sys::napi_value,
-      )
-    }
-    .unwrap();
-    assert_eq!(copied.0, 9);
-
-    let scope = current_native_borrow_scope().unwrap();
-    {
-      let storage = lock_storage(&scope);
-      assert_eq!(storage.guards.len(), 1);
-      assert!(matches!(
-        storage.guards[0].js_value,
-        GuardedJsValue::Borrowed(0)
-      ));
-      assert_eq!(storage.guards[0].key, value_ptr as usize);
-      assert_eq!(storage.borrowed_values.len(), 1);
-    }
-    assert!(acquire_native_borrow(value_ptr, false).is_err());
-  }
-
-  #[test]
-  fn copy_from_napi_ref_releases_only_the_guard_it_registers() {
-    #[derive(Clone, Copy)]
-    struct RegisteredCopy(u32);
-
-    impl crate::bindgen_runtime::FromNapiRef for RegisteredCopy {
-      unsafe fn from_napi_ref(
-        _env: sys::napi_env,
-        napi_val: sys::napi_value,
-      ) -> Result<&'static Self> {
-        let value = napi_val as *mut Self;
-        register_native_borrow(value, false)?;
-        Ok(unsafe { &*value })
-      }
-    }
-
-    let mut value = RegisteredCopy(4);
-    let value_ptr = &mut value as *mut RegisteredCopy;
-    let mut earlier = 1u32;
-    let earlier_ptr = &mut earlier as *mut u32;
-    let _scope = unsafe { NativeBorrowScope::new() };
-    register_native_borrow(earlier_ptr, true).unwrap();
-
-    let copied = unsafe {
-      <RegisteredCopy as crate::bindgen_runtime::FromNapiValue>::from_napi_value(
-        std::ptr::null_mut(),
-        value_ptr as sys::napi_value,
-      )
-    }
-    .unwrap();
-    assert_eq!(copied.0, 4);
-
-    let scope = current_native_borrow_scope().unwrap();
-    {
-      let storage = lock_storage(&scope);
-      assert_eq!(storage.guards.len(), 1);
-      assert_eq!(storage.guards[0].key, earlier_ptr as usize);
-    }
-    assert!(acquire_native_borrow(value_ptr, true).is_ok());
-    assert!(acquire_native_borrow(earlier_ptr, false).is_err());
+    // Pointer recorded under another class is rejected.
+    let mut other = OtherClass(99);
+    let other_ptr = &mut other as *mut OtherClass;
+    let _recorded_other = TestRecordedClassGuard::register(other_ptr);
+    let err =
+      unsafe { read_native_copy(other_ptr.cast::<ExpectedCopy>(), || "ExpectedCopy") }.unwrap_err();
+    assert_eq!(err.status, Status::InvalidArg);
+    assert!(err.reason.contains("ExpectedCopy"));
   }
 
   #[test]

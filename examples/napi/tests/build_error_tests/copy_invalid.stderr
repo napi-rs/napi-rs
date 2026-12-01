@@ -1,0 +1,95 @@
+error: #[napi(copy)] can only be applied to a class struct
+ --> tests/build_error_tests/copy_invalid.rs:3:8
+  |
+3 | #[napi(copy)]
+  |        ^^^^
+
+error: #[napi(copy)] can only be applied to a class struct
+ --> tests/build_error_tests/copy_invalid.rs:6:8
+  |
+6 | #[napi(copy)]
+  |        ^^^^
+
+error: #[napi(copy)] can only be applied to a class struct
+  --> tests/build_error_tests/copy_invalid.rs:11:8
+   |
+11 | #[napi(copy)]
+   |        ^^^^
+
+error: #[napi(copy)] can only be applied to a class struct
+  --> tests/build_error_tests/copy_invalid.rs:14:8
+   |
+14 | #[napi(copy)]
+   |        ^^^^
+
+error: #[napi(copy)] can only be applied to a class struct
+  --> tests/build_error_tests/copy_invalid.rs:17:8
+   |
+17 | #[napi(copy)]
+   |        ^^^^
+
+error: #[napi(copy)] can only be applied to a class struct
+  --> tests/build_error_tests/copy_invalid.rs:25:10
+   |
+25 |   #[napi(copy)]
+   |          ^^^^
+
+error: #[napi(copy)] can only be applied to a class struct
+  --> tests/build_error_tests/copy_invalid.rs:29:8
+   |
+29 | #[napi(copy)]
+   |        ^^^^
+
+error: #[napi(copy)] can only be applied to a class struct
+  --> tests/build_error_tests/copy_invalid.rs:34:10
+   |
+34 |   #[napi(copy)]
+   |          ^^^^
+
+error: #[napi(copy)] can only be applied to a class struct without object, array, transparent, iterator, async_iterator, custom_finalize, or disposable
+  --> tests/build_error_tests/copy_invalid.rs:38:8
+   |
+38 | #[napi(copy, object)]
+   |        ^^^^
+
+error: #[napi(copy)] can only be applied to a class struct without object, array, transparent, iterator, async_iterator, custom_finalize, or disposable
+  --> tests/build_error_tests/copy_invalid.rs:44:8
+   |
+44 | #[napi(copy, array)]
+   |        ^^^^
+
+error: #[napi(copy)] can only be applied to a class struct without object, array, transparent, iterator, async_iterator, custom_finalize, or disposable
+  --> tests/build_error_tests/copy_invalid.rs:48:8
+   |
+48 | #[napi(copy, transparent)]
+   |        ^^^^
+
+error: #[napi(copy)] can only be applied to a class struct without object, array, transparent, iterator, async_iterator, custom_finalize, or disposable
+  --> tests/build_error_tests/copy_invalid.rs:52:8
+   |
+52 | #[napi(copy, iterator)]
+   |        ^^^^
+
+error: #[napi(copy)] can only be applied to a class struct without object, array, transparent, iterator, async_iterator, custom_finalize, or disposable
+  --> tests/build_error_tests/copy_invalid.rs:56:8
+   |
+56 | #[napi(copy, async_iterator)]
+   |        ^^^^
+
+error: #[napi(copy)] can only be applied to a class struct without object, array, transparent, iterator, async_iterator, custom_finalize, or disposable
+  --> tests/build_error_tests/copy_invalid.rs:60:8
+   |
+60 | #[napi(copy, custom_finalize)]
+   |        ^^^^
+
+error: #[napi(copy)] can only be applied to a class struct without object, array, transparent, iterator, async_iterator, custom_finalize, or disposable
+  --> tests/build_error_tests/copy_invalid.rs:64:8
+   |
+64 | #[napi(copy, disposable)]
+   |        ^^^^
+
+error: #[napi(copy)] cannot be applied to a struct with lifetime or generic parameters
+  --> tests/build_error_tests/copy_invalid.rs:68:8
+   |
+68 | #[napi(copy)]
+   |        ^^^^

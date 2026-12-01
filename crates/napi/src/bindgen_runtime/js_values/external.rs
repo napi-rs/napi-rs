@@ -230,18 +230,6 @@ impl<T: 'static> FromNapiRef for External<T> {
   }
 }
 
-impl<T: 'static> FromNapiValue for &External<T> {
-  unsafe fn from_napi_value(env: sys::napi_env, napi_val: sys::napi_value) -> crate::Result<Self> {
-    unsafe { External::<T>::from_napi_ref(env, napi_val) }
-  }
-}
-
-impl<T: 'static> FromNapiValue for &mut External<T> {
-  unsafe fn from_napi_value(env: sys::napi_env, napi_val: sys::napi_value) -> crate::Result<Self> {
-    unsafe { External::<T>::from_napi_mut_ref(env, napi_val) }
-  }
-}
-
 impl<T: 'static> AsRef<T> for External<T> {
   fn as_ref(&self) -> &T {
     &self.obj

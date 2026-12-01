@@ -130,6 +130,7 @@ pub struct NapiClass {
   pub is_tuple: bool,
   pub use_custom_finalize: bool,
   pub disposable: bool,
+  pub copy: bool,
 }
 
 #[derive(Debug, Clone)]

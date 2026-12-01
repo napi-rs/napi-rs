@@ -141,30 +141,15 @@ pub trait FromNapiMutRef {
   ) -> Result<&'static mut Self>;
 }
 
-/// Owned `Copy` value of a `#[napi]` class (or any other `FromNapiRef` type).
-///
-/// A blanket `FromNapiValue` for `&T` / `&mut T` overlaps this impl: `&T` is
-/// always `Copy`, and rustc treats `&mut T` as a type a downstream crate might
-/// implement `Copy` for. Those reference impls are therefore concrete
-/// (`&External<T>`, and the `#[napi]` derive for each class) instead of blankets.
-impl<T> FromNapiValue for T
-where
-  T: FromNapiRef + Copy + 'static,
-{
+impl<T: FromNapiRef + 'static> FromNapiValue for &T {
   unsafe fn from_napi_value(env: sys::napi_env, napi_val: sys::napi_value) -> Result<Self> {
-    // Snapshot before `from_napi_ref`. A manual impl may return a pointer an
-    // earlier argument already guards and register nothing of its own.
-    let registered = super::native_borrow::copy_borrow_registration();
-    let reference = unsafe { T::from_napi_ref(env, napi_val)? };
-    let copied = *reference;
-    // A generated class keeps a shared borrow for the rest of the callback. The
-    // owned copy does not alias that allocation, so drop only the guard this
-    // conversion added and leave a later `&mut T` of the same object free.
-    super::native_borrow::release_registered_copy_borrow(
-      reference as *const T as *const (),
-      registered,
-    );
-    Ok(copied)
+    unsafe { T::from_napi_ref(env, napi_val) }
+  }
+}
+
+impl<T: FromNapiMutRef + 'static> FromNapiValue for &mut T {
+  unsafe fn from_napi_value(env: sys::napi_env, napi_val: sys::napi_value) -> Result<Self> {
+    unsafe { T::from_napi_mut_ref(env, napi_val) }
   }
 }
 

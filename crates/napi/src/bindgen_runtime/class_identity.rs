@@ -361,6 +361,32 @@ pub(crate) fn check_class_identity<T>(
   check_class_identity_with::<T>(wrapped, class_name, cached_class_type_id)
 }
 
+/// Strict class identity check for opt-in `#[napi(copy)]` classes on builds
+/// without object type tags: accepts ONLY a live recorded `Some(class_id)` in
+/// `REFERENCE_MAP` matching `T` (including for ZSTs). Untracked/foreign wraps
+/// (`Object::wrap`, hand-written `napi_wrap`) and mismatched classes are
+/// rejected before reading `*value`.
+#[cfg(not(all(feature = "napi8", not(target_family = "wasm"))))]
+#[inline]
+pub(crate) fn check_class_identity_strict<T>(
+  wrapped: *mut c_void,
+  class_name: fn() -> &'static str,
+) -> crate::Result<()> {
+  let recorded = super::REFERENCE_MAP
+    .with(|cell| cell.borrow_mut(|map| map.get(&wrapped).map(|entry| entry.class_id)));
+  let is_t = matches!(
+    recorded,
+    Some(Some(class_id))
+      if cached_class_type_id(class_id.get() as usize - 1)
+        .is_some_and(|registered| registered == type_id_of::<T>())
+  );
+  if is_t {
+    Ok(())
+  } else {
+    Err(rejected_class_error::<T>(wrapped, class_name))
+  }
+}
+
 /// Look up the already-interned `NonZeroU32` class ID of `T`, if any.
 /// Does not intern a new ID: if `T` has never been wrapped, no instance of `T`
 /// can have been disposed.
@@ -423,6 +449,15 @@ pub(crate) fn check_class_identity<T>(
     return Err(rejected_class_error::<T>(wrapped, class_name));
   }
   Ok(())
+}
+
+#[cfg(all(feature = "napi8", not(target_family = "wasm")))]
+#[inline(always)]
+pub(crate) fn check_class_identity_strict<T>(
+  wrapped: *mut c_void,
+  class_name: fn() -> &'static str,
+) -> crate::Result<()> {
+  check_class_identity::<T>(wrapped, class_name)
 }
 
 /// `T`'s name without its module path, which is the name generated

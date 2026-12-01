@@ -253,11 +253,18 @@ export declare class Context {
   method(): string
 }
 
-/** `Copy` is enough: no extra attribute. The class can be taken by value. */
+/** `#[napi(copy)]` opts a `Copy` class into by-value conversion. */
 export declare class CopyPoint {
   x: number
   y: number
   constructor(x: number, y: number)
+  addAssign(other: CopyPoint): number
+}
+
+export declare class CopySegment {
+  start: CopyPoint
+  end: CopyPoint
+  constructor(start: CopyPoint, end: CopyPoint)
 }
 
 /**
@@ -859,7 +866,11 @@ export declare function acceptCopyPoint(point: CopyPoint): number
 
 export declare function acceptCopyPointAsync(point: CopyPoint): Promise<number>
 
+export declare function acceptCopyPointEither(input: CopyPoint | number): number
+
 export declare function acceptCopyPointOption(point?: CopyPoint | undefined | null): number
+
+export declare function acceptCopyPointOptionStrict(point?: CopyPoint | undefined | null): number
 
 export declare function acceptCopyPointStrict(point: CopyPoint): number
 
@@ -1108,6 +1119,8 @@ export declare function asyncTaskThrowInResolve(): Promise<number>
 
 export declare function asyncTaskVoidReturn(): Promise<void>
 
+export declare function awaitCopyPointPromise(promise: Promise<CopyPoint>): Promise<number>
+
 /**
  * Awaits `promise` on the async runtime; a rejection materializes as an
  * `Error` carrying a `napi_ref` and is dropped here, off the JS thread.
@@ -1306,6 +1319,8 @@ export declare function cleanupReentrantBorrowOrderTestTargets(): number
  * `napi_ref`s are released while the environment is live.
  */
 export declare function clearStashedProperties(): void
+
+export declare function cloneCopySegment(segment: CopySegment): CopySegment
 
 /**
  * Open the gate: every task currently waiting — and any queued behind it —
@@ -2067,6 +2082,8 @@ export declare function moduleRetentionRequests(): number
 
 export declare function mutateArraybuffer(buf: ArrayBuffer): void
 
+export declare function mutateCopyPointWithCallback(point: CopyPoint, cb: () => void): number
+
 export declare function mutateExternal(external: ExternalObject<number>, newVal: number): void
 
 export declare function mutateOptionalExternal(external: ExternalObject<number> | undefined | null, newVal: number): void
@@ -2298,6 +2315,12 @@ export declare function readBorrowedExternalAsyncFn(ext: ExternalObject<number>,
 
 export declare function readBorrowedExternalTask(ext: ExternalObject<number>, gate: number): Promise<number>
 
+export declare function readCopyPointFromArray(arr: unknown[]): number
+
+export declare function readCopyPointFromCallback(cb: () => CopyPoint): number
+
+export declare function readCopyPointFromObject(obj: object): number
+
 export declare function readDisposableInstance(inst: DisposableResource): number
 
 export declare function readDisposableInstanceFromObjectProperty(obj: object): number
@@ -2394,6 +2417,8 @@ export declare function referenceWithTupleArg(callback: (arg: [number, number]) 
  * exactly one.
  */
 export declare function reflectRefsDeletedAtTeardown(): number
+
+export declare function refThenCopy(point: CopyPoint, delta: CopyPoint): number
 
 export declare function releaseDisposableAsyncGate(gateId: number): void
 

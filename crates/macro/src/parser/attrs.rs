@@ -73,6 +73,7 @@ macro_rules! attrgen {
       (object_to_js, ObjectToJs(Span, Option<bool>), true),
       (custom_finalize, CustomFinalize(Span)),
       (disposable, Disposable(Span)),
+      (copy, Copy(Span)),
       (namespace, Namespace(Span, String, Span)),
       (type_tag, TypeTag(Span, String, Span)),
       (iterator, Iterator(Span)),
@@ -806,5 +807,13 @@ mod tests {
       "{error}"
     );
     assert!(syn::parse_str::<BindgenAttrs>(r#"namespace = "a.b""#).is_ok());
+  }
+
+  #[test]
+  fn parses_copy_attr() {
+    let attrs = syn::parse_str::<BindgenAttrs>("copy, constructor").unwrap();
+    assert!(attrs.copy().is_some());
+    assert!(attrs.constructor().is_some());
+    assert!(syn::parse_str::<BindgenAttrs>("copy = true").is_err());
   }
 }

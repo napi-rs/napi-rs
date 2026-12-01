@@ -69,13 +69,24 @@ import {
   Animal,
   Kind,
   CopyPoint,
+  CopySegment,
   ManualCopyPoint,
   acceptCopyPoint,
+  acceptCopyPointEither,
   acceptCopyPointOption,
+  acceptCopyPointOptionStrict,
   acceptCopyPointStrict,
+  awaitCopyPointPromise,
+  cloneCopySegment,
+  createForeignWrappedObject,
   sumCopyPoints,
   copyThenAdd,
   mutThenCopy,
+  mutateCopyPointWithCallback,
+  readCopyPointFromArray,
+  readCopyPointFromCallback,
+  readCopyPointFromObject,
+  refThenCopy,
   acceptManualCopyPoint,
   acceptCopyPointAsync,
   NinjaTurtle,
@@ -807,14 +818,28 @@ test('copy class is accepted by value', async (t) => {
   t.is(acceptCopyPointOption(null), -1)
   t.is(acceptCopyPointOption(undefined), -1)
   t.is(acceptCopyPointOption(new CopyPoint(3, 4)), 7)
+  t.is(acceptCopyPointOptionStrict(null), -1)
+  t.is(acceptCopyPointOptionStrict(new CopyPoint(3, 4)), 7)
+  t.throws(() => acceptCopyPointOptionStrict(123 as any), {
+    message: /Option<Object>/,
+  })
+  t.is(acceptCopyPointEither(new CopyPoint(2, 5)), 7)
+  t.is(acceptCopyPointEither(42), 42)
   t.is(sumCopyPoints([new CopyPoint(1, 1), new CopyPoint(2, 3)]), 7)
   t.is(await acceptCopyPointAsync(new CopyPoint(8, 1)), 9)
   t.is(acceptManualCopyPoint(new ManualCopyPoint(5, 6)), 11)
+
+  // Method taking `self` mutably and another `CopyPoint` by value on the same instance.
+  const selfAdd = new CopyPoint(2, 3)
+  t.is(selfAdd.addAssign(selfAdd), 10)
+  t.is(selfAdd.x, 4)
+  t.is(selfAdd.y, 6)
 
   const shared = new CopyPoint(1, 2)
   t.is(copyThenAdd(shared, shared), 6)
   t.is(shared.x, 2)
   t.is(shared.y, 4)
+  t.is(refThenCopy(shared, shared), 12)
 
   const left = new CopyPoint(1, 2)
   const right = new CopyPoint(3, 4)
@@ -822,8 +847,44 @@ test('copy class is accepted by value', async (t) => {
 
   const aliased = new CopyPoint(1, 2)
   t.throws(() => mutThenCopy(aliased, aliased))
+  t.throws(() =>
+    mutateCopyPointWithCallback(aliased, () => {
+      acceptCopyPoint(aliased)
+    }),
+  )
+  t.is(
+    mutateCopyPointWithCallback(aliased, () => {
+      acceptCopyPoint(new CopyPoint(9, 1))
+    }),
+    4,
+  )
   t.throws(() => acceptCopyPoint(1 as any))
+  t.throws(() => acceptCopyPoint(new ManualCopyPoint(1, 2) as any))
+  t.throws(() => acceptCopyPoint(createForeignWrappedObject(0x123456) as any))
   t.throws(() => acceptCopyPointStrict('nope' as any))
+
+  // Paths behind a NativeBorrowBarrier (callback body, Promise, default ctor, field accessors).
+  t.is(readCopyPointFromObject({ point: new CopyPoint(4, 5) }), 9)
+  t.is(readCopyPointFromArray([new CopyPoint(6, 7)]), 13)
+  t.is(
+    readCopyPointFromCallback(() => new CopyPoint(10, 11)),
+    21,
+  )
+  t.is(await awaitCopyPointPromise(Promise.resolve(new CopyPoint(12, 13))), 25)
+
+  const segment = new CopySegment(new CopyPoint(1, 2), new CopyPoint(3, 4))
+  t.is(segment.start.x, 1)
+  t.is(segment.start.y, 2)
+  t.is(segment.end.x, 3)
+  t.is(segment.end.y, 4)
+  segment.start = new CopyPoint(7, 8)
+  t.is(segment.start.x, 7)
+  t.is(segment.start.y, 8)
+  const cloned = cloneCopySegment(segment)
+  t.is(cloned.start.x, 7)
+  t.is(cloned.start.y, 8)
+  t.is(cloned.end.x, 3)
+  t.is(cloned.end.y, 4)
 })
 
 test('class', (t) => {

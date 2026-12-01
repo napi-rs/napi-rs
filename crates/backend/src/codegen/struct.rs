@@ -42,6 +42,7 @@ fn gen_napi_value_map_impl(
   to_napi_val_impl: TokenStream,
   has_lifetime: bool,
   type_tag: Option<&str>,
+  copy: bool,
 ) -> TokenStream {
   let name_str = name.to_string();
   // The per-class type tag is content-derived from the class's identity string
@@ -84,76 +85,15 @@ fn gen_napi_value_map_impl(
       ))
     },
   };
-  let ident = name;
   let name = if has_lifetime {
-    quote! { #ident<'_> }
+    quote! { #name<'_> }
   } else {
-    quote! { #ident }
+    quote! { #name }
   };
-  // `FromNapiValue` for `&T` / `&mut T` used to be a blanket next to `FromNapiRef`.
-  // That blanket overlaps `FromNapiValue` for an owned `Copy` class, so each class
-  // implements the reference conversions itself. `from_napi_ref` returns `&'static`,
-  // which is only a valid reference when the class type is `'static` — the same
-  // bound the old blanket had. A class with a lifetime still implements
-  // `FromNapiRef` directly; this impl is only the `FromNapiValue` wrapper.
-  let from_napi_value_for_refs = if has_lifetime {
-    quote! {
-      #[automatically_derived]
-      impl<'a, 'b> napi::bindgen_prelude::FromNapiValue for &'a #ident<'b>
-      where
-        #ident<'b>: 'static,
-      {
-        unsafe fn from_napi_value(
-          env: napi::sys::napi_env,
-          napi_val: napi::sys::napi_value,
-        ) -> napi::Result<Self> {
-          unsafe { <#ident<'b> as napi::bindgen_prelude::FromNapiRef>::from_napi_ref(env, napi_val) }
-        }
-      }
-
-      #[automatically_derived]
-      impl<'a, 'b> napi::bindgen_prelude::FromNapiValue for &'a mut #ident<'b>
-      where
-        #ident<'b>: 'static,
-      {
-        unsafe fn from_napi_value(
-          env: napi::sys::napi_env,
-          napi_val: napi::sys::napi_value,
-        ) -> napi::Result<Self> {
-          unsafe {
-            <#ident<'b> as napi::bindgen_prelude::FromNapiMutRef>::from_napi_mut_ref(env, napi_val)
-          }
-        }
-      }
-    }
+  let value_type = if copy {
+    quote! { napi::ValueType::Object }
   } else {
-    quote! {
-      #[automatically_derived]
-      impl<'a> napi::bindgen_prelude::FromNapiValue for &'a #ident
-      where
-        #ident: 'static,
-      {
-        unsafe fn from_napi_value(
-          env: napi::sys::napi_env,
-          napi_val: napi::sys::napi_value,
-        ) -> napi::Result<Self> {
-          unsafe { <#ident as napi::bindgen_prelude::FromNapiRef>::from_napi_ref(env, napi_val) }
-        }
-      }
-
-      #[automatically_derived]
-      impl<'a> napi::bindgen_prelude::FromNapiValue for &'a mut #ident
-      where
-        #ident: 'static,
-      {
-        unsafe fn from_napi_value(
-          env: napi::sys::napi_env,
-          napi_val: napi::sys::napi_value,
-        ) -> napi::Result<Self> {
-          unsafe { <#ident as napi::bindgen_prelude::FromNapiMutRef>::from_napi_mut_ref(env, napi_val) }
-        }
-      }
-    }
+    quote! { napi::ValueType::Function }
   };
   let js_name_str = format!("{js_name}\0");
   let validate = quote! {
@@ -187,6 +127,46 @@ fn gen_napi_value_map_impl(
       }
     }
   };
+  let copy_impls = if copy {
+    quote! {
+      #[automatically_derived]
+      impl napi::bindgen_prelude::ToNapiValue for &#name {
+        unsafe fn to_napi_value(
+          env: napi::bindgen_prelude::sys::napi_env,
+          val: Self,
+        ) -> napi::bindgen_prelude::Result<napi::bindgen_prelude::sys::napi_value> {
+          unsafe { napi::bindgen_prelude::to_napi_value_copy(env, val) }
+        }
+      }
+
+      #[automatically_derived]
+      impl napi::bindgen_prelude::ToNapiValue for &mut #name {
+        unsafe fn to_napi_value(
+          env: napi::bindgen_prelude::sys::napi_env,
+          val: Self,
+        ) -> napi::bindgen_prelude::Result<napi::bindgen_prelude::sys::napi_value> {
+          unsafe { napi::bindgen_prelude::to_napi_value_copy(env, val) }
+        }
+      }
+
+      #[automatically_derived]
+      impl napi::bindgen_prelude::FromNapiValue for #name {
+        unsafe fn from_napi_value(
+          env: napi::bindgen_prelude::sys::napi_env,
+          napi_val: napi::bindgen_prelude::sys::napi_value,
+        ) -> napi::bindgen_prelude::Result<Self> {
+          unsafe { napi::bindgen_prelude::unwrap_copy_class_value::<#name>(env, napi_val) }
+        }
+      }
+
+      #[automatically_derived]
+      impl napi::bindgen_prelude::ValidateNapiValue for #name {
+        #validate
+      }
+    }
+  } else {
+    quote! {}
+  };
   quote! {
     #[automatically_derived]
     impl napi::bindgen_prelude::TypeName for #name {
@@ -195,7 +175,7 @@ fn gen_napi_value_map_impl(
       }
 
       fn value_type() -> napi::ValueType {
-        napi::ValueType::Function
+        #value_type
       }
     }
 
@@ -320,14 +300,7 @@ fn gen_napi_value_map_impl(
       #validate
     }
 
-    #from_napi_value_for_refs
-
-    // Same `instanceof` check as `&T`, so a `Copy` class passed by value works
-    // with `#[napi(strict)]`, `Option<T>` and `Either`.
-    #[automatically_derived]
-    impl napi::bindgen_prelude::ValidateNapiValue for #name {
-      #validate
-    }
+    #copy_impls
   }
 }
 
@@ -547,6 +520,7 @@ impl NapiStruct {
         self.gen_to_napi_value_ctor_impl_for_non_default_constructor_struct(class),
         self.has_lifetime,
         self.type_tag.as_deref(),
+        class.copy,
       ),
       NapiStructKind::Class(class) => gen_napi_value_map_impl(
         &self.name,
@@ -554,6 +528,7 @@ impl NapiStruct {
         self.gen_to_napi_value_ctor_impl(class),
         self.has_lifetime,
         self.type_tag.as_deref(),
+        class.copy,
       ),
       NapiStructKind::Object(obj) => self.gen_to_napi_value_obj_impl(obj),
       NapiStructKind::StructuredEnum(structured_enum) => {
