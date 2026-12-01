@@ -14,6 +14,8 @@ pub use env_registration::{
 };
 pub use iterator::Generator;
 pub use js_values::*;
+#[cfg(feature = "napi5")]
+pub(crate) use js_values::{create_js_date, js_date_value, validate_js_date};
 pub use module_register::*;
 pub use native_borrow::*;
 pub use type_tag::*;

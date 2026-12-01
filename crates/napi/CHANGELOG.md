@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- *(napi)* convert `std::time::SystemTime` to and from JavaScript `Date`
+
 ## [3.17.0](https://github.com/napi-rs/napi-rs/compare/napi-v3.16.3...napi-v3.17.0) - 2026-12-07
 
 ### Added

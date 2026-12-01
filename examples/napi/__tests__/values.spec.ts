@@ -236,6 +236,11 @@ import {
   chronoDateFixtureReturn2,
   derefUint8Array,
   chronoDateAdd1Minute,
+  systemTimeToMillis,
+  systemTimeFromMillis,
+  systemTimeRoundtrip,
+  systemTimeWithSubmillis,
+  systemTimeOutOfRange,
   bufferPassThrough,
   arrayBufferPassThrough,
   JsRepo,
@@ -3786,6 +3791,29 @@ Napi5Test('Class with getter setter closures', (t) => {
   t.is(instance.age, 0.3)
   // @ts-expect-error
   t.is(instance[instance.ageSymbol], 0.3)
+})
+
+Napi5Test('Date to SystemTime', (t) => {
+  const fixture = new Date('2022-02-09T19:31:55.396Z')
+  t.is(systemTimeToMillis(fixture), fixture.getTime())
+  t.deepEqual(systemTimeFromMillis(fixture.getTime()), fixture)
+  t.deepEqual(systemTimeRoundtrip(fixture), fixture)
+
+  const epoch = new Date(0)
+  t.is(systemTimeToMillis(epoch), 0)
+  t.deepEqual(systemTimeRoundtrip(epoch), epoch)
+
+  const beforeEpoch = new Date('1969-12-31T00:00:00.000Z')
+  t.is(systemTimeToMillis(beforeEpoch), beforeEpoch.getTime())
+  t.deepEqual(systemTimeFromMillis(beforeEpoch.getTime()), beforeEpoch)
+  t.deepEqual(systemTimeRoundtrip(beforeEpoch), beforeEpoch)
+
+  t.is(systemTimeWithSubmillis().valueOf(), 1)
+
+  t.throws(() => systemTimeToMillis(new Date(NaN)))
+  // @ts-expect-error
+  t.throws(() => systemTimeToMillis(1))
+  t.throws(() => systemTimeOutOfRange())
 })
 
 Napi5Test('Date to chrono::NativeDateTime test', (t) => {

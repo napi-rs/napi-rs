@@ -2724,6 +2724,16 @@ export declare function sumMapping(nums: Record<string, number>): number
 
 export declare function sumNums(nums: Array<number>): number
 
+export declare function systemTimeFromMillis(millis: number): Date
+
+export declare function systemTimeOutOfRange(): Date
+
+export declare function systemTimeRoundtrip(input: Date): Date
+
+export declare function systemTimeToMillis(input: Date): number
+
+export declare function systemTimeWithSubmillis(): Date
+
 /**
  * Function to test escaped quotes in comments.
  * This comment contains escaped quotes: \\"g+sx\\" and should not break JSON parsing.
