@@ -193,6 +193,7 @@ import {
   getStrFromObject,
   testSerdeRoundtrip,
   testSerdeValueToString,
+  testSerdeValueToJsValue,
   makeDeepSerdeValue,
   testSerdeBigNumberPrecision,
   testSerdeBufferBytes,
@@ -1672,6 +1673,39 @@ test('serde-roundtrip', (t) => {
   t.is(testSerdeRoundtrip(Number.MIN_SAFE_INTEGER), Number.MIN_SAFE_INTEGER)
   t.is(testSerdeRoundtrip(2 ** 53), 2 ** 53)
   t.is(testSerdeRoundtrip(-(2 ** 53)), -(2 ** 53))
+
+  for (const value of [
+    0,
+    2 ** 32 - 1,
+    2 ** 32,
+    -(2 ** 31),
+    -(2 ** 31) - 1,
+    Number.MAX_SAFE_INTEGER,
+    Number.MIN_SAFE_INTEGER,
+    2 ** 53,
+    -(2 ** 53),
+    1e18,
+    1.5,
+  ]) {
+    const viaEnv = testSerdeValueToJsValue(value)
+    t.is(viaEnv, value)
+    t.is(typeof viaEnv, 'number')
+    t.is(JSON.parse(JSON.stringify(viaEnv)), value)
+  }
+  t.is(testSerdeValueToJsValue(-0), 0)
+  t.deepEqual(
+    testSerdeValueToJsValue({
+      a: -(2 ** 31) - 1,
+      b: [Number.MAX_SAFE_INTEGER, Number.MIN_SAFE_INTEGER],
+      c: 2 ** 32,
+    }),
+    {
+      a: -(2 ** 31) - 1,
+      b: [Number.MAX_SAFE_INTEGER, Number.MIN_SAFE_INTEGER],
+      c: 2 ** 32,
+    },
+  )
+  t.is(testSerdeValueToJsValue(2n ** 53n), 2n ** 53n)
 
   t.is(testSerdeValueToString(0), '0')
   t.is(testSerdeValueToString(-0), '0')

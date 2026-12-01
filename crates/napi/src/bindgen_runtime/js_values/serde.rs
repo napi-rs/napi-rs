@@ -334,7 +334,7 @@ impl FromNapiValue for Map<String, Value> {
   }
 }
 
-const MAX_SAFE_INT: i64 = (1 << 53) - 1;
+pub(crate) const MAX_SAFE_INT: i64 = (1 << 53) - 1;
 
 impl ToNapiValue for &Number {
   unsafe fn to_napi_value(env: sys::napi_env, n: Self) -> Result<sys::napi_value> {

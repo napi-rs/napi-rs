@@ -37,6 +37,11 @@ fn test_serde_value_to_string(data: Value) -> String {
 }
 
 #[napi]
+fn test_serde_value_to_js_value(env: &Env, data: Value) -> Result<Unknown<'_>> {
+  env.to_js_value(&data)
+}
+
+#[napi]
 fn make_deep_serde_value(depth: u32) -> Value {
   let mut value = Value::Null;
   for _ in 0..depth {
