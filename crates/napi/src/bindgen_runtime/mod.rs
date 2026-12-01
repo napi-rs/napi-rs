@@ -30,7 +30,7 @@ mod env;
 pub(crate) mod env_registration;
 mod error;
 pub mod iterator;
-mod js_values;
+pub(crate) mod js_values;
 mod module_register;
 mod native_borrow;
 mod type_tag;

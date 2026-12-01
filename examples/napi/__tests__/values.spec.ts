@@ -192,6 +192,8 @@ import {
   receiveMutClassOrNumber,
   getStrFromObject,
   testSerdeRoundtrip,
+  testSerdeValueToString,
+  testSerdeValueToJsValue,
   makeDeepSerdeValue,
   testSerdeBigNumberPrecision,
   testSerdeBufferBytes,
@@ -1664,6 +1666,68 @@ test('serde-roundtrip', (t) => {
   t.is(testSerdeRoundtrip(1), 1)
   t.is(testSerdeRoundtrip(1.2), 1.2)
   t.is(testSerdeRoundtrip(-1), -1)
+  t.is(testSerdeRoundtrip(-0), 0)
+  t.is(testSerdeRoundtrip(2 ** 32), 2 ** 32)
+  t.is(testSerdeRoundtrip(-(2 ** 31) - 1), -(2 ** 31) - 1)
+  t.is(testSerdeRoundtrip(Number.MAX_SAFE_INTEGER), Number.MAX_SAFE_INTEGER)
+  t.is(testSerdeRoundtrip(Number.MIN_SAFE_INTEGER), Number.MIN_SAFE_INTEGER)
+  t.is(testSerdeRoundtrip(2 ** 53), 2 ** 53)
+  t.is(testSerdeRoundtrip(-(2 ** 53)), -(2 ** 53))
+
+  for (const value of [
+    0,
+    2 ** 32 - 1,
+    2 ** 32,
+    -(2 ** 31),
+    -(2 ** 31) - 1,
+    Number.MAX_SAFE_INTEGER,
+    Number.MIN_SAFE_INTEGER,
+    2 ** 53,
+    -(2 ** 53),
+    1e18,
+    1.5,
+  ]) {
+    const viaEnv = testSerdeValueToJsValue(value)
+    t.is(viaEnv, value)
+    t.is(typeof viaEnv, 'number')
+    t.is(JSON.parse(JSON.stringify(viaEnv)), value)
+  }
+  t.is(testSerdeValueToJsValue(-0), 0)
+  t.deepEqual(
+    testSerdeValueToJsValue({
+      a: -(2 ** 31) - 1,
+      b: [Number.MAX_SAFE_INTEGER, Number.MIN_SAFE_INTEGER],
+      c: 2 ** 32,
+    }),
+    {
+      a: -(2 ** 31) - 1,
+      b: [Number.MAX_SAFE_INTEGER, Number.MIN_SAFE_INTEGER],
+      c: 2 ** 32,
+    },
+  )
+  t.is(testSerdeValueToJsValue(2n ** 53n), 2n ** 53n)
+
+  t.is(testSerdeValueToString(0), '0')
+  t.is(testSerdeValueToString(-0), '0')
+  t.is(testSerdeValueToString(2 ** 32 - 1), '4294967295')
+  t.is(testSerdeValueToString(2 ** 32), '4294967296')
+  t.is(testSerdeValueToString(-(2 ** 31)), '-2147483648')
+  t.is(testSerdeValueToString(-(2 ** 31) - 1), '-2147483649')
+  t.is(testSerdeValueToString(Number.MAX_SAFE_INTEGER), '9007199254740991')
+  t.is(testSerdeValueToString(Number.MIN_SAFE_INTEGER), '-9007199254740991')
+  t.is(
+    testSerdeValueToString({
+      a: -(2 ** 31) - 1,
+      b: [Number.MAX_SAFE_INTEGER, Number.MIN_SAFE_INTEGER],
+      c: 2 ** 32,
+    }),
+    '{"a":-2147483649,"b":[9007199254740991,-9007199254740991],"c":4294967296}',
+  )
+  for (const value of [2 ** 53, -(2 ** 53), 1e18, 1.5, Number.MIN_VALUE]) {
+    const serialized = testSerdeValueToString(value)
+    t.regex(serialized, /[.eE]/)
+    t.is(JSON.parse(serialized), value)
+  }
 
   t.deepEqual(testSerdeRoundtrip([1, 1.2, -1]), [1, 1.2, -1])
   t.deepEqual(testSerdeRoundtrip({ a: 1, b: 1.2, c: -1 }), {
@@ -1671,7 +1735,10 @@ test('serde-roundtrip', (t) => {
     b: 1.2,
     c: -1,
   })
-  t.throws(() => testSerdeRoundtrip(NaN))
+  for (const nonFinite of [NaN, Infinity, -Infinity]) {
+    t.throws(() => testSerdeRoundtrip(nonFinite))
+    t.throws(() => testSerdeValueToString(nonFinite))
+  }
 
   t.is(testSerdeRoundtrip(null), null)
   // `undefined` properties are dropped, as `JSON.stringify` drops them.
