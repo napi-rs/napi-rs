@@ -52,7 +52,11 @@ test('serialize serde_json::Value safe integers via Env::to_js_value', (t) => {
     t.is(JSON.parse(JSON.stringify(serialized)), value)
   }
 
-  if (napiVersion >= 6) {
+  if (typeof bindings.make_object().q === 'bigint') {
     t.is(bindings.make_u64_above_safe_int(), 9007199254740992n)
+  } else {
+    t.throws(() => bindings.make_u64_above_safe_int(), {
+      message: /u64 is too large to serialize/,
+    })
   }
 })
