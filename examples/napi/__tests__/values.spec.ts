@@ -1,8 +1,8 @@
 import { Buffer } from 'node:buffer'
-import { exec } from 'node:child_process'
+import { exec, spawnSync } from 'node:child_process'
 import { join, dirname } from 'node:path'
-import { fileURLToPath } from 'node:url'
-import { createReadStream } from 'node:fs'
+import { fileURLToPath, parse as parseLegacyUrl } from 'node:url'
+import { createReadStream, existsSync } from 'node:fs'
 import { readFile as nodeReadFile } from 'node:fs/promises'
 import { Readable } from 'node:stream'
 import {
@@ -49,6 +49,7 @@ import {
   roundtripStr,
   appendToOsString,
   joinPath,
+  osStringIntoBytes,
   pathParent,
   getNums,
   getWords,
@@ -512,6 +513,109 @@ test('PathBuf / Path', (t) => {
   const nested = join('tmp', 'dir', 'baz.txt')
   t.is(pathParent(nested), dirname(nested))
   t.is(pathParent('baz.txt'), '')
+})
+
+const pathSuffix = ' + Rust 🦀 string!'
+
+test('PathLike buffer input', (t) => {
+  t.is(appendToOsString(Buffer.from('foo')), 'foo' + pathSuffix)
+  t.is(appendToOsString(Buffer.alloc(0)), pathSuffix)
+  t.is(joinPath(Buffer.from('foo'), 'bar'), join('foo', 'bar'))
+  t.is(appendToOsString(Buffer.from('xxfoo').subarray(2)), 'foo' + pathSuffix)
+
+  t.throws(() =>
+    appendToOsString(new Uint8Array(Buffer.from('foo')) as unknown as string),
+  )
+  t.throws(() => appendToOsString(new Uint16Array([1]) as unknown as string))
+  t.throws(() => appendToOsString(1 as unknown as string))
+
+  const raw = Buffer.from([0xff, 0xfe])
+  if (process.platform === 'win32') {
+    t.throws(() => appendToOsString(raw))
+  } else {
+    t.deepEqual(osStringIntoBytes(raw), raw)
+  }
+})
+
+test('PathLike file URL input', (t) => {
+  const fileUrl =
+    process.platform === 'win32'
+      ? new URL('file:///C:/foo/bar')
+      : new URL('file:///tmp/foo%20bar')
+  t.is(appendToOsString(fileUrl), fileURLToPath(fileUrl) + pathSuffix)
+  t.is(joinPath(fileUrl, 'baz.txt'), join(fileURLToPath(fileUrl), 'baz.txt'))
+
+  t.throws(() => appendToOsString(new URL('http://example.com/')))
+  t.throws(() =>
+    appendToOsString(
+      process.platform === 'win32'
+        ? new URL('file:///C:/foo%2Fbar')
+        : new URL('file:///tmp/a%2Fb'),
+    ),
+  )
+  if (process.platform === 'win32') {
+    t.throws(() => appendToOsString(new URL('file:///C:/foo%5Cbar')))
+  }
+  t.throws(() =>
+    appendToOsString(parseLegacyUrl('file:///tmp/a') as unknown as string),
+  )
+})
+
+test('PathLike file URL works without process.getBuiltinModule', (t) => {
+  const root = join(__dirname, '..')
+  const loader = join(root, 'index.cjs')
+  const check = `
+    const { pathToFileURL, fileURLToPath } = require('url')
+    const url = pathToFileURL('/tmp/napi path')
+    const expected = fileURLToPath(url) + ' + Rust 🦀 string!'
+    if (appendToOsString(url) !== expected) {
+      throw new Error(JSON.stringify(appendToOsString(url)))
+    }
+  `
+  const run = (args: string[]) =>
+    spawnSync(process.execPath, args, {
+      encoding: 'utf8',
+      env: { ...process.env },
+    })
+  const viaLoader = run([
+    '-e',
+    `
+    delete process.getBuiltinModule
+    const { appendToOsString } = require(${JSON.stringify(loader)})
+    ${check}
+  `,
+  ])
+  t.is(viaLoader.status, 0, viaLoader.stderr || viaLoader.stdout)
+
+  const viaEsm = run([
+    '--input-type=module',
+    '-e',
+    `
+    delete process.getBuiltinModule
+    const { pathToFileURL: toFileURL, fileURLToPath: toPath } = await import('url')
+    const { appendToOsString } = await import(toFileURL(${JSON.stringify(loader)}).href)
+    const url = toFileURL('/tmp/napi path')
+    const expected = toPath(url) + ' + Rust 🦀 string!'
+    if (appendToOsString(url) !== expected) {
+      throw new Error(JSON.stringify(appendToOsString(url)))
+    }
+  `,
+  ])
+  t.is(viaEsm.status, 0, viaEsm.stderr || viaEsm.stdout)
+
+  const nodeFile = join(root, 'example.linux-x64-gnu.node')
+  if (!existsSync(nodeFile)) {
+    return
+  }
+  const viaMainModule = run([
+    '-e',
+    `
+    delete process.getBuiltinModule
+    const { appendToOsString } = require(${JSON.stringify(nodeFile)})
+    ${check}
+  `,
+  ])
+  t.is(viaMainModule.status, 0, viaMainModule.stderr || viaMainModule.stdout)
 })
 
 test('JsStringLatin1::from_external tests', (t) => {

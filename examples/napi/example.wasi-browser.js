@@ -2392,6 +2392,7 @@ export const optionEnd = __napiModule.exports.optionEnd
 export const optionOnly = __napiModule.exports.optionOnly
 export const optionStart = __napiModule.exports.optionStart
 export const optionStartEnd = __napiModule.exports.optionStartEnd
+export const osStringIntoBytes = __napiModule.exports.osStringIntoBytes
 export const overrideIndividualArgOnFunction = __napiModule.exports.overrideIndividualArgOnFunction
 export const overrideIndividualArgOnFunctionWithCbArg = __napiModule.exports.overrideIndividualArgOnFunctionWithCbArg
 export const overrideWholeFunctionType = __napiModule.exports.overrideWholeFunctionType

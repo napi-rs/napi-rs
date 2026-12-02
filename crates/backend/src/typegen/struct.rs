@@ -92,12 +92,23 @@ impl ToTypeDef for NapiStruct {
   }
 }
 
+/// `ToNapiValue` output. `is_return_ty` stays false so `Option` nullability is
+/// unchanged; only the path spelling becomes a string.
+fn js_string_output(ty: &syn::Type) -> String {
+  let _path_form = super::PathJsFormGuard::set(super::PathJsForm::JsString);
+  ty_to_ts_type(ty, false, true, false).0
+}
+
 impl ToTypeDef for NapiImpl {
   fn to_type_def(&self) -> Option<TypeDef> {
     if let Some(output_type) = &self.task_output_type {
       TASK_STRUCTS.with(|t| {
-        let ((resolved_type, is_optional), type_refs) =
-          with_type_refs(|| ty_to_ts_type(output_type, false, true, false));
+        let ((resolved_type, is_optional), type_refs) = with_type_refs(|| {
+          // `Task::JsValue` is `ToNapiValue`. Keep `is_return_ty` false so an
+          // `Option` stays a field optional and the `| null` below is unchanged.
+          let _path_form = super::PathJsFormGuard::set(super::PathJsForm::JsString);
+          ty_to_ts_type(output_type, false, true, false)
+        });
         t.borrow_mut().insert(
           self.name.to_string(),
           (
@@ -136,14 +147,14 @@ impl ToTypeDef for NapiImpl {
         original_name: None,
         def: format!(
           "Iterator<{yield_type}, {return_type}, {next_type}>",
-          yield_type = ty_to_ts_type(output_type, false, true, false).0,
+          yield_type = js_string_output(output_type),
         ),
         js_mod: self.js_mod.to_owned(),
         js_doc: JSDoc::new::<Vec<String>, String>(Vec::default()),
         type_refs: Default::default(),
       })
     } else if let Some(output_type) = &self.async_iterator_yield_type {
-      let yield_type = ty_to_ts_type(output_type, false, true, false).0;
+      let yield_type = js_string_output(output_type);
       let next_type = if let Some(ref ty) = self.async_iterator_next_type {
         let ty_str = ty_to_ts_type(ty, false, false, false).0;
         if ty_str == "void" || ty_str == "undefined" {
@@ -209,6 +220,21 @@ impl ToTypeDef for NapiImpl {
 }
 
 impl NapiStruct {
+  /// `PathBuf` and `OsString` fields of a value that is only sent to JavaScript
+  /// are strings. A class field is sent both ways when it is a constructor
+  /// argument or a setter.
+  fn path_fields_are_js_strings(&self, field: &NapiStructField) -> bool {
+    match &self.kind {
+      NapiStructKind::Object(object) => object.object_to_js && !object.object_from_js,
+      NapiStructKind::Array(array) => array.object_to_js && !array.object_from_js,
+      NapiStructKind::StructuredEnum(structured_enum) => {
+        structured_enum.object_to_js && !structured_enum.object_from_js
+      }
+      NapiStructKind::Transparent(_) => false,
+      NapiStructKind::Class(class) => !class.ctor && !field.setter,
+    }
+  }
+
   /// Returns the property line, the constructor argument, and for an argument
   /// spelled `name?: T` the same argument spelled `name: T | undefined`.
   fn gen_field(&self, f: &NapiStructField) -> Option<(String, String, Option<String>)> {
@@ -227,6 +253,16 @@ impl NapiStruct {
     }
 
     let (ty, is_optional) = ts_type_or_infer(f.ts_type.as_deref(), || {
+      // One declaration covers every path field. Output-only structs match a
+      // function return (`string`, and `Array<string>` for `Vec<PathBuf>`).
+      // A struct that also converts from JavaScript uses `string | Buffer | URL`
+      // for those same fields: that union is what `FromNapiValue` accepts, and
+      // a string produced by `ToNapiValue` is one of its members.
+      let _path_form = super::PathJsFormGuard::set(if self.path_fields_are_js_strings(f) {
+        super::PathJsForm::JsString
+      } else {
+        super::PathJsForm::PathLike
+      });
       ty_to_ts_type(&f.ty, false, true, false)
     });
     let js_name = format_js_property_name(&f.js_name);
@@ -263,6 +299,12 @@ impl NapiStruct {
   fn gen_ts_class(&self) -> String {
     match &self.kind {
       NapiStructKind::Transparent(transparent) => {
+        let _path_form =
+          super::PathJsFormGuard::set(if transparent.object_to_js && !transparent.object_from_js {
+            super::PathJsForm::JsString
+          } else {
+            super::PathJsForm::PathLike
+          });
         ty_to_ts_type(&transparent.ty, false, false, false).0
       }
       NapiStructKind::Array(array) => {
