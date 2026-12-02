@@ -314,4 +314,155 @@ mod tests {
       assert!(format!("{err:?}").contains("napi module cannot be nested under another napi module"));
     }
   }
+
+  #[test]
+  fn method_and_field_receivers_do_not_use_box_leak_or_from_raw() {
+    let impl_expanded = expand_mod(
+      quote! {},
+      quote! {
+        impl ReceiverCheck {
+          #[napi]
+          pub fn sync_ref(&self) -> u32 { 1 }
+
+          #[napi]
+          pub fn sync_mut(&mut self) {}
+
+          #[napi(getter)]
+          pub fn sync_getter(&self) -> u32 { 1 }
+
+          #[napi(setter)]
+          pub fn set_sync_setter(&mut self, _v: u32) {}
+
+          #[napi]
+          pub async fn async_ref(&self, _v: u32) -> u32 { _v }
+
+          #[napi]
+          pub async fn async_result(&self) -> napi::Result<u32> { Ok(1) }
+
+          #[napi]
+          pub async unsafe fn async_mut(&mut self) {}
+        }
+      },
+    );
+
+    for forbidden in [
+      "Box :: leak",
+      "Box::leak",
+      "Box :: from_raw",
+      "Box::from_raw",
+      "__napi_assert_non_static_receiver",
+    ] {
+      assert!(
+        !impl_expanded.contains(forbidden),
+        "unexpected `{forbidden}` in expanded impl:\n{impl_expanded}"
+      );
+    }
+    assert!(impl_expanded.contains("__napi_receiver_anchor"));
+    assert!(impl_expanded.contains("__napi_reborrow_ref"));
+    assert!(impl_expanded.contains("__napi_reborrow_mut"));
+    assert!(impl_expanded.contains("__napi_check_ptr"));
+    assert!(impl_expanded.contains("__napi_phantom_from_napi_value"));
+    assert!(impl_expanded.contains("__napi_check_future_output"));
+    assert!(impl_expanded.contains("__napi_unwrap_result"));
+    assert!(impl_expanded.contains("std :: convert :: Into < napi :: Error >"));
+    assert!(impl_expanded.contains("__napi_assert_to_napi_value"));
+
+    let struct_expanded = expand_mod(
+      quote! {},
+      quote! {
+        pub struct DefaultFieldReceiver {
+          pub value: u32,
+        }
+      },
+    );
+
+    for forbidden in [
+      "Box :: leak",
+      "Box::leak",
+      "Box :: from_raw",
+      "Box::from_raw",
+    ] {
+      assert!(
+        !struct_expanded.contains(forbidden),
+        "unexpected `{forbidden}` in expanded struct:\n{struct_expanded}"
+      );
+    }
+    assert!(struct_expanded.contains("__napi_reborrow_mut"));
+  }
+
+  #[test]
+  fn rejects_static_self_receiver_and_allows_non_static_lifetimes() {
+    let ref_msg = "`&'static self` is not allowed in `#[napi]` methods because the JS object may be garbage-collected; use `&self` instead";
+    let mut_msg = "`&'static mut self` is not allowed in `#[napi]` methods because the JS object may be garbage-collected; use `&mut self` instead";
+
+    let invalid_cases = [
+      (quote! { #[napi] pub fn f(&'static self) {} }, ref_msg),
+      (quote! { #[napi] pub fn f(&'static mut self) {} }, mut_msg),
+      (quote! { #[napi] pub async fn f(&'static self) {} }, ref_msg),
+      (
+        quote! { #[napi] pub async unsafe fn f(&'static mut self) {} },
+        mut_msg,
+      ),
+      (
+        quote! { #[napi] pub unsafe fn f(&'static self) {} },
+        ref_msg,
+      ),
+      (
+        quote! { #[napi] pub unsafe fn f(&'static mut self) {} },
+        mut_msg,
+      ),
+      (
+        quote! { #[napi(getter)] pub fn f(&'static self) -> u32 { 1 } },
+        ref_msg,
+      ),
+      (
+        quote! { #[napi(setter)] pub fn set_f(&'static mut self, _v: u32) {} },
+        mut_msg,
+      ),
+      (
+        quote! { #[napi(getter)] pub async fn f(&'static self) -> u32 { 1 } },
+        ref_msg,
+      ),
+      (
+        quote! { #[napi(setter)] pub async unsafe fn set_f(&'static mut self, _v: u32) {} },
+        mut_msg,
+      ),
+    ];
+
+    for (method, expected_msg) in invalid_cases {
+      let err = expand(
+        quote! {},
+        quote! {
+          impl StaticReceiverInvalid {
+            #method
+          }
+        },
+      )
+      .unwrap_err();
+      let formatted = format!("{err:?}");
+      assert!(
+        formatted.contains(expected_msg),
+        "expected `{expected_msg}`, got `{formatted}`"
+      );
+    }
+
+    // Non-'static explicit lifetimes remain allowed.
+    let valid_expanded = expand_mod(
+      quote! {},
+      quote! {
+        impl ExplicitLifetimeReceiver {
+          #[napi]
+          pub fn with_a<'a>(&'a self) -> &'a str { "" }
+
+          #[napi]
+          pub fn with_env<'env>(&'env self) {}
+
+          #[napi]
+          pub fn with_scope<'scope>(&'scope mut self) {}
+        }
+      },
+    );
+    assert!(valid_expanded.contains("__napi_reborrow_ref"));
+    assert!(valid_expanded.contains("__napi_reborrow_mut"));
+  }
 }

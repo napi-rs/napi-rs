@@ -87,6 +87,20 @@ impl TryToTokens for NapiFn {
       quote! {}
     };
     let tracing_debug = gen_tracing_debug(&self.js_name, self.parent_js_name.as_ref());
+    // Declare the sync receiver lifetime anchor BEFORE argument conversions so that
+    // arguments with `Drop` impls tied to `&'a self` / `&'a mut self` are declared
+    // after the anchor and therefore dropped before it on normal exit, early `?`,
+    // or unwind.
+    let sync_receiver_anchor = if !self.is_async
+      && self.parent.is_some()
+      && matches!(self.fn_self, Some(FnSelf::Ref | FnSelf::MutRef))
+    {
+      quote! {
+        let __napi_receiver_anchor = ();
+      }
+    } else {
+      quote! {}
+    };
 
     if self.module_exports {
       (quote! {
@@ -189,6 +203,7 @@ impl TryToTokens for NapiFn {
         // conversion must conflict instead of freeing memory the conversion still reads.
         let mut _napi_native_borrow_scope = #create_native_borrow_scope;
         let __wrapped_env = napi::bindgen_prelude::Env::from(env);
+        #sync_receiver_anchor
         #(#arg_conversions)*
         #(#this_conversions)*
         #receiver_unwrap
@@ -310,6 +325,7 @@ impl TryToTokens for NapiFn {
           // return-value conversion must conflict instead of freeing memory the conversion still
           // reads. Async callbacks move the scope into their terminal finalize callback instead.
           let mut _napi_native_borrow_scope = #create_native_borrow_scope;
+          #sync_receiver_anchor
           #(#arg_conversions)*
           #(#this_conversions)*
           #receiver_unwrap
@@ -394,46 +410,10 @@ impl NapiFn {
     let mut receiver_unwrap = quote! {};
     let mut receiver_dependent_conversions = vec![];
     let mut args = vec![];
+    let mut async_check_args = vec![];
     let mut refs = vec![];
     let mut mut_ref_spans = vec![];
     let mut receiver_conversion = quote! {};
-    // fetch this
-    if let Some(parent) = &self.parent {
-      match self.fn_self {
-        // `receiver_unwrap` always calls `register_native_borrow_with_value`. In a
-        // `new_async` scope (root_values = true) that roots `cb.this()` or returns `Err`, so
-        // `this` needs no second root.
-        Some(FnSelf::Ref) => {
-          receiver_unwrap = quote! {
-            let this_ptr = cb.unwrap_raw::<#parent>()?;
-            napi::bindgen_prelude::register_native_borrow_with_value(
-              env,
-              cb.this(),
-              this_ptr,
-              false,
-            )?;
-          };
-          receiver_conversion = quote! {
-            let this: &#parent = Box::leak(Box::from_raw(this_ptr));
-          };
-        }
-        Some(FnSelf::MutRef) => {
-          receiver_unwrap = quote! {
-            let this_ptr = cb.unwrap_raw::<#parent>()?;
-            napi::bindgen_prelude::register_native_borrow_with_value(
-              env,
-              cb.this(),
-              this_ptr,
-              true,
-            )?;
-          };
-          receiver_conversion = quote! {
-            let this: &mut #parent = Box::leak(Box::from_raw(this_ptr));
-          };
-        }
-        _ => {}
-      };
-    }
 
     let mut skipped_arg_count = 0;
     for (rust_arg_index, arg) in self.args.iter().enumerate() {
@@ -455,6 +435,7 @@ impl NapiFn {
           };
           if is_env_type {
             args.push(quote! { __wrapped_env });
+            async_check_args.push(quote! { __napi_phantom() });
             skipped_arg_count += 1;
           } else {
             let is_in_class = self.parent.is_some();
@@ -482,6 +463,7 @@ impl NapiFn {
                               napi::bindgen_prelude::Reference::<#path>::from_value_ptr(this_ptr.cast(), env)?;
                           });
                           args.push(quote! { #injected_ident });
+                          async_check_args.push(quote! { __napi_phantom() });
                           skipped_arg_count += 1;
                           continue;
                         }
@@ -518,6 +500,8 @@ impl NapiFn {
                               <#ident as napi::bindgen_prelude::FromNapiValue>::from_napi_value(env, cb.this())?;
                           });
                           args.push(quote! { #injected_ident.into() });
+                          async_check_args
+                            .push(quote! { __napi_phantom_from_napi_value::<#ident>().into() });
                           skipped_arg_count += 1;
                           continue;
                         }
@@ -534,16 +518,23 @@ impl NapiFn {
                         {
                           if let Some(syn::PathSegment { ident, .. }) = segments.first() {
                             refs.push(make_ref(quote! { cb.this() }));
-                            let token = if mutability.is_some() {
+                            let (token, check_arg) = if mutability.is_some() {
                               mut_ref_spans.push(generic_type.span());
-                              quote! { <#ident as napi::bindgen_prelude::FromNapiMutRef>::from_napi_mut_ref(env, cb.this())? }
+                              (
+                                quote! { <#ident as napi::bindgen_prelude::FromNapiMutRef>::from_napi_mut_ref(env, cb.this())? },
+                                quote! { __napi_phantom_from_napi_mut_ref::<#ident>().into() },
+                              )
                             } else {
-                              quote! { <#ident as napi::bindgen_prelude::FromNapiRef>::from_napi_ref(env, cb.this())? }
+                              (
+                                quote! { <#ident as napi::bindgen_prelude::FromNapiRef>::from_napi_ref(env, cb.this())? },
+                                quote! { __napi_phantom_from_napi_ref::<#ident>().into() },
+                              )
                             };
                             this_conversions.push(quote! {
                               let #injected_ident = #token;
                             });
                             args.push(quote! { #injected_ident.into() });
+                            async_check_args.push(check_arg);
                             skipped_arg_count += 1;
                             continue;
                           }
@@ -557,12 +548,14 @@ impl NapiFn {
                       <napi::bindgen_prelude::This as napi::bindgen_prelude::FromNapiValue>::from_napi_value(env, cb.this())?;
                   });
                   args.push(quote! { #injected_ident });
+                  async_check_args.push(quote! { __napi_phantom_from_napi_value() });
                   skipped_arg_count += 1;
                   continue;
                 }
               }
             }
-            let (arg_conversion, arg_type) = self.gen_ty_arg_conversion(&ident, i, pat_type)?;
+            let (arg_conversion, arg_type, async_check_arg) =
+              self.gen_ty_arg_conversion(&ident, i, pat_type)?;
             if NapiArgType::MutRef == arg_type {
               mut_ref_spans.push(pat_type.ty.span());
             }
@@ -571,18 +564,121 @@ impl NapiFn {
             }
             if arg_type == NapiArgType::Env {
               args.push(quote! { &__wrapped_env });
+              async_check_args.push(async_check_arg);
               skipped_arg_count += 1;
               continue;
             }
             arg_conversions.push(arg_conversion);
             args.push(quote! { #ident });
+            async_check_args.push(async_check_arg);
           }
         }
         NapiFnArgKind::Callback(cb) => {
           arg_conversions.push(self.gen_cb_arg_conversion(&ident, i, cb)?);
           args.push(quote! { #ident });
+          let wildcards = (0..cb.args.len()).map(|_| quote! { _ });
+          async_check_args.push(quote! { |#(#wildcards),*| __napi_phantom() });
         }
       }
+    }
+    debug_assert_eq!(args.len(), async_check_args.len());
+
+    // fetch this
+    if let Some(parent) = &self.parent {
+      match self.fn_self {
+        // `receiver_unwrap` always calls `register_native_borrow_with_value`. In a
+        // `new_async` scope (root_values = true) that roots `cb.this()` or returns `Err`, so
+        // `this` needs no second root.
+        Some(FnSelf::Ref) => {
+          receiver_unwrap = quote! {
+            let this_ptr = cb.unwrap_raw::<#parent>()?;
+            napi::bindgen_prelude::register_native_borrow_with_value(
+              env,
+              cb.this(),
+              this_ptr,
+              false,
+            )?;
+          };
+          receiver_conversion = if self.is_async {
+            // `execute_tokio_future_with_finalize_callback` requires a `'static` future,
+            // so `this` must outlive this stack frame (the JS object stays rooted in
+            // `_napi_native_borrow_scope` until the finalize callback runs). Use a raw
+            // deref instead of `Box::leak(Box::from_raw(..))` to avoid asserting unique
+            // ownership on shared `&self`, and pair it with a compile-time assertion that
+            // proves the method accepts an arbitrary non-`'static` receiver lifetime.
+            let non_static_check =
+              self.gen_async_non_static_receiver_check(parent, false, &async_check_args);
+            quote! {
+              #non_static_check
+              let this: &#parent = &*this_ptr;
+            }
+          } else {
+            // Reborrow through a helper anchored to `&__napi_receiver_anchor` (declared
+            // before argument conversions) so `this` gets the callback frame's local
+            // lifetime instead of an unbounded `'static`-unifiable lifetime, outlives
+            // arguments with `Drop` impls tied to `&'a self`, and stays valid across
+            // return-value conversion after the borrow scope is deferred.
+            quote! {
+              let this: &#parent = {
+                #[inline(always)]
+                #[allow(unused_unsafe)]
+                unsafe fn __napi_reborrow_ref<'__napi_this, T>(
+                  _anchor: &'__napi_this (),
+                  ptr: *mut T,
+                ) -> &'__napi_this T {
+                  unsafe { &*ptr }
+                }
+                __napi_reborrow_ref(&__napi_receiver_anchor, this_ptr)
+              };
+            }
+          };
+        }
+        Some(FnSelf::MutRef) => {
+          receiver_unwrap = quote! {
+            let this_ptr = cb.unwrap_raw::<#parent>()?;
+            napi::bindgen_prelude::register_native_borrow_with_value(
+              env,
+              cb.this(),
+              this_ptr,
+              true,
+            )?;
+          };
+          receiver_conversion = if self.is_async {
+            // `execute_tokio_future_with_finalize_callback` requires a `'static` future,
+            // so `this` must outlive this stack frame (the JS object stays rooted in
+            // `_napi_native_borrow_scope` until the finalize callback runs). Use a raw
+            // deref instead of `Box::leak(Box::from_raw(..))`, and pair it with a
+            // compile-time assertion that proves the method accepts an arbitrary
+            // non-`'static` receiver lifetime.
+            let non_static_check =
+              self.gen_async_non_static_receiver_check(parent, true, &async_check_args);
+            quote! {
+              #non_static_check
+              let this: &mut #parent = &mut *this_ptr;
+            }
+          } else {
+            // Reborrow through a helper anchored to `&__napi_receiver_anchor` (declared
+            // before argument conversions) so `this` gets the callback frame's local
+            // lifetime instead of an unbounded `'static`-unifiable lifetime, outlives
+            // arguments with `Drop` impls tied to `&'a mut self`, and stays valid across
+            // return-value conversion after the borrow scope is deferred.
+            quote! {
+              let this: &mut #parent = {
+                #[inline(always)]
+                #[allow(unused_unsafe)]
+                unsafe fn __napi_reborrow_mut<'__napi_this, T>(
+                  _anchor: &'__napi_this (),
+                  ptr: *mut T,
+                ) -> &'__napi_this mut T {
+                  unsafe { &mut *ptr }
+                }
+                __napi_reborrow_mut(&__napi_receiver_anchor, this_ptr)
+              };
+            }
+          };
+        }
+        _ => {}
+      };
     }
 
     Ok(ArgConversions {
@@ -598,14 +694,14 @@ impl NapiFn {
     })
   }
 
-  /// Returns a type conversion, and a boolean indicating whether this value needs to have a reference created to extend the lifetime
-  /// for async functions.
+  /// Returns a type conversion, the argument kind (for async rooting / mut-ref checks),
+  /// and the corresponding trait-bounded phantom expression for async receiver checks.
   fn gen_ty_arg_conversion(
     &self,
     arg_name: &Ident,
     index: usize,
     path: &syn::PatType,
-  ) -> BindgenResult<(TokenStream, NapiArgType)> {
+  ) -> BindgenResult<(TokenStream, NapiArgType, TokenStream)> {
     let mut ty = *path.ty.clone();
     let type_check = if self.return_if_invalid {
       quote! {
@@ -646,7 +742,11 @@ impl NapiFn {
             <#elem as napi::bindgen_prelude::FromNapiMutRef>::from_napi_mut_ref(env, cb.get_arg(#index))?
           };
         };
-        Ok((q, NapiArgType::MutRef))
+        Ok((
+          q,
+          NapiArgType::MutRef,
+          quote! { __napi_phantom_from_napi_mut_ref() },
+        ))
       }
       syn::Type::Reference(syn::TypeReference {
         mutability, elem, ..
@@ -661,7 +761,11 @@ impl NapiFn {
                     <&mut #elem as napi::bindgen_prelude::FromNapiValue>::from_napi_value(env, cb.get_arg(#index))?
                   };
                 };
-                return Ok((q, NapiArgType::Ref));
+                return Ok((
+                  q,
+                  NapiArgType::Ref,
+                  quote! { __napi_phantom_from_napi_value() },
+                ));
               }
             }
           }
@@ -682,7 +786,7 @@ impl NapiFn {
           {
             if let Some(syn::PathSegment { ident, .. }) = path.segments.last() {
               if ident == "Env" {
-                return Ok((quote! {}, NapiArgType::Env));
+                return Ok((quote! {}, NapiArgType::Env, quote! { &__wrapped_env }));
               } else if ident == "str" {
                 bail_span!(
                   elem,
@@ -704,6 +808,11 @@ impl NapiFn {
             NapiArgType::MutRef
           } else {
             NapiArgType::Ref
+          },
+          if mutability.is_some() {
+            quote! { __napi_phantom_from_napi_mut_ref() }
+          } else {
+            quote! { __napi_phantom_from_napi_ref() }
           },
         ))
       }
@@ -762,7 +871,7 @@ impl NapiFn {
             #from_napi_value
           };
         };
-        Ok((q, arg_type))
+        Ok((q, arg_type, quote! { __napi_phantom_from_napi_value() }))
       }
     }
   }
@@ -836,6 +945,154 @@ impl NapiFn {
         Some(class) => quote! { #class::#name },
         None => quote! { #name },
       },
+    }
+  }
+
+  /// Emits a dead zero-cost compile-time assertion proving that an `async` method
+  /// accepts an arbitrary non-`'static` receiver lifetime (catching indirect `'static`
+  /// bounds like `<'a: 'static>(&'a self)`, `where &'a Self: 'static`, implied bounds,
+  /// argument types whose `FromNapiValue`/`FromNapiRef`/`FromNapiMutRef` impl only
+  /// exists for `'static`, return types whose `ToNapiValue` impl only exists for
+  /// `'static`, and `Result` error types whose `Into<napi::Error>` impl only exists
+  /// for `'static`).
+  ///
+  /// Uses a dead `if false` block inside the callback body (rather than a standalone
+  /// `fn` item) so `#parent`'s own lifetime parameter — if any, e.g. `impl Label<'static>`
+  /// or `impl<'a> Label<'a>` — is inferred instead of elided into a universally
+  /// quantified lifetime, while the receiver borrow itself stays anchored to a local
+  /// stack pointer `__napi_check_ptr` that can never unify with `'static`.
+  fn gen_async_non_static_receiver_check(
+    &self,
+    parent: &Ident,
+    is_mut: bool,
+    async_check_args: &[TokenStream],
+  ) -> TokenStream {
+    let name = &self.name;
+    let (reborrow_helper, reborrow_bind) = if is_mut {
+      (
+        quote! {
+          #[inline(always)]
+          #[allow(unused_unsafe)]
+          unsafe fn __napi_reborrow_mut<'__napi_this, T>(
+            ptr: &'__napi_this *mut T,
+          ) -> &'__napi_this mut T {
+            unsafe { &mut **ptr }
+          }
+        },
+        quote! {
+          let __napi_check_this: &mut #parent = __napi_reborrow_mut(&__napi_check_ptr);
+        },
+      )
+    } else {
+      (
+        quote! {
+          #[inline(always)]
+          #[allow(unused_unsafe)]
+          unsafe fn __napi_reborrow_ref<'__napi_this, T>(
+            ptr: &'__napi_this *mut T,
+          ) -> &'__napi_this T {
+            unsafe { &**ptr }
+          }
+        },
+        quote! {
+          let __napi_check_this: &#parent = __napi_reborrow_ref(&__napi_check_ptr);
+        },
+      )
+    };
+    let is_return_self = self.ret.as_ref().is_some_and(|ty| {
+      let ty_string = ty.into_token_stream().to_string();
+      ty_string == "& Self" || ty_string == "&mut Self"
+    });
+    let (extra_helpers, assert_output) = match (self.is_ret_result, &self.kind) {
+      (true, FnKind::Factory) => (
+        quote! {
+          fn __napi_unwrap_result<T, E: std::convert::Into<napi::Error>>(
+            _: std::result::Result<T, E>,
+          ) -> T {
+            std::unreachable!()
+          }
+          fn __napi_assert_factory<T: 'static>(_: T) {}
+        },
+        quote! {
+          __napi_assert_factory(__napi_unwrap_result(_out));
+        },
+      ),
+      (false, FnKind::Factory) => (
+        quote! {
+          fn __napi_assert_factory<T: 'static>(_: T) {}
+        },
+        quote! {
+          __napi_assert_factory(_out);
+        },
+      ),
+      (true, FnKind::Constructor) => (
+        quote! {
+          fn __napi_unwrap_result<T, E: std::convert::Into<napi::Error>>(
+            _: std::result::Result<T, E>,
+          ) -> T {
+            std::unreachable!()
+          }
+        },
+        quote! {
+          let _ = __napi_unwrap_result(_out);
+        },
+      ),
+      (true, _) => (
+        quote! {
+          fn __napi_unwrap_result<T, E: std::convert::Into<napi::Error>>(
+            _: std::result::Result<T, E>,
+          ) -> T {
+            std::unreachable!()
+          }
+          fn __napi_assert_to_napi_value<T: napi::bindgen_prelude::ToNapiValue>(_: T) {}
+        },
+        quote! {
+          __napi_assert_to_napi_value(__napi_unwrap_result(_out));
+        },
+      ),
+      (false, FnKind::Constructor) => (quote! {}, quote! { let _ = _out; }),
+      (false, _) if is_return_self => (quote! {}, quote! { let _ = _out; }),
+      (false, _) => (
+        quote! {
+          fn __napi_assert_to_napi_value<T: napi::bindgen_prelude::ToNapiValue>(_: T) {}
+        },
+        quote! {
+          __napi_assert_to_napi_value(_out);
+        },
+      ),
+    };
+
+    quote! {
+      #[allow(dead_code, unused_unsafe, unreachable_code, clippy::all)]
+      if false {
+        #reborrow_helper
+        fn __napi_phantom<T>() -> T {
+          std::unreachable!()
+        }
+        fn __napi_phantom_from_napi_value<T: napi::bindgen_prelude::FromNapiValue>() -> T {
+          std::unreachable!()
+        }
+        fn __napi_phantom_from_napi_ref<
+          '__napi_arg,
+          T: napi::bindgen_prelude::FromNapiRef + ?Sized,
+        >() -> &'__napi_arg T {
+          std::unreachable!()
+        }
+        fn __napi_phantom_from_napi_mut_ref<
+          '__napi_arg,
+          T: napi::bindgen_prelude::FromNapiMutRef + ?Sized,
+        >() -> &'__napi_arg mut T {
+          std::unreachable!()
+        }
+        fn __napi_check_future_output<F: std::future::Future>(_: F) -> F::Output {
+          std::unreachable!()
+        }
+        #extra_helpers
+        let __napi_check_ptr: *mut #parent = __napi_phantom();
+        #reborrow_bind
+        let _out = __napi_check_future_output(__napi_check_this.#name(#(#async_check_args),*));
+        #assert_output
+      }
     }
   }
 
