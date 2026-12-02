@@ -1986,6 +1986,129 @@ mod tests {
   }
 
   #[test]
+  fn trait_callback_return_tuple_is_path_like() {
+    let path_like = format!("string | {BUFFER_TYPE_IMPORT_SENTINEL} | URL");
+    let arg: syn::FnArg = syn::parse_str("callback: u32").expect("argument must parse");
+    let syn::FnArg::Typed(pat_type) = arg else {
+      panic!("callback argument must be typed");
+    };
+    let pat = pat_type.pat;
+    let mut callback = test_fn("take", "fn take()", &[]);
+    callback.parent = None;
+    callback.fn_self = None;
+    callback.parent_js_name = None;
+    callback.js_mod = None;
+    callback.args = vec![crate::NapiFnArg {
+      kind: crate::NapiFnArgKind::Callback(Box::new(crate::CallbackArg {
+        pat,
+        args: vec![syn::parse_str("PathBuf").expect("PathBuf must parse")],
+        ret: Some(syn::parse_str("(PathBuf, u32)").expect("(PathBuf, u32) must parse")),
+      })),
+      ts_arg_type: None,
+    }];
+    let def = callback.to_type_def().expect("type def").def;
+    assert_eq!(
+      def,
+      format!("function take(callback: (arg0: {path_like}) => [{path_like}, number]): void")
+    );
+
+    let mut native = test_fn("give", "fn give() -> (PathBuf, u32)", &[]);
+    native.parent = None;
+    native.fn_self = None;
+    native.parent_js_name = None;
+    native.js_mod = None;
+    let def = native.to_type_def().expect("type def").def;
+    assert_eq!(def, "function give(): [string, number]");
+  }
+
+  #[test]
+  fn task_and_iterator_outputs_are_js_strings() {
+    let path_like = format!("string | {BUFFER_TYPE_IMPORT_SENTINEL} | URL");
+
+    fn impl_item(name: &str) -> crate::NapiImpl {
+      crate::NapiImpl {
+        name: syn::Ident::new(name, proc_macro2::Span::call_site()),
+        js_name: name.to_owned(),
+        has_lifetime: false,
+        items: vec![],
+        task_output_type: None,
+        iterator_yield_type: None,
+        iterator_next_type: None,
+        iterator_return_type: None,
+        async_iterator_yield_type: None,
+        async_iterator_next_type: None,
+        async_iterator_return_type: None,
+        js_mod: None,
+        comments: vec![],
+        register_name: syn::Ident::new(name, proc_macro2::Span::call_site()),
+      }
+    }
+
+    let mut task = impl_item("PathTask");
+    task.task_output_type = Some(syn::parse_str("Option<PathBuf>").expect("Option must parse"));
+    let napi = crate::Napi {
+      item: crate::NapiItem::Impl(task),
+    };
+    napi.to_type_def().expect("type def");
+    let stored = crate::typegen::r#struct::TASK_STRUCTS.with(|tasks| {
+      tasks
+        .borrow()
+        .get("PathTask")
+        .map(|(ty, _)| ty.clone())
+        .expect("task output")
+    });
+    assert_eq!(stored, "string | null");
+    crate::typegen::r#struct::TASK_STRUCTS.with(|tasks| tasks.borrow_mut().remove("PathTask"));
+
+    let mut task = impl_item("PathTupleTask");
+    task.task_output_type = Some(syn::parse_str("(PathBuf, u32)").expect("tuple must parse"));
+    let napi = crate::Napi {
+      item: crate::NapiItem::Impl(task),
+    };
+    napi.to_type_def().expect("type def");
+    let stored = crate::typegen::r#struct::TASK_STRUCTS.with(|tasks| {
+      tasks
+        .borrow()
+        .get("PathTupleTask")
+        .map(|(ty, _)| ty.clone())
+        .expect("task output")
+    });
+    assert_eq!(stored, "[string, number]");
+    crate::typegen::r#struct::TASK_STRUCTS.with(|tasks| tasks.borrow_mut().remove("PathTupleTask"));
+
+    let mut generator = impl_item("PathGenerator");
+    generator.iterator_yield_type =
+      Some(syn::parse_str("Option<Vec<PathBuf>>").expect("Option<Vec<PathBuf>> must parse"));
+    generator.iterator_next_type = Some(syn::parse_str("PathBuf").expect("PathBuf must parse"));
+    generator.iterator_return_type =
+      Some(syn::parse_str("Vec<PathBuf>").expect("Vec<PathBuf> must parse"));
+    let napi = crate::Napi {
+      item: crate::NapiItem::Impl(generator),
+    };
+    let def = napi.to_type_def().expect("type def").def;
+    assert_eq!(
+      def,
+      format!("Iterator<Array<string>, Array<{path_like}>, {path_like}>")
+    );
+
+    let mut async_generator = impl_item("PathAsyncGenerator");
+    async_generator.async_iterator_yield_type =
+      Some(syn::parse_str("(PathBuf, u32)").expect("tuple must parse"));
+    async_generator.async_iterator_next_type =
+      Some(syn::parse_str("Vec<PathBuf>").expect("Vec<PathBuf> must parse"));
+    let napi = crate::Napi {
+      item: crate::NapiItem::Impl(async_generator),
+    };
+    let def = napi.to_type_def().expect("type def").def;
+    assert_eq!(
+      def,
+      format!(
+        "[Symbol.asyncIterator](): AsyncGenerator<[string, number], void, Array<{path_like}>>"
+      )
+    );
+  }
+
+  #[test]
   fn object_path_fields_follow_conversion_direction() {
     let path_like = format!("string | {BUFFER_TYPE_IMPORT_SENTINEL} | URL");
     let fields = |from_js: bool, to_js: bool| {

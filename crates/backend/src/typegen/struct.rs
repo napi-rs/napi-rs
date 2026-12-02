@@ -92,12 +92,23 @@ impl ToTypeDef for NapiStruct {
   }
 }
 
+/// `ToNapiValue` output. `is_return_ty` stays false so `Option` nullability is
+/// unchanged; only the path spelling becomes a string.
+fn js_string_output(ty: &syn::Type) -> String {
+  let _path_form = super::PathJsFormGuard::set(super::PathJsForm::JsString);
+  ty_to_ts_type(ty, false, true, false).0
+}
+
 impl ToTypeDef for NapiImpl {
   fn to_type_def(&self) -> Option<TypeDef> {
     if let Some(output_type) = &self.task_output_type {
       TASK_STRUCTS.with(|t| {
-        let ((resolved_type, is_optional), type_refs) =
-          with_type_refs(|| ty_to_ts_type(output_type, false, true, false));
+        let ((resolved_type, is_optional), type_refs) = with_type_refs(|| {
+          // `Task::JsValue` is `ToNapiValue`. Keep `is_return_ty` false so an
+          // `Option` stays a field optional and the `| null` below is unchanged.
+          let _path_form = super::PathJsFormGuard::set(super::PathJsForm::JsString);
+          ty_to_ts_type(output_type, false, true, false)
+        });
         t.borrow_mut().insert(
           self.name.to_string(),
           (
@@ -136,14 +147,14 @@ impl ToTypeDef for NapiImpl {
         original_name: None,
         def: format!(
           "Iterator<{yield_type}, {return_type}, {next_type}>",
-          yield_type = ty_to_ts_type(output_type, false, true, false).0,
+          yield_type = js_string_output(output_type),
         ),
         js_mod: self.js_mod.to_owned(),
         js_doc: JSDoc::new::<Vec<String>, String>(Vec::default()),
         type_refs: Default::default(),
       })
     } else if let Some(output_type) = &self.async_iterator_yield_type {
-      let yield_type = ty_to_ts_type(output_type, false, true, false).0;
+      let yield_type = js_string_output(output_type);
       let next_type = if let Some(ref ty) = self.async_iterator_next_type {
         let ty_str = ty_to_ts_type(ty, false, false, false).0;
         if ty_str == "void" || ty_str == "undefined" {
