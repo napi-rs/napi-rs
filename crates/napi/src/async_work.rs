@@ -252,6 +252,23 @@ pub fn run<'task, T: ScopedTask<'task>>(
     }
     return Err(err);
   }
+  // Complete as cancelled without queueing if `AbortSignal` is already aborted.
+  if task_status.get() == 2 {
+    unsafe {
+      complete::<T>(
+        env,
+        sys::Status::napi_cancelled,
+        (result as *mut AsyncWork<T>).cast(),
+      )
+    };
+    return Ok(AsyncWorkPromise {
+      napi_async_work: ptr::null_mut(),
+      raw_promise,
+      env,
+      status: task_status,
+      _phantom: PhantomData,
+    });
+  }
   if let Err(err) = check_status!(
     unsafe { sys::napi_queue_async_work(env, result.napi_async_work) },
     "Queue async work failed in async_work::run"
