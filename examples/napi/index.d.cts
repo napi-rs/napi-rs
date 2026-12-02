@@ -618,6 +618,8 @@ export declare class Issue3748Pending {
   constructor()
   wait(): Promise<number>
   waitMut(): Promise<number>
+  /** Holds a value whose drop spawns a task, and waits at the gate. */
+  waitSpawningOnDrop(): Promise<number>
   /** Blocks a runtime thread inside one poll (see `issue3748_release_poll`). */
   waitInPoll(): Promise<number>
   /** A synchronous `&mut self` call: fails while another borrow of this address is active. */
@@ -2018,6 +2020,8 @@ export interface Issue3748Counters {
   finalizedOnOwnerThread: number
   futuresDropped: number
   futuresDroppedAfterInstance: number
+  spawnedCleanups: number
+  spawnInDropPanicked: number
 }
 
 /** Whether a future blocks inside `block_in_poll` now. */

@@ -9,6 +9,8 @@
 // * pending: the futures wait at a gate, opened after the terminate.
 // * mid-poll: one future blocks a runtime thread inside a poll at the terminate; the poll
 //   returns 200 ms later, and the teardown waits for it.
+// * spawn-on-drop: the futures hold a value whose drop spawns a task on the async runtime (a
+//   pooled connection returning to its pool); the teardown drops them with the runtime entered.
 // * stuck-poll: the same, but the poll returns only after the teardown stopped waiting (1 s):
 //   the instance is kept (leaked), and the poll drops the future when it returns.
 // Prints one line, `issue-3748 <json>`.
@@ -44,7 +46,11 @@ if (!isMainThread) {
   const { addon, mode, n } = workerData
   const native = load(addon)
   // Kept unhandled on purpose: the worker is terminated before any of them settles.
-  if (mode === 'pending') {
+  if (mode === 'spawn-on-drop') {
+    for (let i = 0; i < n; i++) {
+      void new native.Issue3748Pending().waitSpawningOnDrop()
+    }
+  } else if (mode === 'pending') {
     for (let i = 0; i < n; i++) {
       void new native.Issue3748Pending().wait()
       void new native.Issue3748Pending().waitMut()
@@ -58,7 +64,8 @@ if (!isMainThread) {
 } else {
   const [addon, mode, nArg] = process.argv.slice(2, 5)
   const n = Number(nArg ?? 1)
-  const total = mode === 'pending' ? KINDS * n : 1
+  const total =
+    mode === 'pending' ? KINDS * n : mode === 'spawn-on-drop' ? n : 1
   const native = load(addon)
   const counters = () => native.issue3748Counters()
 
@@ -71,7 +78,7 @@ if (!isMainThread) {
   })
   // Every future holds its borrow now.
   let started = await until(() => counters().started >= total)
-  if (mode === 'pending') {
+  if (mode === 'pending' || mode === 'spawn-on-drop') {
     await worker.terminate()
   } else if (mode === 'mid-poll') {
     started = started && (await until(() => native.issue3748InPoll()))
@@ -104,6 +111,12 @@ if (!isMainThread) {
   // No future may run on: open the gate and give them time.
   native.issue3748OpenGate(total)
   const settled = await until(() => counters().futuresDropped >= total)
+  if (mode === 'spawn-on-drop') {
+    await until(
+      () =>
+        counters().spawnedCleanups + counters().spawnInDropPanicked >= total,
+    )
+  }
   await sleep(50)
   const after = counters()
   writeSync(
@@ -119,6 +132,8 @@ if (!isMainThread) {
       resumedAfterDrop: after.resumedAfterDrop,
       tagMismatch: after.tagMismatch,
       bumpFailures,
+      spawnedCleanups: after.spawnedCleanups,
+      spawnInDropPanicked: after.spawnInDropPanicked,
     })}\n`,
   )
   process.exit(0)

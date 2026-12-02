@@ -47,6 +47,8 @@ const NOTHING_RAN_AFTER = {
   resumedAfterDrop: 0,
   tagMismatch: 0,
   bumpFailures: 0,
+  spawnedCleanups: 0,
+  spawnInDropPanicked: 0,
 }
 
 const EXPECTED = {
@@ -63,6 +65,15 @@ const EXPECTED = {
     droppedAtTerminate: 1,
     finalizedOnOwnerThread: 1,
     futuresDroppedAtTerminate: 1,
+  },
+  // The futures hold a value whose drop spawns a task: the teardown drops them inside the async
+  // runtime, so every spawn works.
+  'spawn-on-drop': {
+    ...NOTHING_RAN_AFTER,
+    droppedAtTerminate: N,
+    finalizedOnOwnerThread: N,
+    futuresDroppedAtTerminate: N,
+    spawnedCleanups: N,
   },
   // The poll does not return within the wait: the instance is kept (leaked), and the poll
   // drops the future when it returns.

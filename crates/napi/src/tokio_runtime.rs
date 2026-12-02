@@ -2197,6 +2197,8 @@ mod erase_future_tests {
 /// thread right now, before it gives up cancelling the task (see [`TaskSlot`]). A poll normally
 /// returns in microseconds; one that blocks on the JavaScript thread (a blocking threadsafe
 /// function call, a channel the JavaScript thread would feed) never returns while the hook waits.
+/// The hooks run one after another, so K such stuck polls can make one worker teardown take up
+/// to K times this wait.
 #[cfg(all(not(feature = "noop"), not(target_family = "wasm")))]
 const TEARDOWN_CANCEL_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
@@ -2269,17 +2271,48 @@ impl TaskSlot {
         Err(_) => {}
       }
       if std::time::Instant::now() >= deadline {
-        let previous = self.state.fetch_or(SLOT_GAVE_UP, Ordering::AcqRel);
-        if previous & SLOT_BUSY != 0 {
-          return false;
-        }
-        // The poll returned meanwhile: the slot is free (or empty) after all.
-        self.state.fetch_or(SLOT_DONE, Ordering::AcqRel);
-        return true;
+        return self.stop_waiting();
       }
       std::thread::sleep(std::time::Duration::from_micros(50));
     }
   }
+
+  /// The wait is over: gives the future to the poll that runs now (`false`), unless the slot is
+  /// free or done after all, then takes it for the hook (`true`).
+  fn stop_waiting(&self) -> bool {
+    use std::sync::atomic::Ordering;
+    let previous = self.state.fetch_or(SLOT_GAVE_UP, Ordering::AcqRel);
+    // A poll that finished leaves `SLOT_BUSY | SLOT_DONE`: the future is gone, the slot is the
+    // hook's. Checked before `SLOT_BUSY`, or the hook would skip the release for nothing.
+    if previous & SLOT_DONE != 0 {
+      return true;
+    }
+    if previous & SLOT_BUSY != 0 {
+      return false;
+    }
+    // The poll returned pending meanwhile: the slot is free after all.
+    self.state.fetch_or(SLOT_DONE, Ordering::AcqRel);
+    true
+  }
+}
+
+/// A handle to the built-in Tokio runtime, if it is up. The read guard is released before this
+/// returns: a drop run inside the runtime may need the write lock (`shutdown_async_runtime`).
+/// In a build that also has `async-runtime`, it never constructs the runtime.
+#[cfg(all(
+  feature = "tokio_rt",
+  not(feature = "noop"),
+  not(target_family = "wasm")
+))]
+fn built_in_runtime_handle() -> Option<tokio::runtime::Handle> {
+  #[cfg(feature = "async-runtime")]
+  if !RT_CONSTRUCTED.load(Ordering::SeqCst) {
+    return None;
+  }
+  let guard = RT.read().ok()?;
+  let handle = guard.as_ref().map(|rt| rt.handle().clone());
+  drop(guard);
+  handle
 }
 
 #[cfg(all(not(feature = "noop"), not(target_family = "wasm")))]
@@ -2291,7 +2324,17 @@ impl crate::js_values::CancelOnTeardown for TaskSlot {
     // SAFETY: `claim_for_teardown` gave this thread the slot.
     let (fut, waker) = unsafe { self.take() };
     // The future is Send: dropping it here is fine. Its drop must not unwind into the hook.
-    crate::bindgen_runtime::catch_unwind_safely(move || drop(fut));
+    // Drop it inside the built-in Tokio runtime, where it ran: a drop may spawn a task (a pooled
+    // connection that returns to its pool), which panics with no runtime entered. If the runtime
+    // is already shut down, drop it without one. A custom `AsyncRuntime` backend is not entered:
+    // with one, the future is dropped here on the JavaScript thread with no runtime context.
+    crate::bindgen_runtime::catch_unwind_safely(move || {
+      #[cfg(feature = "tokio_rt")]
+      let handle = built_in_runtime_handle();
+      #[cfg(feature = "tokio_rt")]
+      let _entered = handle.as_ref().map(|handle| handle.enter());
+      drop(fut);
+    });
     // Nothing holds the borrows now: release them with the live env, as a settle would.
     let finalize = self
       .finalize
@@ -2517,6 +2560,23 @@ mod task_slot_tests {
     ));
     drop(task);
     assert_eq!(drops.lock().unwrap().len(), 1);
+  }
+
+  #[test]
+  fn teardown_takes_a_slot_whose_poll_finished_at_the_deadline() {
+    let (slot, _) = slot_with(std::future::pending::<()>());
+    // A poll that returned ready leaves `SLOT_BUSY | SLOT_DONE`: the future is gone.
+    slot.state.store(SLOT_BUSY | SLOT_DONE, Ordering::SeqCst);
+    assert!(slot.stop_waiting());
+    // A poll that still runs keeps the future.
+    let (slot, _) = slot_with(std::future::pending::<()>());
+    slot.state.store(SLOT_BUSY, Ordering::SeqCst);
+    assert!(!slot.stop_waiting());
+    assert_eq!(slot.state.load(Ordering::SeqCst), SLOT_BUSY | SLOT_GAVE_UP);
+    // A free slot is taken.
+    let (slot, _) = slot_with(std::future::pending::<()>());
+    assert!(slot.stop_waiting());
+    assert_eq!(slot.state.load(Ordering::SeqCst), SLOT_GAVE_UP | SLOT_DONE);
   }
 
   #[test]

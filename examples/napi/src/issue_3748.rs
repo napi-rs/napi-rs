@@ -29,6 +29,8 @@ static FUTURES_DROPPED: AtomicU32 = AtomicU32::new(0);
 static FUTURES_DROPPED_AFTER_INSTANCE: AtomicU32 = AtomicU32::new(0);
 static IN_POLL: AtomicBool = AtomicBool::new(false);
 static RELEASE_POLL: AtomicBool = AtomicBool::new(false);
+static SPAWNED_CLEANUPS: AtomicU32 = AtomicU32::new(0);
+static SPAWN_IN_DROP_PANICKED: AtomicU32 = AtomicU32::new(0);
 static DROPPED_IDS: LazyLock<Mutex<HashSet<u32>>> = LazyLock::new(Default::default);
 
 /// Permits and the wakers of the futures that wait for one.
@@ -98,6 +100,23 @@ impl Drop for FutureGuard {
       FUTURES_DROPPED_AFTER_INSTANCE.fetch_add(1, Ordering::SeqCst);
     }
     FUTURES_DROPPED.fetch_add(1, Ordering::SeqCst);
+  }
+}
+
+/// Like a pooled connection: its drop spawns a task on the async runtime that returns it to the
+/// pool, which needs a runtime context on the dropping thread.
+struct SpawnOnDrop;
+
+impl Drop for SpawnOnDrop {
+  fn drop(&mut self) {
+    let spawned = std::panic::catch_unwind(|| {
+      tokio::spawn(async {
+        SPAWNED_CLEANUPS.fetch_add(1, Ordering::SeqCst);
+      });
+    });
+    if spawned.is_err() {
+      SPAWN_IN_DROP_PANICKED.fetch_add(1, Ordering::SeqCst);
+    }
   }
 }
 
@@ -175,6 +194,14 @@ impl Issue3748Pending {
     tag
   }
 
+  /// Holds a value whose drop spawns a task, and waits at the gate.
+  #[napi]
+  pub async fn wait_spawning_on_drop(&self) -> u32 {
+    let _conn = SpawnOnDrop;
+    let id = self.id;
+    wait_then_read(id, self).await
+  }
+
   /// Blocks a runtime thread inside one poll (see `issue3748_release_poll`).
   #[napi]
   pub async fn wait_in_poll(&self) -> u32 {
@@ -209,6 +236,8 @@ pub struct Issue3748Counters {
   pub finalized_on_owner_thread: u32,
   pub futures_dropped: u32,
   pub futures_dropped_after_instance: u32,
+  pub spawned_cleanups: u32,
+  pub spawn_in_drop_panicked: u32,
 }
 
 #[napi]
@@ -222,5 +251,7 @@ pub fn issue3748_counters() -> Issue3748Counters {
     finalized_on_owner_thread: FINALIZED_ON_OWNER_THREAD.load(Ordering::SeqCst),
     futures_dropped: FUTURES_DROPPED.load(Ordering::SeqCst),
     futures_dropped_after_instance: FUTURES_DROPPED_AFTER_INSTANCE.load(Ordering::SeqCst),
+    spawned_cleanups: SPAWNED_CLEANUPS.load(Ordering::SeqCst),
+    spawn_in_drop_panicked: SPAWN_IN_DROP_PANICKED.load(Ordering::SeqCst),
   }
 }
