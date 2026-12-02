@@ -254,6 +254,9 @@ pub fn run<'task, T: ScopedTask<'task>>(
   }
   // Complete as cancelled without queueing if `AbortSignal` is already aborted.
   if task_status.get() == 2 {
+    // Registered like a queued work, so `complete_impl` keeps it outstanding until it returns.
+    #[cfg(all(target_family = "wasm", not(feature = "noop")))]
+    register_outstanding_async_work(env, result.napi_async_work);
     unsafe {
       complete::<T>(
         env,
