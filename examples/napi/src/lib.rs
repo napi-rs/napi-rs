@@ -124,6 +124,7 @@ mod issue_3600;
 mod issue_3602;
 mod issue_3608;
 mod issue_3655;
+mod issue_3748;
 mod js_mod;
 mod lifetime;
 mod map;

@@ -614,6 +614,14 @@ export declare class Issue3608Wide {
   sum(): number
 }
 
+export declare class Issue3748Pending {
+  constructor()
+  wait(): Promise<number>
+  waitMut(): Promise<number>
+  /** A synchronous `&mut self` call: fails while another borrow of this address is active. */
+  bump(): number
+}
+
 export declare class JsClassForEither {
   constructor()
 }
@@ -1995,6 +2003,21 @@ export declare function issue3655RejectedCallsCalleeHandled(callback: () => void
  * dropped.
  */
 export declare function issue3655RejectedPayloadLocksHandle(callback: () => void): number
+
+export declare function issue3748Counters(): Issue3748Counters
+
+export interface Issue3748Counters {
+  started: number
+  resumed: number
+  resumedAfterDrop: number
+  tagMismatch: number
+  dropped: number
+}
+
+/** Lets `permits` waiting futures go on. */
+export declare function issue3748OpenGate(permits: number): void
+
+export declare function issue3748WaitArg(pending: Issue3748Pending): Promise<number>
 
 export declare function joinPath(path: string, segment: string): string
 

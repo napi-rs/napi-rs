@@ -433,6 +433,27 @@ pub(crate) unsafe extern "C" fn raw_finalize_unchecked<T: ObjectFinalize>(
   finalize_data: *mut c_void,
   _finalize_hint: *mut c_void,
 ) {
+  // Env teardown finalizes an instance even while a pending `async fn` still
+  // borrows it (#3748): keep it until the last borrow is released. Zero-sized
+  // classes wrapped by older `napi-derive` at the shared dangling address are
+  // skipped: every such instance shares one borrow state, and there is no memory
+  // to keep.
+  let shared_zst_address =
+    std::mem::size_of::<T>() == 0 && finalize_data == ptr::NonNull::<T>::dangling().as_ptr().cast();
+  if !shared_zst_address
+    && native_borrow::defer_finalize_while_held(env, finalize_data, finalize_class_instance::<T>)
+  {
+    // Like a deferred `[Symbol.dispose]()`: the JS object is gone, so a
+    // `WeakReference<T>` must not hand the instance out again.
+    REFERENCE_MAP.with(|cell| {
+      cell.borrow_mut(|map| {
+        if let Some(entry) = map.get_mut(&finalize_data) {
+          entry.disposed = true;
+        }
+      })
+    });
+    return;
+  }
   if let Err(err) = unsafe { finalize_class_instance::<T>(env, finalize_data) } {
     let e: JsError = err.into();
     unsafe { e.throw_into(env) };
