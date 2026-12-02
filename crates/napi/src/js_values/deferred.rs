@@ -926,7 +926,10 @@ impl<Data: ToNapiValue, Resolver: FnOnce(Env) -> Result<Data>> JsDeferred<Data, 
   /// dropped, without running, on the thread that drops the last clone, as before. It does not
   /// run either when the env is torn down first, except for the task of a generated `#[napi]
   /// async fn` call: the env teardown hook runs it, with the env, once it dropped the task's
-  /// future (see `CancelOnTeardown`).
+  /// future (see `CancelOnTeardown`). Only when the hook takes the task's future, though: if a
+  /// poll of it still runs when the hook stops waiting, nothing runs the callback (the poll drops
+  /// the future later, and its rejection finds the threadsafe function gone). It is then dropped
+  /// unrun, with the last clone.
   #[allow(clippy::arc_with_non_send_sync)]
   pub fn set_finalize_callback(
     &mut self,

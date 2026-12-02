@@ -83,7 +83,21 @@ pub(crate) unsafe fn finalize_class_instance<T: ObjectFinalize>(
   finalize_data: *mut c_void,
 ) -> Result<()> {
   let ref_val = release_class_instance_entry(finalize_data);
+  unsafe { finish_class_instance::<T>(env, finalize_data, ref_val) }
+}
 
+/// The rest of [`finalize_class_instance`] once the entry was released: drops `T`,
+/// deletes `object_ref` and frees any ZST placeholder.
+///
+/// # Safety
+///
+/// As [`finalize_class_instance`], after `release_class_instance_entry` returned
+/// `ref_val` for `finalize_data`.
+unsafe fn finish_class_instance<T: ObjectFinalize>(
+  env: sys::napi_env,
+  finalize_data: *mut c_void,
+  ref_val: Option<sys::napi_ref>,
+) -> Result<()> {
   let data: Box<T> = unsafe { Box::from_raw(finalize_data.cast()) };
   let finalize_result = data.finalize(Env::from_raw(env));
 
@@ -468,6 +482,10 @@ pub(crate) unsafe extern "C" fn raw_finalize_unchecked<T: ObjectFinalize>(
   // to keep.
   let shared_zst_address =
     std::mem::size_of::<T>() == 0 && finalize_data == ptr::NonNull::<T>::dangling().as_ptr().cast();
+  // Child views first, with `T` alive, as `finalize_class_instance` does. Before the
+  // borrows are checked: a view may hold the last one, and its release must not
+  // free `T` while later views still run.
+  let ref_val = release_class_instance_entry(finalize_data);
   if !shared_zst_address
     && native_borrow::defer_finalize_while_held(
       env,
@@ -476,18 +494,17 @@ pub(crate) unsafe extern "C" fn raw_finalize_unchecked<T: ObjectFinalize>(
     )
   {
     // Everything but `T` is released now, as a plain finalize would: this is the
-    // last point where the env is known to be alive. The instance leaves
+    // last point where the env is known to be alive. The instance left
     // `REFERENCE_MAP` (a `WeakReference<T>` sees it as dead), its `object_ref` is
     // deleted, and the map's `finalize_callbacks` `Arc` is dropped, so a
     // `Reference<T>` that outlives the env (in a thread local) finds itself the
     // last owner and makes no Node-API call, as before the deferral existed.
-    // The deferred finalize cannot run before this: it runs on this thread only.
-    if let Some(ref_val) = release_class_instance_entry(finalize_data) {
+    if let Some(ref_val) = ref_val {
       delete_class_object_ref(env, ref_val);
     }
     return;
   }
-  if let Err(err) = unsafe { finalize_class_instance::<T>(env, finalize_data) } {
+  if let Err(err) = unsafe { finish_class_instance::<T>(env, finalize_data, ref_val) } {
     let e: JsError = err.into();
     unsafe { e.throw_into(env) };
   }
@@ -660,5 +677,61 @@ mod tests {
     drop(borrow);
     assert_eq!(KEPT_DROPS.load(Ordering::SeqCst), 1);
     assert_eq!(VIEWS_DROPPED.load(Ordering::SeqCst), 1);
+  }
+
+  /// #3748: when a child view holds the last borrow of its parent, dropping the
+  /// views at finalize must not free `T` while later views still run: `T` goes
+  /// after every view.
+  #[test]
+  fn child_view_releasing_the_last_borrow_keeps_t_until_views_finish() {
+    use std::cell::Cell;
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use super::{
+      acquire_native_borrow_with_env, raw_finalize_unchecked, sys, ObjectFinalize, RefEntry,
+      REFERENCE_MAP,
+    };
+
+    static PARENT_DROPS: AtomicUsize = AtomicUsize::new(0);
+    static DROPS_SEEN_BY_LATER_VIEW: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+    struct Parent(#[allow(dead_code)] u64);
+    impl Drop for Parent {
+      fn drop(&mut self) {
+        PARENT_DROPS.fetch_add(1, Ordering::SeqCst);
+      }
+    }
+    impl ObjectFinalize for Parent {}
+
+    let env = 0x3000usize as sys::napi_env;
+    let ptr = Box::into_raw(Box::new(Parent(9)));
+    let raw = ptr.cast::<c_void>();
+    let borrow = acquire_native_borrow_with_env(env, ptr, false).unwrap();
+    // Two child views in drop order: the first holds the only borrow, the second
+    // still reads the parent when it drops.
+    let views: Box<dyn FnOnce()> = Box::new(move || {
+      drop(borrow);
+      DROPS_SEEN_BY_LATER_VIEW.store(PARENT_DROPS.load(Ordering::SeqCst), Ordering::SeqCst);
+    });
+    #[allow(clippy::arc_with_non_send_sync)]
+    let callbacks = Arc::new(Cell::new(Box::into_raw(views)));
+    REFERENCE_MAP.with(|cell| {
+      cell.borrow_mut(|map| {
+        map.insert(
+          raw,
+          RefEntry {
+            info: (raw, std::ptr::null_mut(), Arc::into_raw(callbacks)),
+            class_id: Default::default(),
+            disposed: false,
+          },
+        )
+      })
+    });
+
+    unsafe { raw_finalize_unchecked::<Parent>(env, raw, std::ptr::null_mut()) };
+    assert_eq!(DROPS_SEEN_BY_LATER_VIEW.load(Ordering::SeqCst), 0);
+    assert_eq!(PARENT_DROPS.load(Ordering::SeqCst), 1);
   }
 }

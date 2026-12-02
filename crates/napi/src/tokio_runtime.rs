@@ -2236,6 +2236,11 @@ struct TaskSlot {
   waker: std::cell::UnsafeCell<Option<std::task::Waker>>,
   /// The settle-time callback of the call's deferred: the release of its borrow scope.
   finalize: FinalizeCallback,
+  /// The task was spawned on the built-in Tokio runtime, not on a custom `AsyncRuntime`
+  /// backend: the hook drops its future inside that runtime. Set on the JavaScript thread
+  /// before the spawn, read there by the hook.
+  #[cfg(feature = "tokio_rt")]
+  on_built_in_runtime: std::sync::atomic::AtomicBool,
 }
 
 // SAFETY: `fut` and `waker` are only touched by the thread that owns them through `state` (see
@@ -2258,8 +2263,14 @@ impl TaskSlot {
   /// Waits for the slot to be free and takes it for the hook (`SLOT_DONE`). `false` when the
   /// hook gave up instead: the poll that runs now drops the future.
   fn claim_for_teardown(&self) -> bool {
+    self.claim_within(TEARDOWN_CANCEL_WAIT, || {})
+  }
+
+  /// [`Self::claim_for_teardown`] with its wait, calling `on_busy` each time it finds a poll
+  /// running (a test waits for it).
+  fn claim_within(&self, wait: std::time::Duration, mut on_busy: impl FnMut()) -> bool {
     use std::sync::atomic::Ordering;
-    let deadline = std::time::Instant::now() + TEARDOWN_CANCEL_WAIT;
+    let deadline = std::time::Instant::now() + wait;
     loop {
       match self
         .state
@@ -2268,7 +2279,7 @@ impl TaskSlot {
         Ok(_) => return true,
         // Finished or dropped: the slot is empty, take it anyway.
         Err(state) if state & SLOT_DONE != 0 => return true,
-        Err(_) => {}
+        Err(_) => on_busy(),
       }
       if std::time::Instant::now() >= deadline {
         return self.stop_waiting();
@@ -2318,19 +2329,32 @@ fn built_in_runtime_handle() -> Option<tokio::runtime::Handle> {
 #[cfg(all(not(feature = "noop"), not(target_family = "wasm")))]
 impl crate::js_values::CancelOnTeardown for TaskSlot {
   fn cancel_on_teardown(&self, env: sys::napi_env) {
-    if !self.claim_for_teardown() {
-      return;
+    if self.claim_for_teardown() {
+      self.cancel_claimed(env);
     }
-    // SAFETY: `claim_for_teardown` gave this thread the slot.
+  }
+}
+
+#[cfg(all(not(feature = "noop"), not(target_family = "wasm")))]
+impl TaskSlot {
+  /// The hook's part once it holds the slot: drop the future, release the borrows, wake the
+  /// task. Nothing here may unwind into the hook, an `extern "C"` callback.
+  fn cancel_claimed(&self, env: sys::napi_env) {
+    // SAFETY: the caller claimed the slot.
     let (fut, waker) = unsafe { self.take() };
-    // The future is Send: dropping it here is fine. Its drop must not unwind into the hook.
-    // Drop it inside the built-in Tokio runtime, where it ran: a drop may spawn a task (a pooled
-    // connection that returns to its pool), which panics with no runtime entered. If the runtime
-    // is already shut down, drop it without one. A custom `AsyncRuntime` backend is not entered:
-    // with one, the future is dropped here on the JavaScript thread with no runtime context.
+    // The future is Send: dropping it here is fine.
+    // A task on the built-in Tokio runtime is dropped inside it: a drop may spawn a task (a
+    // pooled connection that returns to its pool), which panics with no runtime entered. If the
+    // runtime is already shut down, it is dropped without one. A custom `AsyncRuntime` backend
+    // is not entered: its task's future is dropped here on the JavaScript thread with no runtime
+    // context.
     crate::bindgen_runtime::catch_unwind_safely(move || {
       #[cfg(feature = "tokio_rt")]
-      let handle = built_in_runtime_handle();
+      let handle = self
+        .on_built_in_runtime
+        .load(std::sync::atomic::Ordering::Relaxed)
+        .then(built_in_runtime_handle)
+        .flatten();
       #[cfg(feature = "tokio_rt")]
       let _entered = handle.as_ref().map(|handle| handle.enter());
       drop(fut);
@@ -2344,9 +2368,10 @@ impl crate::js_values::CancelOnTeardown for TaskSlot {
     if let Some(finalize) = finalize {
       crate::bindgen_runtime::catch_unwind_safely(move || finalize(env));
     }
-    // Lets the task finish (its next poll finds the slot done) instead of staying parked.
+    // Lets the task finish (its next poll finds the slot done) instead of staying parked. The
+    // waker comes from the executor, a custom one too, and may panic.
     if let Some(waker) = waker {
-      waker.wake();
+      crate::bindgen_runtime::catch_unwind_safely(move || waker.wake());
     }
   }
 }
@@ -2399,8 +2424,11 @@ impl Drop for BusyGuard<'_> {
   fn drop(&mut self) {
     if let Some(slot) = self.0.take() {
       // SAFETY: this thread set `SLOT_BUSY`.
-      let (fut, _) = unsafe { slot.take() };
+      let (fut, waker) = unsafe { slot.take() };
+      // Both drops are contained, so the slot is always marked done, also while a poll panic
+      // unwinds through this guard.
       crate::bindgen_runtime::catch_unwind_safely(move || drop(fut));
+      crate::bindgen_runtime::catch_unwind_safely(move || drop(waker));
       slot
         .state
         .fetch_or(SLOT_DONE, std::sync::atomic::Ordering::AcqRel);
@@ -2524,6 +2552,8 @@ mod task_slot_tests {
       fut: std::cell::UnsafeCell::new(Some(erased)),
       waker: std::cell::UnsafeCell::new(None),
       finalize,
+      #[cfg(feature = "tokio_rt")]
+      on_built_in_runtime: std::sync::atomic::AtomicBool::new(true),
     });
     (slot, finalized)
   }
@@ -2604,15 +2634,20 @@ mod task_slot_tests {
       (first, task)
     });
     entered_rx.recv().unwrap();
-    let releaser = std::thread::spawn(move || {
-      std::thread::sleep(Duration::from_millis(50));
-      release.store(true, Ordering::SeqCst);
-    });
-    slot.cancel_on_teardown(ptr::null_mut());
+    // The poll returns only once the hook found it running. The long wait stands for "until the
+    // poll returns": a slow machine must not turn this into the give-up case.
+    let mut saw_busy = false;
+    assert!(slot.claim_within(Duration::from_secs(60), || {
+      if !saw_busy {
+        saw_busy = true;
+        release.store(true, Ordering::SeqCst);
+      }
+    }));
+    assert!(saw_busy);
+    slot.cancel_claimed(ptr::null_mut());
     // The poll returned the future to the slot, and the hook dropped it here.
     assert_eq!(*drops.lock().unwrap(), [std::thread::current().id()]);
     assert_eq!(finalized.load(Ordering::SeqCst), 1);
-    releaser.join().unwrap();
     let (first, task) = poller.join().unwrap();
     assert!(first);
     drop(task);
@@ -2657,6 +2692,65 @@ mod task_slot_tests {
     assert!(cancelled);
     assert_eq!(*drops.lock().unwrap(), [poller_thread]);
     assert_eq!(finalized.load(Ordering::SeqCst), 0);
+  }
+
+  /// A waker whose `wake` panics, or whose drop panics when it is the last one.
+  struct PanickingWake {
+    on_wake: bool,
+  }
+
+  impl Wake for PanickingWake {
+    fn wake(self: Arc<Self>) {
+      if self.on_wake {
+        panic!("executor wake panicked");
+      }
+    }
+  }
+
+  impl Drop for PanickingWake {
+    fn drop(&mut self) {
+      if !self.on_wake {
+        panic!("executor waker drop panicked");
+      }
+    }
+  }
+
+  #[test]
+  fn teardown_contains_a_panicking_wake() {
+    let (slot, finalized) = slot_with(std::future::pending::<()>());
+    let mut task = task(&slot);
+    let waker = Waker::from(Arc::new(PanickingWake { on_wake: true }));
+    assert!(Pin::new(&mut task)
+      .poll(&mut Context::from_waker(&waker))
+      .is_pending());
+    // Would unwind into the `extern "C"` hook, and abort.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      slot.cancel_on_teardown(ptr::null_mut())
+    }));
+    assert!(result.is_ok());
+    assert_eq!(finalized.load(Ordering::SeqCst), 1);
+  }
+
+  #[test]
+  fn a_panicking_waker_drop_still_marks_the_slot_done() {
+    let drops = Arc::new(Mutex::new(Vec::new()));
+    let log = DropLog(drops.clone());
+    let (slot, _) = slot_with(async move {
+      let _log = log;
+      std::future::pending::<()>().await
+    });
+    let mut task = task(&slot);
+    let waker = Waker::from(Arc::new(PanickingWake { on_wake: false }));
+    assert!(Pin::new(&mut task)
+      .poll(&mut Context::from_waker(&waker))
+      .is_pending());
+    // The slot now holds the last waker.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(waker)));
+    assert!(result.is_ok());
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(task)));
+    assert!(result.is_ok());
+    assert_eq!(drops.lock().unwrap().len(), 1);
+    assert_ne!(slot.state.load(Ordering::SeqCst) & SLOT_DONE, 0);
   }
 
   #[test]
@@ -2727,6 +2821,8 @@ fn execute_erased_future(
 
   // Only a generated `async fn` call passes a settle-time callback: its future may borrow
   // `#[napi]` class instances, so env teardown cancels it before their finalizers run (#3748).
+  #[cfg(all(feature = "tokio_rt", not(target_family = "wasm")))]
+  let mut task_slot: Option<std::sync::Arc<TaskSlot>> = None;
   #[cfg(not(target_family = "wasm"))]
   let fut = if cancel_on_teardown {
     let slot = std::sync::Arc::new(TaskSlot {
@@ -2734,8 +2830,14 @@ fn execute_erased_future(
       fut: std::cell::UnsafeCell::new(Some(fut)),
       waker: std::cell::UnsafeCell::new(None),
       finalize: finalize_slot.clone(),
+      #[cfg(feature = "tokio_rt")]
+      on_built_in_runtime: std::sync::atomic::AtomicBool::new(false),
     });
     deferred.cancel_on_teardown(slot.clone());
+    #[cfg(feature = "tokio_rt")]
+    {
+      task_slot = Some(slot.clone());
+    }
     TaskFuture {
       fut: None,
       slot: Some(slot),
@@ -2856,6 +2958,12 @@ fn execute_erased_future(
         .as_ref()
         .and_then(|rt| rt.as_ref())
         .expect("Access tokio runtime failed in spawn");
+      #[cfg(not(target_family = "wasm"))]
+      if let Some(slot) = &task_slot {
+        slot
+          .on_built_in_runtime
+          .store(true, std::sync::atomic::Ordering::Relaxed);
+      }
       let jh = rt.spawn(inner);
       // Accepted: the promise is returned to JavaScript below, so a drop of the task now rejects
       // it, even one on this thread (a `current_thread` runtime shut down on the JavaScript
