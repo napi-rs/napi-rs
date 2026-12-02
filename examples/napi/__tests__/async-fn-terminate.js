@@ -77,6 +77,9 @@ if (!isMainThread) {
   const dropped = () =>
     native.asyncTaskSettleCounters().asyncFnSleepsDropped -
     before.asyncFnSleepsDropped
+  const started = () =>
+    native.asyncTaskSettleCounters().asyncFnSleepsStarted -
+    before.asyncFnSleepsStarted
   for (let i = 0; i < WORKERS; i++) {
     const worker = new Worker(fileURLToPath(import.meta.url), {
       env: process.env,
@@ -86,6 +89,15 @@ if (!isMainThread) {
       worker.once('message', resolve)
       worker.once('error', reject)
     })
+    // Every future of this worker was polled once: the teardown drops a future that never ran,
+    // and then its body counts neither its start nor its drop.
+    const startDeadline = Date.now() + 30_000
+    while (
+      started() < (i + 1) * CALLS_PER_WORKER &&
+      Date.now() < startDeadline
+    ) {
+      await sleep(5)
+    }
     if (mode === 'queued' || mode === 'blocked') {
       // Every future of this worker finished, so every settle is queued behind the blocked JS
       // thread (the settle is queued right after the future returns).

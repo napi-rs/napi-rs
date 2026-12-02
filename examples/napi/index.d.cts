@@ -2033,6 +2033,13 @@ export declare function issue3748OpenGate(permits: number): void
 /** Lets the poll blocked in `block_in_poll` return. */
 export declare function issue3748ReleasePoll(): void
 
+/**
+ * Makes the poll blocked in `block_in_poll` return 100 ms after this env's teardown started. The
+ * env cleanup hook registered here runs before the hooks of calls made earlier (they run last
+ * in, first out), so the call's own teardown hook finds the poll running and waits for it.
+ */
+export declare function issue3748ReleasePollOnTeardown(): void
+
 export declare function issue3748WaitArg(pending: Issue3748Pending): Promise<number>
 
 export declare function joinPath(path: string, segment: string): string

@@ -8,11 +8,11 @@
 // Usage: node <this file> <addon> <mode> [calls per kind]
 // * pending: the futures wait at a gate, opened after the terminate.
 // * mid-poll: one future blocks a runtime thread inside a poll at the terminate; the poll
-//   returns 200 ms later, and the teardown waits for it.
-// * spawn-on-drop: the futures hold a value whose drop spawns a task on the async runtime (a
-//   pooled connection returning to its pool); the teardown drops them with the runtime entered.
+//   returns 100 ms after the worker's teardown started, and the teardown waits for it.
 // * stuck-poll: the same, but the poll returns only after the teardown stopped waiting (1 s):
 //   the instance is kept (leaked), and the poll drops the future when it returns.
+// * spawn-on-drop: the futures hold a value whose drop spawns a task on the async runtime (a
+//   pooled connection returning to its pool); the teardown drops them with the runtime entered.
 // Prints one line, `issue-3748 <json>`.
 import { writeSync } from 'node:fs'
 import {
@@ -23,6 +23,7 @@ import {
 } from 'node:worker_threads'
 
 const KINDS = 3
+const MODES = ['pending', 'mid-poll', 'stuck-poll', 'spawn-on-drop']
 const NEW_INSTANCES = 5000
 
 function load(addon) {
@@ -58,11 +59,17 @@ if (!isMainThread) {
     }
   } else {
     void new native.Issue3748Pending().waitInPoll()
+    if (mode === 'mid-poll') {
+      native.issue3748ReleasePollOnTeardown()
+    }
   }
   parentPort.postMessage('calls made')
   setInterval(() => {}, 1000)
 } else {
   const [addon, mode, nArg] = process.argv.slice(2, 5)
+  if (!MODES.includes(mode)) {
+    throw new Error(`unknown mode ${mode}, expected one of ${MODES.join(', ')}`)
+  }
   const n = Number(nArg ?? 1)
   const total =
     mode === 'pending' ? KINDS * n : mode === 'spawn-on-drop' ? n : 1
@@ -82,11 +89,8 @@ if (!isMainThread) {
     await worker.terminate()
   } else if (mode === 'mid-poll') {
     started = started && (await until(() => native.issue3748InPoll()))
-    const terminated = worker.terminate()
-    // The teardown waits for the poll meanwhile.
-    await sleep(200)
-    native.issue3748ReleasePoll()
-    await terminated
+    // The poll returns while the teardown waits for it.
+    await worker.terminate()
   } else {
     started = started && (await until(() => native.issue3748InPoll()))
     // The teardown stops waiting for the poll after 1 s, and the worker exits.

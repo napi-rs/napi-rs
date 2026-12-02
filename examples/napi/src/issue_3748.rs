@@ -29,6 +29,8 @@ static FUTURES_DROPPED: AtomicU32 = AtomicU32::new(0);
 static FUTURES_DROPPED_AFTER_INSTANCE: AtomicU32 = AtomicU32::new(0);
 static IN_POLL: AtomicBool = AtomicBool::new(false);
 static RELEASE_POLL: AtomicBool = AtomicBool::new(false);
+static RELEASE_POLL_ON_TEARDOWN: AtomicBool = AtomicBool::new(false);
+static TEARDOWN_STARTED: AtomicBool = AtomicBool::new(false);
 static SPAWNED_CLEANUPS: AtomicU32 = AtomicU32::new(0);
 static SPAWN_IN_DROP_PANICKED: AtomicU32 = AtomicU32::new(0);
 static DROPPED_IDS: LazyLock<Mutex<HashSet<u32>>> = LazyLock::new(Default::default);
@@ -63,16 +65,46 @@ pub fn issue3748_open_gate(permits: u32) {
   }
 }
 
-/// One poll that does not return until `issue3748_release_poll` is called, then stays pending.
+/// One poll that does not return until `issue3748_release_poll` is called (or, see
+/// `issue3748_release_poll_on_teardown`, shortly after the env teardown started), then stays
+/// pending.
 async fn block_in_poll() {
   poll_fn(|_| {
     IN_POLL.store(true, Ordering::SeqCst);
-    while !RELEASE_POLL.load(Ordering::SeqCst) {
+    let mut teardown_seen = None;
+    loop {
+      if RELEASE_POLL.load(Ordering::SeqCst) {
+        break;
+      }
+      if teardown_seen.is_none()
+        && RELEASE_POLL_ON_TEARDOWN.load(Ordering::SeqCst)
+        && TEARDOWN_STARTED.load(Ordering::SeqCst)
+      {
+        teardown_seen = Some(std::time::Instant::now());
+      }
+      // Long enough for the teardown hook that cancels this call to find the poll running,
+      // far below the hook's 1 s wait.
+      if teardown_seen.is_some_and(|seen| seen.elapsed() >= std::time::Duration::from_millis(100)) {
+        break;
+      }
       std::thread::sleep(std::time::Duration::from_millis(1));
     }
+    IN_POLL.store(false, Ordering::SeqCst);
     Poll::<()>::Pending
   })
   .await
+}
+
+/// Makes the poll blocked in `block_in_poll` return 100 ms after this env's teardown started. The
+/// env cleanup hook registered here runs before the hooks of calls made earlier (they run last
+/// in, first out), so the call's own teardown hook finds the poll running and waits for it.
+#[napi]
+pub fn issue3748_release_poll_on_teardown(env: Env) -> Result<()> {
+  RELEASE_POLL_ON_TEARDOWN.store(true, Ordering::SeqCst);
+  env.add_env_cleanup_hook((), |_| {
+    TEARDOWN_STARTED.store(true, Ordering::SeqCst);
+  })?;
+  Ok(())
 }
 
 /// Whether a future blocks inside `block_in_poll` now.

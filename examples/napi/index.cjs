@@ -1330,6 +1330,7 @@ module.exports.issue3748Counters = nativeBinding.issue3748Counters
 module.exports.issue3748InPoll = nativeBinding.issue3748InPoll
 module.exports.issue3748OpenGate = nativeBinding.issue3748OpenGate
 module.exports.issue3748ReleasePoll = nativeBinding.issue3748ReleasePoll
+module.exports.issue3748ReleasePollOnTeardown = nativeBinding.issue3748ReleasePollOnTeardown
 module.exports.issue3748WaitArg = nativeBinding.issue3748WaitArg
 module.exports.joinPath = nativeBinding.joinPath
 module.exports.jsErrorCallback = nativeBinding.jsErrorCallback
