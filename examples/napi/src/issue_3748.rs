@@ -1,16 +1,20 @@
-//! napi-rs#3748: env teardown (a terminated worker) must not free a class instance while an
-//! `async fn` future still borrows it (`&self`, `&mut self` or a `&T` argument).
+//! napi-rs#3748: env teardown (a terminated worker) finalizes a class instance while an
+//! `async fn` future still borrows it (`&self`, `&mut self` or a `&T` argument). The future must
+//! be cancelled (dropped) first, so the finalizer frees the instance on its own thread with the
+//! env alive, and no future body runs after that.
 //!
-//! The futures wait on a process-wide gate. The test terminates the worker while they wait,
-//! then opens the gate. Each future copies its instance id before it waits, and after the gate
-//! it checks the drop log before it reads `self` again, so a freed instance is counted without
-//! reading freed memory.
+//! The futures wait on a process-wide gate, or block inside one poll. Each future copies its
+//! instance id before it waits, and checks the drop log before it reads `self` again, so a freed
+//! instance is counted without reading freed memory.
 
 use std::collections::HashSet;
 use std::future::poll_fn;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::task::{Poll, Waker};
+use std::thread::ThreadId;
+
+use napi::bindgen_prelude::*;
 
 const TAG: u32 = 0x00C0_FFEE;
 
@@ -20,6 +24,11 @@ static RESUMED: AtomicU32 = AtomicU32::new(0);
 static RESUMED_AFTER_DROP: AtomicU32 = AtomicU32::new(0);
 static TAG_MISMATCH: AtomicU32 = AtomicU32::new(0);
 static DROPPED: AtomicU32 = AtomicU32::new(0);
+static FINALIZED_ON_OWNER_THREAD: AtomicU32 = AtomicU32::new(0);
+static FUTURES_DROPPED: AtomicU32 = AtomicU32::new(0);
+static FUTURES_DROPPED_AFTER_INSTANCE: AtomicU32 = AtomicU32::new(0);
+static IN_POLL: AtomicBool = AtomicBool::new(false);
+static RELEASE_POLL: AtomicBool = AtomicBool::new(false);
 static DROPPED_IDS: LazyLock<Mutex<HashSet<u32>>> = LazyLock::new(Default::default);
 
 /// Permits and the wakers of the futures that wait for one.
@@ -52,14 +61,48 @@ pub fn issue3748_open_gate(permits: u32) {
   }
 }
 
+/// One poll that does not return until `issue3748_release_poll` is called, then stays pending.
+async fn block_in_poll() {
+  poll_fn(|_| {
+    IN_POLL.store(true, Ordering::SeqCst);
+    while !RELEASE_POLL.load(Ordering::SeqCst) {
+      std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    Poll::<()>::Pending
+  })
+  .await
+}
+
+/// Whether a future blocks inside `block_in_poll` now.
+#[napi]
+pub fn issue3748_in_poll() -> bool {
+  IN_POLL.load(Ordering::SeqCst)
+}
+
+/// Lets the poll blocked in `block_in_poll` return.
+#[napi]
+pub fn issue3748_release_poll() {
+  RELEASE_POLL.store(true, Ordering::SeqCst);
+}
+
 fn was_dropped(id: u32) -> bool {
   DROPPED_IDS.lock().unwrap().contains(&id)
 }
 
-/// Waits at the gate, then reads `pending` unless it was dropped meanwhile.
-async fn wait_then_read(id: u32, pending: &Issue3748Pending) -> u32 {
-  STARTED.fetch_add(1, Ordering::SeqCst);
-  pass_gate().await;
+/// Counts the drop of the future that owns it, and whether its instance was freed before.
+struct FutureGuard(u32);
+
+impl Drop for FutureGuard {
+  fn drop(&mut self) {
+    if was_dropped(self.0) {
+      FUTURES_DROPPED_AFTER_INSTANCE.fetch_add(1, Ordering::SeqCst);
+    }
+    FUTURES_DROPPED.fetch_add(1, Ordering::SeqCst);
+  }
+}
+
+/// Reads `pending` unless it was dropped meanwhile.
+fn read_after_wait(id: u32, pending: &Issue3748Pending) -> u32 {
   if was_dropped(id) {
     // Use after free: `pending` points to freed memory. Do not read it.
     RESUMED_AFTER_DROP.fetch_add(1, Ordering::SeqCst);
@@ -72,18 +115,35 @@ async fn wait_then_read(id: u32, pending: &Issue3748Pending) -> u32 {
   pending.tag
 }
 
-#[napi]
+/// Waits at the gate, then reads `pending`.
+async fn wait_then_read(id: u32, pending: &Issue3748Pending) -> u32 {
+  let _guard = FutureGuard(id);
+  STARTED.fetch_add(1, Ordering::SeqCst);
+  pass_gate().await;
+  read_after_wait(id, pending)
+}
+
+#[napi(custom_finalize)]
 pub struct Issue3748Pending {
   id: u32,
   tag: u32,
   count: u32,
-  _pad: [u64; 6],
+  owner: ThreadId,
 }
 
 impl Drop for Issue3748Pending {
   fn drop(&mut self) {
     DROPPED_IDS.lock().unwrap().insert(self.id);
     DROPPED.fetch_add(1, Ordering::SeqCst);
+  }
+}
+
+impl ObjectFinalize for Issue3748Pending {
+  fn finalize(self, env: Env) -> Result<()> {
+    if !env.raw().is_null() && std::thread::current().id() == self.owner {
+      FINALIZED_ON_OWNER_THREAD.fetch_add(1, Ordering::SeqCst);
+    }
+    Ok(())
   }
 }
 
@@ -95,7 +155,7 @@ impl Issue3748Pending {
       id: NEXT_ID.fetch_add(1, Ordering::SeqCst),
       tag: TAG,
       count: 0,
-      _pad: [0; 6],
+      owner: std::thread::current().id(),
     }
   }
 
@@ -113,6 +173,16 @@ impl Issue3748Pending {
       self.count += 1;
     }
     tag
+  }
+
+  /// Blocks a runtime thread inside one poll (see `issue3748_release_poll`).
+  #[napi]
+  pub async fn wait_in_poll(&self) -> u32 {
+    let id = self.id;
+    let _guard = FutureGuard(id);
+    STARTED.fetch_add(1, Ordering::SeqCst);
+    block_in_poll().await;
+    read_after_wait(id, self)
   }
 
   /// A synchronous `&mut self` call: fails while another borrow of this address is active.
@@ -136,6 +206,9 @@ pub struct Issue3748Counters {
   pub resumed_after_drop: u32,
   pub tag_mismatch: u32,
   pub dropped: u32,
+  pub finalized_on_owner_thread: u32,
+  pub futures_dropped: u32,
+  pub futures_dropped_after_instance: u32,
 }
 
 #[napi]
@@ -146,5 +219,8 @@ pub fn issue3748_counters() -> Issue3748Counters {
     resumed_after_drop: RESUMED_AFTER_DROP.load(Ordering::SeqCst),
     tag_mismatch: TAG_MISMATCH.load(Ordering::SeqCst),
     dropped: DROPPED.load(Ordering::SeqCst),
+    finalized_on_owner_thread: FINALIZED_ON_OWNER_THREAD.load(Ordering::SeqCst),
+    futures_dropped: FUTURES_DROPPED.load(Ordering::SeqCst),
+    futures_dropped_after_instance: FUTURES_DROPPED_AFTER_INSTANCE.load(Ordering::SeqCst),
   }
 }

@@ -16,8 +16,8 @@ import native from '../index.cjs'
 //
 // Modes (argv[2]):
 // * `settled`: every promise settles before the worker is terminated (control).
-// * `inflight`: the futures are still sleeping when the worker is terminated; they finish later,
-//   off the JS thread, and their settle finds the threadsafe function gone.
+// * `inflight`: the futures are still sleeping when the worker is terminated: the env teardown
+//   drops them (napi-rs#3748), so none finishes.
 // * `queued`: the futures finish while the worker's JS thread is blocked, after every promise's
 //   `then` ran, so each settle is queued and each state holds the promise's resolving functions
 //   when teardown refuses to call them.
@@ -40,7 +40,7 @@ if (!isMainThread) {
   if (settleMode !== 'thenable') {
     throw new Error(`worker settle mode is ${settleMode}`)
   }
-  const ms = mode === 'inflight' ? 1000 : 50
+  const ms = mode === 'inflight' ? 30_000 : 50
   const promises = []
   for (let i = 0; i < CALLS_PER_WORKER; i++) {
     promises.push(native.asyncFnSleep(ms))
@@ -74,6 +74,9 @@ if (!isMainThread) {
   const finished = () =>
     native.asyncTaskSettleCounters().asyncFnSleepsFinished -
     before.asyncFnSleepsFinished
+  const dropped = () =>
+    native.asyncTaskSettleCounters().asyncFnSleepsDropped -
+    before.asyncFnSleepsDropped
   for (let i = 0; i < WORKERS; i++) {
     const worker = new Worker(fileURLToPath(import.meta.url), {
       env: process.env,
@@ -94,15 +97,16 @@ if (!isMainThread) {
     }
     await worker.terminate()
   }
-  // `inflight`: the futures finish after their worker is gone, and nothing may crash then.
+  // Every future is dropped: finished, or (`inflight`) cancelled by its worker's teardown.
   const deadline = Date.now() + 30_000
-  while (finished() < total && Date.now() < deadline) await sleep(10)
+  while (dropped() < total && Date.now() < deadline) await sleep(10)
   await sleep(100)
   const after = native.asyncTaskSettleCounters()
   const result = {
     mode,
     started: after.asyncFnSleepsStarted - before.asyncFnSleepsStarted,
     finished: after.asyncFnSleepsFinished - before.asyncFnSleepsFinished,
+    dropped: after.asyncFnSleepsDropped - before.asyncFnSleepsDropped,
     thenableCreated:
       after.jsDeferredThenableCreated - before.jsDeferredThenableCreated,
     fallbacks: after.jsDeferredFallbacks - before.jsDeferredFallbacks,
@@ -115,7 +119,8 @@ if (!isMainThread) {
   const expected = {
     mode,
     started: total,
-    finished: total,
+    finished: mode === 'inflight' ? 0 : total,
+    dropped: total,
     // Every promise was made by its worker's promise wrapper, compiled once per worker.
     thenableCreated: total,
     fallbacks: 0,

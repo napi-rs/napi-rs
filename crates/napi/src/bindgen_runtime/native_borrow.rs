@@ -1547,6 +1547,12 @@ pub(crate) fn schedule_or_defer_dispose(
 /// or a `&T` argument. Freeing it then would leave the future on freed memory, and
 /// its borrow state keyed on a freed address.
 ///
+/// The env teardown hook of each `async fn` call drops its future and releases its
+/// borrows first (`CancelOnTeardown`), so this is only the safety net for what that
+/// does not cover: a poll that does not return within the hook's wait, a host that
+/// finalizes without running the cleanup hooks first, a `ClassInstance` pin, and
+/// `AsyncTask`/`AsyncBlock` leases (their work is not cancelled).
+///
 /// Returns `false` when nothing holds `ptr`: the caller finalizes it now. Returns
 /// `true` when the finalize was stored as a `PendingDispose` instead: the last
 /// release runs it on this thread while this env is alive, or hands it to the env's

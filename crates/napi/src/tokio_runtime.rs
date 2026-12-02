@@ -2193,6 +2193,433 @@ mod erase_future_tests {
   }
 }
 
+/// How long the env teardown hook waits for a poll of a task's future that runs on another
+/// thread right now, before it gives up cancelling the task (see [`TaskSlot`]). A poll normally
+/// returns in microseconds; one that blocks on the JavaScript thread (a blocking threadsafe
+/// function call, a channel the JavaScript thread would feed) never returns while the hook waits.
+#[cfg(all(not(feature = "noop"), not(target_family = "wasm")))]
+const TEARDOWN_CANCEL_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// [`TaskSlot::state`]: no bit set means the future is in the slot and nobody touches it.
+/// A thread polls or drops the future in the slot.
+#[cfg(all(not(feature = "noop"), not(target_family = "wasm")))]
+const SLOT_BUSY: u8 = 1;
+/// The teardown hook stopped waiting for the poll that runs now: that poll drops the future.
+#[cfg(all(not(feature = "noop"), not(target_family = "wasm")))]
+const SLOT_GAVE_UP: u8 = 2;
+/// The future is gone (finished, dropped) or the hook owns it. Never cleared.
+#[cfg(all(not(feature = "noop"), not(target_family = "wasm")))]
+const SLOT_DONE: u8 = 4;
+
+/// The future of a generated `#[napi] async fn` call, shared with its deferred's env teardown
+/// hook (napi-rs#3748).
+///
+/// Env teardown (a terminated worker) finalizes every wrapped object, also a `#[napi]` class
+/// instance the future still borrows through `&self`, `&mut self` or a `&T` argument. The hook
+/// runs before that, on the JavaScript thread with the env alive: it takes the future and drops
+/// it there, then releases the call's borrow scope (the settle-time callback) against the live
+/// env. The finalizer then frees the instance as usual. A poll that runs on another thread at
+/// that moment owns the future (`SLOT_BUSY`); the hook waits for it, for at most
+/// [`TEARDOWN_CANCEL_WAIT`], and then leaves the drop to that poll (`SLOT_GAVE_UP`).
+///
+/// No lock: a poll is one compare-exchange and one store around the inner poll.
+#[cfg(all(not(feature = "noop"), not(target_family = "wasm")))]
+struct TaskSlot {
+  state: std::sync::atomic::AtomicU8,
+  /// Read and written only by the thread that set `SLOT_BUSY`, or that moved the state from
+  /// empty to `SLOT_DONE`.
+  fut: std::cell::UnsafeCell<Option<ErasedFuture>>,
+  /// The waker of the last poll that returned pending, to finish the task once the hook dropped
+  /// its future. Guarded like `fut`.
+  waker: std::cell::UnsafeCell<Option<std::task::Waker>>,
+  /// The settle-time callback of the call's deferred: the release of its borrow scope.
+  finalize: FinalizeCallback,
+}
+
+// SAFETY: `fut` and `waker` are only touched by the thread that owns them through `state` (see
+// the field docs), and both are `Send`. `finalize` holds a `!Send` boxed callback: it is taken
+// and called only by `cancel_on_teardown`, on the env's JavaScript thread; anywhere else only the
+// `Arc` around it is cloned or dropped, as every `JsDeferred` clone already does with the same
+// `Arc` on any thread.
+#[cfg(all(not(feature = "noop"), not(target_family = "wasm")))]
+unsafe impl Send for TaskSlot {}
+#[cfg(all(not(feature = "noop"), not(target_family = "wasm")))]
+unsafe impl Sync for TaskSlot {}
+
+#[cfg(all(not(feature = "noop"), not(target_family = "wasm")))]
+impl TaskSlot {
+  /// Takes the future (and the waker) out of the slot. The caller owns the slot.
+  unsafe fn take(&self) -> (Option<ErasedFuture>, Option<std::task::Waker>) {
+    unsafe { ((*self.fut.get()).take(), (*self.waker.get()).take()) }
+  }
+
+  /// Waits for the slot to be free and takes it for the hook (`SLOT_DONE`). `false` when the
+  /// hook gave up instead: the poll that runs now drops the future.
+  fn claim_for_teardown(&self) -> bool {
+    use std::sync::atomic::Ordering;
+    let deadline = std::time::Instant::now() + TEARDOWN_CANCEL_WAIT;
+    loop {
+      match self
+        .state
+        .compare_exchange(0, SLOT_DONE, Ordering::AcqRel, Ordering::Acquire)
+      {
+        Ok(_) => return true,
+        // Finished or dropped: the slot is empty, take it anyway.
+        Err(state) if state & SLOT_DONE != 0 => return true,
+        Err(_) => {}
+      }
+      if std::time::Instant::now() >= deadline {
+        let previous = self.state.fetch_or(SLOT_GAVE_UP, Ordering::AcqRel);
+        if previous & SLOT_BUSY != 0 {
+          return false;
+        }
+        // The poll returned meanwhile: the slot is free (or empty) after all.
+        self.state.fetch_or(SLOT_DONE, Ordering::AcqRel);
+        return true;
+      }
+      std::thread::sleep(std::time::Duration::from_micros(50));
+    }
+  }
+}
+
+#[cfg(all(not(feature = "noop"), not(target_family = "wasm")))]
+impl crate::js_values::CancelOnTeardown for TaskSlot {
+  fn cancel_on_teardown(&self, env: sys::napi_env) {
+    if !self.claim_for_teardown() {
+      return;
+    }
+    // SAFETY: `claim_for_teardown` gave this thread the slot.
+    let (fut, waker) = unsafe { self.take() };
+    // The future is Send: dropping it here is fine. Its drop must not unwind into the hook.
+    crate::bindgen_runtime::catch_unwind_safely(move || drop(fut));
+    // Nothing holds the borrows now: release them with the live env, as a settle would.
+    let finalize = self
+      .finalize
+      .write()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .take();
+    if let Some(finalize) = finalize {
+      crate::bindgen_runtime::catch_unwind_safely(move || finalize(env));
+    }
+    // Lets the task finish (its next poll finds the slot done) instead of staying parked.
+    if let Some(waker) = waker {
+      waker.wake();
+    }
+  }
+}
+
+/// The future a task polls: the erased future itself, or, for a generated `#[napi] async fn`
+/// call, its [`TaskSlot`].
+#[cfg(not(feature = "noop"))]
+struct TaskFuture {
+  fut: Option<ErasedFuture>,
+  #[cfg(not(target_family = "wasm"))]
+  slot: Option<std::sync::Arc<TaskSlot>>,
+}
+
+#[cfg(not(feature = "noop"))]
+fn task_cancelled_output() -> ErasedOutput {
+  Err((
+    Error::new(
+      crate::Status::Cancelled,
+      "task was cancelled by env teardown",
+    ),
+    None,
+  ))
+}
+
+#[cfg(not(feature = "noop"))]
+impl Future for TaskFuture {
+  type Output = ErasedOutput;
+
+  fn poll(
+    mut self: std::pin::Pin<&mut Self>,
+    cx: &mut std::task::Context<'_>,
+  ) -> std::task::Poll<ErasedOutput> {
+    #[cfg(not(target_family = "wasm"))]
+    if let Some(slot) = self.slot.as_deref() {
+      return poll_task_slot(slot, cx);
+    }
+    match self.fut.as_mut() {
+      Some(fut) => fut.as_mut().poll(cx),
+      None => std::task::Poll::Ready(task_cancelled_output()),
+    }
+  }
+}
+
+/// Drops the future in the slot and marks it done if a poll or a drop of it unwinds.
+#[cfg(all(not(feature = "noop"), not(target_family = "wasm")))]
+struct BusyGuard<'a>(Option<&'a TaskSlot>);
+
+#[cfg(all(not(feature = "noop"), not(target_family = "wasm")))]
+impl Drop for BusyGuard<'_> {
+  fn drop(&mut self) {
+    if let Some(slot) = self.0.take() {
+      // SAFETY: this thread set `SLOT_BUSY`.
+      let (fut, _) = unsafe { slot.take() };
+      crate::bindgen_runtime::catch_unwind_safely(move || drop(fut));
+      slot
+        .state
+        .fetch_or(SLOT_DONE, std::sync::atomic::Ordering::AcqRel);
+    }
+  }
+}
+
+#[cfg(all(not(feature = "noop"), not(target_family = "wasm")))]
+fn poll_task_slot(
+  slot: &TaskSlot,
+  cx: &mut std::task::Context<'_>,
+) -> std::task::Poll<ErasedOutput> {
+  use std::sync::atomic::Ordering;
+  if slot
+    .state
+    .compare_exchange(0, SLOT_BUSY, Ordering::AcqRel, Ordering::Acquire)
+    .is_err()
+  {
+    // Done, or taken by the teardown hook.
+    return std::task::Poll::Ready(task_cancelled_output());
+  }
+  let mut guard = BusyGuard(Some(slot));
+  // SAFETY: this thread set `SLOT_BUSY`.
+  let fut = unsafe { &mut *slot.fut.get() };
+  let Some(inner) = fut.as_mut() else {
+    return std::task::Poll::Ready(task_cancelled_output());
+  };
+  let poll = inner.as_mut().poll(cx);
+  if poll.is_ready() {
+    // The guard drops the finished future, then marks the slot done.
+    drop(guard);
+    return poll;
+  }
+  // SAFETY: this thread set `SLOT_BUSY`.
+  let waker = unsafe { &mut *slot.waker.get() };
+  if !waker.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
+    *waker = Some(cx.waker().clone());
+  }
+  if slot
+    .state
+    .compare_exchange(SLOT_BUSY, 0, Ordering::AcqRel, Ordering::Acquire)
+    .is_ok()
+  {
+    guard.0 = None;
+    return std::task::Poll::Pending;
+  }
+  // The teardown hook stopped waiting for this poll: the guard drops the future here.
+  drop(guard);
+  std::task::Poll::Ready(task_cancelled_output())
+}
+
+#[cfg(not(feature = "noop"))]
+impl Drop for TaskFuture {
+  fn drop(&mut self) {
+    // The task is dropped unfinished (a runtime shutdown): drop its future now, before the
+    // deferred, as `fut_then_settle` requires, and not when the hook drops its `Arc`.
+    #[cfg(not(target_family = "wasm"))]
+    if let Some(slot) = self.slot.take() {
+      if slot
+        .state
+        .compare_exchange(
+          0,
+          SLOT_BUSY,
+          std::sync::atomic::Ordering::AcqRel,
+          std::sync::atomic::Ordering::Acquire,
+        )
+        .is_ok()
+      {
+        drop(BusyGuard(Some(&slot)));
+      }
+    }
+  }
+}
+
+#[cfg(all(test, not(feature = "noop"), not(target_family = "wasm")))]
+mod task_slot_tests {
+  use std::pin::Pin;
+  use std::ptr;
+  use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+  use std::sync::{mpsc, Arc, Mutex, RwLock};
+  use std::task::{Context, Poll, Wake, Waker};
+  use std::time::Duration;
+
+  use super::*;
+  use crate::js_values::CancelOnTeardown;
+
+  /// Counts its drops and the thread it was dropped on.
+  struct DropLog(Arc<Mutex<Vec<std::thread::ThreadId>>>);
+
+  impl Drop for DropLog {
+    fn drop(&mut self) {
+      self.0.lock().unwrap().push(std::thread::current().id());
+    }
+  }
+
+  struct CountWake(AtomicUsize);
+
+  impl Wake for CountWake {
+    fn wake(self: Arc<Self>) {
+      self.0.fetch_add(1, Ordering::SeqCst);
+    }
+  }
+
+  /// A slot whose future stays pending, with a settle-time callback that counts its runs.
+  fn slot_with(
+    fut: impl Future<Output = ()> + Send + 'static,
+  ) -> (Arc<TaskSlot>, Arc<AtomicUsize>) {
+    let finalized = Arc::new(AtomicUsize::new(0));
+    let counter = finalized.clone();
+    let callback: Box<dyn FnOnce(sys::napi_env)> = Box::new(move |_| {
+      counter.fetch_add(1, Ordering::SeqCst);
+    });
+    #[allow(clippy::arc_with_non_send_sync)]
+    let finalize: FinalizeCallback = Arc::new(RwLock::new(Some(callback)));
+    let erased: ErasedFuture = Box::pin(async move {
+      fut.await;
+      Err((Error::from_reason("unreachable"), None))
+    });
+    let slot = Arc::new(TaskSlot {
+      state: std::sync::atomic::AtomicU8::new(0),
+      fut: std::cell::UnsafeCell::new(Some(erased)),
+      waker: std::cell::UnsafeCell::new(None),
+      finalize,
+    });
+    (slot, finalized)
+  }
+
+  fn task(slot: &Arc<TaskSlot>) -> TaskFuture {
+    TaskFuture {
+      fut: None,
+      slot: Some(slot.clone()),
+    }
+  }
+
+  #[test]
+  fn teardown_drops_an_idle_future_then_releases_and_wakes() {
+    let drops = Arc::new(Mutex::new(Vec::new()));
+    let log = DropLog(drops.clone());
+    let (slot, finalized) = slot_with(async move {
+      let _log = log;
+      std::future::pending::<()>().await
+    });
+    let mut task = task(&slot);
+    let wakes = Arc::new(CountWake(AtomicUsize::new(0)));
+    let waker = Waker::from(wakes.clone());
+    let mut cx = Context::from_waker(&waker);
+    assert!(Pin::new(&mut task).poll(&mut cx).is_pending());
+
+    slot.cancel_on_teardown(ptr::null_mut());
+    assert_eq!(*drops.lock().unwrap(), [std::thread::current().id()]);
+    assert_eq!(finalized.load(Ordering::SeqCst), 1);
+    assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
+    // The woken task finishes as cancelled; the future is not touched again.
+    assert!(matches!(
+      Pin::new(&mut task).poll(&mut cx),
+      Poll::Ready(Err(_))
+    ));
+    drop(task);
+    assert_eq!(drops.lock().unwrap().len(), 1);
+  }
+
+  #[test]
+  fn teardown_waits_for_a_poll_on_another_thread() {
+    let drops = Arc::new(Mutex::new(Vec::new()));
+    let log = DropLog(drops.clone());
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let release = Arc::new(AtomicBool::new(false));
+    let release_in_poll = release.clone();
+    let (slot, finalized) = slot_with(async move {
+      let _log = log;
+      std::future::poll_fn(move |_| {
+        let _ = entered_tx.send(());
+        while !release_in_poll.load(Ordering::SeqCst) {
+          std::thread::sleep(Duration::from_millis(1));
+        }
+        Poll::<()>::Pending
+      })
+      .await
+    });
+    let mut task = task(&slot);
+    let poller = std::thread::spawn(move || {
+      let mut cx = Context::from_waker(Waker::noop());
+      let first = Pin::new(&mut task).poll(&mut cx).is_pending();
+      (first, task)
+    });
+    entered_rx.recv().unwrap();
+    let releaser = std::thread::spawn(move || {
+      std::thread::sleep(Duration::from_millis(50));
+      release.store(true, Ordering::SeqCst);
+    });
+    slot.cancel_on_teardown(ptr::null_mut());
+    // The poll returned the future to the slot, and the hook dropped it here.
+    assert_eq!(*drops.lock().unwrap(), [std::thread::current().id()]);
+    assert_eq!(finalized.load(Ordering::SeqCst), 1);
+    releaser.join().unwrap();
+    let (first, task) = poller.join().unwrap();
+    assert!(first);
+    drop(task);
+    assert_eq!(drops.lock().unwrap().len(), 1);
+  }
+
+  #[test]
+  fn teardown_gives_up_on_a_poll_that_does_not_return() {
+    let drops = Arc::new(Mutex::new(Vec::new()));
+    let log = DropLog(drops.clone());
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let release = Arc::new(AtomicBool::new(false));
+    let release_in_poll = release.clone();
+    let (slot, finalized) = slot_with(async move {
+      let _log = log;
+      std::future::poll_fn(move |_| {
+        let _ = entered_tx.send(());
+        while !release_in_poll.load(Ordering::SeqCst) {
+          std::thread::sleep(Duration::from_millis(1));
+        }
+        Poll::<()>::Pending
+      })
+      .await
+    });
+    let mut task = task(&slot);
+    let poller = std::thread::spawn(move || {
+      let mut cx = Context::from_waker(Waker::noop());
+      let poll = Pin::new(&mut task).poll(&mut cx);
+      (
+        matches!(poll, Poll::Ready(Err(_))),
+        std::thread::current().id(),
+      )
+    });
+    entered_rx.recv().unwrap();
+    slot.cancel_on_teardown(ptr::null_mut());
+    // Gave up: the borrows stay held, the future alive.
+    assert!(drops.lock().unwrap().is_empty());
+    assert_eq!(finalized.load(Ordering::SeqCst), 0);
+    release.store(true, Ordering::SeqCst);
+    let (cancelled, poller_thread) = poller.join().unwrap();
+    // The poll dropped the future when it returned, on its thread.
+    assert!(cancelled);
+    assert_eq!(*drops.lock().unwrap(), [poller_thread]);
+    assert_eq!(finalized.load(Ordering::SeqCst), 0);
+  }
+
+  #[test]
+  fn a_dropped_task_drops_its_future_at_once() {
+    let drops = Arc::new(Mutex::new(Vec::new()));
+    let log = DropLog(drops.clone());
+    let (slot, finalized) = slot_with(async move {
+      let _log = log;
+      std::future::pending::<()>().await
+    });
+    let mut task = task(&slot);
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(Pin::new(&mut task).poll(&mut cx).is_pending());
+    drop(task);
+    // Not when the hook's `Arc` goes: the deferred drops after the task.
+    assert_eq!(drops.lock().unwrap().len(), 1);
+    // A later teardown finds the slot empty, and releases the borrows.
+    slot.cancel_on_teardown(ptr::null_mut());
+    assert_eq!(drops.lock().unwrap().len(), 1);
+    assert_eq!(finalized.load(Ordering::SeqCst), 1);
+  }
+}
+
 /// Shared future → Promise bridge behind [`execute_tokio_future`] and
 /// [`execute_tokio_future_with_finalize_callback`]: erases the future (see [`erase_future`]) and
 /// hands it to [`execute_erased_future`].
@@ -2232,9 +2659,35 @@ fn execute_erased_future(
   // around the return-value conversion instead: `AsyncBlock::to_napi_value` claims it and
   // writes the release into the returned slot, so unrelated futures spawned inside the
   // callback body can never claim a scope that is not theirs.
+  #[cfg(not(target_family = "wasm"))]
+  let cancel_on_teardown = finalize_callback.is_some();
   deferred.set_finalize_callback(finalize_callback);
   let promise_value = promise.0.value;
   let finalize_slot = deferred.finalize_callback_handle();
+
+  // Only a generated `async fn` call passes a settle-time callback: its future may borrow
+  // `#[napi]` class instances, so env teardown cancels it before their finalizers run (#3748).
+  #[cfg(not(target_family = "wasm"))]
+  let fut = if cancel_on_teardown {
+    let slot = std::sync::Arc::new(TaskSlot {
+      state: std::sync::atomic::AtomicU8::new(0),
+      fut: std::cell::UnsafeCell::new(Some(fut)),
+      waker: std::cell::UnsafeCell::new(None),
+      finalize: finalize_slot.clone(),
+    });
+    deferred.cancel_on_teardown(slot.clone());
+    TaskFuture {
+      fut: None,
+      slot: Some(slot),
+    }
+  } else {
+    TaskFuture {
+      fut: Some(fut),
+      slot: None,
+    }
+  };
+  #[cfg(target_family = "wasm")]
+  let fut = TaskFuture { fut: Some(fut) };
 
   // Past the wasm environment cleanup barrier the runtime is gone for good: the custom backend
   // has been shut down and, on the built-in Tokio path, `RT` has been drained (where `spawn`

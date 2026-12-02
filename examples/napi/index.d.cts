@@ -618,6 +618,8 @@ export declare class Issue3748Pending {
   constructor()
   wait(): Promise<number>
   waitMut(): Promise<number>
+  /** Blocks a runtime thread inside one poll (see `issue3748_release_poll`). */
+  waitInPoll(): Promise<number>
   /** A synchronous `&mut self` call: fails while another borrow of this address is active. */
   bump(): number
 }
@@ -1090,9 +1092,10 @@ export interface AsyncTaskSettleCounters {
   jsDeferredThenableCreated: number
   /** Thenable-mode `#[napi] async fn` promises made from a deferred instead. */
   jsDeferredFallbacks: number
-  /** `asyncFnSleep` calls whose future started, and whose future finished. */
+  /** `asyncFnSleep` calls whose future started, finished, and was dropped (finished or not). */
   asyncFnSleepsStarted: number
   asyncFnSleepsFinished: number
+  asyncFnSleepsDropped: number
   /**
    * `JsDeferred`s dropped unsettled and cleaned up at once, inside the drop, on their
    * JavaScript thread.
@@ -2012,10 +2015,19 @@ export interface Issue3748Counters {
   resumedAfterDrop: number
   tagMismatch: number
   dropped: number
+  finalizedOnOwnerThread: number
+  futuresDropped: number
+  futuresDroppedAfterInstance: number
 }
+
+/** Whether a future blocks inside `block_in_poll` now. */
+export declare function issue3748InPoll(): boolean
 
 /** Lets `permits` waiting futures go on. */
 export declare function issue3748OpenGate(permits: number): void
+
+/** Lets the poll blocked in `block_in_poll` return. */
+export declare function issue3748ReleasePoll(): void
 
 export declare function issue3748WaitArg(pending: Issue3748Pending): Promise<number>
 

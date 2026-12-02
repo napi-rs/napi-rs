@@ -11,44 +11,78 @@ import { loadedAddon } from './multi-env-helpers.js'
 const __dirname = dirname(fileURLToPath(import.meta.url))
 
 // napi-rs#3748: terminating a worker must not free a class instance that a pending
-// `#[napi] async fn` still borrows (`&self`, `&mut self`, a `&T` argument). The instance is
-// kept (leaked, its env is gone) until the future ends, and its borrow is released then.
-// Runs in a child process: before the fix the futures resumed on freed memory.
+// `#[napi] async fn` still borrows (`&self`, `&mut self`, a `&T` argument). The env teardown
+// drops each pending future first, on the worker thread, and the instance is then finalized
+// there as usual. No future body runs after that. Each case runs in a child process: before the
+// fix the futures resumed on freed memory.
 const N = 50
 
-test.skipIf(Boolean(process.env.WASI_TEST))(
-  'worker teardown keeps class instances borrowed by pending async fns',
-  (t) => {
-    const result = spawnSync(
-      process.execPath,
-      [
-        join(__dirname, 'issue-3748-worker-teardown.js'),
-        loadedAddon(),
-        String(N),
-      ],
-      { encoding: 'utf8', env: process.env, timeout: 60_000 },
-    )
-    const output = `${result.stdout}\n${result.stderr}`
-    t.is(result.error, undefined, result.error?.stack)
-    t.is(result.signal, null, output)
-    t.is(result.status, 0, output)
-    const line = result.stdout
-      .split('\n')
-      .find((text) => text.startsWith('issue-3748 '))
-    t.truthy(line, output)
-    const report = JSON.parse(line!.slice('issue-3748 '.length))
-    t.deepEqual(
-      report,
-      {
-        started: true,
-        resumed: true,
-        resumedAfterDrop: 0,
-        resumedAlive: 3 * N,
-        tagMismatch: 0,
-        droppedAtTerminate: 0,
-        bumpFailures: 0,
-      },
-      output,
-    )
+function run(mode: string) {
+  const result = spawnSync(
+    process.execPath,
+    [
+      join(__dirname, 'issue-3748-worker-teardown.js'),
+      loadedAddon(),
+      mode,
+      String(N),
+    ],
+    { encoding: 'utf8', env: process.env, timeout: 60_000 },
+  )
+  const output = `${result.stdout}\n${result.stderr}`
+  const line = result.stdout
+    .split('\n')
+    .find((text) => text.startsWith('issue-3748 '))
+  return {
+    result,
+    output,
+    report: line ? JSON.parse(line.slice('issue-3748 '.length)) : undefined,
+  }
+}
+
+const NOTHING_RAN_AFTER = {
+  started: true,
+  settled: true,
+  futuresDroppedAfterInstance: 0,
+  resumed: 0,
+  resumedAfterDrop: 0,
+  tagMismatch: 0,
+  bumpFailures: 0,
+}
+
+const EXPECTED = {
+  // 3 * N futures wait at a gate: each is dropped, then its instance is finalized.
+  pending: {
+    ...NOTHING_RAN_AFTER,
+    droppedAtTerminate: 3 * N,
+    finalizedOnOwnerThread: 3 * N,
+    futuresDroppedAtTerminate: 3 * N,
   },
-)
+  // A runtime thread is inside a poll of the future: the teardown waits for it.
+  'mid-poll': {
+    ...NOTHING_RAN_AFTER,
+    droppedAtTerminate: 1,
+    finalizedOnOwnerThread: 1,
+    futuresDroppedAtTerminate: 1,
+  },
+  // The poll does not return within the wait: the instance is kept (leaked), and the poll
+  // drops the future when it returns.
+  'stuck-poll': {
+    ...NOTHING_RAN_AFTER,
+    droppedAtTerminate: 0,
+    finalizedOnOwnerThread: 0,
+    futuresDroppedAtTerminate: 0,
+  },
+} as const
+
+for (const [mode, expected] of Object.entries(EXPECTED)) {
+  test.skipIf(Boolean(process.env.WASI_TEST))(
+    `worker teardown cancels async fns that borrow class instances: ${mode}`,
+    (t) => {
+      const { result, output, report } = run(mode)
+      t.is(result.error, undefined, result.error?.stack)
+      t.is(result.signal, null, output)
+      t.is(result.status, 0, output)
+      t.deepEqual(report, expected, output)
+    },
+  )
+}

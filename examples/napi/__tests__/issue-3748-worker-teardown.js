@@ -3,8 +3,14 @@
 // finalizers. Before the fix they freed the instances, so the futures resumed on freed memory
 // (`resumedAfterDrop`), and their borrows stayed in the address-keyed borrow map, so a new
 // instance at a reused address could fail a `&mut self` call (`bumpFailures`, allocator
-// dependent).
-// Usage: node <this file> <addon> <calls per kind>
+// dependent). Now the env teardown cancels (drops) each future first, on the worker thread, and
+// the finalizer then frees the instance there.
+// Usage: node <this file> <addon> <mode> [calls per kind]
+// * pending: the futures wait at a gate, opened after the terminate.
+// * mid-poll: one future blocks a runtime thread inside a poll at the terminate; the poll
+//   returns 200 ms later, and the teardown waits for it.
+// * stuck-poll: the same, but the poll returns only after the teardown stopped waiting (1 s):
+//   the instance is kept (leaked), and the poll drops the future when it returns.
 // Prints one line, `issue-3748 <json>`.
 import { writeSync } from 'node:fs'
 import {
@@ -35,34 +41,52 @@ async function until(done) {
 }
 
 if (!isMainThread) {
-  const { addon, n } = workerData
+  const { addon, mode, n } = workerData
   const native = load(addon)
-  for (let i = 0; i < n; i++) {
-    // Kept unhandled on purpose: the worker is terminated before any of them settles.
-    void new native.Issue3748Pending().wait()
-    void new native.Issue3748Pending().waitMut()
-    void native.issue3748WaitArg(new native.Issue3748Pending())
+  // Kept unhandled on purpose: the worker is terminated before any of them settles.
+  if (mode === 'pending') {
+    for (let i = 0; i < n; i++) {
+      void new native.Issue3748Pending().wait()
+      void new native.Issue3748Pending().waitMut()
+      void native.issue3748WaitArg(new native.Issue3748Pending())
+    }
+  } else {
+    void new native.Issue3748Pending().waitInPoll()
   }
   parentPort.postMessage('calls made')
   setInterval(() => {}, 1000)
 } else {
-  const [addon, nArg] = process.argv.slice(2, 4)
-  const n = Number(nArg)
-  const total = KINDS * n
+  const [addon, mode, nArg] = process.argv.slice(2, 5)
+  const n = Number(nArg ?? 1)
+  const total = mode === 'pending' ? KINDS * n : 1
   const native = load(addon)
   const counters = () => native.issue3748Counters()
 
   const worker = new Worker(new URL(import.meta.url), {
-    workerData: { addon, n },
+    workerData: { addon, mode, n },
   })
   await new Promise((resolve, reject) => {
     worker.once('message', resolve)
     worker.once('error', reject)
   })
-  // Every future is waiting at the gate: it holds its borrow.
-  const started = await until(() => counters().started >= total)
-  await worker.terminate()
-  const droppedAtTerminate = counters().dropped
+  // Every future holds its borrow now.
+  let started = await until(() => counters().started >= total)
+  if (mode === 'pending') {
+    await worker.terminate()
+  } else if (mode === 'mid-poll') {
+    started = started && (await until(() => native.issue3748InPoll()))
+    const terminated = worker.terminate()
+    // The teardown waits for the poll meanwhile.
+    await sleep(200)
+    native.issue3748ReleasePoll()
+    await terminated
+  } else {
+    started = started && (await until(() => native.issue3748InPoll()))
+    // The teardown stops waiting for the poll after 1 s, and the worker exits.
+    await worker.terminate()
+  }
+  const atTerminate = counters()
+  native.issue3748ReleasePoll()
 
   // New instances on this thread may get the addresses of freed ones.
   const keep = []
@@ -77,21 +101,23 @@ if (!isMainThread) {
     }
   }
 
+  // No future may run on: open the gate and give them time.
   native.issue3748OpenGate(total)
-  const resumed = await until(() => {
-    const now = counters()
-    return now.resumed + now.resumedAfterDrop >= total
-  })
+  const settled = await until(() => counters().futuresDropped >= total)
+  await sleep(50)
   const after = counters()
   writeSync(
     1,
     `issue-3748 ${JSON.stringify({
       started,
-      resumed,
+      settled,
+      droppedAtTerminate: atTerminate.dropped,
+      finalizedOnOwnerThread: atTerminate.finalizedOnOwnerThread,
+      futuresDroppedAtTerminate: atTerminate.futuresDropped,
+      futuresDroppedAfterInstance: after.futuresDroppedAfterInstance,
+      resumed: after.resumed,
       resumedAfterDrop: after.resumedAfterDrop,
-      resumedAlive: after.resumed,
       tagMismatch: after.tagMismatch,
-      droppedAtTerminate,
       bumpFailures,
     })}\n`,
   )

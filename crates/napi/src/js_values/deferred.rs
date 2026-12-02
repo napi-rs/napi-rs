@@ -549,6 +549,22 @@ struct DeferredHandle {
   /// owner thread, which is program-ordered after the store: `Relaxed` is enough.
   #[cfg(not(target_family = "wasm"))]
   origin: AtomicU8,
+  /// The task a generated `#[napi] async fn` call runs, cancelled by the env teardown hook
+  /// (see [`CancelOnTeardown`]). Set once, on the JavaScript thread, right after the deferred
+  /// is made, so before the hook can run.
+  #[cfg(not(target_family = "wasm"))]
+  teardown_cancel: std::sync::OnceLock<Arc<dyn CancelOnTeardown>>,
+}
+
+/// A task cancelled synchronously by its deferred's env teardown hook, on the env's JavaScript
+/// thread, while the env is alive (napi-rs#3748).
+///
+/// Node runs env cleanup hooks before it finalizes the env's wrapped objects, so a task that
+/// borrows a `#[napi]` class instance (`&self`, `&mut self`, a `&T` argument) drops its future
+/// and releases its borrows here, and the instance's finalizer then frees it as usual.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) trait CancelOnTeardown: Send + Sync {
+  fn cancel_on_teardown(&self, env: sys::napi_env);
 }
 
 /// Shared by the env teardown hook and the threadsafe function's finalize callback; boxed, and
@@ -748,6 +764,17 @@ impl<Data: ToNapiValue, Resolver: FnOnce(Env) -> Result<Data>> JsDeferred<Data, 
       .store(ORIGIN_TASK_RETURNED, Ordering::Relaxed);
   }
 
+  /// Has the env teardown hook of this deferred cancel `task` (see [`CancelOnTeardown`]). For
+  /// the task of a generated `#[napi] async fn` call only, on the JavaScript thread.
+  #[cfg(all(
+    not(feature = "noop"),
+    not(target_family = "wasm"),
+    any(feature = "tokio_rt", feature = "async-runtime")
+  ))]
+  pub(crate) fn cancel_on_teardown(&self, task: Arc<dyn CancelOnTeardown>) {
+    let _ = self.inner.handle.teardown_cancel.set(task);
+  }
+
   fn new_with_origin(
     env: &Env,
     #[cfg(not(target_family = "wasm"))] origin: u8,
@@ -762,6 +789,8 @@ impl<Data: ToNapiValue, Resolver: FnOnce(Env) -> Result<Data>> JsDeferred<Data, 
       owner_thread: std::thread::current().id(),
       #[cfg(not(target_family = "wasm"))]
       origin: AtomicU8::new(origin),
+      #[cfg(not(target_family = "wasm"))]
+      teardown_cancel: std::sync::OnceLock::new(),
     });
     let hook_data_ptr = Box::into_raw(Box::new(DeferredHookData {
       handle: handle.clone(),
@@ -895,7 +924,9 @@ impl<Data: ToNapiValue, Resolver: FnOnce(Env) -> Result<Data>> JsDeferred<Data, 
   /// The callback runs once, on the JavaScript thread, when the promise settles. It does not run
   /// when every clone is dropped without settling, also when that rejects the promise: it is then
   /// dropped, without running, on the thread that drops the last clone, as before. It does not
-  /// run either when the env is torn down first.
+  /// run either when the env is torn down first, except for the task of a generated `#[napi]
+  /// async fn` call: the env teardown hook runs it, with the env, once it dropped the task's
+  /// future (see `CancelOnTeardown`).
   #[allow(clippy::arc_with_non_send_sync)]
   pub fn set_finalize_callback(
     &mut self,
@@ -1234,20 +1265,32 @@ unsafe extern "C" fn deferred_env_teardown_cb(data: *mut c_void) {
   // The teardown drain consumes this hook as it runs it; the threadsafe function's finalize
   // callback, which runs later in the teardown, must not unregister it a second time.
   hook_data.hook_registered.store(false, Ordering::Release);
+  // Taken before the abort below, which lets the threadsafe function's finalize callback free
+  // `hook_data`.
+  let cancel = hook_data.handle.teardown_cancel.get().cloned();
+  let env = hook_data.handle.env;
 
-  let mut pending = hook_data
-    .handle
-    .pending_tsfn
-    .lock()
-    .expect("JsDeferred pending lock failed");
-  if let Some(tsfn) = pending.take() {
-    let status = unsafe {
-      sys::napi_release_threadsafe_function(tsfn, sys::ThreadsafeFunctionReleaseMode::abort)
-    };
-    debug_assert!(
-      status == sys::Status::napi_ok,
-      "Abort deferred threadsafe function on env teardown failed"
-    );
+  {
+    let mut pending = hook_data
+      .handle
+      .pending_tsfn
+      .lock()
+      .expect("JsDeferred pending lock failed");
+    if let Some(tsfn) = pending.take() {
+      let status = unsafe {
+        sys::napi_release_threadsafe_function(tsfn, sys::ThreadsafeFunctionReleaseMode::abort)
+      };
+      debug_assert!(
+        status == sys::Status::napi_ok,
+        "Abort deferred threadsafe function on env teardown failed"
+      );
+    }
+  }
+
+  // The promise can no longer settle. Drop the task's future now, on this thread with the env
+  // alive, so it releases its borrows before Node finalizes the env's wrapped objects.
+  if let Some(cancel) = cancel {
+    cancel.cancel_on_teardown(env);
   }
 }
 
