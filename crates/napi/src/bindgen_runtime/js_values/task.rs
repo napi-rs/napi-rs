@@ -10,7 +10,7 @@ use std::{cell::Cell, panic::UnwindSafe};
 use crate::{
   async_work,
   bindgen_prelude::{FromNapiValue, JsObjectValue, ToNapiValue, TypeName, Unknown},
-  check_status, sys, Env, Error, JsError, ScopedTask, Status, Value, ValueType,
+  check_status, sys, Env, Error, JsError, JsValue, ScopedTask, Status, Value, ValueType,
 };
 
 use super::Object;
@@ -162,6 +162,13 @@ impl FromNapiValue for AbortSignal {
       }
       check_status!(wrap_status, "Wrap AbortSignal failed")?;
       register_stack(stack_ptr);
+    }
+    // An already-aborted signal never fires `abort` again, so mark the task cancelled immediately.
+    if signal
+      .get_named_property_unchecked::<Unknown>("aborted")?
+      .coerce_to_bool()?
+    {
+      task_status.set(2);
     }
     signal.set_named_property(
       "onabort",
