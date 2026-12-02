@@ -2009,7 +2009,7 @@ mod tests {
     let def = callback.to_type_def().expect("type def").def;
     assert_eq!(
       def,
-      format!("function take(callback: (arg0: {path_like}) => [{path_like}, number]): void")
+      format!("function take(callback: (arg0: string) => [{path_like}, number]): void")
     );
 
     let mut native = test_fn("give", "fn give() -> (PathBuf, u32)", &[]);
