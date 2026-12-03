@@ -350,7 +350,11 @@ pub(crate) fn teardown_cancel_deadline(
 }
 
 /// Records `env` on this thread like a registration, for tests of what reads the records.
-#[cfg(all(test, not(feature = "noop")))]
+#[cfg(all(
+  test,
+  not(feature = "noop"),
+  any(feature = "napi3", not(target_family = "wasm"))
+))]
 pub(crate) fn register_for_test(env: sys::napi_env) -> RegistrationId {
   let id = NEXT_REGISTRATION_ID.fetch_add(1, Ordering::Relaxed);
   assert!(push_registration(new_registration(id, env)));
@@ -358,7 +362,11 @@ pub(crate) fn register_for_test(env: sys::napi_env) -> RegistrationId {
 }
 
 /// Removes a record of [`register_for_test`], as the env's teardown does.
-#[cfg(all(test, not(feature = "noop")))]
+#[cfg(all(
+  test,
+  not(feature = "noop"),
+  any(feature = "napi3", not(target_family = "wasm"))
+))]
 pub(crate) fn unregister_for_test(id: RegistrationId) {
   assert!(take_registration(id).is_some());
 }
