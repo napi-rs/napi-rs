@@ -2223,6 +2223,13 @@ const SLOT_GAVE_UP: u8 = 2;
 /// The future is gone (finished, dropped) or the hook owns it. Never cleared.
 #[cfg(all(not(feature = "noop"), not(target_family = "wasm")))]
 const SLOT_DONE: u8 = 4;
+/// The future returned ready: its output is on its way to the settle. Set before `SLOT_DONE`.
+#[cfg(all(not(feature = "noop"), not(target_family = "wasm")))]
+const SLOT_READY: u8 = 8;
+/// The settle handed the output off: queued it to JavaScript, or dropped it. Set after
+/// `SLOT_READY`, by the task, once `JsDeferred::resolve` / `reject` returned.
+#[cfg(all(not(feature = "noop"), not(target_family = "wasm")))]
+const SLOT_HANDED_OFF: u8 = 16;
 
 /// A [`FinalizeCallback`] slot that does not keep the callback alive.
 #[cfg(all(not(feature = "noop"), not(target_family = "wasm")))]
@@ -2239,6 +2246,12 @@ type WeakFinalizeCallback =
 /// env. The finalizer then frees the instance as usual. A poll that runs on another thread at
 /// that moment owns the future (`SLOT_BUSY`); the hook waits for it, within the env's
 /// [`TEARDOWN_CANCEL_BUDGET`], and then leaves the drop to that poll (`SLOT_GAVE_UP`).
+///
+/// A future that returned ready is gone, but its output may still borrow the instance (the
+/// output of an `async fn(&self)` may hold `&self`) until the settle hands it off
+/// (`SLOT_READY`, then `SLOT_HANDED_OFF`): the hook releases the borrows only after that, waiting
+/// within the same budget. When the budget runs out first, it leaves them held (the instance is
+/// kept, leaked), as for a poll it gave up on.
 ///
 /// No lock: a poll is one compare-exchange and one store around the inner poll.
 #[cfg(all(not(feature = "noop"), not(target_family = "wasm")))]
@@ -2343,6 +2356,36 @@ impl TaskSlot {
     self.state.fetch_or(SLOT_DONE, Ordering::AcqRel);
     true
   }
+
+  /// Once the hook holds the slot: waits until no output of the future can still borrow the
+  /// instance, that is, the future never returned ready, or the settle handed its output off.
+  /// `false` when `deadline` (asked for only when it has to wait) passed first. `on_wait` is
+  /// called each time it finds the output in flight (a test sets the hand-off from it).
+  fn wait_for_hand_off(
+    &self,
+    deadline: impl FnOnce() -> std::time::Instant,
+    mut on_wait: impl FnMut(),
+  ) -> bool {
+    use std::sync::atomic::Ordering;
+    let mut deadline = Some(deadline);
+    let mut until = None;
+    loop {
+      let state = self.state.load(Ordering::Acquire);
+      if state & SLOT_READY == 0 || state & SLOT_HANDED_OFF != 0 {
+        return true;
+      }
+      on_wait();
+      let until = *until.get_or_insert_with(|| {
+        deadline
+          .take()
+          .map_or_else(std::time::Instant::now, |f| f())
+      });
+      if std::time::Instant::now() >= until {
+        return false;
+      }
+      std::thread::sleep(std::time::Duration::from_micros(50));
+    }
+  }
 }
 
 /// A handle to the built-in Tokio runtime, if it is up. The read guard is released before this
@@ -2406,6 +2449,26 @@ impl TaskSlot {
   /// The hook's part once it holds the slot: drop the future, release the borrows, wake the
   /// task. Nothing here may unwind into the hook, an `extern "C"` callback.
   fn cancel_claimed(&self, env: sys::napi_env) {
+    self.cancel_claimed_until(
+      env,
+      || {
+        crate::bindgen_runtime::env_registration::teardown_cancel_deadline(
+          env,
+          TEARDOWN_CANCEL_BUDGET,
+        )
+      },
+      || {},
+    )
+  }
+
+  /// [`Self::cancel_claimed`] with the deadline and `on_wait` of its wait for the hand-off of
+  /// an output (see [`Self::wait_for_hand_off`]).
+  fn cancel_claimed_until(
+    &self,
+    env: sys::napi_env,
+    deadline: impl FnOnce() -> std::time::Instant,
+    on_wait: impl FnMut(),
+  ) {
     // SAFETY: the caller claimed the slot.
     let (fut, waker) = unsafe { self.take() };
     // The future is Send: dropping it here is fine.
@@ -2436,16 +2499,24 @@ impl TaskSlot {
       };
       drop(fut);
     });
-    // Nothing holds the borrows now: release them with the live env, as a settle would. Gone
-    // when every clone of the deferred dropped: the callback dropped with the last one.
-    let finalize = self.finalize.upgrade().and_then(|slot| {
-      slot
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take()
-    });
-    if let Some(finalize) = finalize {
-      crate::bindgen_runtime::catch_unwind_safely(move || finalize(env));
+    // A future that returned ready left its output to the task, which settles it on its thread:
+    // the output may still borrow the instance (`&self` in the output of an `async fn(&self)`)
+    // until the settle queued or dropped it. Wait for that, within the env's teardown budget.
+    // When the budget runs out first, the borrows stay held: the callback drops unrun with the
+    // last clone of the deferred (its borrows are abandoned, the instance is kept, leaked), as for
+    // a poll the hook gave up on.
+    if self.wait_for_hand_off(deadline, on_wait) {
+      // Nothing holds the borrows now: release them with the live env, as a settle would. Gone
+      // when every clone of the deferred dropped: the callback dropped with the last one.
+      let finalize = self.finalize.upgrade().and_then(|slot| {
+        slot
+          .write()
+          .unwrap_or_else(std::sync::PoisonError::into_inner)
+          .take()
+      });
+      if let Some(finalize) = finalize {
+        crate::bindgen_runtime::catch_unwind_safely(move || finalize(env));
+      }
     }
     // Lets the task finish (its next poll finds the slot done) instead of staying parked. The
     // waker comes from the executor, a custom one too, and may panic.
@@ -2537,6 +2608,9 @@ fn poll_task_slot(
   };
   let poll = inner.as_mut().poll(cx);
   if poll.is_ready() {
+    // Before the slot is done: a hook that finds it done then waits for the hand-off of the
+    // output (see `TaskSlot::wait_for_hand_off`).
+    slot.state.fetch_or(SLOT_READY, Ordering::AcqRel);
     // The guard drops the finished future, then marks the slot done.
     drop(guard);
     return poll;
@@ -2922,6 +2996,65 @@ mod task_slot_tests {
     assert_eq!(drops.lock().unwrap().len(), 1);
     assert_eq!(finalized.load(Ordering::SeqCst), 1);
   }
+
+  /// A slot whose future returned ready, and that output, which the settle has not handed off
+  /// yet: the hook finds the slot done.
+  fn ready_slot() -> (Slot, Arc<AtomicUsize>, Poll<ErasedOutput>) {
+    let (slot, finalized) = slot_with(std::future::ready(()));
+    let mut task = task(&slot);
+    let output = Pin::new(&mut task).poll(&mut Context::from_waker(Waker::noop()));
+    assert!(output.is_ready());
+    assert_eq!(
+      slot.state.load(Ordering::SeqCst),
+      SLOT_BUSY | SLOT_READY | SLOT_DONE
+    );
+    let no_deadline = || -> std::time::Instant { unreachable!("the slot is done: no wait") };
+    assert!(slot.claim_until(no_deadline, || unreachable!("no poll runs")));
+    (slot, finalized, output)
+  }
+
+  #[test]
+  fn teardown_releases_after_the_output_of_a_ready_future_is_handed_off() {
+    let (slot, finalized, output) = ready_slot();
+    let mut waits = 0;
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    slot.cancel_claimed_until(
+      ptr::null_mut(),
+      || deadline,
+      || {
+        waits += 1;
+        // The output may still borrow the instance: nothing is released yet.
+        assert_eq!(finalized.load(Ordering::SeqCst), 0);
+        // The settle queues (or drops) the output.
+        slot.state.fetch_or(SLOT_HANDED_OFF, Ordering::SeqCst);
+      },
+    );
+    assert_eq!(waits, 1);
+    assert_eq!(finalized.load(Ordering::SeqCst), 1);
+    drop(output);
+
+    // Handed off before the hook came: released at once.
+    let (slot, finalized, output) = ready_slot();
+    drop(output);
+    slot.state.fetch_or(SLOT_HANDED_OFF, Ordering::SeqCst);
+    slot.cancel_claimed_until(
+      ptr::null_mut(),
+      || -> std::time::Instant { unreachable!("handed off: no wait") },
+      || unreachable!("handed off: no wait"),
+    );
+    assert_eq!(finalized.load(Ordering::SeqCst), 1);
+  }
+
+  #[test]
+  fn teardown_leaves_the_borrows_held_when_the_hand_off_misses_the_budget() {
+    let (slot, finalized, output) = ready_slot();
+    let mut waits = 0;
+    // The budget is spent: the hook does not wait, and does not release.
+    slot.cancel_claimed_until(ptr::null_mut(), std::time::Instant::now, || waits += 1);
+    assert_eq!(waits, 1);
+    assert_eq!(finalized.load(Ordering::SeqCst), 0);
+    drop(output);
+  }
 }
 
 /// Shared future → Promise bridge behind [`execute_tokio_future`] and
@@ -2973,6 +3106,9 @@ fn execute_erased_future(
   // `#[napi]` class instances, so env teardown cancels it before their finalizers run (#3748).
   #[cfg(all(feature = "tokio_rt", not(target_family = "wasm")))]
   let mut task_slot: Option<std::sync::Arc<TaskSlot>> = None;
+  // The settle below marks the hand-off of the output in it (see `TaskSlot::wait_for_hand_off`).
+  #[cfg(not(target_family = "wasm"))]
+  let mut hand_off_slot: Option<std::sync::Arc<TaskSlot>> = None;
   #[cfg(not(target_family = "wasm"))]
   let fut = if cancel_on_teardown {
     let slot = std::sync::Arc::new(TaskSlot {
@@ -2984,6 +3120,7 @@ fn execute_erased_future(
       on_built_in_runtime: std::sync::atomic::AtomicBool::new(false),
     });
     deferred.cancel_on_teardown(slot.clone());
+    hand_off_slot = Some(slot.clone());
     #[cfg(feature = "tokio_rt")]
     {
       task_slot = Some(slot.clone());
@@ -3049,14 +3186,24 @@ fn execute_erased_future(
   let deferred_for_threadless = deferred.clone();
 
   // `fut` drops before `deferred` however the task ends (see `fut_then_settle`).
-  let inner = fut_then_settle(fut, deferred, move |output, deferred| match output {
-    Ok(settle) => deferred.resolve(move |env| {
-      settle(env.raw()).map(|v| unsafe { Unknown::from_raw_unchecked(env.raw(), v) })
-    }),
-    Err((e, unused_resolver)) => {
-      deferred.reject(e);
-      // After the rejection is queued, so that a panic in its drop does not replace the error.
-      drop(unused_resolver);
+  let inner = fut_then_settle(fut, deferred, move |output, deferred| {
+    match output {
+      Ok(settle) => deferred.resolve(move |env| {
+        settle(env.raw()).map(|v| unsafe { Unknown::from_raw_unchecked(env.raw(), v) })
+      }),
+      Err((e, unused_resolver)) => {
+        deferred.reject(e);
+        // After the rejection is queued, so that a panic in its drop does not replace the error.
+        drop(unused_resolver);
+      }
+    }
+    // The output is queued to JavaScript or dropped: the env teardown hook may release the
+    // borrows it could hold.
+    #[cfg(not(target_family = "wasm"))]
+    if let Some(slot) = hand_off_slot {
+      slot
+        .state
+        .fetch_or(SLOT_HANDED_OFF, std::sync::atomic::Ordering::AcqRel);
     }
   });
 
