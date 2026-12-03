@@ -19,6 +19,14 @@
 // * dispose-handle, dispose-err: the futures borrow instances disposed (`[Symbol.dispose]()`)
 //   during the call, so their finalize waits for the borrows; the teardown releases them from
 //   its cleanup hook, where the finalize makes a handle, or returns an error that is thrown.
+// * external-pending: the futures borrow `External`s (`&External<T>`) and wait at the gate; the
+//   teardown drops them, then frees each payload.
+// * external-stuck: one future borrows an `External` and blocks inside a poll that reads the
+//   payload once it returns, after the teardown stopped waiting: the payload is kept (leaked),
+//   and the late read sees it alive.
+// * external-ref: class instances each hold an `ExternalRef` made after them, so the teardown
+//   finalizes the external while the `ExternalRef` still borrows it; the instance's finalizer
+//   then drops the payload on the worker thread.
 // Prints one line, `issue-3748 <json>`.
 import { writeSync } from 'node:fs'
 import {
@@ -37,7 +45,11 @@ const MODES = [
   'spawn-on-drop',
   'dispose-handle',
   'dispose-err',
+  'external-pending',
+  'external-stuck',
+  'external-ref',
 ]
+const EXTERNAL_MODES = ['external-pending', 'external-stuck', 'external-ref']
 // The teardown hooks wait at most this long per env teardown, for all polls together.
 const TEARDOWN_BUDGET_MS = 100
 const NEW_INSTANCES = 5000
@@ -75,6 +87,19 @@ if (!isMainThread) {
       void disposable.wait()
       disposable[Symbol.dispose]()
     }
+  } else if (mode === 'external-pending') {
+    for (let i = 0; i < n; i++) {
+      void native.issue3748WaitExternal(native.issue3748CreateExternal())
+    }
+  } else if (mode === 'external-stuck') {
+    void native.issue3748ReadExternalInPoll(native.issue3748CreateExternal())
+  } else if (mode === 'external-ref') {
+    globalThis.holders = []
+    for (let i = 0; i < n; i++) {
+      const holder = new native.Issue3748ExternalHolder()
+      holder.hold()
+      globalThis.holders.push(holder)
+    }
   } else if (mode === 'pending') {
     for (let i = 0; i < n; i++) {
       void new native.Issue3748Pending().wait()
@@ -105,11 +130,16 @@ if (!isMainThread) {
   const total =
     mode === 'pending'
       ? KINDS * n
-      : mode === 'spawn-on-drop' || mode.startsWith('dispose-')
+      : mode === 'spawn-on-drop' ||
+          mode.startsWith('dispose-') ||
+          mode === 'external-pending' ||
+          mode === 'external-ref'
         ? n
         : mode === 'stuck-polls'
           ? k
           : 1
+  // How many futures the mode starts: external-ref starts none.
+  const futures = mode === 'external-ref' ? 0 : total
   const counters = () => native.issue3748Counters()
 
   const worker = new Worker(new URL(import.meta.url), {
@@ -124,7 +154,9 @@ if (!isMainThread) {
   if (
     mode === 'pending' ||
     mode === 'spawn-on-drop' ||
-    mode.startsWith('dispose-')
+    mode.startsWith('dispose-') ||
+    mode === 'external-pending' ||
+    mode === 'external-ref'
   ) {
     await worker.terminate()
   } else {
@@ -153,7 +185,7 @@ if (!isMainThread) {
 
   // No future may run on: open the gate and give them time.
   native.issue3748OpenGate(total)
-  const settled = await until(() => counters().futuresDropped >= total)
+  const settled = await until(() => counters().futuresDropped >= futures)
   if (mode === 'spawn-on-drop') {
     await until(
       () =>
@@ -169,6 +201,10 @@ if (!isMainThread) {
     // clearly longer than one (K >= 4: at least 300 ms of room for a slow machine).
     report.teardownWaitBounded =
       hooksMs >= 0 && (k < 4 || hooksMs < k * TEARDOWN_BUDGET_MS)
+  }
+  if (EXTERNAL_MODES.includes(mode)) {
+    // Payloads dropped by the end; the new class instances above are all kept.
+    report.droppedAtEnd = after.dropped
   }
   writeSync(
     1,

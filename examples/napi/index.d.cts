@@ -629,6 +629,15 @@ export declare class Issue3748Disposable {
   wait(): Promise<number>
 }
 
+/**
+ * Holds an `ExternalRef` made after the instance. Env teardown finalizes the newer external
+ * first, while the `ExternalRef` in this instance still borrows it.
+ */
+export declare class Issue3748ExternalHolder {
+  constructor()
+  hold(): void
+}
+
 export declare class Issue3748Pending {
   constructor()
   wait(): Promise<number>
@@ -2041,6 +2050,8 @@ export interface Issue3748Counters {
   disposeHandlesMade: number
 }
 
+export declare function issue3748CreateExternal(): ExternalObject<Issue3748Payload>
+
 /** How many futures block inside `block_in_poll` now. */
 export declare function issue3748InPoll(): number
 
@@ -2054,6 +2065,12 @@ export declare function issue3748MarkTeardown(last: boolean): void
 
 /** Lets `permits` waiting futures go on. */
 export declare function issue3748OpenGate(permits: number): void
+
+/**
+ * Blocks a runtime thread inside its first poll until `issue3748_release_poll`, then reads the
+ * payload in the same poll and completes.
+ */
+export declare function issue3748ReadExternalInPoll(ext: ExternalObject<Issue3748Payload>): Promise<number>
 
 /** Lets the poll blocked in `block_in_poll` return. */
 export declare function issue3748ReleasePoll(): void
@@ -2071,6 +2088,9 @@ export declare function issue3748RuntimeWorkers(): Promise<number>
 export declare function issue3748TeardownHooksMs(): number
 
 export declare function issue3748WaitArg(pending: Issue3748Pending): Promise<number>
+
+/** Waits at the gate, then reads the payload. */
+export declare function issue3748WaitExternal(ext: ExternalObject<Issue3748Payload>): Promise<number>
 
 export declare function joinPath(path: string, segment: string): string
 

@@ -3,6 +3,9 @@
 //! be cancelled (dropped) first, so the finalizer frees the instance on its own thread with the
 //! env alive, and no future body runs after that.
 //!
+//! The same holds for an `External` that a future borrows (`&External<T>`): its payload is freed
+//! only after the borrow is released.
+//!
 //! The futures wait on a process-wide gate, or block inside one poll. Each future copies its
 //! instance id before it waits, and checks the drop log before it reads `self` again, so a freed
 //! instance is counted without reading freed memory.
@@ -189,16 +192,22 @@ impl Drop for SpawnOnDrop {
 
 /// Reads `pending` unless it was dropped meanwhile.
 fn read_after_wait(id: u32, pending: &Issue3748Pending) -> u32 {
+  read_tag_after_wait(id, || pending.tag)
+}
+
+/// Reads a tag with `read` unless the value with `id` was dropped meanwhile.
+fn read_tag_after_wait(id: u32, read: impl FnOnce() -> u32) -> u32 {
   if was_dropped(id) {
-    // Use after free: `pending` points to freed memory. Do not read it.
+    // Use after free: the value is freed memory. Do not read it.
     RESUMED_AFTER_DROP.fetch_add(1, Ordering::SeqCst);
     return 0;
   }
-  if pending.tag != TAG {
+  let tag = read();
+  if tag != TAG {
     TAG_MISMATCH.fetch_add(1, Ordering::SeqCst);
   }
   RESUMED.fetch_add(1, Ordering::SeqCst);
-  pending.tag
+  tag
 }
 
 /// Waits at the gate, then reads `pending`.
@@ -345,6 +354,86 @@ impl Issue3748Disposable {
 pub async fn issue3748_wait_arg(pending: &Issue3748Pending) -> u32 {
   let id = pending.id;
   wait_then_read(id, pending).await
+}
+
+/// The payload of an `External` that an `async fn` or an `ExternalRef` borrows. Its drop is
+/// logged like an `Issue3748Pending` drop, and counted as on the owner thread when it runs there.
+pub struct Issue3748Payload {
+  id: u32,
+  tag: u32,
+  owner: ThreadId,
+}
+
+impl Issue3748Payload {
+  fn new() -> Self {
+    Self {
+      id: NEXT_ID.fetch_add(1, Ordering::SeqCst),
+      tag: TAG,
+      owner: std::thread::current().id(),
+    }
+  }
+}
+
+impl Drop for Issue3748Payload {
+  fn drop(&mut self) {
+    DROPPED_IDS.lock().unwrap().insert(self.id);
+    DROPPED.fetch_add(1, Ordering::SeqCst);
+    if std::thread::current().id() == self.owner {
+      FINALIZED_ON_OWNER_THREAD.fetch_add(1, Ordering::SeqCst);
+    }
+  }
+}
+
+#[napi]
+pub fn issue3748_create_external() -> External<Issue3748Payload> {
+  External::new(Issue3748Payload::new())
+}
+
+/// Waits at the gate, then reads the payload.
+#[napi]
+pub async fn issue3748_wait_external(ext: &External<Issue3748Payload>) -> u32 {
+  let id = ext.id;
+  let _guard = FutureGuard(id);
+  STARTED.fetch_add(1, Ordering::SeqCst);
+  pass_gate().await;
+  read_tag_after_wait(id, || ext.tag)
+}
+
+/// Blocks a runtime thread inside its first poll until `issue3748_release_poll`, then reads the
+/// payload in the same poll and completes.
+#[napi]
+pub async fn issue3748_read_external_in_poll(ext: &External<Issue3748Payload>) -> u32 {
+  let id = ext.id;
+  let _guard = FutureGuard(id);
+  STARTED.fetch_add(1, Ordering::SeqCst);
+  IN_POLL.fetch_add(1, Ordering::SeqCst);
+  while !RELEASE_POLL.load(Ordering::SeqCst) {
+    std::thread::sleep(Duration::from_millis(1));
+  }
+  IN_POLL.fetch_sub(1, Ordering::SeqCst);
+  read_tag_after_wait(id, || ext.tag)
+}
+
+/// Holds an `ExternalRef` made after the instance. Env teardown finalizes the newer external
+/// first, while the `ExternalRef` in this instance still borrows it.
+#[napi]
+pub struct Issue3748ExternalHolder {
+  ext: Option<ExternalRef<Issue3748Payload>>,
+}
+
+#[napi]
+impl Issue3748ExternalHolder {
+  #[napi(constructor)]
+  pub fn new() -> Self {
+    Self { ext: None }
+  }
+
+  #[napi]
+  pub fn hold(&mut self, env: &Env) -> Result<()> {
+    self.ext = Some(ExternalRef::new(env, Issue3748Payload::new())?);
+    STARTED.fetch_add(1, Ordering::SeqCst);
+    Ok(())
+  }
 }
 
 #[napi(object)]

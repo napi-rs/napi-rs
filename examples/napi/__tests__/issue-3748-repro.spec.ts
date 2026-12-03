@@ -112,6 +112,35 @@ const EXPECTED = {
     finalizedOnOwnerThread: 0,
     futuresDroppedAtTerminate: 0,
   },
+  // N futures borrow `External`s (`&External<T>`): each is dropped, then its payload is freed.
+  'external-pending': {
+    droppedAtEnd: N,
+    ...NOTHING_RAN_AFTER,
+    droppedAtTerminate: N,
+    finalizedOnOwnerThread: N,
+    futuresDroppedAtTerminate: N,
+  },
+  // The poll that borrows an `External` returns only after the teardown stopped waiting: the
+  // external is finalized meanwhile, but its payload is kept (leaked), so the poll's late read
+  // sees it alive. Before #3748 the finalizer freed it under the borrow.
+  'external-stuck': {
+    droppedAtEnd: 0,
+    ...NOTHING_RAN_AFTER,
+    resumed: 1,
+    droppedAtTerminate: 0,
+    finalizedOnOwnerThread: 0,
+    futuresDroppedAtTerminate: 0,
+  },
+  // N instances each hold an `ExternalRef` to a newer external. Node finalizes newest first, so
+  // the teardown finalizes the external while the `ExternalRef` still borrows it: the payload is
+  // kept, and the instance's finalizer then drops it on the worker thread (not leaked).
+  'external-ref': {
+    droppedAtEnd: N,
+    ...NOTHING_RAN_AFTER,
+    droppedAtTerminate: N,
+    finalizedOnOwnerThread: N,
+    futuresDroppedAtTerminate: 0,
+  },
 } as const
 
 // mid-poll on a machine that does not run the poll's thread for the teardown's whole 100 ms
@@ -126,7 +155,7 @@ const MID_POLL_GAVE_UP = {
 
 for (const [mode, expected] of Object.entries(EXPECTED)) {
   test.skipIf(Boolean(process.env.WASI_TEST))(
-    `worker teardown cancels async fns that borrow class instances: ${mode}`,
+    `worker teardown cancels async fns that borrow class instances or externals: ${mode}`,
     (t) => {
       const { result, output, report } = run(mode)
       t.is(result.error, undefined, result.error?.stack)

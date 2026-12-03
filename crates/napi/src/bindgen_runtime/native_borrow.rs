@@ -1565,6 +1565,12 @@ pub(crate) fn schedule_or_defer_dispose(
 /// here). They are `!Send`, so at teardown they live on this dying thread, mostly in
 /// other instances finalized in the same teardown, in no fixed order: deferring for
 /// them would leak every instance another instance refers to.
+///
+/// The `napi_create_external` finalizer (`finalize_external_payload`) uses it the
+/// same way for `External<T>` payloads, borrowed by `&External<T>` arguments and by
+/// `ExternalRef<T>`. An `ExternalRef<T>` releases its borrow with its env, so one
+/// that an instance finalized later in the same teardown holds drops the payload
+/// there.
 pub(crate) fn defer_finalize_while_held(
   env: sys::napi_env,
   ptr: *mut c_void,
@@ -1577,7 +1583,8 @@ pub(crate) fn defer_finalize_while_held(
   };
   if state.pending_dispose.is_some() {
     // Unreachable for a wrapped instance: a deferred `[Symbol.dispose]()` removed
-    // the wrap, and with it this finalizer. The stored finalize owns `ptr`.
+    // the wrap, and with it this finalizer. An external is finalized once. The
+    // stored finalize owns `ptr`.
     return true;
   }
   if state.shared == 0 && !state.exclusive && state.dispose_pins == 0 {
