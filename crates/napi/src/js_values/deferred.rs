@@ -1109,13 +1109,19 @@ impl Clone for DeferredInner {
 /// function is released. Unreleased, it is ref'd and keeps the event loop alive for ever, and
 /// Node >= 24.13.1 / 25.4 / 26 leaks it at env teardown.
 ///
-/// The settle-time callback stays here: the `finalize_callback` field drops after this function,
-/// so after the unlock, on this thread, without running, as before the abandon existed. Nothing
-/// user-owned goes into the item (a rejection carries a tag, its error is built on the JavaScript
-/// thread): no host promises to deliver an item queued after its env stopped running. Deno 2.6.1
-/// does not run the env cleanup hooks of a busy worker that is terminated, so the teardown hook
-/// never empties the slot; the call then returns `napi_ok` and the item is never delivered nor
-/// freed.
+/// The settle-time callback is dropped here, on this thread, without running, as before the
+/// abandon existed, and before the item is queued: a rejection handler must not find the borrows
+/// it releases still held. It is taken only while the slot still holds the threadsafe function
+/// (no settle was queued, and none can be: this is the last clone), and dropped with the lock
+/// released. Between that check and the take the env teardown hook may run: it takes the
+/// threadsafe function, and the task cancel it runs may take the callback first (one take wins,
+/// under the callback's lock).
+///
+/// Nothing user-owned goes into the item (a rejection carries a tag, its error is built on the
+/// JavaScript thread): no host promises to deliver an item queued after its env stopped running.
+/// Deno 2.6.1 does not run the env cleanup hooks of a busy worker that is terminated, so the
+/// teardown hook never empties the slot; the call then returns `napi_ok` and the item is never
+/// delivered nor freed.
 ///
 /// The lock is held across the queue call, like a settle, so the env teardown hook and the
 /// finalize callback (which take it) cannot let the host free the threadsafe function meanwhile.
@@ -1133,6 +1139,28 @@ impl Drop for DeferredInner {
     if self.handle.owners.fetch_sub(1, Ordering::AcqRel) != 1 {
       return;
     }
+    let pending = self
+      .handle
+      .pending_tsfn
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner);
+    if pending.is_none() {
+      // Settled, or the env teardown hook or the finalize callback ran: the env may be gone. A
+      // queued settle owns the settle-time callback: leave it in the slot.
+      return;
+    }
+    drop(pending);
+    // The promise is still pending, and no clone is left to settle it: nothing will run the
+    // settle-time callback. Drop it now, before the rejection below is queued, so the borrows it
+    // holds (a generated `async fn`'s `NativeBorrowScopeRelease`) are released before JavaScript
+    // can see the rejection: a `&mut self` call in a rejection handler must not find them.
+    // Dropped without the lock: its drop runs code that is not ours.
+    let callback = self
+      .finalize_callback
+      .write()
+      .unwrap_or_else(PoisonError::into_inner)
+      .take();
+    drop(callback);
     let mut pending = self
       .handle
       .pending_tsfn
@@ -1690,5 +1718,96 @@ mod abandon_action_tests {
         "on_owner={on_owner} origin={origin} is_deferred={is_deferred} exception_pending={exception_pending}",
       );
     }
+  }
+}
+
+/// The order of the abandon in the `Drop` of the last [`DeferredInner`], with a fake queue call:
+/// no napi call is made (the drop runs on a thread other than the deferred's, with the item
+/// accepted).
+#[cfg(all(test, not(target_family = "wasm")))]
+mod abandon_order_tests {
+  use super::*;
+
+  /// What the fake queue call saw: 0 not called, 1 the callback was already dropped, 2 it was not.
+  static QUEUED: AtomicU8 = AtomicU8::new(0);
+  static CALLBACK_DROPPED: AtomicBool = AtomicBool::new(false);
+
+  struct SetOnDrop;
+
+  impl Drop for SetOnDrop {
+    fn drop(&mut self) {
+      CALLBACK_DROPPED.store(true, Ordering::SeqCst);
+    }
+  }
+
+  unsafe fn fake_queue(
+    _tsfn: sys::napi_threadsafe_function,
+    _target: SettleTarget,
+    _trace: MaybeTrace,
+    _reason: Option<AbandonReason>,
+  ) -> sys::napi_status {
+    let seen = if CALLBACK_DROPPED.load(Ordering::SeqCst) {
+      1
+    } else {
+      2
+    };
+    QUEUED.store(seen, Ordering::SeqCst);
+    sys::Status::napi_ok
+  }
+
+  /// The last clone of a deferred that `owner_thread` made, its slot holding `tsfn`, and its
+  /// settle-time callback slot holding a callback that sets `CALLBACK_DROPPED` when dropped.
+  #[allow(clippy::arc_with_non_send_sync)]
+  fn last_clone(tsfn: Option<sys::napi_threadsafe_function>) -> (DeferredInner, FinalizeCallback) {
+    let owner_thread = std::thread::spawn(|| std::thread::current().id())
+      .join()
+      .unwrap();
+    let handle = Arc::new(DeferredHandle {
+      pending_tsfn: Mutex::new(tsfn),
+      owners: AtomicUsize::new(1),
+      env: ptr::null_mut(),
+      owner_thread,
+      origin: AtomicU8::new(ORIGIN_TASK_RETURNED),
+      teardown_cancel: std::sync::OnceLock::new(),
+    });
+    let guard = SetOnDrop;
+    let callback: Box<dyn FnOnce(sys::napi_env)> = Box::new(move |_| drop(guard));
+    let finalize_callback: FinalizeCallback = Arc::new(RwLock::new(Some(callback)));
+    let inner = DeferredInner {
+      handle,
+      target: SettleTarget::Deferred(ptr::null_mut()),
+      #[cfg(feature = "deferred_trace")]
+      trace: None,
+      finalize_callback: finalize_callback.clone(),
+      abandon: fake_queue,
+    };
+    (inner, finalize_callback)
+  }
+
+  /// One test: the two cases share the statics.
+  #[test]
+  fn abandon_drops_the_callback_before_queuing_and_leaves_a_settles() {
+    // Dropped unsettled on another thread: the rejection is queued after the settle-time
+    // callback (and the borrows it holds) is gone.
+    let (inner, slot) = last_clone(Some(0x1000usize as sys::napi_threadsafe_function));
+    drop(inner);
+    assert_eq!(
+      QUEUED.load(Ordering::SeqCst),
+      1,
+      "queued before the callback dropped"
+    );
+    assert!(CALLBACK_DROPPED.load(Ordering::SeqCst));
+    assert!(slot.read().unwrap().is_none());
+
+    // Settled: the queued settle (here `slot`) owns the callback, which stays in the slot.
+    QUEUED.store(0, Ordering::SeqCst);
+    CALLBACK_DROPPED.store(false, Ordering::SeqCst);
+    let (inner, slot) = last_clone(None);
+    drop(inner);
+    assert_eq!(QUEUED.load(Ordering::SeqCst), 0);
+    assert!(!CALLBACK_DROPPED.load(Ordering::SeqCst));
+    assert!(slot.read().unwrap().is_some());
+    drop(slot);
+    assert!(CALLBACK_DROPPED.load(Ordering::SeqCst));
   }
 }
