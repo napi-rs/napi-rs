@@ -59,7 +59,8 @@ const EXPECTED = {
     finalizedOnOwnerThread: 3 * N,
     futuresDroppedAtTerminate: 3 * N,
   },
-  // A runtime thread is inside a poll of the future: the teardown waits for it.
+  // A runtime thread is inside a poll of the future: the teardown waits for it (see
+  // `MID_POLL_GAVE_UP` for a machine too slow to return the poll within the wait).
   'mid-poll': {
     ...NOTHING_RAN_AFTER,
     droppedAtTerminate: 1,
@@ -75,6 +76,14 @@ const EXPECTED = {
     futuresDroppedAtTerminate: N,
     spawnedCleanups: N,
   },
+  // K stuck polls share the env's one wait: the teardown hooks take about one wait, not K.
+  'stuck-polls': {
+    teardownWaitBounded: true,
+    ...NOTHING_RAN_AFTER,
+    droppedAtTerminate: 0,
+    finalizedOnOwnerThread: 0,
+    futuresDroppedAtTerminate: 0,
+  },
   // The poll does not return within the wait: the instance is kept (leaked), and the poll
   // drops the future when it returns.
   'stuck-poll': {
@@ -85,6 +94,16 @@ const EXPECTED = {
   },
 } as const
 
+// mid-poll on a machine that does not run the poll's thread for the teardown's whole 100 ms
+// wait: the teardown gives up as in stuck-poll. The poll then drops the future, before or after
+// the terminate returned. Safe all the same; the wait itself is covered by the unit test
+// `teardown_waits_for_a_poll_on_another_thread`.
+const MID_POLL_GAVE_UP = {
+  ...NOTHING_RAN_AFTER,
+  droppedAtTerminate: 0,
+  finalizedOnOwnerThread: 0,
+}
+
 for (const [mode, expected] of Object.entries(EXPECTED)) {
   test.skipIf(Boolean(process.env.WASI_TEST))(
     `worker teardown cancels async fns that borrow class instances: ${mode}`,
@@ -93,6 +112,13 @@ for (const [mode, expected] of Object.entries(EXPECTED)) {
       t.is(result.error, undefined, result.error?.stack)
       t.is(result.signal, null, output)
       t.is(result.status, 0, output)
+      if (mode === 'mid-poll' && report?.droppedAtTerminate === 0) {
+        t.log('the poll ran past the teardown wait: the teardown gave up')
+        const { futuresDroppedAtTerminate, ...rest } = report
+        t.true([0, 1].includes(futuresDroppedAtTerminate), output)
+        t.deepEqual(rest, MID_POLL_GAVE_UP, output)
+        return
+      }
       t.deepEqual(report, expected, output)
     },
   )

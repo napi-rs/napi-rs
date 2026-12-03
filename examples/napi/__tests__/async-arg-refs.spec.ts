@@ -44,6 +44,8 @@ const EXPECTED = {
   shutdown: {
     rejected: 2 * N,
     reasons: ['task was cancelled before completion'],
+    // The borrows are released when the task drops, before the rejection handlers run.
+    mutableInRejection: { ok: 2 * N, failed: [] },
     holdersFreedWhileAlive: 2 * N,
     buffersFreedWhileAlive: N,
     results: [],
@@ -53,6 +55,7 @@ const EXPECTED = {
   settle: {
     rejected: 0,
     reasons: [],
+    mutableInRejection: { ok: 0, failed: [] },
     holdersFreedWhileAlive: 2 * N,
     buffersFreedWhileAlive: 2 * N,
     results: [1024, 64 * 1024, 1024 + 64 * 1024],
@@ -62,6 +65,7 @@ const EXPECTED = {
   'conversion-error': {
     rejected: 0,
     reasons: [],
+    mutableInRejection: { ok: 0, failed: [] },
     holdersFreedWhileAlive: N,
     buffersFreedWhileAlive: 0,
     results: [],

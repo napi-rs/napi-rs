@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::task::{Poll, Waker};
 use std::thread::ThreadId;
+use std::time::{Duration, Instant};
 
 use napi::bindgen_prelude::*;
 
@@ -27,10 +28,12 @@ static DROPPED: AtomicU32 = AtomicU32::new(0);
 static FINALIZED_ON_OWNER_THREAD: AtomicU32 = AtomicU32::new(0);
 static FUTURES_DROPPED: AtomicU32 = AtomicU32::new(0);
 static FUTURES_DROPPED_AFTER_INSTANCE: AtomicU32 = AtomicU32::new(0);
-static IN_POLL: AtomicBool = AtomicBool::new(false);
+static IN_POLL: AtomicU32 = AtomicU32::new(0);
 static RELEASE_POLL: AtomicBool = AtomicBool::new(false);
 static RELEASE_POLL_ON_TEARDOWN: AtomicBool = AtomicBool::new(false);
 static TEARDOWN_STARTED: AtomicBool = AtomicBool::new(false);
+/// When the env cleanup hooks of `issue3748_mark_teardown` ran: (first, last).
+static TEARDOWN_MARKS: Mutex<(Option<Instant>, Option<Instant>)> = Mutex::new((None, None));
 static SPAWNED_CLEANUPS: AtomicU32 = AtomicU32::new(0);
 static SPAWN_IN_DROP_PANICKED: AtomicU32 = AtomicU32::new(0);
 static DROPPED_IDS: LazyLock<Mutex<HashSet<u32>>> = LazyLock::new(Default::default);
@@ -70,46 +73,76 @@ pub fn issue3748_open_gate(permits: u32) {
 /// pending.
 async fn block_in_poll() {
   poll_fn(|_| {
-    IN_POLL.store(true, Ordering::SeqCst);
+    IN_POLL.fetch_add(1, Ordering::SeqCst);
     let mut teardown_seen = None;
     loop {
       if RELEASE_POLL.load(Ordering::SeqCst) {
         break;
       }
-      if teardown_seen.is_none()
-        && RELEASE_POLL_ON_TEARDOWN.load(Ordering::SeqCst)
-        && TEARDOWN_STARTED.load(Ordering::SeqCst)
+      if RELEASE_POLL_ON_TEARDOWN.load(Ordering::SeqCst) && TEARDOWN_STARTED.load(Ordering::SeqCst)
       {
-        teardown_seen = Some(std::time::Instant::now());
+        // Long enough for the teardown hook of this call, which runs right after the hook that
+        // started the teardown, to find the poll running; well inside its 100 ms budget. Spins
+        // from here: a sleep can take 15 ms on Windows.
+        let seen = *teardown_seen.get_or_insert_with(Instant::now);
+        if seen.elapsed() >= Duration::from_millis(20) {
+          break;
+        }
+        std::thread::yield_now();
+        continue;
       }
-      // Long enough for the teardown hook that cancels this call to find the poll running,
-      // far below the hook's 1 s wait.
-      if teardown_seen.is_some_and(|seen| seen.elapsed() >= std::time::Duration::from_millis(100)) {
-        break;
-      }
-      std::thread::sleep(std::time::Duration::from_millis(1));
+      std::thread::sleep(Duration::from_millis(1));
     }
-    IN_POLL.store(false, Ordering::SeqCst);
+    IN_POLL.fetch_sub(1, Ordering::SeqCst);
     Poll::<()>::Pending
   })
   .await
 }
 
-/// Makes the poll blocked in `block_in_poll` return 100 ms after this env's teardown started. The
-/// env cleanup hook registered here runs before the hooks of calls made earlier (they run last
-/// in, first out), so the call's own teardown hook finds the poll running and waits for it.
+/// Makes the poll blocked in `block_in_poll` return 20 ms after this env's teardown started
+/// (see `issue3748_mark_teardown`).
 #[napi]
-pub fn issue3748_release_poll_on_teardown(env: Env) -> Result<()> {
+pub fn issue3748_release_poll_on_teardown() {
   RELEASE_POLL_ON_TEARDOWN.store(true, Ordering::SeqCst);
-  env.add_env_cleanup_hook((), |_| {
-    TEARDOWN_STARTED.store(true, Ordering::SeqCst);
+}
+
+/// Adds an env cleanup hook that records when it ran, as the first (`last == false`) or the last
+/// mark. Hooks run last in, first out: one added after some calls runs before their teardown
+/// hooks, one added before them runs after. The first mark also starts the poll release of
+/// `issue3748_release_poll_on_teardown`.
+#[napi]
+pub fn issue3748_mark_teardown(env: Env, last: bool) -> Result<()> {
+  env.add_env_cleanup_hook((), move |_| {
+    let now = Instant::now();
+    let mut marks = TEARDOWN_MARKS.lock().unwrap();
+    if last {
+      marks.1 = Some(now);
+    } else {
+      marks.0 = Some(now);
+      TEARDOWN_STARTED.store(true, Ordering::SeqCst);
+    }
   })?;
   Ok(())
 }
 
-/// Whether a future blocks inside `block_in_poll` now.
+/// Milliseconds between the first and the last teardown mark, or -1.
 #[napi]
-pub fn issue3748_in_poll() -> bool {
+pub fn issue3748_teardown_hooks_ms() -> f64 {
+  match *TEARDOWN_MARKS.lock().unwrap() {
+    (Some(first), Some(last)) => last.saturating_duration_since(first).as_secs_f64() * 1000.0,
+    _ => -1.0,
+  }
+}
+
+/// The worker threads of the async runtime: at most this many polls can block at once.
+#[napi]
+pub async fn issue3748_runtime_workers() -> u32 {
+  tokio::runtime::Handle::current().metrics().num_workers() as u32
+}
+
+/// How many futures block inside `block_in_poll` now.
+#[napi]
+pub fn issue3748_in_poll() -> u32 {
   IN_POLL.load(Ordering::SeqCst)
 }
 

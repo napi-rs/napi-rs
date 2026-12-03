@@ -8,9 +8,12 @@
 // Usage: node <this file> <addon> <mode> [calls per kind]
 // * pending: the futures wait at a gate, opened after the terminate.
 // * mid-poll: one future blocks a runtime thread inside a poll at the terminate; the poll
-//   returns 100 ms after the worker's teardown started, and the teardown waits for it.
-// * stuck-poll: the same, but the poll returns only after the teardown stopped waiting (1 s):
-//   the instance is kept (leaked), and the poll drops the future when it returns.
+//   returns 20 ms after the worker's teardown started, and the teardown waits for it (it waits
+//   up to 100 ms per env teardown; a machine too slow for that gives up as in stuck-poll).
+// * stuck-poll: the same, but the poll returns only after the teardown stopped waiting: the
+//   instance is kept (leaked), and the poll drops the future when it returns.
+// * stuck-polls: K = min(8, runtime worker threads) such polls. They share the env's one wait,
+//   so the teardown hooks take about 100 ms in total, not K * 100 ms.
 // * spawn-on-drop: the futures hold a value whose drop spawns a task on the async runtime (a
 //   pooled connection returning to its pool); the teardown drops them with the runtime entered.
 // Prints one line, `issue-3748 <json>`.
@@ -23,7 +26,15 @@ import {
 } from 'node:worker_threads'
 
 const KINDS = 3
-const MODES = ['pending', 'mid-poll', 'stuck-poll', 'spawn-on-drop']
+const MODES = [
+  'pending',
+  'mid-poll',
+  'stuck-poll',
+  'stuck-polls',
+  'spawn-on-drop',
+]
+// The teardown hooks wait at most this long per env teardown, for all polls together.
+const TEARDOWN_BUDGET_MS = 100
 const NEW_INSTANCES = 5000
 
 function load(addon) {
@@ -44,8 +55,10 @@ async function until(done) {
 }
 
 if (!isMainThread) {
-  const { addon, mode, n } = workerData
+  const { addon, mode, n, k } = workerData
   const native = load(addon)
+  // Runs after the teardown hooks of the calls below.
+  native.issue3748MarkTeardown(true)
   // Kept unhandled on purpose: the worker is terminated before any of them settles.
   if (mode === 'spawn-on-drop') {
     for (let i = 0; i < n; i++) {
@@ -58,11 +71,16 @@ if (!isMainThread) {
       void native.issue3748WaitArg(new native.Issue3748Pending())
     }
   } else {
-    void new native.Issue3748Pending().waitInPoll()
+    const polls = mode === 'stuck-polls' ? k : 1
+    for (let i = 0; i < polls; i++) {
+      void new native.Issue3748Pending().waitInPoll()
+    }
     if (mode === 'mid-poll') {
       native.issue3748ReleasePollOnTeardown()
     }
   }
+  // Runs before the teardown hooks of the calls above.
+  native.issue3748MarkTeardown(false)
   parentPort.postMessage('calls made')
   setInterval(() => {}, 1000)
 } else {
@@ -71,13 +89,20 @@ if (!isMainThread) {
     throw new Error(`unknown mode ${mode}, expected one of ${MODES.join(', ')}`)
   }
   const n = Number(nArg ?? 1)
-  const total =
-    mode === 'pending' ? KINDS * n : mode === 'spawn-on-drop' ? n : 1
   const native = load(addon)
+  const k = Math.min(8, await native.issue3748RuntimeWorkers())
+  const total =
+    mode === 'pending'
+      ? KINDS * n
+      : mode === 'spawn-on-drop'
+        ? n
+        : mode === 'stuck-polls'
+          ? k
+          : 1
   const counters = () => native.issue3748Counters()
 
   const worker = new Worker(new URL(import.meta.url), {
-    workerData: { addon, mode, n },
+    workerData: { addon, mode, n, k },
   })
   await new Promise((resolve, reject) => {
     worker.once('message', resolve)
@@ -87,16 +112,15 @@ if (!isMainThread) {
   let started = await until(() => counters().started >= total)
   if (mode === 'pending' || mode === 'spawn-on-drop') {
     await worker.terminate()
-  } else if (mode === 'mid-poll') {
-    started = started && (await until(() => native.issue3748InPoll()))
-    // The poll returns while the teardown waits for it.
-    await worker.terminate()
   } else {
-    started = started && (await until(() => native.issue3748InPoll()))
-    // The teardown stops waiting for the poll after 1 s, and the worker exits.
+    // Every poll blocks now.
+    started = started && (await until(() => native.issue3748InPoll() >= total))
+    // mid-poll: the poll returns while the teardown waits for it. stuck-poll(s): the teardown
+    // stops waiting, and the worker exits.
     await worker.terminate()
   }
   const atTerminate = counters()
+  const hooksMs = native.issue3748TeardownHooksMs()
   native.issue3748ReleasePoll()
 
   // New instances on this thread may get the addresses of freed ones.
@@ -123,9 +147,18 @@ if (!isMainThread) {
   }
   await sleep(50)
   const after = counters()
+  writeSync(2, `issue-3748 teardown hooks: ${hooksMs.toFixed(1)} ms, k ${k}\n`)
+  const report = {}
+  if (mode === 'stuck-polls') {
+    // One wait for all K polls (about 100 ms), never K waits. Checked only where K waits are
+    // clearly longer than one (K >= 4: at least 300 ms of room for a slow machine).
+    report.teardownWaitBounded =
+      hooksMs >= 0 && (k < 4 || hooksMs < k * TEARDOWN_BUDGET_MS)
+  }
   writeSync(
     1,
     `issue-3748 ${JSON.stringify({
+      ...report,
       started,
       settled,
       droppedAtTerminate: atTerminate.dropped,

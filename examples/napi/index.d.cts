@@ -117,6 +117,8 @@ export declare class ArgRefHolder {
   pendingForever(): Promise<number>
   /** An async `&self` method that resolves at once. */
   resolveNow(): Promise<number>
+  /** A `&mut self` method: it throws while another call still borrows the holder. */
+  touch(): number
 }
 
 export declare class Asset {
@@ -2024,8 +2026,16 @@ export interface Issue3748Counters {
   spawnInDropPanicked: number
 }
 
-/** Whether a future blocks inside `block_in_poll` now. */
-export declare function issue3748InPoll(): boolean
+/** How many futures block inside `block_in_poll` now. */
+export declare function issue3748InPoll(): number
+
+/**
+ * Adds an env cleanup hook that records when it ran, as the first (`last == false`) or the last
+ * mark. Hooks run last in, first out: one added after some calls runs before their teardown
+ * hooks, one added before them runs after. The first mark also starts the poll release of
+ * `issue3748_release_poll_on_teardown`.
+ */
+export declare function issue3748MarkTeardown(last: boolean): void
 
 /** Lets `permits` waiting futures go on. */
 export declare function issue3748OpenGate(permits: number): void
@@ -2034,11 +2044,16 @@ export declare function issue3748OpenGate(permits: number): void
 export declare function issue3748ReleasePoll(): void
 
 /**
- * Makes the poll blocked in `block_in_poll` return 100 ms after this env's teardown started. The
- * env cleanup hook registered here runs before the hooks of calls made earlier (they run last
- * in, first out), so the call's own teardown hook finds the poll running and waits for it.
+ * Makes the poll blocked in `block_in_poll` return 20 ms after this env's teardown started
+ * (see `issue3748_mark_teardown`).
  */
 export declare function issue3748ReleasePollOnTeardown(): void
+
+/** The worker threads of the async runtime: at most this many polls can block at once. */
+export declare function issue3748RuntimeWorkers(): Promise<number>
+
+/** Milliseconds between the first and the last teardown mark, or -1. */
+export declare function issue3748TeardownHooksMs(): number
 
 export declare function issue3748WaitArg(pending: Issue3748Pending): Promise<number>
 
