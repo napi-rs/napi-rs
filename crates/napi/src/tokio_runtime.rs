@@ -586,7 +586,11 @@ pub unsafe trait AsyncRuntime: Send + Sync + 'static {
   /// thread.
   ///
   /// In pure `async-runtime` builds `within_runtime_if_available` delegates here; combined
-  /// `tokio_rt` builds retain its established Tokio routing. The returned guard MUST keep the
+  /// `tokio_rt` builds retain its established Tokio routing. napi also calls it on native, combined
+  /// `tokio_rt` builds included, when an env teardown drops a pending `#[napi] async fn` task
+  /// that this backend owns: on that env's JavaScript thread, possibly after
+  /// [`shutdown`](AsyncRuntime::shutdown). An error or a panic there is contained, and the task's
+  /// future is then dropped without the context. The returned guard MUST keep the
   /// runtime context active for the whole duration of the closure and tear it down on drop.
   /// Return a backend-specific error if the context cannot be entered. The default
   /// implementation returns a no-op guard, which is correct for backends that do not need an
@@ -1148,18 +1152,20 @@ fn drop_contained<T>(value: T) {
 /// Wraps a backend-provided [`AsyncRuntimeGuard`] so its `Drop` is disposed through
 /// [`drop_contained`]. A panicking guard teardown — including one that fires while `f()` is
 /// already unwinding, which would otherwise double-panic and abort — is contained instead of
-/// crossing the sync `extern "C"` trampoline. Used only on the pure `async-runtime` sync path.
+/// crossing the sync `extern "C"` trampoline. Used on the pure `async-runtime` sync path, and by
+/// the env teardown cancel of a task spawned on the custom backend (see
+/// [`enter_backend_for_teardown`]), on native, in combined `tokio_rt` builds too.
 #[cfg(all(
   feature = "async-runtime",
-  not(feature = "tokio_rt"),
-  not(feature = "noop")
+  not(feature = "noop"),
+  any(not(feature = "tokio_rt"), not(target_family = "wasm"))
 ))]
 struct ContainedGuard<'a>(Option<Box<dyn AsyncRuntimeGuard + 'a>>);
 
 #[cfg(all(
   feature = "async-runtime",
-  not(feature = "tokio_rt"),
-  not(feature = "noop")
+  not(feature = "noop"),
+  any(not(feature = "tokio_rt"), not(target_family = "wasm"))
 ))]
 impl Drop for ContainedGuard<'_> {
   fn drop(&mut self) {
@@ -2358,6 +2364,34 @@ fn built_in_runtime_handle() -> Option<tokio::runtime::Handle> {
   handle
 }
 
+/// Enters the registered custom [`AsyncRuntime`] backend for the env teardown cancel of a task
+/// spawned on it ([`TaskSlot::cancel_claimed`]), which drops the task's future on the JavaScript
+/// thread. The backend is read without committing a selection: the task was spawned on it, so it
+/// is registered. `enter` runs here on the JavaScript thread during the env teardown, possibly
+/// while the backend is shut down, which the contract lets it answer with an error. A failing or
+/// panicking `enter` is contained, and the future is then dropped with no context; so is a
+/// panicking guard drop. In combined `tokio_rt` builds this is the only call of `enter`.
+#[cfg(all(
+  feature = "async-runtime",
+  not(feature = "noop"),
+  not(target_family = "wasm")
+))]
+fn enter_backend_for_teardown() -> Option<ContainedGuard<'static>> {
+  let backend = ASYNC_RUNTIME_REGISTRY.backend.get()?;
+  match catch_unwind(AssertUnwindSafe(|| backend.enter())) {
+    Ok(Ok(guard)) => Some(ContainedGuard(Some(guard))),
+    // Disposed with `Drop`-panic containment, like every value a backend hook hands back.
+    Ok(Err(error)) => {
+      drop_contained(error);
+      None
+    }
+    Err(payload) => {
+      drop_contained(payload);
+      None
+    }
+  }
+}
+
 #[cfg(all(not(feature = "noop"), not(target_family = "wasm")))]
 impl crate::js_values::CancelOnTeardown for TaskSlot {
   fn cancel_on_teardown(&self, env: sys::napi_env) {
@@ -2375,20 +2409,31 @@ impl TaskSlot {
     // SAFETY: the caller claimed the slot.
     let (fut, waker) = unsafe { self.take() };
     // The future is Send: dropping it here is fine.
-    // A task on the built-in Tokio runtime is dropped inside it: a drop may spawn a task (a
-    // pooled connection that returns to its pool), which panics with no runtime entered. If the
-    // runtime is already shut down, it is dropped without one. A custom `AsyncRuntime` backend
-    // is not entered: its task's future is dropped here on the JavaScript thread with no runtime
-    // context.
+    // It is dropped inside the runtime it was spawned on: a drop may spawn a task (a pooled
+    // connection that returns to its pool), which panics with no runtime entered. A task on the
+    // built-in Tokio runtime enters it; if the runtime is already shut down, it is dropped
+    // without one. A task on a custom `AsyncRuntime` backend enters it through
+    // `AsyncRuntime::enter` (see `enter_backend_for_teardown`).
     crate::bindgen_runtime::catch_unwind_safely(move || {
       #[cfg(feature = "tokio_rt")]
-      let handle = self
+      let on_built_in_runtime = self
         .on_built_in_runtime
-        .load(std::sync::atomic::Ordering::Relaxed)
-        .then(built_in_runtime_handle)
-        .flatten();
+        .load(std::sync::atomic::Ordering::Relaxed);
+      #[cfg(feature = "tokio_rt")]
+      let handle = on_built_in_runtime.then(built_in_runtime_handle).flatten();
       #[cfg(feature = "tokio_rt")]
       let _entered = handle.as_ref().map(|handle| handle.enter());
+      // Declared after `_entered`: dropped before it, right after the future.
+      #[cfg(feature = "async-runtime")]
+      let _backend_entered = {
+        #[cfg(feature = "tokio_rt")]
+        let on_backend = !on_built_in_runtime;
+        #[cfg(not(feature = "tokio_rt"))]
+        let on_backend = true;
+        (on_backend && fut.is_some())
+          .then(enter_backend_for_teardown)
+          .flatten()
+      };
       drop(fut);
     });
     // Nothing holds the borrows now: release them with the live env, as a settle would. Gone
