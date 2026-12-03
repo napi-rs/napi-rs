@@ -353,7 +353,9 @@ pub(crate) fn teardown_cancel_deadline(
 #[cfg(all(
   test,
   not(feature = "noop"),
-  any(feature = "napi3", not(target_family = "wasm"))
+  not(target_family = "wasm"),
+  feature = "napi4",
+  any(feature = "tokio_rt", feature = "async-runtime")
 ))]
 pub(crate) fn register_for_test(env: sys::napi_env) -> RegistrationId {
   let id = NEXT_REGISTRATION_ID.fetch_add(1, Ordering::Relaxed);
@@ -365,7 +367,9 @@ pub(crate) fn register_for_test(env: sys::napi_env) -> RegistrationId {
 #[cfg(all(
   test,
   not(feature = "noop"),
-  any(feature = "napi3", not(target_family = "wasm"))
+  not(target_family = "wasm"),
+  feature = "napi4",
+  any(feature = "tokio_rt", feature = "async-runtime")
 ))]
 pub(crate) fn unregister_for_test(id: RegistrationId) {
   assert!(take_registration(id).is_some());
