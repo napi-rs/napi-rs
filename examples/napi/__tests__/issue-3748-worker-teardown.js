@@ -16,6 +16,9 @@
 //   so the teardown hooks take about 100 ms in total, not K * 100 ms.
 // * spawn-on-drop: the futures hold a value whose drop spawns a task on the async runtime (a
 //   pooled connection returning to its pool); the teardown drops them with the runtime entered.
+// * dispose-handle, dispose-err: the futures borrow instances disposed (`[Symbol.dispose]()`)
+//   during the call, so their finalize waits for the borrows; the teardown releases them from
+//   its cleanup hook, where the finalize makes a handle, or returns an error that is thrown.
 // Prints one line, `issue-3748 <json>`.
 import { writeSync } from 'node:fs'
 import {
@@ -32,6 +35,8 @@ const MODES = [
   'stuck-poll',
   'stuck-polls',
   'spawn-on-drop',
+  'dispose-handle',
+  'dispose-err',
 ]
 // The teardown hooks wait at most this long per env teardown, for all polls together.
 const TEARDOWN_BUDGET_MS = 100
@@ -64,6 +69,12 @@ if (!isMainThread) {
     for (let i = 0; i < n; i++) {
       void new native.Issue3748Pending().waitSpawningOnDrop()
     }
+  } else if (mode === 'dispose-handle' || mode === 'dispose-err') {
+    for (let i = 0; i < n; i++) {
+      const disposable = new native.Issue3748Disposable(mode === 'dispose-err')
+      void disposable.wait()
+      disposable[Symbol.dispose]()
+    }
   } else if (mode === 'pending') {
     for (let i = 0; i < n; i++) {
       void new native.Issue3748Pending().wait()
@@ -94,7 +105,7 @@ if (!isMainThread) {
   const total =
     mode === 'pending'
       ? KINDS * n
-      : mode === 'spawn-on-drop'
+      : mode === 'spawn-on-drop' || mode.startsWith('dispose-')
         ? n
         : mode === 'stuck-polls'
           ? k
@@ -110,7 +121,11 @@ if (!isMainThread) {
   })
   // Every future holds its borrow now.
   let started = await until(() => counters().started >= total)
-  if (mode === 'pending' || mode === 'spawn-on-drop') {
+  if (
+    mode === 'pending' ||
+    mode === 'spawn-on-drop' ||
+    mode.startsWith('dispose-')
+  ) {
     await worker.terminate()
   } else {
     // Every poll blocks now.
@@ -171,6 +186,8 @@ if (!isMainThread) {
       bumpFailures,
       spawnedCleanups: after.spawnedCleanups,
       spawnInDropPanicked: after.spawnInDropPanicked,
+      disposeFinalizedAtTerminate: atTerminate.disposeFinalized,
+      disposeHandlesMadeAtTerminate: atTerminate.disposeHandlesMade,
     })}\n`,
   )
   process.exit(0)

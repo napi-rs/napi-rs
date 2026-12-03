@@ -1321,6 +1321,12 @@ unsafe extern "C" fn deferred_env_teardown_cb(data: *mut c_void) {
   // The promise can no longer settle. Drop the task's future now, on this thread with the env
   // alive, so it releases its borrows before Node finalizes the env's wrapped objects.
   if let Some(cancel) = cancel {
+    // Node runs env cleanup hooks under a `SealHandleScope`, and aborts the process on the first
+    // handle made without a scope of its own. The cancel runs code that makes handles: the
+    // release of the borrows runs the `ObjectFinalize::finalize` of a class instance disposed
+    // while borrowed (`[Symbol.dispose]()` during the call), and throws the error it returns.
+    // One scope for the whole cancel: the future's drop, the release and the waker.
+    let _scope = DeferredHandleScope::open(env);
     cancel.cancel_on_teardown(env);
   }
 }

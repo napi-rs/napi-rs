@@ -36,6 +36,8 @@ static TEARDOWN_STARTED: AtomicBool = AtomicBool::new(false);
 static TEARDOWN_MARKS: Mutex<(Option<Instant>, Option<Instant>)> = Mutex::new((None, None));
 static SPAWNED_CLEANUPS: AtomicU32 = AtomicU32::new(0);
 static SPAWN_IN_DROP_PANICKED: AtomicU32 = AtomicU32::new(0);
+static DISPOSE_FINALIZED: AtomicU32 = AtomicU32::new(0);
+static DISPOSE_HANDLES_MADE: AtomicU32 = AtomicU32::new(0);
 static DROPPED_IDS: LazyLock<Mutex<HashSet<u32>>> = LazyLock::new(Default::default);
 
 /// Permits and the wakers of the futures that wait for one.
@@ -285,6 +287,60 @@ impl Issue3748Pending {
   }
 }
 
+/// Disposed (`[Symbol.dispose]()`) while an `async fn` borrows it: its finalize is deferred until
+/// the borrow is released, which the env teardown does from its cleanup hook. The finalize makes
+/// a handle, or returns an error (which the release throws): both need a handle scope.
+#[napi(disposable, custom_finalize)]
+pub struct Issue3748Disposable {
+  id: u32,
+  fail: bool,
+}
+
+impl Drop for Issue3748Disposable {
+  fn drop(&mut self) {
+    DROPPED_IDS.lock().unwrap().insert(self.id);
+  }
+}
+
+impl ObjectFinalize for Issue3748Disposable {
+  fn finalize(self, env: Env) -> Result<()> {
+    DISPOSE_FINALIZED.fetch_add(1, Ordering::SeqCst);
+    if self.fail {
+      return Err(Error::from_reason("Issue3748Disposable finalize failed"));
+    }
+    Object::new(&env)?;
+    DISPOSE_HANDLES_MADE.fetch_add(1, Ordering::SeqCst);
+    Ok(())
+  }
+}
+
+#[napi]
+impl Issue3748Disposable {
+  /// `fail`: the finalize returns an error instead of making a handle.
+  #[napi(constructor)]
+  pub fn new(fail: bool) -> Self {
+    Self {
+      id: NEXT_ID.fetch_add(1, Ordering::SeqCst),
+      fail,
+    }
+  }
+
+  /// Waits at the gate, then reads `self`.
+  #[napi]
+  pub async fn wait(&self) -> u32 {
+    let id = self.id;
+    let _guard = FutureGuard(id);
+    STARTED.fetch_add(1, Ordering::SeqCst);
+    pass_gate().await;
+    if was_dropped(id) {
+      RESUMED_AFTER_DROP.fetch_add(1, Ordering::SeqCst);
+      return 0;
+    }
+    RESUMED.fetch_add(1, Ordering::SeqCst);
+    self.id
+  }
+}
+
 #[napi]
 pub async fn issue3748_wait_arg(pending: &Issue3748Pending) -> u32 {
   let id = pending.id;
@@ -303,6 +359,8 @@ pub struct Issue3748Counters {
   pub futures_dropped_after_instance: u32,
   pub spawned_cleanups: u32,
   pub spawn_in_drop_panicked: u32,
+  pub dispose_finalized: u32,
+  pub dispose_handles_made: u32,
 }
 
 #[napi]
@@ -318,5 +376,7 @@ pub fn issue3748_counters() -> Issue3748Counters {
     futures_dropped_after_instance: FUTURES_DROPPED_AFTER_INSTANCE.load(Ordering::SeqCst),
     spawned_cleanups: SPAWNED_CLEANUPS.load(Ordering::SeqCst),
     spawn_in_drop_panicked: SPAWN_IN_DROP_PANICKED.load(Ordering::SeqCst),
+    dispose_finalized: DISPOSE_FINALIZED.load(Ordering::SeqCst),
+    dispose_handles_made: DISPOSE_HANDLES_MADE.load(Ordering::SeqCst),
   }
 }

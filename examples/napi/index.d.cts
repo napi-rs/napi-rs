@@ -616,6 +616,19 @@ export declare class Issue3608Wide {
   sum(): number
 }
 
+/**
+ * Disposed (`[Symbol.dispose]()`) while an `async fn` borrows it: its finalize is deferred until
+ * the borrow is released, which the env teardown does from its cleanup hook. The finalize makes
+ * a handle, or returns an error (which the release throws): both need a handle scope.
+ */
+export declare class Issue3748Disposable {
+  [globalThis.Symbol.dispose](): void
+  /** `fail`: the finalize returns an error instead of making a handle. */
+  constructor(fail: boolean)
+  /** Waits at the gate, then reads `self`. */
+  wait(): Promise<number>
+}
+
 export declare class Issue3748Pending {
   constructor()
   wait(): Promise<number>
@@ -2024,6 +2037,8 @@ export interface Issue3748Counters {
   futuresDroppedAfterInstance: number
   spawnedCleanups: number
   spawnInDropPanicked: number
+  disposeFinalized: number
+  disposeHandlesMade: number
 }
 
 /** How many futures block inside `block_in_poll` now. */

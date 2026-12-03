@@ -959,6 +959,7 @@ module.exports.Issue3602Tracked = nativeBinding.Issue3602Tracked
 module.exports.Issue3608Holder = nativeBinding.Issue3608Holder
 module.exports.Issue3608Other = nativeBinding.Issue3608Other
 module.exports.Issue3608Wide = nativeBinding.Issue3608Wide
+module.exports.Issue3748Disposable = nativeBinding.Issue3748Disposable
 module.exports.Issue3748Pending = nativeBinding.Issue3748Pending
 module.exports.JsClassForEither = nativeBinding.JsClassForEither
 module.exports.JSOnlyMethodsClass = nativeBinding.JSOnlyMethodsClass

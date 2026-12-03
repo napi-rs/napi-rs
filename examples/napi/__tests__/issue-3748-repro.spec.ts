@@ -49,6 +49,8 @@ const NOTHING_RAN_AFTER = {
   bumpFailures: 0,
   spawnedCleanups: 0,
   spawnInDropPanicked: 0,
+  disposeFinalizedAtTerminate: 0,
+  disposeHandlesMadeAtTerminate: 0,
 }
 
 const EXPECTED = {
@@ -75,6 +77,24 @@ const EXPECTED = {
     finalizedOnOwnerThread: N,
     futuresDroppedAtTerminate: N,
     spawnedCleanups: N,
+  },
+  // The instances were disposed during the call: the teardown drops each future, then releases
+  // its borrow from the cleanup hook, which runs the deferred finalize. It makes a handle, or
+  // returns an error that is thrown: both need a handle scope, or Node aborts the process.
+  'dispose-handle': {
+    ...NOTHING_RAN_AFTER,
+    droppedAtTerminate: 0,
+    finalizedOnOwnerThread: 0,
+    futuresDroppedAtTerminate: N,
+    disposeFinalizedAtTerminate: N,
+    disposeHandlesMadeAtTerminate: N,
+  },
+  'dispose-err': {
+    ...NOTHING_RAN_AFTER,
+    droppedAtTerminate: 0,
+    finalizedOnOwnerThread: 0,
+    futuresDroppedAtTerminate: N,
+    disposeFinalizedAtTerminate: N,
   },
   // K stuck polls share the env's one wait: the teardown hooks take about one wait, not K.
   'stuck-polls': {
