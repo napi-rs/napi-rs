@@ -384,13 +384,13 @@ impl Drop for Issue3748Payload {
   }
 }
 
-#[napi]
+#[napi(ts_return_type = "ExternalObject<unknown>")]
 pub fn issue3748_create_external() -> External<Issue3748Payload> {
   External::new(Issue3748Payload::new())
 }
 
 /// Waits at the gate, then reads the payload.
-#[napi]
+#[napi(ts_args_type = "ext: ExternalObject<unknown>")]
 pub async fn issue3748_wait_external(ext: &External<Issue3748Payload>) -> u32 {
   let id = ext.id;
   let _guard = FutureGuard(id);
@@ -401,7 +401,7 @@ pub async fn issue3748_wait_external(ext: &External<Issue3748Payload>) -> u32 {
 
 /// Blocks a runtime thread inside its first poll until `issue3748_release_poll`, then reads the
 /// payload in the same poll and completes.
-#[napi]
+#[napi(ts_args_type = "ext: ExternalObject<unknown>")]
 pub async fn issue3748_read_external_in_poll(ext: &External<Issue3748Payload>) -> u32 {
   let id = ext.id;
   let _guard = FutureGuard(id);
