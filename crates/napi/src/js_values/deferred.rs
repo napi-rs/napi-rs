@@ -562,6 +562,14 @@ struct DeferredHandle {
 /// Node runs env cleanup hooks before it finalizes the env's wrapped objects, so a task that
 /// borrows a `#[napi]` class instance (`&self`, `&mut self`, a `&T` argument) drops its future
 /// and releases its borrows here, and the instance's finalizer then frees it as usual.
+///
+/// The future's `Drop` (and the `Drop` of everything it holds) therefore runs synchronously on
+/// the terminating worker's JavaScript thread, inside its env teardown. A `Drop` that blocks
+/// delays `worker.terminate()` by as long as it blocks (summed over the pending calls), and one
+/// that waits on the terminating worker itself (its `exit` event, its JavaScript thread, a
+/// threadsafe function of its env) never returns. Only the hook's waits (for a poll that runs on
+/// another thread, for the hand-off of an output) are bounded (see `TEARDOWN_CANCEL_BUDGET` in
+/// `tokio_runtime.rs`), not the drop.
 #[cfg(not(target_family = "wasm"))]
 pub(crate) trait CancelOnTeardown: Send + Sync {
   fn cancel_on_teardown(&self, env: sys::napi_env);
@@ -1335,7 +1343,8 @@ unsafe extern "C" fn deferred_env_teardown_cb(data: *mut c_void) {
   }
 
   // The promise can no longer settle. Drop the task's future now, on this thread with the env
-  // alive, so it releases its borrows before Node finalizes the env's wrapped objects.
+  // alive, so it releases its borrows before Node finalizes the env's wrapped objects. The drop
+  // runs user code here, unbounded in time (see `CancelOnTeardown`).
   if let Some(cancel) = cancel {
     // Node runs env cleanup hooks under a `SealHandleScope`, and aborts the process on the first
     // handle made without a scope of its own. The cancel runs code that makes handles: the

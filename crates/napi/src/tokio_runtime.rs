@@ -2253,6 +2253,10 @@ type WeakFinalizeCallback =
 /// within the same budget. When the budget runs out first, it leaves them held (the instance is
 /// kept, leaked), as for a poll it gave up on.
 ///
+/// The budget bounds only those waits, not the drop of an idle future: its `Drop` runs on the
+/// terminating worker's JavaScript thread for as long as it takes, and must not wait on that
+/// worker (see `CancelOnTeardown`).
+///
 /// No lock: a poll is one compare-exchange and one store around the inner poll.
 #[cfg(all(not(feature = "noop"), not(target_family = "wasm")))]
 struct TaskSlot {
@@ -2472,6 +2476,11 @@ impl TaskSlot {
     // SAFETY: the caller claimed the slot.
     let (fut, waker) = unsafe { self.take() };
     // The future is Send: dropping it here is fine.
+    // The drop runs synchronously on the terminating worker's JavaScript thread, and nothing
+    // bounds it: a `Drop` that blocks delays `worker.terminate()` by as long as it blocks, and one
+    // that waits on the terminating worker itself never returns (see `CancelOnTeardown`). The
+    // teardown budget bounds only the hook's waits (for a poll on another thread, for the hand-off
+    // of an output).
     // It is dropped inside the runtime it was spawned on: a drop may spawn a task (a pooled
     // connection that returns to its pool), which panics with no runtime entered. A task on the
     // built-in Tokio runtime enters it; if the runtime is already shut down, it is dropped
