@@ -1128,8 +1128,10 @@ impl Clone for DeferredInner {
 /// The cleanup here unlocks first: releasing the threadsafe function can run its finalize
 /// callback at once (Bun, emnapi), which takes the lock. Nothing else can take the slot meanwhile:
 /// it is already empty. After a settle or an env teardown the slot is empty, and this is one
-/// atomic decrement and one uncontended lock, with no napi call and no read of the env. Never
-/// panics: a poisoned lock is taken anyway.
+/// atomic decrement and one uncontended lock, with no napi call and no read of the env. A
+/// poisoned lock is taken anyway. The only panic is one from a settle-time callback whose capture
+/// panics in `Drop`: it is raised again once the abandon is done, so the threadsafe function is
+/// released all the same.
 ///
 /// Not on wasm, where nothing changes: there is no env teardown hook to order a `Drop` against, and
 /// `discard_wasm_cancel_mailbox` relies on a dropped deferred making no napi call.
@@ -1160,7 +1162,21 @@ impl Drop for DeferredInner {
       .write()
       .unwrap_or_else(PoisonError::into_inner)
       .take();
-    drop(callback);
+    // A capture whose `Drop` panics must not skip the abandon below: the threadsafe function would
+    // stay ref'd for ever. Its panic is caught here and resumed when this guard drops, after the
+    // abandon, as when the callback dropped with the field. Declared before `pending`, so it drops
+    // after the unlock (the lock is not poisoned), on every return below.
+    struct ResumeUnwind(Option<Box<dyn std::any::Any + Send>>);
+    impl Drop for ResumeUnwind {
+      fn drop(&mut self) {
+        if let Some(payload) = self.0.take() {
+          std::panic::resume_unwind(payload);
+        }
+      }
+    }
+    let _resume = ResumeUnwind(
+      std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(callback))).err(),
+    );
     let mut pending = self
       .handle
       .pending_tsfn
@@ -1815,5 +1831,77 @@ mod abandon_order_tests {
     assert!(slot.read().unwrap().is_some());
     drop(slot);
     assert!(CALLBACK_DROPPED.load(Ordering::SeqCst));
+  }
+}
+
+/// The abandon in the `Drop` of the last [`DeferredInner`] when its settle-time callback holds a
+/// capture whose `Drop` panics: the abandon still runs (the rejection is queued and the slot
+/// emptied), and the panic still reaches the caller, afterwards. Own statics: the tests of one
+/// binary run in parallel.
+#[cfg(all(test, not(target_family = "wasm")))]
+mod abandon_panicking_callback_tests {
+  use super::*;
+
+  static QUEUE_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+  struct PanicOnDrop;
+
+  impl Drop for PanicOnDrop {
+    fn drop(&mut self) {
+      panic!("settle-time callback capture panicked in drop");
+    }
+  }
+
+  unsafe fn fake_queue(
+    _tsfn: sys::napi_threadsafe_function,
+    _target: SettleTarget,
+    _trace: MaybeTrace,
+    _reason: Option<AbandonReason>,
+  ) -> sys::napi_status {
+    QUEUE_CALLS.fetch_add(1, Ordering::SeqCst);
+    sys::Status::napi_ok
+  }
+
+  #[test]
+  #[allow(clippy::arc_with_non_send_sync)]
+  fn a_panicking_callback_drop_does_not_skip_the_abandon() {
+    // Made on another thread: the drop below queues the rejection (no napi call).
+    let owner_thread = std::thread::spawn(|| std::thread::current().id())
+      .join()
+      .unwrap();
+    let handle = Arc::new(DeferredHandle {
+      pending_tsfn: Mutex::new(Some(0x1000usize as sys::napi_threadsafe_function)),
+      owners: AtomicUsize::new(1),
+      env: ptr::null_mut(),
+      owner_thread,
+      origin: AtomicU8::new(ORIGIN_TASK_RETURNED),
+      teardown_cancel: std::sync::OnceLock::new(),
+    });
+    let guard = PanicOnDrop;
+    let callback: Box<dyn FnOnce(sys::napi_env)> = Box::new(move |_| drop(guard));
+    let finalize_callback: FinalizeCallback = Arc::new(RwLock::new(Some(callback)));
+    let inner = DeferredInner {
+      handle: handle.clone(),
+      target: SettleTarget::Deferred(ptr::null_mut()),
+      #[cfg(feature = "deferred_trace")]
+      trace: None,
+      finalize_callback: finalize_callback.clone(),
+      abandon: fake_queue,
+    };
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(inner)));
+    let payload = result.expect_err("the capture's panic reaches the caller");
+    assert_eq!(
+      payload.downcast_ref::<&str>().copied(),
+      Some("settle-time callback capture panicked in drop")
+    );
+    assert_eq!(
+      QUEUE_CALLS.load(Ordering::SeqCst),
+      1,
+      "the abandon ran once"
+    );
+    assert!(!handle.pending_tsfn.is_poisoned());
+    assert!(handle.pending_tsfn.lock().unwrap().is_none());
+    assert!(finalize_callback.read().unwrap().is_none());
   }
 }
