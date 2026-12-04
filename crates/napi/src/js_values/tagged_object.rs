@@ -99,8 +99,12 @@ pub(crate) fn is_registered_native_payload<Payload: 'static>(ptr: *const c_void)
 /// that a `#[napi]` class instance finalized later still holds. Then only the
 /// payload drop waits for the last borrow (see `defer_finalize_while_held`); the
 /// rest is released now, while the env is alive. When the last borrow is
-/// released on another thread or after the env is gone, the payload is leaked,
-/// never dropped there or freed under the borrow.
+/// released on another thread or after the env's teardown on its thread ended,
+/// the payload is leaked, never dropped there or freed under the borrow. The one
+/// exception is an `ExternalRef<T>` that outlives its env on the env's thread (a
+/// `thread_local` dropped at thread exit): its drop cannot know that Node freed
+/// the env, so it drops the payload and calls Node-API on the freed env, as its
+/// `napi_delete_reference` did before #3748. That use is not supported.
 ///
 /// While the env runs, a borrowed external is never finalized: the borrow keeps
 /// its JS value alive. So a GC finalize, the common case, skips the borrow lookup

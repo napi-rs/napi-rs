@@ -1570,7 +1570,9 @@ pub(crate) fn schedule_or_defer_dispose(
 /// same way for `External<T>` payloads, borrowed by `&External<T>` arguments and by
 /// `ExternalRef<T>`. An `ExternalRef<T>` releases its borrow with its env, so one
 /// that an instance finalized later in the same teardown holds drops the payload
-/// there.
+/// there. One kept past its env on the env's thread (a `thread_local` dropped at
+/// thread exit) drops the payload against the freed env, as its own
+/// `napi_delete_reference` does: that use is not supported.
 pub(crate) fn defer_finalize_while_held(
   env: sys::napi_env,
   ptr: *mut c_void,

@@ -21,9 +21,12 @@ use crate::{
 /// Env teardown (a terminated worker) waits a short time for the pending
 /// `async fn` calls that borrow the value (`&External<T>`) to be dropped. A call
 /// whose poll is still running after that keeps the value: it is dropped when
-/// the last borrow is released on the env's thread while the env is alive, and
-/// otherwise leaked, never freed under the borrow, dropped on another thread, or
-/// dropped against a dead env.
+/// the last borrow is released on the env's thread, and otherwise leaked, never
+/// freed under the borrow or dropped on another thread.
+///
+/// Not supported: an `ExternalRef<T>` kept past its env, for example in a
+/// `thread_local` that drops at thread exit after Node freed the env. Its drop
+/// still calls Node-API on the freed env, as it did before #3748.
 #[repr(C)]
 pub struct External<T: 'static> {
   type_id: TypeId,

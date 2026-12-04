@@ -2210,6 +2210,10 @@ mod erase_future_tests {
 /// add at most this much to a worker teardown. Once it is spent, a hook still takes every task
 /// whose future is idle, and gives up at once on one whose poll runs. The start is kept in the
 /// env's registration record, which the env's teardown removes after these hooks ran.
+///
+/// When the env is the last one, the runtime shutdown (`shutdown_tokio_runtime`) runs after these
+/// hooks and waits up to its own 100 ms for the threads of polls that still run. So with a stuck
+/// poll, the teardown of the last env can take up to 200 ms: this budget, then that wait.
 #[cfg(all(not(feature = "noop"), not(target_family = "wasm")))]
 const TEARDOWN_CANCEL_BUDGET: std::time::Duration = std::time::Duration::from_millis(100);
 
@@ -2395,6 +2399,14 @@ impl TaskSlot {
 /// A handle to the built-in Tokio runtime, if it is up. The read guard is released before this
 /// returns: a drop run inside the runtime may need the write lock (`shutdown_async_runtime`).
 /// In a build that also has `async-runtime`, it never constructs the runtime.
+///
+/// It never waits for the lock: it runs in an env teardown hook, and a `block_on` on another
+/// thread holds a read guard for as long as its future runs, which can wait for a later step of
+/// this same teardown. A `shutdown_async_runtime` queued for the write lock behind that guard
+/// makes a new reader wait (std's `RwLock` lets a queued writer go first), so a blocking read
+/// here deadlocks the worker's teardown and the process. While a writer holds or waits for the
+/// lock, the runtime is being shut down: this returns `None`, and the future is dropped with no
+/// runtime entered.
 #[cfg(all(
   feature = "tokio_rt",
   not(feature = "noop"),
@@ -2405,7 +2417,18 @@ fn built_in_runtime_handle() -> Option<tokio::runtime::Handle> {
   if !RT_CONSTRUCTED.load(Ordering::SeqCst) {
     return None;
   }
-  let guard = RT.read().ok()?;
+  handle_without_waiting(&RT)
+}
+
+/// The handle of the runtime in `rt`, or `None` when there is none or a reader cannot take the
+/// lock now. It never waits for the lock (see [`built_in_runtime_handle`]).
+#[cfg(all(
+  feature = "tokio_rt",
+  not(feature = "noop"),
+  not(target_family = "wasm")
+))]
+fn handle_without_waiting(rt: &RwLock<Option<Runtime>>) -> Option<tokio::runtime::Handle> {
+  let guard = rt.try_read().ok()?;
   let handle = guard.as_ref().map(|rt| rt.handle().clone());
   drop(guard);
   handle
@@ -2492,7 +2515,9 @@ impl TaskSlot {
         .on_built_in_runtime
         .load(std::sync::atomic::Ordering::Relaxed);
       #[cfg(feature = "tokio_rt")]
-      let handle = on_built_in_runtime.then(built_in_runtime_handle).flatten();
+      let handle = (on_built_in_runtime && fut.is_some())
+        .then(built_in_runtime_handle)
+        .flatten();
       #[cfg(feature = "tokio_rt")]
       let _entered = handle.as_ref().map(|handle| handle.enter());
       // Declared after `_entered`: dropped before it, right after the future.
@@ -2662,6 +2687,74 @@ impl Drop for TaskFuture {
         drop(BusyGuard(Some(&slot)));
       }
     }
+  }
+}
+
+#[cfg(all(
+  test,
+  feature = "tokio_rt",
+  not(feature = "noop"),
+  not(target_family = "wasm")
+))]
+mod teardown_runtime_handle_tests {
+  use std::sync::{mpsc, Arc, RwLock};
+  use std::time::Duration;
+
+  use super::*;
+
+  /// The env teardown hook reads the runtime handle while a `block_on` on another thread holds a
+  /// read guard and a `shutdown_async_runtime` waits for the write lock behind it. The `block_on`
+  /// can wait for a later step of that teardown, so a read that queues behind the writer would
+  /// deadlock the worker's teardown and the process.
+  #[test]
+  fn does_not_wait_behind_a_queued_writer() {
+    let rt = Arc::new(RwLock::new(Some(
+      tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap(),
+    )));
+    // The `block_on`: it holds a read guard until the test releases it, or for 10 s, so a
+    // regression fails the test instead of hanging it.
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let (held_tx, held_rx) = mpsc::channel::<()>();
+    let reader = {
+      let rt = Arc::clone(&rt);
+      std::thread::spawn(move || {
+        let _guard = rt.read().unwrap();
+        held_tx.send(()).unwrap();
+        let _ = release_rx.recv_timeout(Duration::from_secs(10));
+      })
+    };
+    held_rx.recv().unwrap();
+    // The `shutdown_async_runtime`: queued for the write lock behind the reader.
+    let writer = {
+      let rt = Arc::clone(&rt);
+      std::thread::spawn(move || drop(rt.write().unwrap().take()))
+    };
+    let queued_by = std::time::Instant::now() + Duration::from_secs(10);
+    while rt.try_read().is_ok() {
+      assert!(
+        std::time::Instant::now() < queued_by,
+        "the writer never queued"
+      );
+      std::thread::sleep(Duration::from_millis(1));
+    }
+    // The teardown hook.
+    let (done_tx, done_rx) = mpsc::channel();
+    let hook = {
+      let rt = Arc::clone(&rt);
+      std::thread::spawn(move || done_tx.send(handle_without_waiting(&rt).is_some()).unwrap())
+    };
+    let result = done_rx.recv_timeout(Duration::from_secs(2));
+    release_tx.send(()).unwrap();
+    reader.join().unwrap();
+    writer.join().unwrap();
+    hook.join().unwrap();
+    assert_eq!(
+      result,
+      Ok(false),
+      "the handle read waited behind the queued writer"
+    );
   }
 }
 
