@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.0.0](https://github.com/napi-rs/napi-rs/compare/napi-v3.16.3...napi-v4.0.0) - 2026-12-05
+
+### Added
+
+- *(napi)* add #[napi(copy)] to accept Copy classes by value ([#3755](https://github.com/napi-rs/napi-rs/pull/3755))
+- #[napi(disposable)], WASI loaders & emnapi beta.5 adoption, single-generic spawn ([#3744](https://github.com/napi-rs/napi-rs/pull/3744))
+
+### Fixed
+
+- *(napi)* cancel pending async fn futures at env teardown ([#3762](https://github.com/napi-rs/napi-rs/pull/3762))
+- *(napi)* store [-(2^53 - 1), 2^53 - 1] as integers in serde_json::Number ([#3747](https://github.com/napi-rs/napi-rs/pull/3747))
+- *(napi,wasm-runtime)* reject null wasm view pointers, keep paired plugins for frozen options, fix Uint8ClampedSlice::assign_to_this lifetime ([#3750](https://github.com/napi-rs/napi-rs/pull/3750))
+
+### Other
+
+- *(napi)* lazily resolve BufferSlice data pointer on wasm ([#3738](https://github.com/napi-rs/napi-rs/pull/3738))
+
 ## [3.16.3](https://github.com/napi-rs/napi-rs/compare/napi-v3.16.2...napi-v3.16.3) - 2026-11-23
 
 ### Fixed
