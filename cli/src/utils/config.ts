@@ -256,6 +256,27 @@ export interface UserNapiConfig {
     cpu?: boolean
 
     /**
+     * Whether `napi pre-publish` generates the threadless WASI root facade.
+     *
+     * With a threadless `wasm32-wasip1` target, `napi pre-publish` copies that
+     * flavor's `.wasm` binary into the root package and adds the `./workerd`,
+     * `./wasm` and `./wasm.wasm` exports, so consumers can import them through
+     * the root package. Every consumer of the root package then downloads the
+     * `.wasm` binary, native hosts included.
+     *
+     * Set this to `false` to keep the root package free of the `.wasm` binary:
+     * `napi pre-publish` then adds no facade files, exports or `files` entries,
+     * and removes a facade that an earlier run generated. The
+     * `<packageName>-wasm32-wasip1` package is still published with its own
+     * `./workerd`, `./wasm` and `./wasm.wasm` exports.
+     *
+     * It has no effect without a threadless WASI target.
+     *
+     * @default true
+     */
+    rootFacade?: boolean
+
+    /**
      * Whether the generated WASI loaders bootstrap the `napi-async-runtime`
      * CurrentThread JavaScript hosts.
      *

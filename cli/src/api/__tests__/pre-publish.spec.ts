@@ -1,4 +1,4 @@
-import { mkdtempSync } from 'node:fs'
+import { existsSync, mkdtempSync } from 'node:fs'
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
@@ -790,4 +790,279 @@ test('pre-publish removes cpu when napi.wasm.cpu is false', async (t) => {
   t.teardown(() => rm(rootDir, { recursive: true, force: true }))
 
   t.false('cpu' in wasiPackageJson)
+})
+
+// A threadless `wasm32-wasip1` target makes pre-publish generate a root facade:
+// it copies the flavor's `.wasm` into the root package and adds the
+// `./workerd`, `./wasm` and `./wasm.wasm` exports. The `cpu: ["wasm32"]` gate
+// only covers the flavor package, so that copy reaches every consumer of the
+// root package. `napi.wasm.rootFacade: false` opts out.
+const THREADLESS_PLATFORM_ARCH_ABI = 'wasm32-wasip1'
+const THREADLESS_ARTIFACT = `${BINARY_NAME}.${THREADLESS_PLATFORM_ARCH_ABI}.wasm`
+const THREADLESS_WASM = '\0asm threadless'
+const ROOT_FACADE_FILES = [
+  `${BINARY_NAME}.${THREADLESS_PLATFORM_ARCH_ABI}.workerd.mjs`,
+  `${BINARY_NAME}.${THREADLESS_PLATFORM_ARCH_ABI}.workerd.d.mts`,
+  THREADLESS_ARTIFACT,
+  `${THREADLESS_ARTIFACT}.d.mts`,
+]
+const ROOT_FACADE_WASM_EXPORT = {
+  types: `./${THREADLESS_ARTIFACT}.d.mts`,
+  default: `./${THREADLESS_ARTIFACT}`,
+}
+const ROOT_FACADE_EXPORTS = {
+  './workerd': {
+    types: `./${BINARY_NAME}.${THREADLESS_PLATFORM_ARCH_ABI}.workerd.d.mts`,
+    default: `./${BINARY_NAME}.${THREADLESS_PLATFORM_ARCH_ABI}.workerd.mjs`,
+  },
+  './wasm': ROOT_FACADE_WASM_EXPORT,
+  './wasm.wasm': ROOT_FACADE_WASM_EXPORT,
+}
+const THREADLESS_ROOT_FILES = ['index.js', 'index.d.ts']
+const THREADLESS_ROOT_EXPORTS = {
+  '.': { types: './index.d.ts', default: './index.js' },
+  './package.json': './package.json',
+}
+
+async function createThreadlessWasiProject(
+  wasm?: { rootFacade?: boolean },
+  rootExports: Record<string, unknown> = THREADLESS_ROOT_EXPORTS,
+) {
+  const rootDir = mkdtempSync(join(tmpdir(), 'napi-root-facade-spec-'))
+  const pkgDir = join(rootDir, 'npm', THREADLESS_PLATFORM_ARCH_ABI)
+  await mkdir(pkgDir, { recursive: true })
+
+  const main = `${BINARY_NAME}.wasip1.cjs`
+  const types = `${BINARY_NAME}.wasip1.d.cts`
+  const browser = `${BINARY_NAME}.wasip1-browser.js`
+  const deferredEntry = `${BINARY_NAME}.wasip1-deferred.js`
+  const deferredTypeDef = `${BINARY_NAME}.wasip1-deferred.d.ts`
+  const wasmTypeDef = `${THREADLESS_ARTIFACT}.d.ts`
+  const flavorWasmExport = {
+    types: `./${wasmTypeDef}`,
+    default: `./${THREADLESS_ARTIFACT}`,
+  }
+
+  await writeFile(join(pkgDir, THREADLESS_ARTIFACT), THREADLESS_WASM)
+  await writeFile(join(pkgDir, main), 'module.exports = {}\n')
+  await writeFile(join(pkgDir, types), 'export declare function noop(): void\n')
+  await writeFile(join(pkgDir, browser), 'export default {}\n')
+  await writeFile(
+    join(pkgDir, deferredEntry),
+    'export function instantiate() {}\n',
+  )
+  await writeFile(
+    join(pkgDir, deferredTypeDef),
+    'export declare function instantiate(): void\n',
+  )
+  await writeFile(
+    join(pkgDir, wasmTypeDef),
+    'declare const wasm: WebAssembly.Module\nexport default wasm\n',
+  )
+  await writeFile(
+    join(pkgDir, 'package.json'),
+    JSON.stringify({
+      name: `${PACKAGE_NAME}-${THREADLESS_PLATFORM_ARCH_ABI}`,
+      version: VERSION,
+      type: 'module',
+      main,
+      types,
+      browser,
+      files: [
+        THREADLESS_ARTIFACT,
+        main,
+        types,
+        browser,
+        deferredEntry,
+        deferredTypeDef,
+        wasmTypeDef,
+      ],
+      exports: {
+        '.': {
+          types: `./${types}`,
+          browser: `./${browser}`,
+          require: `./${main}`,
+          default: `./${main}`,
+        },
+        './workerd': {
+          types: `./${deferredTypeDef}`,
+          default: `./${deferredEntry}`,
+        },
+        './wasm': flavorWasmExport,
+        './wasm.wasm': flavorWasmExport,
+        './package.json': './package.json',
+      },
+    }),
+  )
+
+  const nativeDir = join(rootDir, 'npm', 'linux-x64-gnu')
+  const nativeArtifact = `${BINARY_NAME}.linux-x64-gnu.node`
+  await mkdir(nativeDir, { recursive: true })
+  await writeFile(join(nativeDir, nativeArtifact), '')
+  await writeFile(
+    join(nativeDir, 'package.json'),
+    JSON.stringify({
+      name: `${PACKAGE_NAME}-linux-x64-gnu`,
+      version: VERSION,
+      cpu: ['x64'],
+      main: nativeArtifact,
+      files: [nativeArtifact],
+      os: ['linux'],
+      libc: ['glibc'],
+    }),
+  )
+
+  await mkdir(join(rootDir, 'src'), { recursive: true })
+  await writeFile(join(rootDir, 'src', 'index.ts'), 'export {}\n')
+  await writeFile(join(rootDir, 'index.js'), 'export {}\n')
+  await writeFile(join(rootDir, 'index.d.ts'), 'export {}\n')
+  const rootPackageJsonPath = join(rootDir, 'package.json')
+  await writeFile(
+    rootPackageJsonPath,
+    JSON.stringify({
+      name: PACKAGE_NAME,
+      version: VERSION,
+      type: 'module',
+      main: './index.js',
+      types: './index.d.ts',
+      files: THREADLESS_ROOT_FILES,
+      exports: rootExports,
+      napi: {
+        binaryName: BINARY_NAME,
+        targets: ['x86_64-unknown-linux-gnu', 'wasm32-wasip1'],
+        wasm,
+      },
+    }),
+  )
+
+  return {
+    rootDir,
+    pkgDir,
+    runPrePublish: () =>
+      prePublish({
+        cwd: rootDir,
+        ghRelease: false,
+        skipOptionalPublish: true,
+      }),
+    readRootPackageJson: async () =>
+      JSON.parse(await readFile(rootPackageJsonPath, 'utf8')),
+    setRootFacade: async (rootFacade: boolean) => {
+      const packageJson = JSON.parse(
+        await readFile(rootPackageJsonPath, 'utf8'),
+      )
+      packageJson.napi.wasm = { ...packageJson.napi.wasm, rootFacade }
+      await writeFile(rootPackageJsonPath, JSON.stringify(packageJson))
+    },
+    existingRootFacadeFiles: () =>
+      ROOT_FACADE_FILES.filter((file) => existsSync(join(rootDir, file))),
+  }
+}
+
+const THREADLESS_OPTIONAL_DEPENDENCIES = {
+  [`${PACKAGE_NAME}-linux-x64-gnu`]: VERSION,
+  [`${PACKAGE_NAME}-${THREADLESS_PLATFORM_ARCH_ABI}`]: VERSION,
+}
+
+test('pre-publish generates the threadless WASI root facade by default', async (t) => {
+  const project = await createThreadlessWasiProject()
+  t.teardown(() => rm(project.rootDir, { recursive: true, force: true }))
+
+  await project.runPrePublish()
+
+  const rootPackageJson = await project.readRootPackageJson()
+  t.deepEqual(rootPackageJson.exports, {
+    ...THREADLESS_ROOT_EXPORTS,
+    ...ROOT_FACADE_EXPORTS,
+  })
+  t.deepEqual(rootPackageJson.files, [
+    ...THREADLESS_ROOT_FILES,
+    ...ROOT_FACADE_FILES,
+  ])
+  t.deepEqual(project.existingRootFacadeFiles(), ROOT_FACADE_FILES)
+  t.is(
+    await readFile(join(project.rootDir, THREADLESS_ARTIFACT), 'utf8'),
+    THREADLESS_WASM,
+  )
+  t.deepEqual(
+    rootPackageJson.optionalDependencies,
+    THREADLESS_OPTIONAL_DEPENDENCIES,
+  )
+})
+
+test('pre-publish leaves the root package untouched when napi.wasm.rootFacade is false', async (t) => {
+  const project = await createThreadlessWasiProject({ rootFacade: false })
+  t.teardown(() => rm(project.rootDir, { recursive: true, force: true }))
+
+  await project.runPrePublish()
+
+  const rootPackageJson = await project.readRootPackageJson()
+  t.deepEqual(rootPackageJson.exports, THREADLESS_ROOT_EXPORTS)
+  t.deepEqual(rootPackageJson.files, THREADLESS_ROOT_FILES)
+  t.deepEqual(project.existingRootFacadeFiles(), [])
+  // The flavor package is still declared, gated and complete.
+  t.deepEqual(
+    rootPackageJson.optionalDependencies,
+    THREADLESS_OPTIONAL_DEPENDENCIES,
+  )
+  const flavorPackageJson = JSON.parse(
+    await readFile(join(project.pkgDir, 'package.json'), 'utf8'),
+  )
+  t.deepEqual(flavorPackageJson.cpu, ['wasm32'])
+  t.deepEqual(
+    Object.keys(flavorPackageJson.exports).filter((subpath) =>
+      Object.hasOwn(ROOT_FACADE_EXPORTS, subpath),
+    ),
+    Object.keys(ROOT_FACADE_EXPORTS),
+  )
+  t.is(
+    await readFile(join(project.pkgDir, THREADLESS_ARTIFACT), 'utf8'),
+    THREADLESS_WASM,
+  )
+})
+
+test('pre-publish removes a generated root facade once napi.wasm.rootFacade is false', async (t) => {
+  const project = await createThreadlessWasiProject()
+  t.teardown(() => rm(project.rootDir, { recursive: true, force: true }))
+
+  await project.runPrePublish()
+  t.deepEqual(project.existingRootFacadeFiles(), ROOT_FACADE_FILES)
+
+  await project.setRootFacade(false)
+  await project.runPrePublish()
+
+  const rootPackageJson = await project.readRootPackageJson()
+  t.deepEqual(rootPackageJson.exports, THREADLESS_ROOT_EXPORTS)
+  t.deepEqual(rootPackageJson.files, THREADLESS_ROOT_FILES)
+  t.deepEqual(project.existingRootFacadeFiles(), [])
+  t.deepEqual(
+    rootPackageJson.optionalDependencies,
+    THREADLESS_OPTIONAL_DEPENDENCIES,
+  )
+})
+
+test('napi.wasm.rootFacade=false skips the root facade packlist validation', async (t) => {
+  // `src/index.ts` exists on disk but `files` keeps it out of the packlist.
+  // The facade validation rejects that for an undeclared root publisher; a
+  // package without a facade is never validated that way.
+  const devExports = {
+    '.': { dev: './src/index.ts', default: './index.js' },
+    './package.json': './package.json',
+  }
+  const withFacade = await createThreadlessWasiProject(undefined, devExports)
+  t.teardown(() => rm(withFacade.rootDir, { recursive: true, force: true }))
+  await t.throwsAsync(() => withFacade.runPrePublish(), {
+    message:
+      /^The threadless WASI root package references paths omitted by npm pack: src\/index\.ts\./,
+  })
+  t.deepEqual(withFacade.existingRootFacadeFiles(), [])
+
+  const withoutFacade = await createThreadlessWasiProject(
+    { rootFacade: false },
+    devExports,
+  )
+  t.teardown(() => rm(withoutFacade.rootDir, { recursive: true, force: true }))
+  await withoutFacade.runPrePublish()
+
+  t.deepEqual((await withoutFacade.readRootPackageJson()).exports, devExports)
+  t.deepEqual(withoutFacade.existingRootFacadeFiles(), [])
 })

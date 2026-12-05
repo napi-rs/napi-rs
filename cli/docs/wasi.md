@@ -183,6 +183,11 @@ pnpm and Yarn PnP. The existing
 `<package>-wasm32-wasip1/workerd`, `./wasm`, and `./wasm.wasm` flavor-package
 exports remain available when that flavor package is installed directly.
 
+`napi pre-publish` generates these root entries, and copies the threadless
+`.wasm` binary into the root package for them. Set `napi.wasm.rootFacade` to
+`false` to leave them out, as described with the other `napi.wasm` packaging
+options below.
+
 Wrangler's built-in Wasm loader selects module handling from the import
 specifier's `.wasm` suffix, so Workers projects should use the extensionful
 `./wasm.wasm` export shown above. This ordinary default-import form is
@@ -427,6 +432,38 @@ the root package's `optionalDependencies`:
   }
 }
 ```
+
+With a threadless `wasm32-wasip1` target, `napi pre-publish` generates a root
+facade: it copies that flavor's `.wasm` binary into the root package, writes
+the forwarding `./workerd` entry, and adds the `./workerd`, `./wasm` and
+`./wasm.wasm` exports. The `cpu` gate above does not cover that copy. It is a
+file of the root package, so every consumer downloads it, including hosts that
+load a native addon.
+
+Set `napi.wasm.rootFacade` to `false` to keep the root package free of the
+`.wasm` binary, for example because another package already serves the Workers
+and browser entries:
+
+```json
+{
+  "napi": {
+    "wasm": {
+      "rootFacade": false
+    }
+  }
+}
+```
+
+`napi pre-publish` then adds no facade file, export or `files` entry to the
+root package, and removes a facade that an earlier run generated. The
+`<package>-wasm32-wasip1` package is unchanged: it is still published, still
+declared in `optionalDependencies`, and still has its own `./workerd`, `./wasm`
+and `./wasm.wasm` exports. The option has no effect without a threadless WASI
+target.
+
+`napi artifacts` still copies the threadless `.wasm` binary into the root
+directory. With the option set to `false`, `files` gets no entry for it, so it
+is not published as long as the root `package.json` lists its `files`.
 
 ## Shared async runtime hosts
 
