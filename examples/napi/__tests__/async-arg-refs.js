@@ -71,16 +71,32 @@ async function run(native) {
   const caught = []
   // Handlers are attached when each promise is created: a rejection must find them.
   const rejections = { count: 0, messages: [] }
-  const handled = (promise) => {
+  // A rejected call no longer borrows its holder: a `&mut self` call in the handler works.
+  const mutableInRejection = { ok: 0, failed: [] }
+  const handled = (promise, holder) => {
     promise.then(
       () => {},
       (error) => {
         rejections.count++
         if (!rejections.messages.includes(error?.message))
           rejections.messages.push(error?.message)
+        if (holder) {
+          try {
+            holder.touch()
+            mutableInRejection.ok++
+          } catch (touchError) {
+            if (!mutableInRejection.failed.includes(touchError?.message))
+              mutableInRejection.failed.push(touchError?.message)
+          }
+        }
       },
     )
     return promise
+  }
+  // Not a local of this async function: its suspended frame would keep the last holder alive.
+  const withHolder = (call) => {
+    const holder = new native.ArgRefHolder()
+    return handled(call(holder), holder)
   }
   let holders = 0
   let buffers = 0
@@ -91,11 +107,11 @@ async function run(native) {
       // `&ArgRefHolder` + `&[u8]`, and an async `&self` method. All stay pending.
       for (let i = 0; i < n; i++) {
         promises.push(
-          handled(
-            native.argRefsPendingForever(new native.ArgRefHolder(), buffer()),
+          withHolder((holder) =>
+            native.argRefsPendingForever(holder, buffer()),
           ),
         )
-        promises.push(handled(new native.ArgRefHolder().pendingForever()))
+        promises.push(withHolder((holder) => holder.pendingForever()))
       }
       holders = 2 * n
       buffers = n
@@ -145,6 +161,7 @@ async function run(native) {
   return {
     rejected: rejections.count,
     reasons: rejections.messages,
+    mutableInRejection,
     holdersFreedWhileAlive: counters().holdersDropped - before.holdersDropped,
     buffersFreedWhileAlive: buffersFreed,
     results,

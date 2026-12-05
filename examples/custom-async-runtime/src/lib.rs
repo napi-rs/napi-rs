@@ -42,6 +42,11 @@ static EXTERNALLY_RETAINED_TASK_WAKER: Mutex<Option<Waker>> = Mutex::new(None);
 
 type BlockingWork = Box<dyn FnOnce() + Send + 'static>;
 
+thread_local! {
+  /// The `TestRuntime::enter` guards alive on this thread: the backend's context is entered.
+  static ENTERED_ON_THREAD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[cfg(not(target_family = "wasm"))]
 const BLOCKING_WORKER_COUNT: usize = 2;
 #[cfg(not(target_family = "wasm"))]
@@ -1116,6 +1121,7 @@ unsafe impl AsyncRuntime for TestRuntime {
   fn enter(&self) -> Result<Box<dyn AsyncRuntimeGuard + '_>> {
     self.state.enter_calls.fetch_add(1, Ordering::Relaxed);
     self.state.active_guards.fetch_add(1, Ordering::Relaxed);
+    ENTERED_ON_THREAD.with(|entered| entered.set(entered.get() + 1));
     Ok(Box::new(TestRuntimeGuard {
       state: self.state.clone(),
     }))
@@ -1201,6 +1207,7 @@ impl AsyncRuntimeGuard for TestRuntimeGuard {}
 
 impl Drop for TestRuntimeGuard {
   fn drop(&mut self) {
+    ENTERED_ON_THREAD.with(|entered| entered.set(entered.get() - 1));
     self.state.active_guards.fetch_sub(1, Ordering::Relaxed);
     self.state.exit_calls.fetch_add(1, Ordering::Relaxed);
   }
@@ -1473,6 +1480,60 @@ pub async fn async_panic_string(value: u32) {
 #[napi]
 pub async fn async_never() {
   std::future::pending::<()>().await;
+}
+
+static ISSUE3748_DROPS_IN_CONTEXT: AtomicUsize = AtomicUsize::new(0);
+static ISSUE3748_DROPS_WITHOUT_CONTEXT: AtomicUsize = AtomicUsize::new(0);
+
+/// napi-rs#3748: like a pooled connection that returns to its pool on drop, this needs the
+/// backend's context (its `enter` guard) on the thread that drops it.
+struct NeedsContextOnDrop;
+
+impl Drop for NeedsContextOnDrop {
+  fn drop(&mut self) {
+    if ENTERED_ON_THREAD.with(std::cell::Cell::get) > 0 {
+      ISSUE3748_DROPS_IN_CONTEXT.fetch_add(1, Ordering::Relaxed);
+    } else {
+      ISSUE3748_DROPS_WITHOUT_CONTEXT.fetch_add(1, Ordering::Relaxed);
+    }
+  }
+}
+
+/// napi-rs#3748: a worker terminated while `wait_needing_context_on_drop` is pending drops its
+/// future from the env teardown, on the worker's JavaScript thread.
+#[napi]
+pub struct Issue3748CustomHolder {
+  value: u32,
+}
+
+#[napi]
+impl Issue3748CustomHolder {
+  #[napi(constructor)]
+  pub fn new(value: u32) -> Self {
+    Self { value }
+  }
+
+  /// Pending for ever, holding a value whose drop needs the backend's context.
+  #[napi]
+  pub async fn wait_needing_context_on_drop(&self) -> u32 {
+    let _conn = NeedsContextOnDrop;
+    std::future::pending::<()>().await;
+    self.value
+  }
+}
+
+#[napi(object)]
+pub struct Issue3748CustomDrops {
+  pub in_context: u32,
+  pub without_context: u32,
+}
+
+#[napi]
+pub fn issue3748_custom_drops() -> Issue3748CustomDrops {
+  Issue3748CustomDrops {
+    in_context: load(&ISSUE3748_DROPS_IN_CONTEXT),
+    without_context: load(&ISSUE3748_DROPS_WITHOUT_CONTEXT),
+  }
 }
 
 #[napi]

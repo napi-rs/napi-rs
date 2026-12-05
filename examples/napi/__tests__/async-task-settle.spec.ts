@@ -529,8 +529,8 @@ for (const mode of ['blocked', 'then-ran']) {
   )
 }
 
-// A worker terminated before its `#[napi] async fn` promises settle: their futures still run (or
-// finish) off the JS thread, and their settle can never come back. Each promise's settle state
+// A worker terminated before its `#[napi] async fn` promises settle: their futures finished off
+// the JS thread, or are dropped by the env teardown, and their settle can never come back. Each promise's settle state
 // must be freed at teardown anyway, where a `napi_create_promise` deferred would stay for ever.
 // Spawned so a crash is reported, not fatal to ava. See async-fn-terminate.js for the modes.
 for (const mode of ['settled', 'inflight', 'queued', 'blocked']) {

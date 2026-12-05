@@ -1537,6 +1537,72 @@ pub(crate) fn schedule_or_defer_dispose(
   true
 }
 
+/// Coordinates the wrap finalizer of a `#[napi]` class instance with active
+/// borrows and `ClassInstance` pins under `NATIVE_BORROWS[shard]` (#3748).
+///
+/// While the env runs, a borrowed instance is never finalized: the generated glue
+/// keeps its JS object alive until the borrows are released. Env teardown
+/// (a terminated worker, process exit) finalizes every wrapped object anyway, also
+/// one that a pending `async fn` future still borrows through `&self`, `&mut self`
+/// or a `&T` argument. Freeing it then would leave the future on freed memory, and
+/// its borrow state keyed on a freed address.
+///
+/// The env teardown hook of each `async fn` call drops its future and releases its
+/// borrows first (`CancelOnTeardown`), so this is only the safety net for what that
+/// does not cover: a poll that does not return within the hook's wait, a host that
+/// finalizes without running the cleanup hooks first, a `ClassInstance` pin, and
+/// `AsyncTask`/`AsyncBlock` leases (their work is not cancelled).
+///
+/// Returns `false` when nothing holds `ptr`: the caller finalizes it now. Returns
+/// `true` when the finalize was stored as a `PendingDispose` instead: the last
+/// release runs it on this thread while this env is alive, or hands it to the env's
+/// custom-GC handle, which runs it only on this thread with the env alive. When
+/// neither is possible (the env is gone, the usual case at teardown) the instance is
+/// leaked, never dropped on another thread or against a dead env. The borrow state
+/// is removed by the last release either way, so it never outlives the instance.
+///
+/// `Reference<T>` handles do not defer the finalize (`has_live_refs` is not read
+/// here). They are `!Send`, so at teardown they live on this dying thread, mostly in
+/// other instances finalized in the same teardown, in no fixed order: deferring for
+/// them would leak every instance another instance refers to.
+///
+/// The `napi_create_external` finalizer (`finalize_external_payload`) uses it the
+/// same way for `External<T>` payloads, borrowed by `&External<T>` arguments and by
+/// `ExternalRef<T>`. An `ExternalRef<T>` releases its borrow with its env, so one
+/// that an instance finalized later in the same teardown holds drops the payload
+/// there. One kept past its env on the env's thread (a `thread_local` dropped at
+/// thread exit) drops the payload against the freed env, as its own
+/// `napi_delete_reference` does: that use is not supported.
+pub(crate) fn defer_finalize_while_held(
+  env: sys::napi_env,
+  ptr: *mut c_void,
+  finalize: unsafe fn(sys::napi_env, *mut c_void) -> Result<()>,
+) -> bool {
+  let key = ptr as usize;
+  let mut borrows = native_borrows(key);
+  let Some(state) = borrows.get_mut(&key) else {
+    return false;
+  };
+  if state.pending_dispose.is_some() {
+    // Unreachable for a wrapped instance: a deferred `[Symbol.dispose]()` removed
+    // the wrap, and with it this finalizer. An external is finalized once. The
+    // stored finalize owns `ptr`.
+    return true;
+  }
+  if state.shared == 0 && !state.exclusive && state.dispose_pins == 0 {
+    return false;
+  }
+  state.pending_dispose = Some(Box::new(PendingDispose {
+    ptr,
+    finalize,
+    owner_env: env,
+    owner_thread: thread::current().id(),
+    #[cfg(all(feature = "napi4", not(feature = "noop")))]
+    custom_gc: custom_gc_handle_for_env(env),
+  }));
+  true
+}
+
 /// Called by `Reference<T>::drop` when the last `Reference<T>` for a disposable
 /// class drops (`Arc::strong_count == 2` before dropping its `Arc` field).
 pub(crate) fn release_disposable_ref_count(env: sys::napi_env, ptr: *mut c_void) {
@@ -2712,5 +2778,84 @@ mod tests {
     ));
     release_disposable_ref_count(env, ptr);
     assert_eq!(counter.load(Ordering::SeqCst), 3);
+  }
+
+  unsafe fn count_finalize_3748(_env: sys::napi_env, ptr: *mut c_void) -> Result<()> {
+    let counter = unsafe { &*(ptr as *const std::sync::atomic::AtomicUsize) };
+    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    Ok(())
+  }
+
+  #[test]
+  fn wrap_finalizer_waits_for_the_last_borrow_or_pin() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let env = 0x2000usize as sys::napi_env;
+    let counter = AtomicUsize::new(0);
+    let ptr = (&counter as *const AtomicUsize).cast_mut().cast::<c_void>();
+    let key = ptr as usize;
+
+    // Nothing holds the instance: the finalizer frees it now.
+    assert!(!defer_finalize_while_held(env, ptr, count_finalize_3748));
+    assert!(!native_borrows(key).contains_key(&key));
+
+    // Shared borrows: the last release on the owner thread, with the env, finalizes.
+    let g1 = acquire_native_borrow_with_env(env, ptr, false).unwrap();
+    let g2 = acquire_native_borrow_with_env(env, ptr, false).unwrap();
+    assert!(defer_finalize_while_held(env, ptr, count_finalize_3748));
+    // A second call finds the stored finalize and does not replace it.
+    assert!(defer_finalize_while_held(env, ptr, count_finalize_3748));
+    drop(g1);
+    assert_eq!(counter.load(Ordering::SeqCst), 0);
+    drop(g2);
+    assert_eq!(counter.load(Ordering::SeqCst), 1);
+    assert!(!native_borrows(key).contains_key(&key));
+
+    // An exclusive borrow.
+    let ex = acquire_native_borrow_with_env(env, ptr, true).unwrap();
+    assert!(defer_finalize_while_held(env, ptr, count_finalize_3748));
+    drop(ex);
+    assert_eq!(counter.load(Ordering::SeqCst), 2);
+    assert!(!native_borrows(key).contains_key(&key));
+
+    // A disposable `ClassInstance` pin.
+    let pin = DisposePinGuard::acquire(ptr).unwrap();
+    assert!(defer_finalize_while_held(env, ptr, count_finalize_3748));
+    let pending = pin
+      .release_inner()
+      .expect("the pin release runs the finalize");
+    let mut batch = crate::bindgen_runtime::DeferredDisposeBatch::new(true);
+    complete_pending_dispose(pending, ReleaseMode::LiveEnv(env), &mut batch, false);
+    batch.finish();
+    assert_eq!(counter.load(Ordering::SeqCst), 3);
+    assert!(!native_borrows(key).contains_key(&key));
+  }
+
+  /// Env teardown with an `async fn` still pending: the finalizer defers, and the
+  /// future's scope is abandoned later on a runtime thread. The env is gone then (no
+  /// custom-GC handle), so the instance is leaked, never finalized off its thread, and
+  /// the borrow state is removed with the last release.
+  #[test]
+  fn wrap_finalizer_deferred_at_teardown_leaks_on_a_foreign_release() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let env = 0x2000usize as sys::napi_env;
+    let counter: &'static AtomicUsize = Box::leak(Box::new(AtomicUsize::new(0)));
+    let ptr = (counter as *const AtomicUsize).cast_mut().cast::<c_void>();
+    let key = ptr as usize;
+
+    let mut scope = unsafe { NativeBorrowScope::new() };
+    register_native_borrow(ptr, false).unwrap();
+    scope.finish();
+    let release = NativeBorrowScopeRelease::new(scope);
+
+    assert!(defer_finalize_while_held(env, ptr, count_finalize_3748));
+    // The borrow is still active: an exclusive borrow of the kept instance conflicts.
+    assert!(acquire_native_borrow(ptr, true).is_err());
+
+    std::thread::spawn(move || drop(release)).join().unwrap();
+    assert_eq!(counter.load(Ordering::SeqCst), 0);
+    assert!(!native_borrows(key).contains_key(&key));
+    assert!(acquire_native_borrow(ptr, true).is_ok());
   }
 }
