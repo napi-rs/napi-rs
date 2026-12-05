@@ -71,7 +71,7 @@ features = ["build_cc", "local_dynamic_tls"]
 optional = true
 
 [dependencies.mimalloc-safe]
-version = "0.1"
+version = "0.2"
 optional = true
 features = ["skip_collect_on_exit"]
 
