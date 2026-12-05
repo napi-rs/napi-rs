@@ -22,10 +22,7 @@ pub(crate) use promise::release_deferred_pending;
   any(feature = "napi3", not(target_family = "wasm"))
 ))]
 pub(crate) use promise::release_env_promise_states;
-#[cfg(all(
-  feature = "napi4",
-  any(not(target_family = "wasm"), feature = "deferred_trace")
-))]
+#[cfg(feature = "napi4")]
 pub(crate) use promise::take_pending_exception;
 #[doc(hidden)]
 pub use promise::{

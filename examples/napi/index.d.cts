@@ -1036,6 +1036,14 @@ export declare function assignUint8ClampedSliceToThis(input: Uint8ClampedArray):
 
 export declare function asyncBufferToArray(buf: ArrayBuffer): Array<number>
 
+export interface AsyncFnOptionalField {
+  /**
+   * Assigned, not defined: a setter on `Object.prototype` for this name runs while the result
+   * is converted.
+   */
+  pendingExceptionProbe?: number
+}
+
 /**
  * An `async fn` that never completes. Its future and its deferred are dropped unsettled only
  * when the async runtime drops the task ([`shutdown_async_runtime_now`]).
@@ -1044,6 +1052,12 @@ export declare function asyncFnPendingForever(): Promise<number>
 
 /** An `async fn` that resolves at once. */
 export declare function asyncFnResolveNow(): Promise<number>
+
+/**
+ * An `async fn` whose result has an optional field. A throw while the result is converted must
+ * reject the promise with the thrown value.
+ */
+export declare function asyncFnResolveOptionalField(): Promise<AsyncFnOptionalField>
 
 /**
  * An `async fn` that sleeps `ms` on the async runtime and resolves with `ms`. It counts when its

@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url'
 import test from 'ava'
 
 import {
+  asyncFnResolveOptionalField,
   asyncFnSleep,
   asyncMultiTwo,
   asyncPlus100,
@@ -80,6 +81,78 @@ test.serial(
     t.is(after.resolveCalls - before.resolveCalls, 1)
     t.is(after.finallyCalls - before.finallyCalls, 1)
     t.deepEqual(uncaught, [])
+  },
+)
+
+// Converting an `async fn` result can run JavaScript: an optional `#[napi(object)]` field is
+// assigned, so a setter on `Object.prototype` runs. What it throws must reject the promise, as
+// for an AsyncTask, whatever it is.
+for (const [kind, thrown] of [
+  ['an Error', new Error('thrown by the setter')],
+  ['a string', 'thrown by the setter'],
+] as const) {
+  test.serial(
+    `an async fn rejects with ${kind} thrown while its result is converted`,
+    async (t) => {
+      const uncaught: unknown[] = []
+      const onUncaught = (error: unknown) => uncaught.push(error)
+      process.on('uncaughtException', onUncaught)
+      Object.defineProperty(Object.prototype, 'pendingExceptionProbe', {
+        configurable: true,
+        set() {
+          throw thrown
+        },
+      })
+      try {
+        await t.throwsAsync(settledWithin(asyncFnResolveOptionalField()), {
+          any: true,
+          is: thrown,
+        })
+      } finally {
+        Reflect.deleteProperty(Object.prototype, 'pendingExceptionProbe')
+        process.off('uncaughtException', onUncaught)
+      }
+      t.deepEqual(uncaught, [])
+    },
+  )
+}
+
+// The same in a worker, which settles through the thenable.
+test.serial.skipIf(Boolean(process.env.WASI_TEST))(
+  'a worker async fn rejects with what was thrown while its result is converted',
+  async (t) => {
+    const result = await runInWorker(`
+      ${LOAD_IN_WORKER}
+      const native = load()
+      ;(async () => {
+        const out = []
+        for (const thrown of [new Error('thrown by the setter'), 'thrown by the setter']) {
+          Object.defineProperty(Object.prototype, 'pendingExceptionProbe', {
+            configurable: true,
+            set() {
+              throw thrown
+            },
+          })
+          let timer
+          const pending = new Promise((resolve) => {
+            timer = setTimeout(resolve, 5000, 'pending')
+          })
+          out.push(
+            await Promise.race([
+              native.asyncFnResolveOptionalField().then(
+                () => 'fulfilled',
+                (error) => error === thrown,
+              ),
+              pending,
+            ]),
+          )
+          clearTimeout(timer)
+          delete Object.prototype.pendingExceptionProbe
+        }
+        parentPort.postMessage(out)
+      })()
+    `)
+    t.deepEqual(result, [true, true])
   },
 )
 

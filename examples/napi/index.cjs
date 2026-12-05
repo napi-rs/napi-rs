@@ -1052,6 +1052,7 @@ module.exports.assignUint8ClampedSliceToThis = nativeBinding.assignUint8ClampedS
 module.exports.asyncBufferToArray = nativeBinding.asyncBufferToArray
 module.exports.asyncFnPendingForever = nativeBinding.asyncFnPendingForever
 module.exports.asyncFnResolveNow = nativeBinding.asyncFnResolveNow
+module.exports.asyncFnResolveOptionalField = nativeBinding.asyncFnResolveOptionalField
 module.exports.asyncFnSleep = nativeBinding.asyncFnSleep
 module.exports.asyncMultiTwo = nativeBinding.asyncMultiTwo
 module.exports.asyncPlus100 = nativeBinding.asyncPlus100

@@ -17,7 +17,9 @@ use napi::{bindgen_prelude::*, AsyncWorkPromise};
 //   whose envs can die before the process settle through the thenable;
 // * the same for `#[napi] async fn` promises (`JsDeferred`), whose settle comes back through a
 //   threadsafe function: a worker terminated with them in flight or queued must free every
-//   promise's settle state too.
+//   promise's settle state too;
+// * an exception thrown while a `#[napi] async fn` result is converted used to stay pending, so
+//   its promise never settled.
 
 static RESOLVE_CALLS: AtomicU32 = AtomicU32::new(0);
 static FINALLY_CALLS: AtomicU32 = AtomicU32::new(0);
@@ -102,6 +104,22 @@ pub async fn async_fn_sleep(ms: u32) -> u32 {
   tokio::time::sleep(Duration::from_millis(ms as u64)).await;
   ASYNC_FN_SLEEPS_FINISHED.fetch_add(1, Ordering::SeqCst);
   ms
+}
+
+#[napi(object)]
+pub struct AsyncFnOptionalField {
+  /// Assigned, not defined: a setter on `Object.prototype` for this name runs while the result
+  /// is converted.
+  pub pending_exception_probe: Option<u32>,
+}
+
+/// An `async fn` whose result has an optional field. A throw while the result is converted must
+/// reject the promise with the thrown value.
+#[napi]
+pub async fn async_fn_resolve_optional_field() -> AsyncFnOptionalField {
+  AsyncFnOptionalField {
+    pending_exception_probe: Some(1),
+  }
 }
 
 /// How this env settles `AsyncTask` promises: `deferred` (main thread, WASI) or `thenable`
