@@ -1053,6 +1053,7 @@ module.exports.asyncBufferToArray = nativeBinding.asyncBufferToArray
 module.exports.asyncFnPendingForever = nativeBinding.asyncFnPendingForever
 module.exports.asyncFnResolveNow = nativeBinding.asyncFnResolveNow
 module.exports.asyncFnSleep = nativeBinding.asyncFnSleep
+module.exports.asyncFnThrowInConversion = nativeBinding.asyncFnThrowInConversion
 module.exports.asyncMultiTwo = nativeBinding.asyncMultiTwo
 module.exports.asyncPlus100 = nativeBinding.asyncPlus100
 module.exports.asyncReduceBuffer = nativeBinding.asyncReduceBuffer

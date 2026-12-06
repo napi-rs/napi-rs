@@ -56,3 +56,14 @@ test('an accessor key on Object.prototype does not leave a rejection pending', (
     t.deepEqual(report, OWN_ERROR, output)
   }
 })
+
+// No `Error` is built around a value thrown during conversion, so the pollution cannot replace it.
+test('a value thrown while an async fn result is converted survives a polluted Object.prototype', (t) => {
+  const { result, output, report } = run('conversion-descriptor-get')
+  t.is(result.status, 0, output)
+  t.deepEqual(
+    report,
+    { settled: 'rejected', value: 'thrown in conversion', uncaught: [] },
+    output,
+  )
+})
