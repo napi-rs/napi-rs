@@ -366,9 +366,8 @@ export async function prePublish(userOptions: PrePublishOptions) {
         )
         let reconciledPackageJson = rootFacadeReconciliation.packageJson
         let rootFacade: ThreadlessWasiRootFacade | undefined
-        // `napi.wasm.rootFacade: false` keeps the threadless `.wasm` binary out
-        // of the root package. The reconciliation above still removes a facade
-        // that an earlier run generated.
+        // `napi.wasm.rootFacade: false` skips the facade. The reconciliation
+        // above still removes one that an earlier run generated.
         if (threadlessWasiTarget && wasm?.rootFacade !== false) {
           rootFacade = planThreadlessWasiRootFacade({
             packageJsonPath,

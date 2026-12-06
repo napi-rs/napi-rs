@@ -792,11 +792,7 @@ test('pre-publish removes cpu when napi.wasm.cpu is false', async (t) => {
   t.false('cpu' in wasiPackageJson)
 })
 
-// A threadless `wasm32-wasip1` target makes pre-publish generate a root facade:
-// it copies the flavor's `.wasm` into the root package and adds the
-// `./workerd`, `./wasm` and `./wasm.wasm` exports. The `cpu: ["wasm32"]` gate
-// only covers the flavor package, so that copy reaches every consumer of the
-// root package. `napi.wasm.rootFacade: false` opts out.
+// `napi.wasm.rootFacade` and the threadless WASI root facade it controls.
 const THREADLESS_PLATFORM_ARCH_ABI = 'wasm32-wasip1'
 const THREADLESS_ARTIFACT = `${BINARY_NAME}.${THREADLESS_PLATFORM_ARCH_ABI}.wasm`
 const THREADLESS_WASM = '\0asm threadless'

@@ -260,9 +260,8 @@ export interface UserNapiConfig {
      *
      * With a threadless `wasm32-wasip1` target, `napi pre-publish` copies that
      * flavor's `.wasm` binary into the root package and adds the `./workerd`,
-     * `./wasm` and `./wasm.wasm` exports, so consumers can import them through
-     * the root package. Every consumer of the root package then downloads the
-     * `.wasm` binary, native hosts included.
+     * `./wasm` and `./wasm.wasm` exports. Every consumer of the root package
+     * then downloads the `.wasm` binary, native hosts included.
      *
      * Set this to `false` to skip the root facade: `napi pre-publish` then adds
      * no facade files, exports or `files` entries, and removes a facade that an
