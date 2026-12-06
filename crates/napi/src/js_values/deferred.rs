@@ -244,7 +244,7 @@ pub(crate) fn reset_wasm_env_cleanup_barrier() {
 #[cfg(feature = "deferred_trace")]
 use crate::JsValue;
 use crate::{
-  bindgen_runtime::{Object, ToNapiValue},
+  bindgen_runtime::{Object, ToNapiValue, Unknown},
   check_status, sys, Env, Error, Result,
 };
 
@@ -1573,6 +1573,16 @@ fn settle_deferred<Data: ToNapiValue, Resolver: FnOnce(Env) -> Result<Data>>(
   let result = resolver
     .and_then(|resolver| resolver(Env::from_raw(env)))
     .and_then(|res| unsafe { ToNapiValue::to_napi_value(env, res) });
+  // The resolver or the conversion of its value threw (a setter on `Object.prototype` that a
+  // `#[napi(object)]` field assignment runs). Every settling call refuses while that exception
+  // is pending, so the promise stayed pending for ever: reject with what was thrown, as an
+  // `AsyncTask` does.
+  let result = match crate::async_work::take_pending_exception(env) {
+    Some(exception) => Err(Error::from_unknown_without_coercion(unsafe {
+      Unknown::from_raw_unchecked(env, exception)
+    })),
+    None => result,
+  };
 
   let release_tsfn_result = check_status!(
     unsafe {
@@ -1607,7 +1617,7 @@ fn settle_deferred<Data: ToNapiValue, Resolver: FnOnce(Env) -> Result<Data>>(
       }
     })
   }) {
-    // An exception pending now is not from building the rejection (the resolver left it).
+    // An exception pending now is not from building the rejection (the resolving call left it).
     #[cfg(feature = "deferred_trace")]
     let pending_before_build = exception_pending(env);
     #[cfg(feature = "deferred_trace")]
