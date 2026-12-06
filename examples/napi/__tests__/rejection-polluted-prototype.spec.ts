@@ -57,8 +57,7 @@ test('an accessor key on Object.prototype does not leave a rejection pending', (
   }
 })
 
-// A value thrown while an `async fn` result is converted is the rejection itself, on every
-// target: no `Error` is built around it, so a polluted `Object.prototype` cannot replace it.
+// No `Error` is built around a value thrown during conversion, so the pollution cannot replace it.
 test('a value thrown while an async fn result is converted survives a polluted Object.prototype', (t) => {
   const { result, output, report } = run('conversion-descriptor-get')
   t.is(result.status, 0, output)

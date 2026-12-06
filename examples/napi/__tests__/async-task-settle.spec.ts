@@ -84,8 +84,7 @@ test.serial(
   },
 )
 
-// Converting an `async fn` result can throw (a setter run by a `#[napi(object)]` field
-// assignment). What it throws must reject the promise, as for an AsyncTask, whatever it is.
+// What an `async fn` result throws while it is converted must reject the promise, as is.
 for (const [kind, error] of [
   ['an Error', true],
   ['a string', false],

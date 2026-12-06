@@ -1573,10 +1573,8 @@ fn settle_deferred<Data: ToNapiValue, Resolver: FnOnce(Env) -> Result<Data>>(
   let result = resolver
     .and_then(|resolver| resolver(Env::from_raw(env)))
     .and_then(|res| unsafe { ToNapiValue::to_napi_value(env, res) });
-  // The resolver or the conversion of its value threw (a setter on `Object.prototype` that a
-  // `#[napi(object)]` field assignment runs). Every settling call refuses while that exception
-  // is pending, so the promise stayed pending for ever: take it, and reject with the thrown value
-  // itself below, as an `AsyncTask` does.
+  // The resolver or the conversion of its value may have thrown. No settling call succeeds while
+  // that exception is pending: take it, and reject with it below, as an `AsyncTask` does.
   let thrown = crate::async_work::take_pending_exception(env);
   let result = if thrown.is_some() {
     Err(Error::from_status(crate::Status::PendingException))
@@ -1617,13 +1615,12 @@ fn settle_deferred<Data: ToNapiValue, Resolver: FnOnce(Env) -> Result<Data>>(
       }
     })
   }) {
-    // An exception pending now is not from building the rejection (the resolving call left it).
+    // An exception pending now is not from building the rejection (the resolve call left it).
     #[cfg(feature = "deferred_trace")]
     let pending_before_build = exception_pending(env);
     #[cfg(feature = "deferred_trace")]
     let error = match (thrown, trace) {
-      // The thrown value itself, not an `Error` built around it: building one defines properties,
-      // which a polluted `Object.prototype` can make throw again on wasm.
+      // As is: building an `Error` around it can throw again on wasm (see below).
       (Some(thrown), trace) => {
         if let Some(trace) = trace {
           let _ = unsafe { sys::napi_delete_reference(env, trace.0) };
