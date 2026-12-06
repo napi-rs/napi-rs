@@ -5664,6 +5664,12 @@ struct MultiThreadExecutor {
   // at `push_to_queue_and_wake`). A raw `injector.push`/`is_empty` at a new site
   // silently breaks the pairing.
   injector: Injector<Runnable>,
+  // Runnables that a pool worker of this executor scheduled while running
+  // (spawns, wakes) and its LIFO slot did not keep. Taken before `injector`
+  // (other threads' wakes), so a new task's first poll, which usually only
+  // starts I/O, does not wait behind CPU work. Same push and emptiness-check
+  // invariant as `injector`.
+  local: Injector<Runnable>,
   blocking_queue: Mutex<BlockingQueue>,
   active_drainers: AtomicUsize,
   // Lingering drainers woken by a push that have not looked at the queue yet.
@@ -5875,6 +5881,7 @@ impl MultiThreadExecutor {
       id,
       pool,
       injector: Injector::new(),
+      local: Injector::new(),
       blocking_queue: Mutex::new(BlockingQueue {
         closed: false,
         head: None,
@@ -5980,7 +5987,7 @@ impl MultiThreadExecutor {
         // with a normal wake so other workers can pick it up.
         Some((id, displaced)) if id == self.id => {
           LIFO_SLOT.with(|slot| slot.set(Some((self.id, runnable))));
-          self.push_to_queue_and_wake(displaced);
+          self.push_to_queue_and_wake(displaced, true);
           if let Some(admission) = admission.as_mut() {
             admission.mark_published();
           }
@@ -5997,17 +6004,25 @@ impl MultiThreadExecutor {
         }
       }
     }
-    self.push_to_queue_and_wake(runnable);
+    let on_worker = IN_SCHEDULER_DRIVER
+      .with(std::cell::Cell::get)
+      .is_some_and(|role| role.executor_id == self.id);
+    self.push_to_queue_and_wake(runnable, on_worker);
     if let Some(admission) = admission.as_mut() {
       admission.mark_published();
     }
   }
 
-  /// Shared-FIFO tail of [`Self::schedule`]: push, then wake (also used for
+  /// Queue-and-wake tail of [`Self::schedule`]: push, then wake (also used for
   /// displaced/flushed slot runnables, whose `runnable_scheduled` accounting
-  /// already happened at their original schedule).
-  fn push_to_queue_and_wake(self: &Arc<Self>, runnable: Runnable) {
-    self.injector.push(runnable);
+  /// already happened at their original schedule). `local` selects
+  /// [`Self::local`] for work a pool worker of this executor scheduled.
+  fn push_to_queue_and_wake(self: &Arc<Self>, runnable: Runnable, local: bool) {
+    if local {
+      self.local.push(runnable);
+    } else {
+      self.injector.push(runnable);
+    }
     // The former queue mutex provided the synchronizes-with edge the
     // lost-wakeup proof depends on (see `wake_one`). With a lock-free injector
     // that edge is gone, so restore it explicitly: a SeqCst fence between the
@@ -6045,7 +6060,9 @@ impl MultiThreadExecutor {
   /// about to take is queued, it wakes the next driver before running anything.
   fn resolve_wake_in_flight(self: &Arc<Self>) {
     self.in_flight.fetch_sub(1, Ordering::SeqCst);
-    if self.injector.len() > 1 && !self.parked_drivers.wake_one_counted(&self.in_flight) {
+    if self.injector.len() + self.local.len() > 1
+      && !self.parked_drivers.wake_one_counted(&self.in_flight)
+    {
       self.ensure_drainer();
     }
   }
@@ -6361,7 +6378,7 @@ impl MultiThreadExecutor {
     let mut found = false;
     'spin: loop {
       for _ in 0..64 {
-        if !self.injector.is_empty() {
+        if !self.injector.is_empty() || !self.local.is_empty() {
           found = true;
           break 'spin;
         }
@@ -6406,7 +6423,7 @@ impl MultiThreadExecutor {
   fn flush_lifo_slot(self: &Arc<Self>) {
     let mut admission = self.begin_deadlock_admission();
     if let Some(runnable) = self.pop_lifo_slot() {
-      self.push_to_queue_and_wake(runnable);
+      self.push_to_queue_and_wake(runnable, true);
       if let Some(admission) = admission.as_mut() {
         admission.mark_published();
       }
@@ -6571,12 +6588,29 @@ impl MultiThreadExecutor {
   /// transient `Steal::Retry` contention state. Replaces the former
   /// `queue.lock().pop_front()`; `Injector` preserves FIFO order.
   fn steal_one(&self) -> Option<Runnable> {
-    loop {
-      match self.injector.steal() {
-        Steal::Success(runnable) => return Some(runnable),
-        Steal::Empty => return None,
-        Steal::Retry => continue,
+    fn steal_from(queue: &Injector<Runnable>) -> Option<Runnable> {
+      loop {
+        match queue.steal() {
+          Steal::Success(runnable) => return Some(runnable),
+          Steal::Empty => return None,
+          Steal::Retry => continue,
+        }
       }
+    }
+    thread_local! {
+      static TAKES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+    // Every 61st take looks at the other threads' wakes first, as tokio's
+    // global queue interval, so they cannot starve behind local work.
+    let foreign_first = TAKES.with(|takes| {
+      let next = takes.get().wrapping_add(1);
+      takes.set(next);
+      next % 61 == 0
+    });
+    if foreign_first {
+      steal_from(&self.injector).or_else(|| steal_from(&self.local))
+    } else {
+      steal_from(&self.local).or_else(|| steal_from(&self.injector))
     }
   }
 
@@ -7183,7 +7217,7 @@ impl MultiThreadExecutor {
     // fence so the Dekker ordering holds without the former queue mutex. Only
     // on park/quiesce decision paths, never the per-task hot path.
     std::sync::atomic::fence(Ordering::SeqCst);
-    !self.injector.is_empty()
+    !self.injector.is_empty() || !self.local.is_empty()
   }
 
   /// Pop the next queued blocking job FIFO within the cap. Any blocking-capable
@@ -21269,10 +21303,11 @@ mod tests {
       "panic cleanup must empty the LIFO slot"
     );
     assert_eq!(
-      executor.injector.len(),
+      executor.local.len(),
       1,
-      "panic cleanup must move the slot runnable to the shared FIFO"
+      "panic cleanup must move the slot runnable to the local queue"
     );
+    assert!(executor.injector.is_empty());
     assert!(
       executor.run_one(),
       "the flushed runnable must remain executable"
@@ -21848,7 +21883,7 @@ mod tests {
     executor.schedule(new_runnable);
     new_task.detach();
     assert_eq!(
-      executor.injector.len(),
+      executor.injector.len() + executor.local.len(),
       1,
       "the slot-path schedule must not push to the shared FIFO"
     );
@@ -22029,10 +22064,11 @@ mod tests {
       task.detach();
     }
     assert_eq!(
-      executor.injector.len(),
+      executor.local.len(),
       1,
-      "the displaced occupant (a) must have been pushed to the shared FIFO"
+      "the displaced occupant (a) must have been pushed to the local queue"
     );
+    assert!(executor.injector.is_empty());
 
     assert!(executor.run_one(), "run_one must pop the slot (b) first");
     assert!(
@@ -22090,8 +22126,8 @@ mod tests {
     exec1.schedule(r1);
     t1.detach();
     assert!(
-      exec1.injector.is_empty(),
-      "r1 must sit in the slot, not exec1's FIFO"
+      exec1.injector.is_empty() && exec1.local.is_empty(),
+      "r1 must sit in the slot, not exec1's queues"
     );
 
     {
@@ -22109,7 +22145,7 @@ mod tests {
       exec2.schedule(r2);
       t2.detach();
       assert_eq!(
-        exec2.injector.len(),
+        exec2.injector.len() + exec2.local.len(),
         1,
         "a foreign-occupied slot must route exec2's schedule to exec2's FIFO"
       );
@@ -22206,6 +22242,45 @@ mod tests {
 
   #[cfg(napi_runtime_os_threads)]
   #[test]
+  fn steal_one_takes_the_local_queue_before_other_threads_wakes() {
+    // `local` holds what pool workers of this executor scheduled, `injector`
+    // what other threads woke. Outside every 61st take, `local` goes first.
+    let options = RuntimeOptions {
+      flavor: RuntimeFlavor::MultiThread,
+      worker_threads: 2,
+      max_blocking_tasks: 2,
+      thread_name_prefix: "local-first".to_string(),
+      park_deadline: None,
+      drain_linger: DEFAULT_DRAIN_LINGER,
+      async_lanes: None,
+    };
+    let executor =
+      Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+    executor
+      .active_drainers
+      .store(executor.max_drainers, Ordering::SeqCst);
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let make = |name: &'static str| {
+      let order = Arc::clone(&order);
+      let (runnable, task) = async_task::spawn(
+        async move {
+          order.lock().unwrap().push(name);
+        },
+        |_| {},
+      );
+      task.detach();
+      runnable
+    };
+    executor.injector.push(make("injector"));
+    executor.local.push(make("local"));
+    while let Some(runnable) = executor.steal_one() {
+      runnable.run();
+    }
+    assert_eq!(*order.lock().unwrap(), ["local", "injector"]);
+  }
+
+  #[cfg(napi_runtime_os_threads)]
+  #[test]
   fn spinner_that_finds_work_wakes_no_parked_lingerer() {
     let options = RuntimeOptions {
       flavor: RuntimeFlavor::MultiThread,
@@ -22267,10 +22342,10 @@ mod tests {
 
   #[cfg(napi_runtime_os_threads)]
   #[test]
-  fn lifo_slot_flush_moves_slot_runnable_to_shared_fifo() {
+  fn lifo_slot_flush_moves_slot_runnable_to_local_queue() {
     // Direct flush primitive test: pin the flush behavior used at drain
     // exits, before cooperative parks and by the unwind guard -- a
-    // slot-resident runnable moves to the shared FIFO with its task still
+    // slot-resident runnable moves to the worker-local queue with its task still
     // completable, never dropped. (The pre-park call is defensive: `run_one`
     // pops the slot before any park is reachable, so this primitive is its
     // only observable seam.)
@@ -22302,7 +22377,7 @@ mod tests {
     executor.schedule(runnable);
     task.detach();
     assert!(
-      executor.injector.is_empty(),
+      executor.injector.is_empty() && executor.local.is_empty(),
       "the runnable must start in the slot"
     );
 
@@ -22312,10 +22387,11 @@ mod tests {
       "the slot must be empty after a flush"
     );
     assert_eq!(
-      executor.injector.len(),
+      executor.local.len(),
       1,
-      "the flushed runnable must be on the shared FIFO"
+      "the flushed runnable must be on the local queue"
     );
+    assert!(executor.injector.is_empty());
     assert!(executor.run_one(), "the flushed runnable must still run");
     assert!(
       ran.load(Ordering::SeqCst),
@@ -22360,7 +22436,7 @@ mod tests {
     executor.schedule(runnable);
     task.detach();
     assert!(
-      executor.injector.is_empty(),
+      executor.injector.is_empty() && executor.local.is_empty(),
       "the runnable must sit in the slot"
     );
 
@@ -26043,7 +26119,7 @@ mod tests {
       "a same-executor on-pool marker MUST drive exec1's queue cooperatively"
     );
     assert!(
-      exec1.injector.is_empty(),
+      exec1.injector.is_empty() && exec1.local.is_empty(),
       "the cooperative branch must have drained exec1's queued runnable"
     );
 
