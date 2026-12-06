@@ -3753,6 +3753,7 @@ mod tests {
 
   #[cfg(all(feature = "napi-timer-host", not(target_family = "wasm")))]
   #[test]
+  #[cfg_attr(not(feature = "runnable-gauges"), ignore = "reads the runnable gauges")]
   fn timer_relay_terminal_drop_at_host_turn_budget_settles_without_later_work() {
     const CHILD_ENV: &str = "NAPI_RUNTIME_TEST_TIMER_RELAY_TERMINAL_DROP_CHILD";
     const HOST_TURN_RUNNABLE_BUDGET: usize = 64;

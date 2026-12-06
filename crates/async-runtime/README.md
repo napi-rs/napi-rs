@@ -13,6 +13,12 @@ addon's `AsyncRuntime` backend (napi's `async-runtime` SPI).
   (`metrics`/`reset_metrics`), config parsing helpers (`parse_thread_count`,
   `resolve_thread_count`, `resolve_drain_linger`), and the host driver SPIs
   (`CurrentThreadTaskDriver`, `TimerDriver`).
+- **Runnable gauges** (cargo feature `runnable-gauges`, on by default). The
+  live queued and active runnable counts and their high-water marks in
+  `metrics()` and `getAsyncRuntimeMetrics()`. Each update is a shared atomic on
+  the per-runnable hot path, so a build without the feature skips them and
+  these four fields read 0. Spawns, completions, schedules and polls are
+  always counted.
 - **napi adapter** (cargo feature `napi`, on by default). Composed from
   granular features so addons can opt into only the JS surface they ship:
   - `napi-backend`: `SharedAsyncRuntime` (`AsyncRuntime` SPI backend),

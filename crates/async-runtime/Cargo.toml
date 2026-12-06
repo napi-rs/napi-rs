@@ -11,7 +11,10 @@ rust-version.workspace = true
 version = "0.2.11"
 
 [features]
-default = ["napi"]
+default = ["napi", "runnable-gauges"]
+# The live queued/active runnable gauges and their high-water marks. Each update is
+# a shared atomic on the per-runnable hot path; without the feature they read 0.
+runnable-gauges = []
 napi = ["napi-backend", "napi-task-host", "napi-timer-host", "napi-js-config"]
 napi-backend = ["dep:napi", "dep:napi-derive"]
 # Exports contract version 4's task-host functions WITHOUT `registerTimerHost`

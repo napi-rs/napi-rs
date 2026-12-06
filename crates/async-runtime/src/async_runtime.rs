@@ -2303,13 +2303,55 @@ pub struct RuntimeMetricsSnapshot {
   pub max_active_blocking_tasks: u64,
 }
 
+/// Shards of a [`ShardedCounter`]; each thread counts on one of them.
+const COUNTER_SHARDS: usize = 16;
+
+#[derive(Default)]
+#[repr(align(128))]
+struct CounterShard(AtomicU64);
+
+/// An event counter for the per-task and per-runnable hot paths. Every worker
+/// counts at once, so one shared atomic would move its cache line between
+/// cores on each update; here each thread adds to its own cache-line-sized
+/// shard and a read sums them. The sum only grows between resets, which is
+/// all the progress fingerprint needs.
+#[derive(Default)]
+struct ShardedCounter([CounterShard; COUNTER_SHARDS]);
+
+impl ShardedCounter {
+  fn shard(&self) -> &AtomicU64 {
+    static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+      static SHARD: usize = NEXT_SHARD.fetch_add(1, Ordering::Relaxed) % COUNTER_SHARDS;
+    }
+    &self.0[SHARD.with(|shard| *shard)].0
+  }
+
+  fn fetch_add(&self, value: u64, order: Ordering) {
+    self.shard().fetch_add(value, order);
+  }
+
+  fn load(&self, order: Ordering) -> u64 {
+    self
+      .0
+      .iter()
+      .fold(0u64, |sum, shard| sum.wrapping_add(shard.0.load(order)))
+  }
+
+  fn store(&self, value: u64, order: Ordering) {
+    for (index, shard) in self.0.iter().enumerate() {
+      shard.0.store(if index == 0 { value } else { 0 }, order);
+    }
+  }
+}
+
 #[derive(Default)]
 struct RuntimeMetrics {
-  tasks_spawned: AtomicU64,
-  tasks_completed: AtomicU64,
+  tasks_spawned: ShardedCounter,
+  tasks_completed: ShardedCounter,
   tasks_panicked: AtomicU64,
-  runnable_schedules: AtomicU64,
-  runnable_polls: AtomicU64,
+  runnable_schedules: ShardedCounter,
+  runnable_polls: ShardedCounter,
   queued_runnables: AtomicU64,
   max_queued_runnables: AtomicU64,
   active_runnables: AtomicU64,
@@ -2348,29 +2390,45 @@ fn run_runtime_metrics_high_water_test_hook() {
 impl RuntimeMetrics {
   fn runnable_scheduled(&self) {
     self.runnable_schedules.fetch_add(1, Ordering::Relaxed);
-    let queued = self.queued_runnables.fetch_add(1, Ordering::Relaxed) + 1;
-    #[cfg(test)]
-    run_runtime_metrics_high_water_test_hook();
-    self
-      .max_queued_runnables
-      .fetch_max(queued, Ordering::Relaxed);
+    #[cfg(feature = "runnable-gauges")]
+    {
+      let queued = self.queued_runnables.fetch_add(1, Ordering::Relaxed) + 1;
+      #[cfg(test)]
+      run_runtime_metrics_high_water_test_hook();
+      self
+        .max_queued_runnables
+        .fetch_max(queued, Ordering::Relaxed);
+    }
   }
 
   fn runnable_started(&self) -> ActiveRunnableGuard<'_> {
-    self.queued_runnables.fetch_sub(1, Ordering::Relaxed);
     self.runnable_polls.fetch_add(1, Ordering::Relaxed);
-    let active = self.active_runnables.fetch_add(1, Ordering::Relaxed) + 1;
-    #[cfg(test)]
-    run_runtime_metrics_high_water_test_hook();
-    self
-      .max_active_runnables
-      .fetch_max(active, Ordering::Relaxed);
+    #[cfg(feature = "runnable-gauges")]
+    {
+      self.queued_runnables.fetch_sub(1, Ordering::Relaxed);
+      let active = self.active_runnables.fetch_add(1, Ordering::Relaxed) + 1;
+      #[cfg(test)]
+      run_runtime_metrics_high_water_test_hook();
+      self
+        .max_active_runnables
+        .fetch_max(active, Ordering::Relaxed);
+    }
     ActiveRunnableGuard { metrics: self }
   }
 
   #[cfg(any(napi_runtime_os_threads, test))]
   fn runnable_cancelled(&self) {
-    self.queued_runnables.fetch_sub(1, Ordering::Relaxed);
+    self.runnables_unqueued(1);
+  }
+
+  /// Takes `count` runnables off the queued gauge without starting them. The
+  /// only way code outside this impl lowers the gauge, so that it stays 0
+  /// without the `runnable-gauges` feature instead of wrapping.
+  fn runnables_unqueued(&self, count: u64) {
+    #[cfg(feature = "runnable-gauges")]
+    self.queued_runnables.fetch_sub(count, Ordering::Relaxed);
+    #[cfg(not(feature = "runnable-gauges"))]
+    let _ = count;
   }
 
   /// Enqueue-time twin of [`Self::runnable_scheduled`] for blocking work:
@@ -2517,10 +2575,13 @@ struct ActiveRunnableGuard<'a> {
 
 impl Drop for ActiveRunnableGuard<'_> {
   fn drop(&mut self) {
+    #[cfg(feature = "runnable-gauges")]
     self
       .metrics
       .active_runnables
       .fetch_sub(1, Ordering::Relaxed);
+    #[cfg(not(feature = "runnable-gauges"))]
+    let _ = self.metrics;
   }
 }
 
@@ -4259,10 +4320,7 @@ impl CurrentThreadExecutor {
         // `begin_shutdown` closes the queue without waiting for it to land.
         // The runnable still owns its `GenerationWorkGuard`; hand it to the
         // shutdown side and wake the generation's idle waiter to retire it.
-        self
-          .metrics
-          .queued_runnables
-          .fetch_sub(1, Ordering::Relaxed);
+        self.metrics.runnables_unqueued(1);
         queue.rejected.push(runnable);
         drop(queue);
         if let Some(work) = self.generation_work.load_full() {
@@ -4274,10 +4332,7 @@ impl CurrentThreadExecutor {
         // A terminal failure transition is claimed but has not yet moved the
         // queue and reopened (it does both under this lock): the runnable
         // joins the work that transition cancels.
-        self
-          .metrics
-          .queued_runnables
-          .fetch_sub(1, Ordering::Relaxed);
+        self.metrics.runnables_unqueued(1);
         queue.rejected.push(runnable);
         return;
       }
@@ -4865,10 +4920,7 @@ impl CurrentThreadExecutor {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
       let moved = u64::try_from(queue.runnables.len()).expect("queued runnable count overflow");
       // Rejected runnables carry their `queued_runnables` debit already.
-      self
-        .metrics
-        .queued_runnables
-        .fetch_sub(moved, Ordering::Relaxed);
+      self.metrics.runnables_unqueued(moved);
       let runnables = std::mem::take(&mut queue.runnables);
       queue.rejected.extend(runnables);
       #[cfg(napi_runtime_os_threads)]
@@ -5128,10 +5180,7 @@ impl CurrentThreadExecutor {
     self.recovery_dispatch.store(0, Ordering::Release);
     self.task_drivers.retire_for_shutdown();
     for runnable in queued {
-      self
-        .metrics
-        .queued_runnables
-        .fetch_sub(1, Ordering::Relaxed);
+      self.metrics.runnables_unqueued(1);
       // Dropping the last runnable cancels its detached async-task and retires
       // the generation guard. Isolate user future destructors from shutdown.
       let _ = catch_unwind_contained(|| drop(runnable));
@@ -13605,6 +13654,7 @@ mod tests {
 
   #[cfg(napi_runtime_os_threads)]
   #[test]
+  #[cfg_attr(not(feature = "runnable-gauges"), ignore = "reads the runnable gauges")]
   fn current_thread_admitted_host_turn_does_not_poll_after_stop_publication() {
     use std::sync::mpsc;
 
@@ -13661,6 +13711,7 @@ mod tests {
 
   #[cfg(napi_runtime_os_threads)]
   #[test]
+  #[cfg_attr(not(feature = "runnable-gauges"), ignore = "reads the runnable gauges")]
   fn current_thread_terminal_dispatch_cancellation_outranks_runnable_claim() {
     use std::sync::mpsc;
 
@@ -13867,6 +13918,7 @@ mod tests {
 
   #[cfg(napi_runtime_os_threads)]
   #[test]
+  #[cfg_attr(not(feature = "runnable-gauges"), ignore = "reads the runnable gauges")]
   fn current_thread_stopped_dispatch_publication_is_rejected_under_scheduler_lock() {
     use std::sync::mpsc;
 
@@ -14180,6 +14232,7 @@ mod tests {
   }
 
   #[test]
+  #[cfg_attr(not(feature = "runnable-gauges"), ignore = "reads the runnable gauges")]
   fn current_thread_shutdown_cancels_host_queued_task() {
     use std::sync::mpsc;
 
@@ -14297,6 +14350,7 @@ mod tests {
   }
 
   #[test]
+  #[cfg_attr(not(feature = "runnable-gauges"), ignore = "reads the runnable gauges")]
   fn current_thread_new_host_joins_an_existing_recovery_dispatch() {
     let metrics = Arc::new(RuntimeMetrics::default());
     let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch(
@@ -14837,6 +14891,7 @@ mod tests {
 
   #[cfg(all(napi_runtime_os_threads, panic = "unwind"))]
   #[test]
+  #[cfg_attr(not(feature = "runnable-gauges"), ignore = "reads the runnable gauges")]
   fn current_thread_publication_unwind_services_armed_republish_before_resuming_panic() {
     use std::sync::mpsc;
 
@@ -15071,6 +15126,7 @@ mod tests {
 
   #[cfg(napi_runtime_os_threads)]
   #[test]
+  #[cfg_attr(not(feature = "runnable-gauges"), ignore = "reads the runnable gauges")]
   fn current_thread_shutdown_suppresses_queued_republish() {
     use std::sync::mpsc;
 
@@ -15308,6 +15364,7 @@ mod tests {
 
   #[cfg(napi_runtime_os_threads)]
   #[test]
+  #[cfg_attr(not(feature = "runnable-gauges"), ignore = "reads the runnable gauges")]
   fn current_thread_replacement_unavailable_cannot_cancel_later_accepted_publication() {
     use std::sync::mpsc;
 
@@ -15388,6 +15445,7 @@ mod tests {
 
   #[cfg(napi_runtime_os_threads)]
   #[test]
+  #[cfg_attr(not(feature = "runnable-gauges"), ignore = "reads the runnable gauges")]
   fn current_thread_replacement_failed_retries_armed_republish_before_cancellation() {
     use std::sync::mpsc;
 
@@ -15653,6 +15711,7 @@ mod tests {
 
   #[cfg(napi_runtime_os_threads)]
   #[test]
+  #[cfg_attr(not(feature = "runnable-gauges"), ignore = "reads the runnable gauges")]
   fn current_thread_failed_replacement_closes_ownerless_registration_gap() {
     use std::sync::mpsc;
 
@@ -15949,6 +16008,7 @@ mod tests {
   }
 
   #[test]
+  #[cfg_attr(not(feature = "runnable-gauges"), ignore = "reads the runnable gauges")]
   fn current_thread_second_host_dispatch_failure_cancels_work_and_reopens() {
     reset_current_thread_recovery_host_dispatches();
     let metrics = Arc::new(RuntimeMetrics::default());
@@ -16019,6 +16079,7 @@ mod tests {
   /// re-locks `wakers` on the same thread.
   #[cfg(napi_runtime_os_threads)]
   #[test]
+  #[cfg_attr(not(feature = "runnable-gauges"), ignore = "reads the runnable gauges")]
   fn current_thread_failed_dispatch_cancellation_does_not_drop_rejected_runnable_inline() {
     use std::{sync::mpsc, time::Duration};
 
@@ -16090,6 +16151,7 @@ mod tests {
   /// `wakers` mutex, and the rejected future owns a clone of the same `Shared`.
   #[cfg(napi_runtime_os_threads)]
   #[test]
+  #[cfg_attr(not(feature = "runnable-gauges"), ignore = "reads the runnable gauges")]
   fn current_thread_shutdown_does_not_drop_in_flight_rejected_runnable_inline() {
     use std::{
       sync::{Barrier, mpsc},
@@ -16205,6 +16267,7 @@ mod tests {
   /// The transition moves B aside and reopens; the next host turn cancels B.
   #[cfg(napi_runtime_os_threads)]
   #[test]
+  #[cfg_attr(not(feature = "runnable-gauges"), ignore = "reads the runnable gauges")]
   fn current_thread_synchronous_dispatch_failure_does_not_sweep_on_the_waker_stack() {
     use std::{sync::mpsc, time::Duration};
 
@@ -16356,6 +16419,7 @@ mod tests {
   /// no shutdown.
   #[cfg(napi_runtime_os_threads)]
   #[test]
+  #[cfg_attr(not(feature = "runnable-gauges"), ignore = "reads the runnable gauges")]
   fn current_thread_submission_after_waker_stack_failure_is_delivered_to_a_healthy_host() {
     use std::{sync::mpsc, time::Duration};
 
@@ -16499,6 +16563,7 @@ mod tests {
   /// transition published for ITSELF.
   #[cfg(napi_runtime_os_threads)]
   #[test]
+  #[cfg_attr(not(feature = "runnable-gauges"), ignore = "reads the runnable gauges")]
   fn current_thread_waker_stack_failure_publishes_its_own_retirement_turn() {
     use std::{sync::mpsc, time::Duration};
 
@@ -16653,6 +16718,7 @@ mod tests {
   /// no later submission, no drain request, no unregistration, no shutdown.
   #[cfg(napi_runtime_os_threads)]
   #[test]
+  #[cfg_attr(not(feature = "runnable-gauges"), ignore = "reads the runnable gauges")]
   fn current_thread_nested_retirement_failure_keeps_its_continuation() {
     use std::{sync::mpsc, time::Duration};
 
@@ -16853,6 +16919,7 @@ mod tests {
   /// pins from the other side, where the host accepts the final offer.
   #[cfg(napi_runtime_os_threads)]
   #[test]
+  #[cfg_attr(not(feature = "runnable-gauges"), ignore = "reads the runnable gauges")]
   fn current_thread_rejected_work_retirement_is_bounded_under_a_sustained_producer() {
     use std::{sync::mpsc, time::Duration};
 
@@ -17074,6 +17141,7 @@ mod tests {
   /// drain request, no unregistration, no shutdown.
   #[cfg(napi_runtime_os_threads)]
   #[test]
+  #[cfg_attr(not(feature = "runnable-gauges"), ignore = "reads the runnable gauges")]
   fn current_thread_final_retirement_offer_outlives_a_producer_that_spends_the_budget() {
     use std::{sync::mpsc, time::Duration};
 
@@ -17281,6 +17349,7 @@ mod tests {
   /// replacement and the first offer, and accepts the second -- is served.
   #[cfg(napi_runtime_os_threads)]
   #[test]
+  #[cfg_attr(not(feature = "runnable-gauges"), ignore = "reads the runnable gauges")]
   fn current_thread_rejected_work_retirement_offers_again_when_the_host_refuses() {
     use std::{sync::mpsc, time::Duration};
 
@@ -17437,6 +17506,7 @@ mod tests {
   /// drain request, no unregistration, no shutdown.
   #[cfg(napi_runtime_os_threads)]
   #[test]
+  #[cfg_attr(not(feature = "runnable-gauges"), ignore = "reads the runnable gauges")]
   fn current_thread_final_retirement_offer_serviced_inside_dispatch_leaves_a_continuation() {
     use std::{sync::mpsc, time::Duration};
 
@@ -17610,6 +17680,7 @@ mod tests {
   /// shutdown.
   #[cfg(napi_runtime_os_threads)]
   #[test]
+  #[cfg_attr(not(feature = "runnable-gauges"), ignore = "reads the runnable gauges")]
   fn current_thread_submission_dispatch_failure_cancels_on_the_submitter_stack() {
     use std::time::Duration;
 
@@ -17813,6 +17884,7 @@ mod tests {
 
   #[cfg(napi_runtime_os_threads)]
   #[test]
+  #[cfg_attr(not(feature = "runnable-gauges"), ignore = "reads the runnable gauges")]
   fn current_thread_recovery_reservation_blocks_new_host_publication() {
     use std::sync::mpsc;
 
@@ -18048,6 +18120,7 @@ mod tests {
   }
 
   #[test]
+  #[cfg_attr(not(feature = "runnable-gauges"), ignore = "reads the runnable gauges")]
   fn current_thread_unavailable_recovery_dispatch_cancels_original_work() {
     reset_current_thread_one_shot_host_dispatches();
     let metrics = Arc::new(RuntimeMetrics::default());
@@ -20350,9 +20423,28 @@ mod tests {
   }
 
   #[cfg(napi_runtime_os_threads)]
+  trait StartCounter {
+    fn starts(&self) -> u64;
+  }
+
+  #[cfg(napi_runtime_os_threads)]
+  impl StartCounter for AtomicU64 {
+    fn starts(&self) -> u64 {
+      self.load(Ordering::SeqCst)
+    }
+  }
+
+  #[cfg(napi_runtime_os_threads)]
+  impl StartCounter for ShardedCounter {
+    fn starts(&self) -> u64 {
+      self.load(Ordering::SeqCst)
+    }
+  }
+
+  #[cfg(napi_runtime_os_threads)]
   fn run_claim_with_deadlock_gate_assertion<T: Send + 'static>(
     executor: &Arc<MultiThreadExecutor>,
-    start_counter: &AtomicU64,
+    start_counter: &impl StartCounter,
     claim: impl FnOnce() -> T + Send + 'static,
   ) -> T {
     use std::sync::mpsc;
@@ -20361,7 +20453,7 @@ mod tests {
     let (release_claim_tx, release_claim_rx) = mpsc::channel();
     let (started_tx, started_rx) = mpsc::channel();
     let (release_start_tx, release_start_rx) = mpsc::channel();
-    let starts_before = start_counter.load(Ordering::SeqCst);
+    let starts_before = start_counter.starts();
     let worker = std::thread::spawn(move || {
       MULTI_THREAD_WORK_CLAIMED_TEST_HOOK.with(|slot| {
         *slot.borrow_mut() = Some(Box::new(move || {
@@ -20392,7 +20484,7 @@ mod tests {
       .expect("the scheduler claim must pause after publishing its start");
     let admission_active_after_start =
       executor.deadlock_state.admissions.load(Ordering::SeqCst) != 0;
-    let start_published = start_counter.load(Ordering::SeqCst) > starts_before;
+    let start_published = start_counter.starts() > starts_before;
     let verdict = executor.try_begin_deadlock_verdict();
     let start_verdict_rejected = verdict.is_none();
     drop(verdict);
@@ -22151,6 +22243,26 @@ mod tests {
     while let Some(runnable) = executor.steal_one() {
       runnable.run();
     }
+  }
+
+  #[test]
+  fn current_thread_shutdown_leaves_the_queued_gauge_at_zero() {
+    // Shutdown takes queued runnables off the gauge. Without the
+    // `runnable-gauges` feature the gauge never counted them, so it must not
+    // be lowered either: it would wrap.
+    let metrics = Arc::new(RuntimeMetrics::default());
+    let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch(
+      Arc::clone(&metrics),
+      accept_current_thread_host_dispatch,
+    ));
+    let scheduler = Arc::clone(&executor);
+    let (runnable, task) = async_task::spawn(futures::future::pending::<()>(), move |runnable| {
+      scheduler.schedule(runnable)
+    });
+    executor.schedule(runnable);
+    executor.begin_shutdown();
+    drop(task);
+    assert_eq!(metrics.queued_runnables.load(Ordering::Relaxed), 0);
   }
 
   #[cfg(napi_runtime_os_threads)]
@@ -30005,6 +30117,7 @@ mod tests {
 
   #[cfg(napi_runtime_os_threads)]
   #[test]
+  #[cfg_attr(not(feature = "runnable-gauges"), ignore = "reads the runnable gauges")]
   fn multi_thread_fifo_claim_after_stop_publication_cancels_without_polling() {
     use std::sync::mpsc;
 
@@ -30089,6 +30202,7 @@ mod tests {
 
   #[cfg(napi_runtime_os_threads)]
   #[test]
+  #[cfg_attr(not(feature = "runnable-gauges"), ignore = "reads the runnable gauges")]
   fn multi_thread_lifo_claim_after_stop_publication_cancels_without_polling() {
     use std::sync::mpsc;
 
@@ -33108,6 +33222,7 @@ mod tests {
 
   #[cfg(napi_runtime_os_threads)]
   #[test]
+  #[cfg_attr(not(feature = "runnable-gauges"), ignore = "reads the runnable gauges")]
   fn concurrent_runtime_metrics_reset_preserves_live_and_high_water_gauges() {
     use std::sync::mpsc;
 
@@ -33205,6 +33320,7 @@ mod tests {
 
   #[cfg(napi_runtime_os_threads)]
   #[test]
+  #[cfg_attr(not(feature = "runnable-gauges"), ignore = "reads the runnable gauges")]
   fn runtime_metrics_snapshot_clamps_high_water_marks_to_loaded_live_gauges() {
     use std::sync::mpsc;
 
