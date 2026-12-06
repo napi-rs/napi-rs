@@ -48,6 +48,16 @@ fn next_unique_id(counter: &AtomicU64, exhausted: &'static str) -> u64 {
     .expect(exhausted)
 }
 
+static WORKER_EXIT_HOOK: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Sets a function every MultiThread pool worker runs right before its thread
+/// exits, after it stopped taking work: on shutdown, before the join. Set it
+/// once, before the first runtime starts; returns `false` if one was already set.
+/// A panic in it is contained.
+pub fn set_worker_exit_hook(hook: fn()) -> bool {
+  WORKER_EXIT_HOOK.set(hook).is_ok()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuntimeFlavor {
   CurrentThread,
@@ -5698,6 +5708,9 @@ impl MultiThreadExecutor {
         // external shutdown caller is joining this worker; retaining the
         // executor identity makes that re-entry fail fast instead of waiting
         // in Stopping and deadlocking the join.
+        if let Some(hook) = WORKER_EXIT_HOOK.get() {
+          let _ = catch_unwind_contained(hook);
+        }
         exit_lifecycle.worker_exited();
       })
       .spawn_handler(move |thread| {

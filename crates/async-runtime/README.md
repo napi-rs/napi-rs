@@ -9,10 +9,10 @@ addon's `AsyncRuntime` backend (napi's `async-runtime` SPI).
 - **Scheduler** (always compiled, napi-free). Exposed at the crate root:
   `spawn`, `try_spawn`, `spawn_detached`, `spawn_blocking`, `block_on`,
   `sleep_until`, `configure`/`configure_partial`/`configured_options`,
-  `start`/`shutdown`, metrics (`metrics`/`reset_metrics`), config parsing
-  helpers (`parse_thread_count`, `resolve_thread_count`,
-  `resolve_drain_linger`), and the host driver SPIs (`CurrentThreadTaskDriver`,
-  `TimerDriver`).
+  `start`/`shutdown`, `set_worker_exit_hook`, metrics
+  (`metrics`/`reset_metrics`), config parsing helpers (`parse_thread_count`,
+  `resolve_thread_count`, `resolve_drain_linger`), and the host driver SPIs
+  (`CurrentThreadTaskDriver`, `TimerDriver`).
 - **napi adapter** (cargo feature `napi`, on by default). Composed from
   granular features so addons can opt into only the JS surface they ship:
   - `napi-backend`: `SharedAsyncRuntime` (`AsyncRuntime` SPI backend),
