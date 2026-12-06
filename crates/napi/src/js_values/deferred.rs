@@ -244,7 +244,7 @@ pub(crate) fn reset_wasm_env_cleanup_barrier() {
 #[cfg(feature = "deferred_trace")]
 use crate::JsValue;
 use crate::{
-  bindgen_runtime::{Object, ToNapiValue, Unknown},
+  bindgen_runtime::{Object, ToNapiValue},
   check_status, sys, Env, Error, Result,
 };
 
@@ -1575,13 +1575,13 @@ fn settle_deferred<Data: ToNapiValue, Resolver: FnOnce(Env) -> Result<Data>>(
     .and_then(|res| unsafe { ToNapiValue::to_napi_value(env, res) });
   // The resolver or the conversion of its value threw (a setter on `Object.prototype` that a
   // `#[napi(object)]` field assignment runs). Every settling call refuses while that exception
-  // is pending, so the promise stayed pending for ever: reject with what was thrown, as an
-  // `AsyncTask` does.
-  let result = match crate::async_work::take_pending_exception(env) {
-    Some(exception) => Err(Error::from_unknown_without_coercion(unsafe {
-      Unknown::from_raw_unchecked(env, exception)
-    })),
-    None => result,
+  // is pending, so the promise stayed pending for ever: take it, and reject with the thrown value
+  // itself below, as an `AsyncTask` does.
+  let thrown = crate::async_work::take_pending_exception(env);
+  let result = if thrown.is_some() {
+    Err(Error::from_status(crate::Status::PendingException))
+  } else {
+    result
   };
 
   let release_tsfn_result = check_status!(
@@ -1621,10 +1621,18 @@ fn settle_deferred<Data: ToNapiValue, Resolver: FnOnce(Env) -> Result<Data>>(
     #[cfg(feature = "deferred_trace")]
     let pending_before_build = exception_pending(env);
     #[cfg(feature = "deferred_trace")]
-    let error = match trace {
-      Some(trace) => trace.into_rejected(env, e),
+    let error = match (thrown, trace) {
+      // The thrown value itself, not an `Error` built around it: building one defines properties,
+      // which a polluted `Object.prototype` can make throw again on wasm.
+      (Some(thrown), trace) => {
+        if let Some(trace) = trace {
+          let _ = unsafe { sys::napi_delete_reference(env, trace.0) };
+        }
+        Ok(thrown)
+      }
+      (None, Some(trace)) => trace.into_rejected(env, e),
       // No trace: the slot is gone, so the settle below finds nothing to settle.
-      None => unsafe { ToNapiValue::to_napi_value(env, e) },
+      (None, None) => unsafe { ToNapiValue::to_napi_value(env, e) },
     };
     // `ToNapiValue for Error` hands back the retained value verbatim and only
     // synthesizes a fresh `Error` when there is nothing to hand back.
@@ -1633,7 +1641,10 @@ fn settle_deferred<Data: ToNapiValue, Resolver: FnOnce(Env) -> Result<Data>>(
     // object would settle with a newly created `Error` instead of the value
     // JavaScript actually rejected with.
     #[cfg(not(feature = "deferred_trace"))]
-    let error = unsafe { ToNapiValue::to_napi_value(env, e) };
+    let error = match thrown {
+      Some(thrown) => Ok(thrown),
+      None => unsafe { ToNapiValue::to_napi_value(env, e) },
+    };
     // Building the rejection on the trace error can throw. On wasm, emnapi defines a property
     // through a JavaScript descriptor object, which a polluted `Object.prototype` (`get`, `set`)
     // makes invalid. The promise must not stay pending for ever, with the exception reported as
