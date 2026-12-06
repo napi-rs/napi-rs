@@ -9,10 +9,16 @@ addon's `AsyncRuntime` backend (napi's `async-runtime` SPI).
 - **Scheduler** (always compiled, napi-free). Exposed at the crate root:
   `spawn`, `try_spawn`, `spawn_detached`, `spawn_blocking`, `block_on`,
   `sleep_until`, `configure`/`configure_partial`/`configured_options`,
-  `start`/`shutdown`, metrics (`metrics`/`reset_metrics`), config parsing
-  helpers (`parse_thread_count`, `resolve_thread_count`,
-  `resolve_drain_linger`), and the host driver SPIs (`CurrentThreadTaskDriver`,
-  `TimerDriver`).
+  `start`/`shutdown`, `set_worker_exit_hook`, metrics
+  (`metrics`/`reset_metrics`), config parsing helpers (`parse_thread_count`,
+  `resolve_thread_count`, `resolve_drain_linger`), and the host driver SPIs
+  (`CurrentThreadTaskDriver`, `TimerDriver`).
+- **Runnable gauges** (cargo feature `runnable-gauges`, on by default). The
+  live queued and active runnable counts and their high-water marks in
+  `metrics()` and `getAsyncRuntimeMetrics()`. Each update is a shared atomic on
+  the per-runnable hot path, so a build without the feature skips them and
+  these four fields read 0. Spawns, completions, schedules and polls are
+  always counted.
 - **napi adapter** (cargo feature `napi`, on by default). Composed from
   granular features so addons can opt into only the JS surface they ship:
   - `napi-backend`: `SharedAsyncRuntime` (`AsyncRuntime` SPI backend),
@@ -87,7 +93,8 @@ CurrentThread builds.
   single strike); three consecutive live-host failures evict the host;
   eviction is decided only by `Status::Closing` or the liveness probe, never
   by message text; relay ids are never reused while referable.
-- **Blocking admission.** The blocking cap is `worker_threads - 1`: one
+- **Blocking admission.** The blocking cap is one less than the async lanes
+  (`RuntimeOptions::async_lanes`, all `worker_threads` by default): one
   execution lane always stays available for runnable futures and timer
   service. There is no hidden reserve worker, and napi never creates fallback
   threads when `spawn_blocking` declines.
@@ -125,6 +132,28 @@ CurrentThread builds.
   state lives in napi-sys because napi's allocator writes it too and napi
   cannot depend on this crate. Work a host runs on its own threads, outside
   this scheduler, is not covered.
+
+## Rules for code on MultiThread
+
+Futures, blocking closures and Rayon jobs share one Rayon pool. A worker that
+waits in a Rayon call (`join`, `scope`, `par_iter`, `install`) does not sleep:
+Rayon gives it other queued jobs, and one of them can be a drain job that polls
+other futures and runs blocking closures on top of the waiting code. A busy
+drain frame can also run one pending Rayon job in place. So work stacks on one
+thread, the code below continues only after everything above it returns, and a
+parked worker keeps the lane of every drain frame on its stack. The scheduler
+does not prevent this; code that runs on the pool follows these rules:
+
+1. **A worker waits only for the OS.** A blocking closure, a Rayon job, a poll
+   or a `Drop` must not wait for a future, a task, a JS callback, or a channel
+   or lock that only those feed, and must not call `block_on`.
+2. **No blocking lock across a Rayon call, a `block_on` or an `.await`.** Work
+   stacked on the thread may take the same lock and never return. An async
+   lock is fine: a task that wants it gets `Pending`.
+3. **A Rayon job is plain CPU or file work.** Await what it needs first and
+   pass the value in.
+4. **Across a Rayon call the thread is not yours.** Thread-local borrows,
+   tracing spans and timings can see the work stacked above.
 
 ## Running MultiThread on `wasm32-wasip1-threads`
 
