@@ -323,6 +323,10 @@ const MAX_DRAIN_LINGER: Duration = Duration::from_micros(MAX_DRAIN_LINGER_MICROS
 /// jobs) take the worker before the re-armed FIFO drain.
 #[cfg(napi_runtime_os_threads)]
 const DRAIN_LINGER_FRAME_FACTOR: u32 = 16;
+/// How long a busy drain frame runs pending rayon work in place at budget
+/// exhaustion before it leaves through `finish_draining` as before.
+#[cfg(napi_runtime_os_threads)]
+const IN_PLACE_YIELD_WINDOW: Duration = Duration::from_micros(500);
 
 /// An idle drainer spins for this fraction of the linger budget before it
 /// parks (50 us of the default 500 us), at most [`MAX_DRAIN_SPIN`]; see
@@ -5656,6 +5660,9 @@ struct MultiThreadExecutor {
   drain_linger_registrations: AtomicUsize,
   #[cfg(test)]
   drain_linger_expiries: AtomicUsize,
+  /// Deepest stack of this executor's drain frames seen on one thread.
+  #[cfg(test)]
+  max_frame_depth: AtomicUsize,
   max_drainers: usize,
   max_blocking: usize,
   // Deadline-based deadlock detection for COOPERATIVE driver parks ONLY. The
@@ -5678,6 +5685,51 @@ struct MultiThreadExecutor {
   // Cooperative parks also fire due timers after timer-bounded waits.
   timers: TimerHeap,
   metrics: Arc<RuntimeMetrics>,
+}
+
+// Drain frames stacked on this thread. A frame started while another one is
+// below it on the stack (rayon ran our drain job from inside a frame's
+// in-place yield) is nested: it neither lingers nor yields in place.
+#[cfg(napi_runtime_os_threads)]
+thread_local! {
+  static DRAIN_FRAME_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+#[cfg(napi_runtime_os_threads)]
+struct DrainFrameDepth;
+#[cfg(napi_runtime_os_threads)]
+impl DrainFrameDepth {
+  /// Enters a frame; returns whether it is nested.
+  fn enter() -> (Self, bool) {
+    let outer = DRAIN_FRAME_DEPTH.with(|depth| {
+      let outer = depth.get();
+      depth.set(outer + 1);
+      outer
+    });
+    (Self, outer > 0)
+  }
+}
+#[cfg(napi_runtime_os_threads)]
+impl Drop for DrainFrameDepth {
+  fn drop(&mut self) {
+    DRAIN_FRAME_DEPTH.with(|depth| depth.set(depth.get() - 1));
+  }
+}
+// Runs a unit of rayon work from inside a drain frame in the state rayon's main
+// loop gives it: this thread is not a scheduler driver, so tasks it wakes go to
+// the shared FIFO with a wake instead of this frame's LIFO slot.
+#[cfg(napi_runtime_os_threads)]
+struct PlainRayonJob(Option<SchedulerDriverRole>);
+#[cfg(napi_runtime_os_threads)]
+impl PlainRayonJob {
+  fn enter() -> Self {
+    Self(IN_SCHEDULER_DRIVER.with(|flag| flag.replace(None)))
+  }
+}
+#[cfg(napi_runtime_os_threads)]
+impl Drop for PlainRayonJob {
+  fn drop(&mut self) {
+    IN_SCHEDULER_DRIVER.with(|flag| flag.set(self.0));
+  }
 }
 
 #[cfg(napi_runtime_os_threads)]
@@ -5795,6 +5847,8 @@ impl MultiThreadExecutor {
       drain_linger_registrations: AtomicUsize::new(0),
       #[cfg(test)]
       drain_linger_expiries: AtomicUsize::new(0),
+      #[cfg(test)]
+      max_frame_depth: AtomicUsize::new(0),
       max_drainers: effective_async_lanes(options.async_lanes, pool_threads),
       max_blocking: options.max_blocking_tasks,
       park_deadline: options.park_deadline,
@@ -6053,6 +6107,12 @@ impl MultiThreadExecutor {
     // active there; a direct test call from a foreign thread keeps the legacy
     // return-when-empty shape.
     let on_pool_worker = ON_POOL_WORKER.with(std::cell::Cell::get) == Some(self.id);
+    let (_frame_depth, nested) = DrainFrameDepth::enter();
+    #[cfg(test)]
+    self.max_frame_depth.fetch_max(
+      DRAIN_FRAME_DEPTH.with(std::cell::Cell::get),
+      Ordering::SeqCst,
+    );
     // Mark this worker so a re-entrant `block_on` (reached from a polled task)
     // drives the queue cooperatively instead of parking the worker.
     let _on_pool = OnPoolWorkerGuard::enter(self.id);
@@ -6063,7 +6123,7 @@ impl MultiThreadExecutor {
     // wrappers are catch_unwind'd) but must not lose a task if they happen.
     let _slot_backstop = LifoSlotFlushGuard(&self);
 
-    let linger_budget = self.drain_linger.filter(|_| on_pool_worker);
+    let linger_budget = self.drain_linger.filter(|_| on_pool_worker && !nested);
     // Linger state (parker + generation-stop registration), created lazily on
     // this frame's first idle episode and reused for the rest of the frame.
     let mut linger: Option<DrainLinger> = None;
@@ -6079,6 +6139,9 @@ impl MultiThreadExecutor {
     // deadline forever and this frame never returns its rayon worker; see
     // [`DRAIN_LINGER_FRAME_FACTOR`].
     let mut frame_deadline: Option<Instant> = None;
+    // End of this frame's in-place yield window, armed at its first budget
+    // exhaustion.
+    let mut yield_window: Option<Instant> = None;
 
     'frame: loop {
       let mut runnable_streak = 0usize;
@@ -6198,11 +6261,31 @@ impl MultiThreadExecutor {
         self.drain_linger_expiries.fetch_add(1, Ordering::SeqCst);
         break 'frame;
       }
-      // Budget exhausted: yield this worker back to rayon exactly as before
-      // the linger existed -- `finish_draining` re-arms a FIFO drain job
-      // BEHIND any pending rayon work (par_iter splits, nested jobs), which
-      // is the pool-fairness property the budget exists for.
-      break 'frame;
+      // Budget exhausted. Leaving the frame lets pending rayon work run, but each
+      // re-armed drain job wakes rayon sleepers that usually find nothing. So for
+      // a short window the outermost frame runs one pending rayon job in place and
+      // keeps draining; the window bounds how long a rayon wait below this frame
+      // is held up. The slot is flushed first so the job cannot strand it, and the
+      // job runs in plain rayon state. A nested frame takes the plain exit.
+      if nested {
+        break 'frame;
+      }
+      let now = Instant::now();
+      if now >= *yield_window.get_or_insert(now + IN_PLACE_YIELD_WINDOW) {
+        break 'frame;
+      }
+      self.flush_lifo_slot();
+      if self.stop.is_stopping() {
+        break 'frame;
+      }
+      let yielded = {
+        let _plain = PlainRayonJob::enter();
+        self.pool.yield_now()
+      };
+      match yielded {
+        Some(_) => continue 'frame,
+        None => break 'frame,
+      }
     }
 
     // MANDATORY flush before `finish_draining` so its
@@ -29423,6 +29506,192 @@ mod tests {
     );
     assert_ne!(controller.backend().generation(), old_generation);
     controller.shutdown().unwrap();
+  }
+
+  #[cfg(napi_runtime_os_threads)]
+  #[test]
+  fn rayon_job_run_in_place_wakes_tasks_through_the_shared_queue() {
+    // A rayon job that a busy drain frame runs in place must see plain rayon
+    // state: a task it schedules goes to the shared FIFO with a wake, not to the
+    // frame's LIFO slot, where it would wait until the job returns. Here the job
+    // waits for that task, so a slotted task would never run in time.
+    struct YieldOnce(bool);
+    impl Future for YieldOnce {
+      type Output = ();
+      fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if self.0 {
+          return Poll::Ready(());
+        }
+        self.0 = true;
+        cx.waker().wake_by_ref();
+        Poll::Pending
+      }
+    }
+    let executor = multi_thread_executor(2, None, "in-place-job-wake");
+    let stop = Arc::new(AtomicBool::new(false));
+    for _ in 0..8 {
+      let stop = Arc::clone(&stop);
+      let scheduler = Arc::clone(&executor);
+      let (runnable, task) = async_task::spawn(
+        async move {
+          while !stop.load(Ordering::SeqCst) {
+            YieldOnce(false).await;
+          }
+        },
+        move |runnable| scheduler.schedule(runnable),
+      );
+      executor.schedule(runnable);
+      task.detach();
+    }
+    std::thread::sleep(Duration::from_millis(10));
+    let mut stuck = 0;
+    for _ in 0..20 {
+      let (tx, rx) = std::sync::mpsc::channel::<bool>();
+      let scheduler = Arc::clone(&executor);
+      executor.pool.spawn(move || {
+        let ran = Arc::new(AtomicBool::new(false));
+        let task_ran = Arc::clone(&ran);
+        let inner = Arc::clone(&scheduler);
+        let (runnable, task) = async_task::spawn(
+          async move { task_ran.store(true, Ordering::SeqCst) },
+          move |runnable| inner.schedule(runnable),
+        );
+        scheduler.schedule(runnable);
+        task.detach();
+        let end = Instant::now() + Duration::from_millis(50);
+        while !ran.load(Ordering::SeqCst) && Instant::now() < end {
+          std::hint::spin_loop();
+        }
+        let _ = tx.send(ran.load(Ordering::SeqCst));
+      });
+      if !rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("the rayon job must run")
+      {
+        stuck += 1;
+      }
+    }
+    stop.store(true, Ordering::SeqCst);
+    assert_eq!(
+      stuck, 0,
+      "{stuck} of 20 tasks woken by an in-place rayon job did not run in time"
+    );
+  }
+
+  #[cfg(napi_runtime_os_threads)]
+  #[test]
+  fn busy_drain_frame_does_not_hold_up_a_rayon_join_below_it() {
+    // A rayon `join` waiting for its stolen half can run a queued drain job on
+    // its own thread. Under a steady stream of ready runnables that frame keeps
+    // finding work; it must still leave soon enough for the join to return.
+    struct YieldOnce(bool);
+    impl Future for YieldOnce {
+      type Output = ();
+      fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if self.0 {
+          return Poll::Ready(());
+        }
+        self.0 = true;
+        cx.waker().wake_by_ref();
+        Poll::Pending
+      }
+    }
+    let executor = multi_thread_executor(2, None, "join-under-drain");
+    let b_started = Arc::new(AtomicBool::new(false));
+    let release_b = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = std::sync::mpsc::channel::<Instant>();
+    {
+      let b_started = Arc::clone(&b_started);
+      let release_b = Arc::clone(&release_b);
+      executor.pool.spawn(move || {
+        rayon::join(
+          || {
+            while !b_started.load(Ordering::SeqCst) {
+              std::hint::spin_loop();
+            }
+          },
+          || {
+            b_started.store(true, Ordering::SeqCst);
+            while !release_b.load(Ordering::SeqCst) {
+              std::hint::spin_loop();
+            }
+          },
+        );
+        let _ = tx.send(Instant::now());
+      });
+    }
+    while !b_started.load(Ordering::SeqCst) {
+      std::thread::yield_now();
+    }
+    std::thread::sleep(Duration::from_millis(5));
+    let stop = Arc::new(AtomicBool::new(false));
+    for _ in 0..8 {
+      let stop = Arc::clone(&stop);
+      let scheduler = Arc::clone(&executor);
+      let (runnable, task) = async_task::spawn(
+        async move {
+          while !stop.load(Ordering::SeqCst) {
+            YieldOnce(false).await;
+          }
+        },
+        move |runnable| scheduler.schedule(runnable),
+      );
+      executor.schedule(runnable);
+      task.detach();
+    }
+    std::thread::sleep(Duration::from_millis(20));
+    let released = Instant::now();
+    release_b.store(true, Ordering::SeqCst);
+    let joined = rx.recv_timeout(Duration::from_millis(500));
+    stop.store(true, Ordering::SeqCst);
+    let joined = joined.expect("the join must return while the runnables keep coming");
+    let waited = joined.duration_since(released);
+    assert!(
+      waited < Duration::from_millis(50),
+      "the join returned {waited:?} after its second half finished"
+    );
+  }
+
+  #[cfg(napi_runtime_os_threads)]
+  #[test]
+  fn budget_exhaustion_keeps_drain_frames_at_most_two_deep() {
+    // A task that yields 100k times uses up the drain budget again and again. The
+    // in-place rayon yield at budget exhaustion can run this executor's own drain
+    // job nested; only the outermost frame may yield in place, so frames must
+    // never stack deeper than two on a thread.
+    struct YieldOnce(bool);
+    impl Future for YieldOnce {
+      type Output = ();
+      fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if self.0 {
+          return Poll::Ready(());
+        }
+        self.0 = true;
+        cx.waker().wake_by_ref();
+        Poll::Pending
+      }
+    }
+    let executor = multi_thread_executor(8, None, "drain-nesting");
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let scheduler = Arc::clone(&executor);
+    let (runnable, task) = async_task::spawn(
+      async move {
+        for _ in 0..100_000 {
+          YieldOnce(false).await;
+        }
+        let _ = tx.send(());
+      },
+      move |runnable| scheduler.schedule(runnable),
+    );
+    executor.schedule(runnable);
+    task.detach();
+    rx.recv_timeout(Duration::from_secs(30))
+      .expect("the yielding task must finish");
+    let depth = executor.max_frame_depth.load(Ordering::SeqCst);
+    assert!(
+      depth <= 2,
+      "drain frames stacked {depth} deep on one thread"
+    );
   }
 
   #[cfg(napi_runtime_os_threads)]
