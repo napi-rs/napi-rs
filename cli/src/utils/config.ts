@@ -264,10 +264,12 @@ export interface UserNapiConfig {
      * the root package. Every consumer of the root package then downloads the
      * `.wasm` binary, native hosts included.
      *
-     * Set this to `false` to keep the root package free of the `.wasm` binary:
-     * `napi pre-publish` then adds no facade files, exports or `files` entries,
-     * and removes a facade that an earlier run generated. The
-     * `<packageName>-wasm32-wasip1` package is still published with its own
+     * Set this to `false` to skip the root facade: `napi pre-publish` then adds
+     * no facade files, exports or `files` entries, and removes a facade that an
+     * earlier run generated. `napi artifacts` still copies the `.wasm` binary
+     * into the root directory; it stays out of the published root package only
+     * when the root `package.json` lists `files` and none of them matches it.
+     * The `<packageName>-wasm32-wasip1` package is still published with its own
      * `./workerd`, `./wasm` and `./wasm.wasm` exports.
      *
      * It has no effect without a threadless WASI target.

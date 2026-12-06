@@ -440,9 +440,8 @@ the forwarding `./workerd` entry, and adds the `./workerd`, `./wasm` and
 file of the root package, so every consumer downloads it, including hosts that
 load a native addon.
 
-Set `napi.wasm.rootFacade` to `false` to keep the root package free of the
-`.wasm` binary, for example because another package already serves the Workers
-and browser entries:
+Set `napi.wasm.rootFacade` to `false` to skip the root facade, for example
+because another package already serves the Workers and browser entries:
 
 ```json
 {
@@ -463,7 +462,8 @@ target.
 
 `napi artifacts` still copies the threadless `.wasm` binary into the root
 directory. With the option set to `false`, `files` gets no entry for it, so it
-is not published as long as the root `package.json` lists its `files`.
+stays out of the published root package only when the root `package.json`
+lists `files` and none of them matches it (a pattern such as `*.wasm` would).
 
 ## Shared async runtime hosts
 
