@@ -133,6 +133,28 @@ CurrentThread builds.
   cannot depend on this crate. Work a host runs on its own threads, outside
   this scheduler, is not covered.
 
+## Rules for code on MultiThread
+
+Futures, blocking closures and Rayon jobs share one Rayon pool. A worker that
+waits in a Rayon call (`join`, `scope`, `par_iter`, `install`) does not sleep:
+Rayon gives it other queued jobs, and one of them can be a drain job that polls
+other futures and runs blocking closures on top of the waiting code. A busy
+drain frame can also run one pending Rayon job in place. So work stacks on one
+thread, the code below continues only after everything above it returns, and a
+parked worker keeps the lane of every drain frame on its stack. The scheduler
+does not prevent this; code that runs on the pool follows these rules:
+
+1. **A worker waits only for the OS.** A blocking closure, a Rayon job, a poll
+   or a `Drop` must not wait for a future, a task, a JS callback, or a channel
+   or lock that only those feed, and must not call `block_on`.
+2. **No blocking lock across a Rayon call, a `block_on` or an `.await`.** Work
+   stacked on the thread may take the same lock and never return. An async
+   lock is fine: a task that wants it gets `Pending`.
+3. **A Rayon job is plain CPU or file work.** Await what it needs first and
+   pass the value in.
+4. **Across a Rayon call the thread is not yours.** Thread-local borrows,
+   tracing spans and timings can see the work stacked above.
+
 ## Running MultiThread on `wasm32-wasip1-threads`
 
 Everything below is the host's job. The crate adds one wasm-specific export,
