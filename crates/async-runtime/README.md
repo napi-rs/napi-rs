@@ -87,7 +87,8 @@ CurrentThread builds.
   single strike); three consecutive live-host failures evict the host;
   eviction is decided only by `Status::Closing` or the liveness probe, never
   by message text; relay ids are never reused while referable.
-- **Blocking admission.** The blocking cap is `worker_threads - 1`: one
+- **Blocking admission.** The blocking cap is one less than the async lanes
+  (`RuntimeOptions::async_lanes`, all `worker_threads` by default): one
   execution lane always stays available for runnable futures and timer
   service. There is no hidden reserve worker, and napi never creates fallback
   threads when `spawn_blocking` declines.

@@ -115,6 +115,14 @@ pub struct RuntimeOptions {
   /// resolves for hosts that use it) into this field at addon load. Ignored
   /// by the CurrentThread flavor, which has no pool drainers.
   pub drain_linger: Duration,
+  /// How many pool workers may run futures and blocking closures at once
+  /// (MultiThread only); `None` means all `worker_threads`. The rest of the
+  /// pool still runs Rayon work (`par_iter`, `join`) started from those
+  /// futures. The count used is clamped to `2..=worker_threads` (the value
+  /// itself is kept), and validation lowers `max_blocking_tasks` to one less
+  /// than it, so one lane always stays free for runnable futures. Use it when
+  /// the async part of the work cannot use every core but its Rayon stages can.
+  pub async_lanes: Option<usize>,
 }
 
 /// A partial update to the runtime options exposed by the binding.
@@ -166,8 +174,18 @@ impl Default for RuntimeOptions {
       thread_name_prefix: "napi-async-runtime".to_string(),
       park_deadline: None,
       drain_linger: DEFAULT_DRAIN_LINGER,
+      async_lanes: None,
     }
   }
+}
+
+/// The drainer count for `async_lanes` on a pool of `workers`: all of them when
+/// unset, else at least two (one for blocking work, one kept for futures) and
+/// at most the pool. A one-thread pool (direct executor tests) gets one.
+fn effective_async_lanes(async_lanes: Option<usize>, workers: usize) -> usize {
+  async_lanes
+    .unwrap_or(workers)
+    .clamp(2.min(workers), workers.max(1))
 }
 
 impl RuntimeOptions {
@@ -227,7 +245,9 @@ impl RuntimeOptions {
         .worker_threads
         .clamp(2, MAX_ASYNC_RUNTIME_WORKER_THREADS)
         .min(rayon_max_threads);
-      let blocking_capacity = self.worker_threads - 1;
+      // Futures and blocking closures run only on the async lanes, so the
+      // reserved runnable lane is taken from those, not from the whole pool.
+      let blocking_capacity = effective_async_lanes(self.async_lanes, self.worker_threads) - 1;
       self.max_blocking_tasks = self.max_blocking_tasks.min(blocking_capacity);
     }
     Ok(self)
@@ -5755,7 +5775,7 @@ impl MultiThreadExecutor {
       drain_linger_registrations: AtomicUsize::new(0),
       #[cfg(test)]
       drain_linger_expiries: AtomicUsize::new(0),
-      max_drainers: pool_threads,
+      max_drainers: effective_async_lanes(options.async_lanes, pool_threads),
       max_blocking: options.max_blocking_tasks,
       park_deadline: options.park_deadline,
       drain_linger: {
@@ -17463,6 +17483,7 @@ mod tests {
         thread_name_prefix: "mt-inline-drop".to_string(),
         park_deadline: None,
         drain_linger: DEFAULT_DRAIN_LINGER,
+        async_lanes: None,
       };
       let executor = Arc::new(MultiThreadExecutor::new(&options, Arc::clone(&metrics)).unwrap());
       let backend =
@@ -19532,6 +19553,7 @@ mod tests {
       thread_name_prefix: "worker-classification".to_string(),
       park_deadline: None,
       drain_linger: DEFAULT_DRAIN_LINGER,
+      async_lanes: None,
     };
     let executor =
       Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
@@ -19578,6 +19600,7 @@ mod tests {
         thread_name_prefix: "rd1-test".to_string(),
         park_deadline: None,
         drain_linger: DEFAULT_DRAIN_LINGER,
+        async_lanes: None,
       };
       let executor = Arc::new(MultiThreadExecutor::new(&options, metrics).unwrap());
 
@@ -19653,6 +19676,7 @@ mod tests {
         thread_name_prefix: format!("linger-starve-{round}"),
         park_deadline: None,
         drain_linger: DEFAULT_DRAIN_LINGER,
+        async_lanes: None,
       };
       let executor = Arc::new(MultiThreadExecutor::new(&options, metrics).unwrap());
 
@@ -19821,6 +19845,7 @@ mod tests {
       thread_name_prefix: "rd1-caller".to_string(),
       park_deadline: None,
       drain_linger: DEFAULT_DRAIN_LINGER,
+      async_lanes: None,
     };
     let executor = Arc::new(MultiThreadExecutor::new(&options, metrics).unwrap());
 
@@ -19893,6 +19918,7 @@ mod tests {
         thread_name_prefix: "rd10-caller".to_string(),
         park_deadline: None,
         drain_linger: DEFAULT_DRAIN_LINGER,
+        async_lanes: None,
       };
       let executor = Arc::new(MultiThreadExecutor::new(&options, metrics).unwrap());
 
@@ -19974,6 +20000,7 @@ mod tests {
         thread_name_prefix: "rd1-park".to_string(),
         park_deadline: None,
         drain_linger: DEFAULT_DRAIN_LINGER,
+        async_lanes: None,
       };
       let executor = Arc::new(MultiThreadExecutor::new(&options, metrics).unwrap());
 
@@ -21036,6 +21063,7 @@ mod tests {
         thread_name_prefix: "wake-target".to_string(),
         park_deadline: None,
         drain_linger: DEFAULT_DRAIN_LINGER,
+        async_lanes: None,
       };
       let executor = Arc::new(MultiThreadExecutor::new(&options, metrics).unwrap());
 
@@ -21164,6 +21192,7 @@ mod tests {
         thread_name_prefix: "wake-compensate".to_string(),
         park_deadline: None,
         drain_linger: DEFAULT_DRAIN_LINGER,
+        async_lanes: None,
       };
       let executor = Arc::new(MultiThreadExecutor::new(&options, metrics).unwrap());
 
@@ -21255,6 +21284,7 @@ mod tests {
       thread_name_prefix: "blocking-exit-compensation".to_string(),
       park_deadline: None,
       drain_linger: DEFAULT_DRAIN_LINGER,
+      async_lanes: None,
     };
     let executor =
       Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
@@ -21350,6 +21380,7 @@ mod tests {
       thread_name_prefix: "stopped-exit-compensation".to_string(),
       park_deadline: None,
       drain_linger: DEFAULT_DRAIN_LINGER,
+      async_lanes: None,
     };
     let executor =
       Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
@@ -21460,6 +21491,7 @@ mod tests {
       thread_name_prefix: "lifo-order".to_string(),
       park_deadline: None,
       drain_linger: DEFAULT_DRAIN_LINGER,
+      async_lanes: None,
     };
     let executor =
       Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
@@ -21518,6 +21550,7 @@ mod tests {
       thread_name_prefix: "fifo-owner".to_string(),
       park_deadline: None,
       drain_linger: DEFAULT_DRAIN_LINGER,
+      async_lanes: None,
     };
     let executor =
       Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
@@ -21568,6 +21601,7 @@ mod tests {
         thread_name_prefix: "lifo-drain".to_string(),
         park_deadline: None,
         drain_linger: DEFAULT_DRAIN_LINGER,
+        async_lanes: None,
       };
       let executor =
         Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
@@ -21649,6 +21683,7 @@ mod tests {
       thread_name_prefix: "lifo-displace".to_string(),
       park_deadline: None,
       drain_linger: DEFAULT_DRAIN_LINGER,
+      async_lanes: None,
     };
     let executor =
       Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
@@ -21704,6 +21739,7 @@ mod tests {
       thread_name_prefix: "lifo-scope".to_string(),
       park_deadline: None,
       drain_linger: DEFAULT_DRAIN_LINGER,
+      async_lanes: None,
     };
     let exec1 =
       Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
@@ -21816,6 +21852,7 @@ mod tests {
         thread_name_prefix: "lifo-budget".to_string(),
         park_deadline: None,
         drain_linger: DEFAULT_DRAIN_LINGER,
+        async_lanes: None,
       };
       let executor = Arc::new(MultiThreadExecutor::new(&options, Arc::clone(&metrics)).unwrap());
 
@@ -21860,6 +21897,7 @@ mod tests {
       thread_name_prefix: "lifo-flush".to_string(),
       park_deadline: None,
       drain_linger: DEFAULT_DRAIN_LINGER,
+      async_lanes: None,
     };
     let executor =
       Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
@@ -21916,6 +21954,7 @@ mod tests {
       thread_name_prefix: "lifo-owner".to_string(),
       park_deadline: None,
       drain_linger: DEFAULT_DRAIN_LINGER,
+      async_lanes: None,
     };
     let executor =
       Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
@@ -22043,6 +22082,7 @@ mod tests {
         thread_name_prefix: "lifo-streak".to_string(),
         park_deadline: None,
         drain_linger: DEFAULT_DRAIN_LINGER,
+        async_lanes: None,
       };
       let executor =
         Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
@@ -22122,6 +22162,7 @@ mod tests {
         thread_name_prefix: "lifo-blocking".to_string(),
         park_deadline: None,
         drain_linger: DEFAULT_DRAIN_LINGER,
+        async_lanes: None,
       };
       let executor =
         Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
@@ -22187,6 +22228,7 @@ mod tests {
       thread_name_prefix: "blocking-fairness".to_string(),
       park_deadline: None,
       drain_linger: DEFAULT_DRAIN_LINGER,
+      async_lanes: None,
     };
     let executor =
       Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
@@ -22252,6 +22294,7 @@ mod tests {
       thread_name_prefix: "exact-dependency-fairness".to_string(),
       park_deadline: None,
       drain_linger: DEFAULT_DRAIN_LINGER,
+      async_lanes: None,
     };
     let executor =
       Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
@@ -22340,6 +22383,7 @@ mod tests {
       thread_name_prefix: "exact-before-last-slot".to_string(),
       park_deadline: None,
       drain_linger: DEFAULT_DRAIN_LINGER,
+      async_lanes: None,
     };
     let executor =
       Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
@@ -22483,6 +22527,7 @@ mod tests {
       thread_name_prefix: "blocking-reserve".to_string(),
       park_deadline: None,
       drain_linger: DEFAULT_DRAIN_LINGER,
+      async_lanes: None,
     }
     .validate()
     .expect("production options must reserve a runnable lane");
@@ -22572,6 +22617,7 @@ mod tests {
         thread_name_prefix: "exit-flush".to_string(),
         park_deadline: None,
         drain_linger: DEFAULT_DRAIN_LINGER,
+        async_lanes: None,
       };
       let executor =
         Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
@@ -22652,6 +22698,7 @@ mod tests {
         thread_name_prefix: "coop-budget".to_string(),
         park_deadline: None,
         drain_linger: DEFAULT_DRAIN_LINGER,
+        async_lanes: None,
       };
       let executor =
         Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
@@ -22746,6 +22793,7 @@ mod tests {
         thread_name_prefix: "forced-fifo".to_string(),
         park_deadline: None,
         drain_linger: DEFAULT_DRAIN_LINGER,
+        async_lanes: None,
       };
       let executor =
         Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
@@ -22806,6 +22854,7 @@ mod tests {
         thread_name_prefix: "blk-spawn-wait".to_string(),
         park_deadline: None,
         drain_linger: DEFAULT_DRAIN_LINGER,
+        async_lanes: None,
       };
       let executor =
         Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
@@ -22882,6 +22931,7 @@ mod tests {
         thread_name_prefix: "rd1-nested-blk".to_string(),
         park_deadline: None,
         drain_linger: DEFAULT_DRAIN_LINGER,
+        async_lanes: None,
       };
       let executor = Arc::new(MultiThreadExecutor::new(&options, metrics).unwrap());
 
@@ -22969,6 +23019,7 @@ mod tests {
       thread_name_prefix: "exact-owner-frame".to_string(),
       park_deadline: None,
       drain_linger: DEFAULT_DRAIN_LINGER,
+      async_lanes: None,
     };
     let executor =
       Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
@@ -23069,6 +23120,7 @@ mod tests {
       thread_name_prefix: "parked-unrelated-worker".to_string(),
       park_deadline: None,
       drain_linger: DEFAULT_DRAIN_LINGER,
+      async_lanes: None,
     };
     let executor =
       Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
@@ -23154,6 +23206,7 @@ mod tests {
       thread_name_prefix: "same-owner-rearm".to_string(),
       park_deadline: None,
       drain_linger: DEFAULT_DRAIN_LINGER,
+      async_lanes: None,
     };
     let executor =
       Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
@@ -23306,6 +23359,7 @@ mod tests {
       thread_name_prefix: "stopped-exact-owner".to_string(),
       park_deadline: None,
       drain_linger: DEFAULT_DRAIN_LINGER,
+      async_lanes: None,
     };
     let executor =
       Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
@@ -23377,6 +23431,7 @@ mod tests {
       thread_name_prefix: "linear-owner-lending".to_string(),
       park_deadline: None,
       drain_linger: DEFAULT_DRAIN_LINGER,
+      async_lanes: None,
     };
     let executor =
       Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
@@ -23637,6 +23692,7 @@ mod tests {
         thread_name_prefix: "dependency-lending-metrics".to_string(),
         park_deadline: None,
         drain_linger: DEFAULT_DRAIN_LINGER,
+        async_lanes: None,
       })
       .unwrap();
 
@@ -23692,6 +23748,7 @@ mod tests {
         thread_name_prefix: "exact-blocking-job".to_string(),
         park_deadline: None,
         drain_linger: DEFAULT_DRAIN_LINGER,
+        async_lanes: None,
       };
       let executor =
         Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
@@ -24840,6 +24897,7 @@ mod tests {
         thread_name_prefix: "rd1-cap".to_string(),
         park_deadline: None,
         drain_linger: DEFAULT_DRAIN_LINGER,
+        async_lanes: None,
       };
       let executor = Arc::new(MultiThreadExecutor::new(&options, Arc::clone(&metrics)).unwrap());
 
@@ -24947,6 +25005,7 @@ mod tests {
         thread_name_prefix: "rd1-owner-runnable".to_string(),
         park_deadline: None,
         drain_linger: DEFAULT_DRAIN_LINGER,
+        async_lanes: None,
       };
       let executor = Arc::new(MultiThreadExecutor::new(&options, Arc::clone(&metrics)).unwrap());
 
@@ -25038,6 +25097,7 @@ mod tests {
         thread_name_prefix: "rd1-unrelated".to_string(),
         park_deadline: None,
         drain_linger: DEFAULT_DRAIN_LINGER,
+        async_lanes: None,
       };
       let executor = Arc::new(MultiThreadExecutor::new(&options, Arc::clone(&metrics)).unwrap());
 
@@ -25129,6 +25189,7 @@ mod tests {
       thread_name_prefix: "rd1-scope".to_string(),
       park_deadline: None,
       drain_linger: DEFAULT_DRAIN_LINGER,
+      async_lanes: None,
     };
     let exec1 =
       Arc::new(MultiThreadExecutor::new(&opts, Arc::new(RuntimeMetrics::default())).unwrap());
@@ -25554,6 +25615,7 @@ mod tests {
       thread_name_prefix: "rd-onpool-scope".to_string(),
       park_deadline: None,
       drain_linger: DEFAULT_DRAIN_LINGER,
+      async_lanes: None,
     };
     let exec1 =
       Arc::new(MultiThreadExecutor::new(&opts, Arc::new(RuntimeMetrics::default())).unwrap());
@@ -25651,6 +25713,7 @@ mod tests {
         thread_name_prefix: "rd2-pre-fix".to_string(),
         park_deadline: None,
         drain_linger: DEFAULT_DRAIN_LINGER,
+        async_lanes: None,
       }
       .validate()
       .expect("production MultiThread options must provide a reserve lane");
@@ -26805,6 +26868,7 @@ mod tests {
       thread_name_prefix: "rd8".to_string(),
       park_deadline: None,
       drain_linger: DEFAULT_DRAIN_LINGER,
+      async_lanes: None,
     }
     .validate()
     .expect_err("worker_threads == 0 must be rejected");
@@ -26823,6 +26887,7 @@ mod tests {
       thread_name_prefix: "rd8".to_string(),
       park_deadline: None,
       drain_linger: DEFAULT_DRAIN_LINGER,
+      async_lanes: None,
     }
     .validate()
     .expect_err("max_blocking_tasks == 0 must be rejected");
@@ -26843,6 +26908,7 @@ mod tests {
       thread_name_prefix: "rd8".to_string(),
       park_deadline: None,
       drain_linger: DEFAULT_DRAIN_LINGER,
+      async_lanes: None,
     }
     .validate()
     .expect("CurrentThread options must validate");
@@ -26864,6 +26930,7 @@ mod tests {
       thread_name_prefix: "rd8".to_string(),
       park_deadline: None,
       drain_linger: DEFAULT_DRAIN_LINGER,
+      async_lanes: None,
     }
     .validate()
     .expect("MultiThread options must validate");
@@ -26881,11 +26948,52 @@ mod tests {
       thread_name_prefix: "rd8-minimum".to_string(),
       park_deadline: None,
       drain_linger: DEFAULT_DRAIN_LINGER,
+      async_lanes: None,
     }
     .validate()
     .expect("MultiThread options must validate");
     assert_eq!(validated.worker_threads, 2);
     assert_eq!(validated.max_blocking_tasks, 1);
+  }
+
+  #[cfg(napi_runtime_os_threads)]
+  #[test]
+  fn validate_reserves_one_async_lane_from_blocking_admission() {
+    let options = |async_lanes| RuntimeOptions {
+      flavor: RuntimeFlavor::MultiThread,
+      worker_threads: 8,
+      max_blocking_tasks: 8,
+      thread_name_prefix: "async-lanes".to_string(),
+      park_deadline: None,
+      drain_linger: DEFAULT_DRAIN_LINGER,
+      async_lanes,
+    };
+    let validate = |async_lanes| {
+      options(async_lanes)
+        .validate_with_rayon_max_threads(Some(64))
+        .expect("valid options")
+    };
+    // Unset: every worker is a lane, as before.
+    assert_eq!(validate(None).max_blocking_tasks, 7);
+    // Blocking work never takes the last lane futures need.
+    assert_eq!(validate(Some(4)).max_blocking_tasks, 3);
+    // Below two lanes there is no lane left for futures, so two is the floor.
+    assert_eq!(validate(Some(1)).max_blocking_tasks, 1);
+    // Above the pool size the pool is the limit.
+    assert_eq!(validate(Some(100)).max_blocking_tasks, 7);
+    // The value is kept as given, so a later worker-count change still applies to it.
+    assert_eq!(validate(Some(4)).async_lanes, Some(4));
+    assert_eq!(validate(None).async_lanes, None);
+  }
+
+  #[test]
+  fn effective_async_lanes_stays_inside_the_pool() {
+    assert_eq!(effective_async_lanes(None, 8), 8);
+    assert_eq!(effective_async_lanes(Some(3), 8), 3);
+    assert_eq!(effective_async_lanes(Some(0), 8), 2);
+    assert_eq!(effective_async_lanes(Some(64), 8), 8);
+    assert_eq!(effective_async_lanes(Some(4), 1), 1);
+    assert_eq!(effective_async_lanes(None, 1), 1);
   }
 
   #[cfg(napi_runtime_os_threads)]
@@ -26898,6 +27006,7 @@ mod tests {
       thread_name_prefix: "rd8-rayon-cap-32".to_string(),
       park_deadline: None,
       drain_linger: DEFAULT_DRAIN_LINGER,
+      async_lanes: None,
     }
     .validate_with_rayon_max_threads(Some(255))
     .expect("a 32-bit-sized request must clamp to Rayon's 255-thread cap");
@@ -26918,6 +27027,7 @@ mod tests {
         thread_name_prefix: "rd8-rayon-cap".to_string(),
         park_deadline: None,
         drain_linger: DEFAULT_DRAIN_LINGER,
+        async_lanes: None,
       })
       .expect("an oversized request must clamp to the production worker ceiling");
 
@@ -26948,6 +27058,7 @@ mod tests {
       thread_name_prefix: "linger-clamp".to_string(),
       park_deadline: None,
       drain_linger: extreme,
+      async_lanes: None,
     }
     .validate_with_rayon_max_threads(Some(2))
     .expect("an extreme linger budget must clamp, not fail validation");
@@ -26981,6 +27092,7 @@ mod tests {
       thread_name_prefix: "linger-clamp-exec".to_string(),
       park_deadline: None,
       drain_linger: extreme,
+      async_lanes: None,
     };
     let executor = MultiThreadExecutor::new(&unvalidated, metrics)
       .expect("the executor must construct with an extreme unvalidated budget");
@@ -26998,6 +27110,7 @@ mod tests {
       thread_name_prefix: "linger-clamp-off".to_string(),
       park_deadline: None,
       drain_linger: Duration::ZERO,
+      async_lanes: None,
     };
     let executor = MultiThreadExecutor::new(&disabled, metrics)
       .expect("the executor must construct with lingering disabled");
@@ -27198,6 +27311,7 @@ mod tests {
         thread_name_prefix: "rd8".to_string(),
         park_deadline: None,
         drain_linger: DEFAULT_DRAIN_LINGER,
+        async_lanes: None,
       })
       .expect("first configure before the backend exists must succeed");
 
@@ -27238,6 +27352,7 @@ mod tests {
       thread_name_prefix: "pool-workers".to_string(),
       park_deadline: None,
       drain_linger: DEFAULT_DRAIN_LINGER,
+      async_lanes: None,
     }
   }
 
@@ -27373,6 +27488,7 @@ mod tests {
         thread_name_prefix: thread_name_prefix.to_string(),
         park_deadline: None,
         drain_linger: DEFAULT_DRAIN_LINGER,
+        async_lanes: None,
       })
       .expect("CurrentThread test configuration must be accepted");
     controller
@@ -27393,6 +27509,7 @@ mod tests {
         thread_name_prefix: thread_name_prefix.to_string(),
         park_deadline: None,
         drain_linger: DEFAULT_DRAIN_LINGER,
+        async_lanes: None,
       })
       .expect("MultiThread test configuration must be accepted");
     controller
@@ -27535,6 +27652,7 @@ mod tests {
         thread_name_prefix: "try-block-on-dyn-shutdown".to_string(),
         park_deadline: None,
         drain_linger: DEFAULT_DRAIN_LINGER,
+        async_lanes: None,
       })
       .expect("the isolated runtime must accept CurrentThread configuration");
       start().expect("the isolated runtime must start");
@@ -27603,6 +27721,7 @@ mod tests {
         thread_name_prefix: "lifecycle-initial-start".to_string(),
         park_deadline: None,
         drain_linger: DEFAULT_DRAIN_LINGER,
+        async_lanes: None,
       })
       .expect("module-registration start must not consume the configuration window");
 
@@ -27654,6 +27773,7 @@ mod tests {
         thread_name_prefix: "lifecycle-zero-work-config".to_string(),
         park_deadline: None,
         drain_linger: DEFAULT_DRAIN_LINGER,
+        async_lanes: None,
       })
       .expect("zero-work lifecycle cycles must not consume the configuration window");
 
@@ -28217,6 +28337,7 @@ mod tests {
         thread_name_prefix: "lifecycle-zero-work-real-generation".to_string(),
         park_deadline: None,
         drain_linger: DEFAULT_DRAIN_LINGER,
+        async_lanes: None,
       })
       .expect("configuration before first real async use must succeed");
 
@@ -30501,6 +30622,7 @@ mod tests {
       thread_name_prefix: "buffered-blocking-result-drop".to_string(),
       park_deadline: None,
       drain_linger: DEFAULT_DRAIN_LINGER,
+      async_lanes: None,
     };
     let executor =
       Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
@@ -32239,6 +32361,7 @@ mod tests {
         thread_name_prefix: "rd9-blk-cap".to_string(),
         park_deadline: None,
         drain_linger: DEFAULT_DRAIN_LINGER,
+        async_lanes: None,
       };
       let executor = Arc::new(MultiThreadExecutor::new(&options, Arc::clone(&metrics)).unwrap());
 
@@ -32345,6 +32468,7 @@ mod tests {
         thread_name_prefix: "rd9-budget".to_string(),
         park_deadline: None,
         drain_linger: DEFAULT_DRAIN_LINGER,
+        async_lanes: None,
       };
       let executor = Arc::new(MultiThreadExecutor::new(&options, Arc::clone(&metrics)).unwrap());
 
@@ -32422,6 +32546,7 @@ mod tests {
         thread_name_prefix: "rd9-panic".to_string(),
         park_deadline: None,
         drain_linger: DEFAULT_DRAIN_LINGER,
+        async_lanes: None,
       };
       let executor = Arc::new(MultiThreadExecutor::new(&options, metrics).unwrap());
 
@@ -32574,6 +32699,7 @@ mod tests {
       thread_name_prefix: "metrics-snapshot".to_string(),
       park_deadline: None,
       drain_linger: DEFAULT_DRAIN_LINGER,
+      async_lanes: None,
     };
 
     let queued_metrics = Arc::new(RuntimeMetrics::default());
@@ -32924,6 +33050,7 @@ mod tests {
         thread_name_prefix: "deadline-fire".to_string(),
         park_deadline: Some(Duration::from_millis(50)),
         drain_linger: DEFAULT_DRAIN_LINGER,
+        async_lanes: None,
       };
       let executor =
         Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
@@ -33000,6 +33127,7 @@ mod tests {
         thread_name_prefix: "deadline-reset".to_string(),
         park_deadline: Some(deadline),
         drain_linger: DEFAULT_DRAIN_LINGER,
+        async_lanes: None,
       };
       let executor = Arc::new(MultiThreadExecutor::new(&options, Arc::clone(&metrics)).unwrap());
 
@@ -33078,6 +33206,7 @@ mod tests {
         thread_name_prefix: "foreign-exempt".to_string(),
         park_deadline: Some(Duration::from_millis(40)),
         drain_linger: DEFAULT_DRAIN_LINGER,
+        async_lanes: None,
       };
       let executor =
         Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
@@ -33152,6 +33281,7 @@ mod tests {
         thread_name_prefix: "edge-wake".to_string(),
         park_deadline: Some(Duration::from_millis(40)),
         drain_linger: DEFAULT_DRAIN_LINGER,
+        async_lanes: None,
       };
       let executor =
         Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
@@ -33250,6 +33380,7 @@ mod tests {
         thread_name_prefix: "verdict-blocking".to_string(),
         park_deadline: Some(Duration::from_millis(40)),
         drain_linger: DEFAULT_DRAIN_LINGER,
+        async_lanes: None,
       };
       let executor =
         Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
@@ -33345,6 +33476,7 @@ mod tests {
         thread_name_prefix: "final-verdict-publication".to_string(),
         park_deadline: Some(Duration::from_millis(40)),
         drain_linger: DEFAULT_DRAIN_LINGER,
+        async_lanes: None,
       };
       let executor =
         Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
@@ -33728,6 +33860,7 @@ mod tests {
         thread_name_prefix: "shutdown-gated-verdict".to_string(),
         park_deadline: Some(Duration::from_millis(40)),
         drain_linger: DEFAULT_DRAIN_LINGER,
+        async_lanes: None,
       })
       .expect("the shutdown race test configuration must be accepted");
 
@@ -33871,6 +34004,7 @@ mod tests {
         thread_name_prefix: "verdict-before-shutdown".to_string(),
         park_deadline: Some(Duration::from_millis(40)),
         drain_linger: DEFAULT_DRAIN_LINGER,
+        async_lanes: None,
       })
       .expect("the verdict-first test configuration must be accepted");
 
@@ -34473,6 +34607,7 @@ mod tests {
       thread_name_prefix: prefix.to_string(),
       park_deadline,
       drain_linger: DEFAULT_DRAIN_LINGER,
+      async_lanes: None,
     };
     Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap())
   }
@@ -35119,6 +35254,7 @@ mod tests {
       thread_name_prefix: "nested-timer-wake".to_string(),
       park_deadline: None,
       drain_linger: DEFAULT_DRAIN_LINGER,
+      async_lanes: None,
     };
     let executor =
       Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
@@ -37519,6 +37655,7 @@ mod tests {
       thread_name_prefix: "rd-os-threads-join".to_string(),
       park_deadline: None,
       drain_linger: DEFAULT_DRAIN_LINGER,
+      async_lanes: None,
     };
     let executor = Arc::new(
       MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default()))
