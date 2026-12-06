@@ -5603,6 +5603,12 @@ struct MultiThreadExecutor {
   injector: Injector<Runnable>,
   blocking_queue: Mutex<BlockingQueue>,
   active_drainers: AtomicUsize,
+  // Lingering drainers woken by a push that have not looked at the queue yet.
+  // While one is on its way, a push wakes nobody; it wakes the next one if
+  // more is queued (`resolve_wake_in_flight`). Only lingering drainers count:
+  // each owns a parked pool thread, so it always arrives, while a drainer job
+  // queued in Rayon may never start.
+  in_flight: AtomicUsize,
   active_blocking: AtomicUsize,
   // Guards the idle-waiter count. `finish_draining` runs once per drain batch
   // -- i.e. per task whenever the drainer catches the producer -- and used to
@@ -5763,6 +5769,7 @@ impl MultiThreadExecutor {
         jobs: FxHashMap::default(),
       }),
       active_drainers: AtomicUsize::new(0),
+      in_flight: AtomicUsize::new(0),
       active_blocking: AtomicUsize::new(0),
       scheduler_idle_lock: Mutex::new(0),
       scheduler_idle: Condvar::new(),
@@ -5906,7 +5913,23 @@ impl MultiThreadExecutor {
   /// under its queue mutex -- see the lost-wakeup argument at
   /// [`ParkedDrivers::wake_one`].
   fn wake_for_new_work(self: &Arc<Self>) {
-    if !self.parked_drivers.wake_one() {
+    // Pairs with the SeqCst fence after the push and the SeqCst decrement in
+    // `resolve_wake_in_flight`: either that driver sees this push, or this
+    // load sees its decrement and wakes someone.
+    if self.in_flight.load(Ordering::SeqCst) > 0 {
+      return;
+    }
+    if !self.parked_drivers.wake_one_counted(&self.in_flight) {
+      self.ensure_drainer();
+    }
+  }
+
+  /// A lingering drainer woken by a counted wake calls this before it looks at
+  /// the queue. If more than the one runnable it is
+  /// about to take is queued, it wakes the next driver before running anything.
+  fn resolve_wake_in_flight(self: &Arc<Self>) {
+    self.in_flight.fetch_sub(1, Ordering::SeqCst);
+    if self.injector.len() > 1 && !self.parked_drivers.wake_one_counted(&self.in_flight) {
       self.ensure_drainer();
     }
   }
@@ -5991,6 +6014,8 @@ impl MultiThreadExecutor {
   }
 
   fn ensure_drainer(self: &Arc<Self>) {
+    // No `in_flight` check here: blocking work starts its drainer through this
+    // too, and `resolve_wake_in_flight` looks only at the runnable queue.
     loop {
       let active = self.active_drainers.load(Ordering::Acquire);
       if active >= self.max_drainers {
@@ -6112,15 +6137,14 @@ impl MultiThreadExecutor {
           Some(state) => state,
           None => linger.insert(DrainLinger::new(&self)),
         };
-        self
-          .parked_drivers
-          .register_with_role(&state.parker, true, None);
+        self.parked_drivers.register_linger(&state.parker);
         #[cfg(test)]
         self
           .drain_linger_registrations
           .fetch_add(1, Ordering::SeqCst);
         if self.has_queued_work_for_role(true) {
           self.parked_drivers.deregister(&state.parker);
+          self.take_counted_wake(&state.parker);
           continue 'frame;
         }
         // Stop re-check AFTER registering: `begin_shutdown` unparks every
@@ -6129,10 +6153,12 @@ impl MultiThreadExecutor {
         // check still cuts the park short instead of waiting out the budget.
         if self.stop.is_stopping() {
           self.parked_drivers.deregister(&state.parker);
+          self.take_counted_wake(&state.parker);
           break 'frame;
         }
         let woken = state.parker.park_timeout(deadline - now);
         self.parked_drivers.deregister(&state.parker);
+        self.take_counted_wake(&state.parker);
         if woken || state.parker.consume_permit() || self.has_queued_work_for_role(true) {
           continue 'frame;
         }
@@ -6155,6 +6181,12 @@ impl MultiThreadExecutor {
     // re-check sees a slot runnable on the shared FIFO and re-arms a drainer.
     self.flush_lifo_slot();
     self.finish_draining();
+  }
+
+  fn take_counted_wake(self: &Arc<Self>, parker: &DriverParker) {
+    if parker.counted.swap(false, Ordering::SeqCst) {
+      self.resolve_wake_in_flight();
+    }
   }
 
   /// Pop this worker's LIFO slot if it holds a runnable of THIS executor.
@@ -7200,6 +7232,10 @@ const PARKER_SLEEPING: usize = 2;
 /// driver's `cooperative_block_on` / CurrentThread `block_on` frame awaits.
 #[derive(Default)]
 struct DriverParker {
+  // Set by `ParkedDrivers::wake_one_counted` before it unparks a lingering
+  // drainer; that drainer takes it after it deregisters.
+  #[cfg(napi_runtime_os_threads)]
+  counted: AtomicBool,
   state: AtomicUsize,
   lock: Mutex<()>,
   condvar: UnboundedCondvar,
@@ -7661,6 +7697,7 @@ struct ParkedDriver {
   parker: Arc<DriverParker>,
   can_run_blocking: bool,
   dependency: Option<Arc<TaskDependency>>,
+  linger: bool,
 }
 
 #[cfg(napi_runtime_os_threads)]
@@ -7686,6 +7723,7 @@ impl ParkedDrivers {
       parker: Arc::clone(parker),
       can_run_blocking,
       dependency,
+      linger: false,
     });
     self.count.store(parked.len(), Ordering::SeqCst);
   }
@@ -7707,6 +7745,53 @@ impl ParkedDrivers {
       removed
     };
     drop(removed);
+  }
+
+  fn register_linger(&self, parker: &Arc<DriverParker>) {
+    let mut parked = self
+      .parked
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    parked.push(ParkedDriver {
+      parker: Arc::clone(parker),
+      can_run_blocking: true,
+      dependency: None,
+      linger: true,
+    });
+    self.count.store(parked.len(), Ordering::SeqCst);
+  }
+
+  /// `wake_one`, but a lingering drainer it wakes counts in `in_flight` until
+  /// that drainer resolves it (`MultiThreadExecutor::take_counted_wake`).
+  fn wake_one_counted(&self, in_flight: &AtomicUsize) -> bool {
+    if self.count.load(Ordering::SeqCst) == 0 {
+      return false;
+    }
+    let driver = {
+      let mut parked = self
+        .parked
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let driver = parked.pop();
+      self.count.store(parked.len(), Ordering::SeqCst);
+      // Under the registry lock: the drainer takes the flag only after its
+      // `deregister`, which takes this lock, so it cannot have passed that
+      // point already and leave the count raised for good.
+      if let Some(driver) = &driver
+        && driver.linger
+      {
+        in_flight.fetch_add(1, Ordering::SeqCst);
+        driver.parker.counted.store(true, Ordering::SeqCst);
+      }
+      driver
+    };
+    match driver {
+      Some(driver) => {
+        driver.parker.unpark();
+        true
+      }
+      None => false,
+    }
   }
 
   /// Wake one parked driver -- most recently parked first, its stack and
@@ -26954,6 +27039,73 @@ mod tests {
     .expect("MultiThread options must validate");
     assert_eq!(validated.worker_threads, 2);
     assert_eq!(validated.max_blocking_tasks, 1);
+  }
+
+  /// A push must still wake a parked driver while a drainer job sits unstarted in
+  /// Rayon: here both workers are parked in cooperative `block_on`, so that job
+  /// can never start, and only the wake of a parked driver makes progress.
+  #[cfg(napi_runtime_os_threads)]
+  #[test]
+  fn multi_thread_push_wakes_a_parked_driver_while_a_drainer_job_waits() {
+    let options = RuntimeOptions {
+      flavor: RuntimeFlavor::MultiThread,
+      worker_threads: 2,
+      max_blocking_tasks: 1,
+      thread_name_prefix: "unstarted-drainer".to_string(),
+      park_deadline: None,
+      drain_linger: DEFAULT_DRAIN_LINGER,
+      async_lanes: None,
+    };
+    let executor =
+      Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+    let spawn = |future: futures::future::BoxFuture<'static, ()>| {
+      let scheduler = Arc::clone(&executor);
+      let (runnable, task) = async_task::spawn(future, move |r| scheduler.schedule(r));
+      executor.schedule(runnable);
+      task
+    };
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let mut releases = Vec::new();
+    let mut wakers = Vec::new();
+    for _ in 0..2 {
+      let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+      releases.push(release_tx);
+      let (wake_tx, wake_rx) = futures::channel::oneshot::channel::<()>();
+      wakers.push(wake_tx);
+      let worker_executor = Arc::clone(&executor);
+      let started = started_tx.clone();
+      let done = done_tx.clone();
+      executor.pool.spawn(move || {
+        started.send(()).unwrap();
+        release_rx.recv().unwrap();
+        let mut future = std::pin::pin!(async move {
+          let _ = wake_rx.await;
+        });
+        let _ = worker_executor.block_on(future.as_mut());
+        done.send(()).unwrap();
+      });
+    }
+    started_rx.recv().unwrap();
+    started_rx.recv().unwrap();
+    // Both workers are busy, so this push queues a drainer job that cannot start.
+    let first = spawn(Box::pin(async {}));
+    for release in &releases {
+      release.send(()).unwrap();
+    }
+    // Let both workers run `first` cooperatively and park.
+    std::thread::sleep(Duration::from_millis(200));
+    let second = spawn(Box::pin(async move {
+      for waker in wakers {
+        let _ = waker.send(());
+      }
+    }));
+    for _ in 0..2 {
+      done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("a parked block_on driver must be woken for the second push");
+    }
+    drop((first, second));
   }
 
   #[cfg(napi_runtime_os_threads)]
