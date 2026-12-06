@@ -324,6 +324,16 @@ const MAX_DRAIN_LINGER: Duration = Duration::from_micros(MAX_DRAIN_LINGER_MICROS
 #[cfg(napi_runtime_os_threads)]
 const DRAIN_LINGER_FRAME_FACTOR: u32 = 16;
 
+/// An idle drainer spins for this fraction of the linger budget before it
+/// parks (50 us of the default 500 us), at most [`MAX_DRAIN_SPIN`]; see
+/// `MultiThreadExecutor::spin_for_work`.
+#[cfg(napi_runtime_os_threads)]
+const DRAIN_SPIN_DIVISOR: u32 = 10;
+
+/// A larger linger budget parks longer; it does not spin longer.
+#[cfg(napi_runtime_os_threads)]
+const MAX_DRAIN_SPIN: Duration = Duration::from_micros(100);
+
 /// Ceiling on the frame residence bound so an absurd [`DRAIN_LINGER_ENV`]
 /// value cannot arm a deadline beyond the platform's representable range.
 #[cfg(napi_runtime_os_threads)]
@@ -5609,6 +5619,8 @@ struct MultiThreadExecutor {
   // each owns a parked pool thread, so it always arrives, while a drainer job
   // queued in Rayon may never start.
   in_flight: AtomicUsize,
+  // Set while one idle drainer spins in `spin_for_work`.
+  spinning: AtomicBool,
   active_blocking: AtomicUsize,
   // Guards the idle-waiter count. `finish_draining` runs once per drain batch
   // -- i.e. per task whenever the drainer catches the producer -- and used to
@@ -5770,6 +5782,7 @@ impl MultiThreadExecutor {
       }),
       active_drainers: AtomicUsize::new(0),
       in_flight: AtomicUsize::new(0),
+      spinning: AtomicBool::new(false),
       active_blocking: AtomicUsize::new(0),
       scheduler_idle_lock: Mutex::new(0),
       scheduler_idle: Condvar::new(),
@@ -6133,6 +6146,21 @@ impl MultiThreadExecutor {
           self.drain_linger_expiries.fetch_add(1, Ordering::SeqCst);
           break 'frame;
         }
+        // Only a drainer that would linger spins, and never past its deadline.
+        let spin = (budget / DRAIN_SPIN_DIVISOR)
+          .min(MAX_DRAIN_SPIN)
+          .min(deadline - now);
+        if self.spin_for_work(spin) {
+          idle_deadline = None;
+          continue;
+        }
+        // The spin took time: park only for what is left of the deadline.
+        let now = Instant::now();
+        if now >= deadline {
+          #[cfg(test)]
+          self.drain_linger_expiries.fetch_add(1, Ordering::SeqCst);
+          break 'frame;
+        }
         let state = match &linger {
           Some(state) => state,
           None => linger.insert(DrainLinger::new(&self)),
@@ -6181,6 +6209,41 @@ impl MultiThreadExecutor {
     // re-check sees a slot runnable on the shared FIFO and re-arms a drainer.
     self.flush_lifo_slot();
     self.finish_draining();
+  }
+
+  /// One idle drainer at a time watches the queue for `budget` before it
+  /// lingers, counted in `in_flight`, so a push from another thread (the JS
+  /// thread, a file reader) needs no wake syscall. Returns `true` when work
+  /// arrived.
+  fn spin_for_work(self: &Arc<Self>, budget: Duration) -> bool {
+    if budget.is_zero()
+      || self
+        .spinning
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+      return false;
+    }
+    self.in_flight.fetch_add(1, Ordering::SeqCst);
+    let deadline = Instant::now() + budget;
+    let mut found = false;
+    'spin: loop {
+      for _ in 0..64 {
+        if !self.injector.is_empty() {
+          found = true;
+          break 'spin;
+        }
+        std::hint::spin_loop();
+      }
+      if Instant::now() >= deadline || self.stop.is_stopping() {
+        break;
+      }
+    }
+    self.spinning.store(false, Ordering::Release);
+    // A push that saw this count skipped its wake: decrement, then look again
+    // (`resolve_wake_in_flight`), and wake the next driver if more is queued.
+    self.resolve_wake_in_flight();
+    found || self.has_queued_runnable()
   }
 
   fn take_counted_wake(self: &Arc<Self>, parker: &DriverParker) {
@@ -21963,6 +22026,47 @@ mod tests {
     match done_rx.recv_timeout(Duration::from_secs(15)) {
       Ok(()) => runner.join().unwrap(),
       Err(error) => panic!("LIFO budget-flush chain test did not complete ({error})"),
+    }
+  }
+
+  #[cfg(napi_runtime_os_threads)]
+  #[test]
+  fn spinner_that_finds_work_wakes_no_parked_lingerer() {
+    let options = RuntimeOptions {
+      flavor: RuntimeFlavor::MultiThread,
+      worker_threads: 2,
+      max_blocking_tasks: 2,
+      thread_name_prefix: "plain-spin".to_string(),
+      park_deadline: None,
+      drain_linger: DEFAULT_DRAIN_LINGER,
+      async_lanes: None,
+    };
+    let executor =
+      Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+    executor
+      .active_drainers
+      .store(executor.max_drainers, Ordering::SeqCst);
+    let lingerer = Arc::new(DriverParker::default());
+    executor.parked_drivers.register_linger(&lingerer);
+
+    // Nothing arrives: the spin ends without waking anyone.
+    assert!(!executor.spin_for_work(Duration::from_micros(50)));
+    assert_eq!(executor.parked_drivers.count.load(Ordering::SeqCst), 1);
+    assert_eq!(executor.in_flight.load(Ordering::SeqCst), 0);
+    assert!(!lingerer.consume_permit());
+
+    // One runnable arrives: the spinner takes it and the lingerer stays
+    // parked. The next push wakes the lingerer itself.
+    let (runnable, task) = async_task::spawn(async {}, |_| {});
+    task.detach();
+    executor.injector.push(runnable);
+    assert!(executor.spin_for_work(Duration::from_millis(10)));
+    assert_eq!(executor.parked_drivers.count.load(Ordering::SeqCst), 1);
+    assert_eq!(executor.in_flight.load(Ordering::SeqCst), 0);
+    assert!(!lingerer.consume_permit());
+    executor.parked_drivers.deregister(&lingerer);
+    while let Some(runnable) = executor.steal_one() {
+      runnable.run();
     }
   }
 
