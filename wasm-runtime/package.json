@@ -32,8 +32,8 @@
     "dist/THIRD-PARTY-LICENSE"
   ],
   "devDependencies": {
-    "@emnapi/core": "2.0.0-beta.5",
-    "@emnapi/runtime": "2.0.0-beta.5",
+    "@emnapi/core": "2.0.0-beta.6",
+    "@emnapi/runtime": "2.0.0-beta.6",
     "buffer": "^6.0.3",
     "esbuild": "^0.28.1",
     "events": "^3.3.0",
