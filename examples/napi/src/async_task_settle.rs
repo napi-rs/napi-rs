@@ -210,6 +210,38 @@ pub fn async_task_abort_probe_computes() -> u32 {
   ABORT_PROBE_COMPUTES.load(Ordering::SeqCst)
 }
 
+/// Like [`async_task_abort_probe`], but calls `before_queue` first: it runs while this function
+/// still runs, before the task is queued, so it can abort the signal in that window.
+#[napi]
+pub fn async_task_abort_probe_after(
+  signal: AbortSignal,
+  before_queue: Function<(), ()>,
+) -> Result<AsyncTask<AbortProbe>> {
+  before_queue.call(())?;
+  Ok(AsyncTask::with_signal(
+    AbortProbe {
+      fail_finally: false,
+    },
+    signal,
+  ))
+}
+
+static ON_ABORT_CALLS: AtomicU32 = AtomicU32::new(0);
+
+/// Registers a Rust `AbortSignal::on_abort` callback that counts its calls.
+#[napi]
+pub fn abort_signal_count_on_abort(signal: AbortSignal) {
+  signal.on_abort(|| {
+    ON_ABORT_CALLS.fetch_add(1, Ordering::SeqCst);
+  });
+}
+
+/// How many times the callbacks of [`abort_signal_count_on_abort`] have run in this process.
+#[napi]
+pub fn abort_signal_on_abort_calls() -> u32 {
+  ON_ABORT_CALLS.load(Ordering::SeqCst)
+}
+
 pub struct SpawnedSignalWhenExecuting(u32);
 
 #[napi]

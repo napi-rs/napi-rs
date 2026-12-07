@@ -896,6 +896,12 @@ export interface A {
   foo: number
 }
 
+/** Registers a Rust `AbortSignal::on_abort` callback that counts its calls. */
+export declare function abortSignalCountOnAbort(signal: AbortSignal): void
+
+/** How many times the callbacks of [`abort_signal_count_on_abort`] have run in this process. */
+export declare function abortSignalOnAbortCalls(): number
+
 export declare function acceptArraybuffer(fixture: ArrayBuffer): bigint
 
 export declare function acceptCopyPoint(point: CopyPoint): number
@@ -1071,6 +1077,12 @@ export declare function asyncResolveArray(inner: number): Promise<unknown[]>
  * uncaught exception whether the signal was aborted or not.
  */
 export declare function asyncTaskAbortProbe(signal: AbortSignal, failFinally: boolean): Promise<number>
+
+/**
+ * Like [`async_task_abort_probe`], but calls `before_queue` first: it runs while this function
+ * still runs, before the task is queued, so it can abort the signal in that window.
+ */
+export declare function asyncTaskAbortProbeAfter(signal: AbortSignal, beforeQueue: () => void): Promise<number>
 
 /** How many times an [`async_task_abort_probe`] task has computed in this process. */
 export declare function asyncTaskAbortProbeComputes(): number

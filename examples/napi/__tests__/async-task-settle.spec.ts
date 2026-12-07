@@ -5,11 +5,14 @@ import { fileURLToPath } from 'node:url'
 import test from 'ava'
 
 import {
+  abortSignalCountOnAbort,
+  abortSignalOnAbortCalls,
   asyncFnThrowInConversion,
   asyncFnSleep,
   asyncMultiTwo,
   asyncPlus100,
   asyncTaskAbortProbe,
+  asyncTaskAbortProbeAfter,
   asyncTaskAbortProbeComputes,
   asyncTaskCounted,
   asyncTaskPromiseSettleMode,
@@ -199,6 +202,64 @@ test.serial.skipIf(Boolean(process.env.WASI_TEST))(
       Promise.all(blockers.map(({ promise }) => promise)),
     )
     t.is(values.length, poolSize)
+  },
+)
+
+// One signal shared by a completed task and a queued one: aborting it must still cancel the
+// queued one.
+test.serial.skipIf(Boolean(process.env.WASI_TEST))(
+  'aborting a signal cancels a queued task after a completed task on the same signal',
+  async (t) => {
+    const controller = new AbortController()
+    t.is(await settledWithin(asyncTaskAbortProbe(controller.signal, false)), 1)
+    // Every pool thread is taken by a blocker queued first, so the second task stays queued
+    // until the abort cancels it.
+    const poolSize = Number(process.env.UV_THREADPOOL_SIZE) || 4
+    const blockers = Array.from({ length: poolSize }, () => spawnAsyncTask(1))
+    try {
+      const queued = asyncTaskAbortProbe(controller.signal, false)
+      controller.abort()
+      await t.throwsAsync(settledWithin(queued, 2000), {
+        name: 'AbortError',
+        message: 'AbortError',
+      })
+    } finally {
+      blockers[0].task.release()
+    }
+    const values = await settledWithin(
+      Promise.all(blockers.map(({ promise }) => promise)),
+    )
+    t.is(values.length, poolSize)
+  },
+)
+
+// The signal aborts while the function that took it still runs, before its task is queued.
+test.serial(
+  'aborting the signal before its task is queued rejects the task without computing it',
+  async (t) => {
+    const controller = new AbortController()
+    const before = asyncTaskAbortProbeComputes()
+    await t.throwsAsync(
+      settledWithin(
+        asyncTaskAbortProbeAfter(controller.signal, () => controller.abort()),
+      ),
+      { name: 'AbortError', message: 'AbortError' },
+    )
+    t.is(asyncTaskAbortProbeComputes(), before)
+  },
+)
+
+test.serial(
+  'AbortSignal::on_abort runs at once for a signal that has already aborted',
+  (t) => {
+    const before = abortSignalOnAbortCalls()
+    abortSignalCountOnAbort(AbortSignal.abort())
+    t.is(abortSignalOnAbortCalls(), before + 1)
+    const controller = new AbortController()
+    abortSignalCountOnAbort(controller.signal)
+    t.is(abortSignalOnAbortCalls(), before + 1)
+    controller.abort()
+    t.is(abortSignalOnAbortCalls(), before + 2)
   },
 )
 
