@@ -6563,12 +6563,16 @@ impl MultiThreadExecutor {
         self.drain_linger_expiries.fetch_add(1, Ordering::SeqCst);
         break 'frame;
       }
-      // Budget exhausted. Leaving the frame lets pending rayon work run, but each
-      // re-armed drain job wakes rayon sleepers that usually find nothing. So for
-      // a short window the outermost frame runs one pending rayon job in place and
-      // keeps draining; the window bounds how long a rayon wait below this frame
-      // is held up. The slot is flushed first so the job cannot strand it, and the
-      // job runs in plain rayon state. A nested frame takes the plain exit.
+      // Budget exhausted. Leaving the frame would not let pending rayon work run:
+      // `finish_draining` re-arms a drain job on top of this worker's own deque,
+      // rayon takes that first, and the respawn wakes rayon sleepers that usually
+      // find nothing. So for a short window the outermost frame asks rayon for one
+      // pending job (its own deque, then stealing, then jobs injected from outside
+      // the pool), runs it in place if there is one, and keeps draining. Without
+      // this, a job injected while every worker drains a steady stream waits until
+      // a worker goes idle. The window bounds how long a rayon wait below this
+      // frame is held up. The slot is flushed first so the job cannot strand it,
+      // and the job runs in plain rayon state. A nested frame takes the plain exit.
       if nested {
         break 'frame;
       }
@@ -30390,6 +30394,67 @@ mod tests {
       stuck, 0,
       "{stuck} of 20 tasks woken by an in-place rayon job did not run in time"
     );
+  }
+
+  #[cfg(napi_runtime_os_threads)]
+  #[test]
+  fn pending_rayon_jobs_run_while_every_worker_drains_a_steady_stream() {
+    // Always-ready tasks keep every worker in a busy drain frame. A rayon job
+    // injected from outside the pool, and one a task spawns onto its worker's
+    // deque, must still start soon: a frame that only left and re-armed its
+    // drain job would take that drain job again before either of them.
+    struct YieldOnce(bool);
+    impl Future for YieldOnce {
+      type Output = ();
+      fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if self.0 {
+          return Poll::Ready(());
+        }
+        self.0 = true;
+        cx.waker().wake_by_ref();
+        Poll::Pending
+      }
+    }
+    let executor = multi_thread_executor(2, None, "rayon-under-stream");
+    let stop = Arc::new(AtomicBool::new(false));
+    for _ in 0..8 {
+      let stop = Arc::clone(&stop);
+      let scheduler = Arc::clone(&executor);
+      let (runnable, task) = async_task::spawn(
+        async move {
+          while !stop.load(Ordering::SeqCst) {
+            YieldOnce(false).await;
+          }
+        },
+        move |runnable| scheduler.schedule(runnable),
+      );
+      executor.schedule(runnable);
+      task.detach();
+    }
+    std::thread::sleep(Duration::from_millis(10));
+    let (tx, rx) = std::sync::mpsc::channel::<&str>();
+    let injected = tx.clone();
+    executor.pool.spawn(move || {
+      let _ = injected.send("injected");
+    });
+    let scheduler = Arc::clone(&executor);
+    let (runnable, task) = async_task::spawn(
+      async move {
+        rayon::spawn(move || {
+          let _ = tx.send("spawned by a task");
+        });
+      },
+      move |runnable| scheduler.schedule(runnable),
+    );
+    executor.schedule(runnable);
+    task.detach();
+    let started: Vec<_> = (0..2)
+      .map(|_| rx.recv_timeout(Duration::from_millis(200)))
+      .collect();
+    stop.store(true, Ordering::SeqCst);
+    for job in started {
+      job.expect("a pending rayon job must start while the workers drain");
+    }
   }
 
   #[cfg(napi_runtime_os_threads)]
