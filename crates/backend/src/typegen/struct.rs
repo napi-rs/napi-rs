@@ -220,18 +220,25 @@ impl ToTypeDef for NapiImpl {
 }
 
 impl NapiStruct {
-  /// `PathBuf` and `OsString` fields of a value that is only sent to JavaScript
-  /// are strings. A class field is sent both ways when it is a constructor
-  /// argument or a setter.
-  fn path_fields_are_js_strings(&self, field: &NapiStructField) -> bool {
+  /// `PathBuf` and `OsString` fields are strings whenever JavaScript can read
+  /// a value Rust produced: class fields, and objects, enums, and transparent
+  /// types that convert to JavaScript. Only a type that is never sent to
+  /// JavaScript (`object_to_js = false`) declares `string | Buffer | URL`.
+  fn path_fields_are_js_strings(&self) -> bool {
     match &self.kind {
-      NapiStructKind::Object(object) => object.object_to_js && !object.object_from_js,
-      NapiStructKind::Array(array) => array.object_to_js && !array.object_from_js,
-      NapiStructKind::StructuredEnum(structured_enum) => {
-        structured_enum.object_to_js && !structured_enum.object_from_js
-      }
-      NapiStructKind::Transparent(_) => false,
-      NapiStructKind::Class(class) => !class.ctor && !field.setter,
+      NapiStructKind::Object(object) => object.object_to_js,
+      NapiStructKind::Array(array) => array.object_to_js,
+      NapiStructKind::StructuredEnum(structured_enum) => structured_enum.object_to_js,
+      NapiStructKind::Transparent(transparent) => transparent.object_to_js,
+      NapiStructKind::Class(_) => true,
+    }
+  }
+
+  fn path_js_form(&self) -> super::PathJsForm {
+    if self.path_fields_are_js_strings() {
+      super::PathJsForm::JsString
+    } else {
+      super::PathJsForm::PathLike
     }
   }
 
@@ -253,16 +260,10 @@ impl NapiStruct {
     }
 
     let (ty, is_optional) = ts_type_or_infer(f.ts_type.as_deref(), || {
-      // One declaration covers every path field. Output-only structs match a
-      // function return (`string`, and `Array<string>` for `Vec<PathBuf>`).
-      // A struct that also converts from JavaScript uses `string | Buffer | URL`
-      // for those same fields: that union is what `FromNapiValue` accepts, and
-      // a string produced by `ToNapiValue` is one of its members.
-      let _path_form = super::PathJsFormGuard::set(if self.path_fields_are_js_strings(f) {
-        super::PathJsForm::JsString
-      } else {
-        super::PathJsForm::PathLike
-      });
+      // One declaration covers both directions of a field, so a path field
+      // that JavaScript can read stays `string` (`Array<string>` for
+      // `Vec<PathBuf>`). A class constructor argument shares it.
+      let _path_form = super::PathJsFormGuard::set(self.path_js_form());
       ty_to_ts_type(&f.ty, false, true, false)
     });
     let js_name = format_js_property_name(&f.js_name);
@@ -299,12 +300,7 @@ impl NapiStruct {
   fn gen_ts_class(&self) -> String {
     match &self.kind {
       NapiStructKind::Transparent(transparent) => {
-        let _path_form =
-          super::PathJsFormGuard::set(if transparent.object_to_js && !transparent.object_from_js {
-            super::PathJsForm::JsString
-          } else {
-            super::PathJsForm::PathLike
-          });
+        let _path_form = super::PathJsFormGuard::set(self.path_js_form());
         ty_to_ts_type(&transparent.ty, false, false, false).0
       }
       NapiStructKind::Array(array) => {

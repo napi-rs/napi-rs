@@ -2108,55 +2108,125 @@ mod tests {
     );
   }
 
+  fn path_struct_def(kind: crate::NapiStructKind) -> String {
+    let napi = crate::Napi {
+      item: crate::NapiItem::Struct(crate::NapiStruct {
+        name: syn::Ident::new("PathFields", proc_macro2::Span::call_site()),
+        js_name: "PathFields".to_owned(),
+        comments: vec![],
+        js_mod: None,
+        use_nullable: false,
+        register_name: syn::Ident::new("PathFields", proc_macro2::Span::call_site()),
+        kind,
+        has_lifetime: false,
+        is_generator: false,
+        is_async_generator: false,
+        type_tag: None,
+      }),
+    };
+    let def = napi.to_type_def().expect("type def").def;
+    super::ALIAS.with(|aliases| {
+      aliases.borrow_mut().remove("PathFields");
+    });
+    crate::typegen::r#struct::CLASS_STRUCTS
+      .with(|classes| classes.borrow_mut().remove("PathFields"));
+    def
+  }
+
+  fn path_fields() -> Vec<crate::NapiStructField> {
+    let mut maybe = test_field("maybe", "Option<PathBuf>", None);
+    maybe.setter = false;
+    vec![
+      test_field("path", "PathBuf", None),
+      test_field("os", "OsString", None),
+      test_field("paths", "Vec<PathBuf>", None),
+      maybe,
+    ]
+  }
+
   #[test]
   fn object_path_fields_follow_conversion_direction() {
     let path_like = format!("string | {BUFFER_TYPE_IMPORT_SENTINEL} | URL");
-    let fields = |from_js: bool, to_js: bool| {
-      let mut maybe = test_field("maybe", "Option<PathBuf>", None);
-      maybe.setter = false;
-      let napi = crate::Napi {
-        item: crate::NapiItem::Struct(crate::NapiStruct {
-          name: syn::Ident::new("PathFields", proc_macro2::Span::call_site()),
-          js_name: "PathFields".to_owned(),
-          comments: vec![],
-          js_mod: None,
-          use_nullable: false,
-          register_name: syn::Ident::new("PathFields", proc_macro2::Span::call_site()),
-          kind: crate::NapiStructKind::Object(crate::NapiObject {
-            fields: vec![
-              test_field("path", "PathBuf", None),
-              test_field("os", "OsString", None),
-              test_field("paths", "Vec<PathBuf>", None),
-              maybe,
-            ],
-            object_from_js: from_js,
-            object_to_js: to_js,
-            is_tuple: false,
-          }),
-          has_lifetime: false,
-          is_generator: false,
-          is_async_generator: false,
-          type_tag: None,
-        }),
-      };
-      let def = napi.to_type_def().expect("type def").def;
-      super::ALIAS.with(|aliases| {
-        aliases.borrow_mut().remove("PathFields");
-      });
-      crate::typegen::r#struct::CLASS_STRUCTS
-        .with(|classes| classes.borrow_mut().remove("PathFields"));
-      def
+    let object = |from_js: bool, to_js: bool| {
+      path_struct_def(crate::NapiStructKind::Object(crate::NapiObject {
+        fields: path_fields(),
+        object_from_js: from_js,
+        object_to_js: to_js,
+        is_tuple: false,
+      }))
     };
 
+    // JavaScript reads the fields whenever the object is sent to it, so a
+    // two-way object declares `string` like an output-only one.
+    let strings = "path: string\nos: string\npaths: Array<string>\nreadonly maybe?: string";
+    assert_eq!(object(false, true), strings);
+    assert_eq!(object(true, true), strings);
     assert_eq!(
-      fields(false, true),
-      "path: string\nos: string\npaths: Array<string>\nreadonly maybe?: string"
+      object(true, false),
+      format!(
+        "path: {path_like}\nos: {path_like}\npaths: Array<{path_like}>\nreadonly maybe?: {path_like}"
+      )
     );
-    let both = format!(
-      "path: {path_like}\nos: {path_like}\npaths: Array<{path_like}>\nreadonly maybe?: {path_like}"
+  }
+
+  #[test]
+  fn class_enum_and_transparent_path_fields_are_strings() {
+    let path_like = format!("string | {BUFFER_TYPE_IMPORT_SENTINEL} | URL");
+    let class = |ctor: bool| {
+      path_struct_def(crate::NapiStructKind::Class(crate::NapiClass {
+        fields: path_fields(),
+        ctor,
+        implement_iterator: false,
+        implement_async_iterator: false,
+        is_tuple: false,
+        use_custom_finalize: false,
+        disposable: false,
+        copy: false,
+      }))
+    };
+    let fields = "path: string\nos: string\npaths: Array<string>\nreadonly maybe?: string";
+    assert_eq!(class(false), fields);
+    assert_eq!(
+      class(true),
+      format!(
+        "{fields}\nconstructor(path: string, os: string, paths: Array<string>, maybe?: string)"
+      )
     );
-    assert_eq!(fields(true, true), both);
-    assert_eq!(fields(true, false), both);
+
+    let structured_enum = |from_js: bool, to_js: bool| {
+      path_struct_def(crate::NapiStructKind::StructuredEnum(
+        crate::NapiStructuredEnum {
+          variants: vec![crate::NapiStructuredEnumVariant {
+            name: syn::Ident::new("File", proc_macro2::Span::call_site()),
+            fields: vec![test_field("path", "PathBuf", None)],
+            is_tuple: false,
+          }],
+          object_from_js: from_js,
+          object_to_js: to_js,
+          discriminant: "kind".to_owned(),
+          discriminant_case: None,
+        },
+      ))
+    };
+    assert_eq!(
+      structured_enum(true, true),
+      "  | { kind: 'File'; path: string }"
+    );
+    assert_eq!(
+      structured_enum(true, false),
+      format!("  | {{ kind: 'File'; path: {path_like} }}")
+    );
+
+    let transparent = |from_js: bool, to_js: bool| {
+      path_struct_def(crate::NapiStructKind::Transparent(crate::NapiTransparent {
+        ty: syn::parse_str("PathBuf").expect("PathBuf must parse"),
+        object_from_js: from_js,
+        object_to_js: to_js,
+      }))
+    };
+    assert_eq!(transparent(true, true), "string");
+    assert_eq!(transparent(false, true), "string");
+    assert_eq!(transparent(true, false), path_like);
   }
 
   #[test]
