@@ -17,7 +17,9 @@ use napi::{bindgen_prelude::*, AsyncWorkPromise};
 //   whose envs can die before the process settle through the thenable;
 // * the same for `#[napi] async fn` promises (`JsDeferred`), whose settle comes back through a
 //   threadsafe function: a worker terminated with them in flight or queued must free every
-//   promise's settle state too.
+//   promise's settle state too;
+// * an exception thrown while a `#[napi] async fn` result is converted used to stay pending, so
+//   its promise never settled.
 
 static RESOLVE_CALLS: AtomicU32 = AtomicU32::new(0);
 static FINALLY_CALLS: AtomicU32 = AtomicU32::new(0);
@@ -102,6 +104,31 @@ pub async fn async_fn_sleep(ms: u32) -> u32 {
   tokio::time::sleep(Duration::from_millis(ms as u64)).await;
   ASYNC_FN_SLEEPS_FINISHED.fetch_add(1, Ordering::SeqCst);
   ms
+}
+
+/// A result whose conversion throws, as a setter run by a `#[napi(object)]` field assignment can.
+pub struct ThrowInConversion {
+  error: bool,
+}
+
+impl ToNapiValue for ThrowInConversion {
+  unsafe fn to_napi_value(env: sys::napi_env, val: Self) -> Result<sys::napi_value> {
+    let env = Env::from_raw(env);
+    // Leaves a JavaScript exception pending, as `ThrowInResolve` does.
+    let _ = if val.error {
+      env.throw_error("thrown in conversion", None)
+    } else {
+      env.throw("thrown in conversion")
+    };
+    Err(Error::from_status(Status::PendingException))
+  }
+}
+
+/// An `async fn` whose result throws while it is converted (an `Error`, or a string when `error`
+/// is false): the promise must reject with what was thrown.
+#[napi(ts_return_type = "Promise<void>")]
+pub async fn async_fn_throw_in_conversion(error: bool) -> ThrowInConversion {
+  ThrowInConversion { error }
 }
 
 /// How this env settles `AsyncTask` promises: `deferred` (main thread, WASI) or `thenable`

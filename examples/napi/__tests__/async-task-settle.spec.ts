@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url'
 import test from 'ava'
 
 import {
+  asyncFnThrowInConversion,
   asyncFnSleep,
   asyncMultiTwo,
   asyncPlus100,
@@ -80,6 +81,55 @@ test.serial(
     t.is(after.resolveCalls - before.resolveCalls, 1)
     t.is(after.finallyCalls - before.finallyCalls, 1)
     t.deepEqual(uncaught, [])
+  },
+)
+
+// What an `async fn` result throws while it is converted must reject the promise, as is.
+// Serial: the concurrent tests below block this thread in `spawnSync`. On a slow runner the block
+// is longer than the 5 s timeout, and the timer then fires before the settle is dispatched.
+for (const [kind, error] of [
+  ['an Error', true],
+  ['a string', false],
+] as const) {
+  test.serial(
+    `an async fn rejects with ${kind} thrown while its result is converted`,
+    async (t) => {
+      const rejection = await t.throwsAsync(
+        settledWithin(asyncFnThrowInConversion(error)),
+        { any: true },
+      )
+      if (error) {
+        t.is((rejection as Error).message, 'thrown in conversion')
+      } else {
+        t.is(rejection, 'thrown in conversion')
+      }
+    },
+  )
+}
+
+// The same in a worker, which settles through the thenable.
+test.skipIf(Boolean(process.env.WASI_TEST))(
+  'a worker async fn rejects with what was thrown while its result is converted',
+  async (t) => {
+    const result = await runInWorker(`
+      ${LOAD_IN_WORKER}
+      const native = load()
+      const settled = (promise) => {
+        let timer
+        const pending = new Promise((resolve) => {
+          timer = setTimeout(resolve, 5000, 'pending')
+        })
+        return Promise.race([
+          promise.then(() => 'fulfilled', (e) => (e instanceof Error ? e.message : e)),
+          pending,
+        ]).finally(() => clearTimeout(timer))
+      }
+      Promise.all([
+        settled(native.asyncFnThrowInConversion(true)),
+        settled(native.asyncFnThrowInConversion(false)),
+      ]).then((out) => parentPort.postMessage(out))
+    `)
+    t.deepEqual(result, ['thrown in conversion', 'thrown in conversion'])
   },
 )
 

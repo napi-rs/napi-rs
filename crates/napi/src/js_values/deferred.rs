@@ -1007,7 +1007,19 @@ impl<Data: ToNapiValue, Resolver: FnOnce(Env) -> Result<Data>> JsDeferred<Data, 
       match DeferredHandleScope::open(env) {
         Some(_scope) => {
           drop(pending);
+          // Unlike the dispatch, nothing here clears the exception state before or after the
+          // settle. An exception already pending (left by the caller, or by the settle-time
+          // callback of an earlier inline settle) is not this promise's: set it aside, so the
+          // settle does not reject with it, and throw it again afterwards.
+          let foreign = crate::async_work::take_pending_exception(env);
           settle_deferred::<Data, Resolver>(env, data);
+          if let Some(exception) = foreign {
+            // `napi_throw` is refused while another exception is pending, so drop one the
+            // settle left (its settle-time callback threw). The first exception wins, as it
+            // would have if the settle had run with it pending.
+            let _ = crate::async_work::take_pending_exception(env);
+            unsafe { sys::napi_throw(env, exception) };
+          }
           return;
         }
         // No scope, so nothing here may create a `napi_value`. Fall back to the queue: worse,
@@ -1573,6 +1585,14 @@ fn settle_deferred<Data: ToNapiValue, Resolver: FnOnce(Env) -> Result<Data>>(
   let result = resolver
     .and_then(|resolver| resolver(Env::from_raw(env)))
     .and_then(|res| unsafe { ToNapiValue::to_napi_value(env, res) });
+  // The resolver or the conversion of its value may have thrown. No settling call succeeds while
+  // that exception is pending: take it, and reject with it below, as an `AsyncTask` does.
+  let thrown = crate::async_work::take_pending_exception(env);
+  let result = if thrown.is_some() {
+    Err(Error::from_status(crate::Status::PendingException))
+  } else {
+    result
+  };
 
   let release_tsfn_result = check_status!(
     unsafe {
@@ -1607,14 +1627,21 @@ fn settle_deferred<Data: ToNapiValue, Resolver: FnOnce(Env) -> Result<Data>>(
       }
     })
   }) {
-    // An exception pending now is not from building the rejection (the resolver left it).
+    // An exception pending now is not from building the rejection (the resolve call left it).
     #[cfg(feature = "deferred_trace")]
     let pending_before_build = exception_pending(env);
     #[cfg(feature = "deferred_trace")]
-    let error = match trace {
-      Some(trace) => trace.into_rejected(env, e),
+    let error = match (thrown, trace) {
+      // As is: building an `Error` around it can throw again on wasm (see below).
+      (Some(thrown), trace) => {
+        if let Some(trace) = trace {
+          let _ = unsafe { sys::napi_delete_reference(env, trace.0) };
+        }
+        Ok(thrown)
+      }
+      (None, Some(trace)) => trace.into_rejected(env, e),
       // No trace: the slot is gone, so the settle below finds nothing to settle.
-      None => unsafe { ToNapiValue::to_napi_value(env, e) },
+      (None, None) => unsafe { ToNapiValue::to_napi_value(env, e) },
     };
     // `ToNapiValue for Error` hands back the retained value verbatim and only
     // synthesizes a fresh `Error` when there is nothing to hand back.
@@ -1623,7 +1650,10 @@ fn settle_deferred<Data: ToNapiValue, Resolver: FnOnce(Env) -> Result<Data>>(
     // object would settle with a newly created `Error` instead of the value
     // JavaScript actually rejected with.
     #[cfg(not(feature = "deferred_trace"))]
-    let error = unsafe { ToNapiValue::to_napi_value(env, e) };
+    let error = match thrown {
+      Some(thrown) => Ok(thrown),
+      None => unsafe { ToNapiValue::to_napi_value(env, e) },
+    };
     // Building the rejection on the trace error can throw. On wasm, emnapi defines a property
     // through a JavaScript descriptor object, which a polluted `Object.prototype` (`get`, `set`)
     // makes invalid. The promise must not stay pending for ever, with the exception reported as
