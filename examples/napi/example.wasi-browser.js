@@ -2424,6 +2424,7 @@ export const panicInAsync = __napiModule.exports.panicInAsync
 export const passSetToJs = __napiModule.exports.passSetToJs
 export const passSetToRust = __napiModule.exports.passSetToRust
 export const passSetWithHasherToJs = __napiModule.exports.passSetWithHasherToJs
+export const pathOrObject = __napiModule.exports.pathOrObject
 export const pathParent = __napiModule.exports.pathParent
 export const plusOne = __napiModule.exports.plusOne
 export const promiseInEither = __napiModule.exports.promiseInEither

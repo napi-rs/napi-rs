@@ -2324,6 +2324,12 @@ export declare function passSetToRust(set: Set<string>): void
 
 export declare function passSetWithHasherToJs(): Set<string>
 
+/**
+ * A string, a Node `Buffer`, or a `file:` URL is the path. Any other object,
+ * including an `http:` URL, is the object.
+ */
+export declare function pathOrObject(value: string | import("buffer").Buffer | URL | object): string
+
 export declare function pathParent(path: string | import("buffer").Buffer | URL): string | null
 
 export interface Pet {

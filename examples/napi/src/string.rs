@@ -63,6 +63,16 @@ pub fn path_parent(path: PathBuf) -> Option<PathBuf> {
   path.parent().map(Path::to_path_buf)
 }
 
+/// A string, a Node `Buffer`, or a `file:` URL is the path. Any other object,
+/// including an `http:` URL, is the object.
+#[napi]
+pub fn path_or_object(value: Either<PathBuf, Object>) -> String {
+  match value {
+    Either::A(path) => format!("path:{}", path.display()),
+    Either::B(_) => "object".to_owned(),
+  }
+}
+
 /// Bytes of an `OsString`. On Unix and WASI these are the raw path bytes.
 /// On other platforms they are the lossy UTF-8 of the string.
 #[napi]

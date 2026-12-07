@@ -1397,6 +1397,7 @@ module.exports.panicInAsync = nativeBinding.panicInAsync
 module.exports.passSetToJs = nativeBinding.passSetToJs
 module.exports.passSetToRust = nativeBinding.passSetToRust
 module.exports.passSetWithHasherToJs = nativeBinding.passSetWithHasherToJs
+module.exports.pathOrObject = nativeBinding.pathOrObject
 module.exports.pathParent = nativeBinding.pathParent
 module.exports.plusOne = nativeBinding.plusOne
 module.exports.promiseInEither = nativeBinding.promiseInEither

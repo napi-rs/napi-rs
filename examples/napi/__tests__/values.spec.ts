@@ -50,6 +50,7 @@ import {
   appendToOsString,
   joinPath,
   osStringIntoBytes,
+  pathOrObject,
   pathParent,
   getNums,
   getWords,
@@ -545,7 +546,10 @@ test('PathLike file URL input', (t) => {
   t.is(appendToOsString(fileUrl), fileURLToPath(fileUrl) + pathSuffix)
   t.is(joinPath(fileUrl, 'baz.txt'), join(fileURLToPath(fileUrl), 'baz.txt'))
 
-  t.throws(() => appendToOsString(new URL('http://example.com/')))
+  // Not a path in `Either`, but a plain `PathBuf` argument keeps Node's error.
+  t.throws(() => appendToOsString(new URL('http://example.com/')), {
+    code: 'ERR_INVALID_URL_SCHEME',
+  })
   t.throws(() =>
     appendToOsString(
       process.platform === 'win32'
@@ -558,6 +562,28 @@ test('PathLike file URL input', (t) => {
   }
   t.throws(() =>
     appendToOsString(parseLegacyUrl('file:///tmp/a') as unknown as string),
+  )
+})
+
+test('PathLike in Either', (t) => {
+  t.is(pathOrObject('foo'), 'path:foo')
+  t.is(pathOrObject(Buffer.from('foo')), 'path:foo')
+  const fileUrl =
+    process.platform === 'win32'
+      ? new URL('file:///C:/foo/bar')
+      : new URL('file:///tmp/foo')
+  t.is(pathOrObject(fileUrl), `path:${fileURLToPath(fileUrl)}`)
+  // Only a `file:` URL validates as a path; `fileURLToPath` would throw.
+  t.is(pathOrObject(new URL('http://example.com/')), 'object')
+  t.is(pathOrObject({}), 'object')
+  // The getter's exception is taken (on Node 20 too), so `Object` is tried.
+  t.is(
+    pathOrObject({
+      get href(): string {
+        throw new RangeError('href')
+      },
+    }),
+    'object',
   )
 })
 
