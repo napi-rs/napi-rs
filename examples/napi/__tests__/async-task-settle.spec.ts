@@ -85,21 +85,26 @@ test.serial(
 )
 
 // What an `async fn` result throws while it is converted must reject the promise, as is.
+// Serial: the concurrent tests below block this thread in `spawnSync`. On a slow runner the block
+// is longer than the 5 s timeout, and the timer then fires before the settle is dispatched.
 for (const [kind, error] of [
   ['an Error', true],
   ['a string', false],
 ] as const) {
-  test(`an async fn rejects with ${kind} thrown while its result is converted`, async (t) => {
-    const rejection = await t.throwsAsync(
-      settledWithin(asyncFnThrowInConversion(error)),
-      { any: true },
-    )
-    if (error) {
-      t.is((rejection as Error).message, 'thrown in conversion')
-    } else {
-      t.is(rejection, 'thrown in conversion')
-    }
-  })
+  test.serial(
+    `an async fn rejects with ${kind} thrown while its result is converted`,
+    async (t) => {
+      const rejection = await t.throwsAsync(
+        settledWithin(asyncFnThrowInConversion(error)),
+        { any: true },
+      )
+      if (error) {
+        t.is((rejection as Error).message, 'thrown in conversion')
+      } else {
+        t.is(rejection, 'thrown in conversion')
+      }
+    },
+  )
 }
 
 // The same in a worker, which settles through the thenable.
