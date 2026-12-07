@@ -205,34 +205,36 @@ yarn test
 
 ## Features table
 
-| Rust Type                | Node Type                              | [NAPI Version](https://nodejs.org/api/n-api.html#n_api_node_api_version_matrix) | Minimal Node version | Enable by `napi` feature |
-| ------------------------ | -------------------------------------- | ------------------------------------------------------------------------------- | -------------------- | ------------------------ |
-| u32                      | Number                                 | 1                                                                               | v8.0.0               |
-| i32/i64                  | Number                                 | 1                                                                               | v8.0.0               |
-| f64                      | Number                                 | 1                                                                               | v8.0.0               |
-| bool                     | Boolean                                | 1                                                                               | v8.0.0               |
-| String/&'a str           | String                                 | 1                                                                               | v8.0.0               |
-| OsString                 | string \| Buffer \| URL in, string out | 1                                                                               | v8.0.0               |
-| &'a OsStr                | String                                 | 1                                                                               | v8.0.0               |
-| PathBuf                  | string \| Buffer \| URL in, string out | 1                                                                               | v8.0.0               |
-| &'a Path                 | String                                 | 1                                                                               | v8.0.0               |
-| Latin1String             | String                                 | 1                                                                               | v8.0.0               | latin1                   |
-| UTF16String              | String                                 | 1                                                                               | v8.0.0               |
-| Object                   | Object                                 | 1                                                                               | v8.0.0               |
-| serde_json::Map          | Object                                 | 1                                                                               | v8.0.0               | serde-json               |
-| serde_json::Value        | any                                    | 1                                                                               | v8.0.0               | serde-json               |
-| Array                    | Array<any>                             | 1                                                                               | v8.0.0               |
-| Vec<T>                   | Array<T>                               | 1                                                                               | v8.0.0               |
-| Buffer                   | Buffer                                 | 1                                                                               | v8.0.0               |
-| External<T>              | External<T>                            | 1                                                                               | v8.0.0               |                          |
-| Null                     | null                                   | 1                                                                               | v8.0.0               |
-| Undefined/()             | undefined                              | 1                                                                               | v8.0.0               |
-| Result<()>               | Error                                  | 1                                                                               | v8.0.0               |
-| T: Fn(...) -> Result<T>  | Function                               | 1                                                                               | v8.0.0               |
-| Async/Future             | Promise<T>                             | 4                                                                               | v10.6.0              | async                    |
-| AsyncTask                | Promise<T>                             | 1                                                                               | v8.5.0               |
-| JsGlobal                 | global                                 | 1                                                                               | v8.0.0               |
-| JsSymbol                 | Symbol                                 | 1                                                                               | v8.0.0               |
-| Int8Array/Uint8Array ... | TypedArray                             | 1                                                                               | v8.0.0               |
-| JsFunction               | threadsafe function                    | 4                                                                               | v10.6.0              | napi4                    |
-| BigInt                   | BigInt                                 | 6                                                                               | v10.7.0              | napi6                    |
+| Rust Type                | Node Type           | [NAPI Version](https://nodejs.org/api/n-api.html#n_api_node_api_version_matrix) | Minimal Node version | Enable by `napi` feature |
+| ------------------------ | ------------------- | ------------------------------------------------------------------------------- | -------------------- | ------------------------ |
+| u32                      | Number              | 1                                                                               | v8.0.0               |
+| i32/i64                  | Number              | 1                                                                               | v8.0.0               |
+| f64                      | Number              | 1                                                                               | v8.0.0               |
+| bool                     | Boolean             | 1                                                                               | v8.0.0               |
+| String/&'a str           | String              | 1                                                                               | v8.0.0               |
+| OsString                 | String, Buffer, URL | 1                                                                               | v8.0.0 (see below)   |
+| &'a OsStr                | String              | 1                                                                               | v8.0.0               |
+| PathBuf                  | String, Buffer, URL | 1                                                                               | v8.0.0 (see below)   |
+| &'a Path                 | String              | 1                                                                               | v8.0.0               |
+| Latin1String             | String              | 1                                                                               | v8.0.0               | latin1                   |
+| UTF16String              | String              | 1                                                                               | v8.0.0               |
+| Object                   | Object              | 1                                                                               | v8.0.0               |
+| serde_json::Map          | Object              | 1                                                                               | v8.0.0               | serde-json               |
+| serde_json::Value        | any                 | 1                                                                               | v8.0.0               | serde-json               |
+| Array                    | Array<any>          | 1                                                                               | v8.0.0               |
+| Vec<T>                   | Array<T>            | 1                                                                               | v8.0.0               |
+| Buffer                   | Buffer              | 1                                                                               | v8.0.0               |
+| External<T>              | External<T>         | 1                                                                               | v8.0.0               |                          |
+| Null                     | null                | 1                                                                               | v8.0.0               |
+| Undefined/()             | undefined           | 1                                                                               | v8.0.0               |
+| Result<()>               | Error               | 1                                                                               | v8.0.0               |
+| T: Fn(...) -> Result<T>  | Function            | 1                                                                               | v8.0.0               |
+| Async/Future             | Promise<T>          | 4                                                                               | v10.6.0              | async                    |
+| AsyncTask                | Promise<T>          | 1                                                                               | v8.5.0               |
+| JsGlobal                 | global              | 1                                                                               | v8.0.0               |
+| JsSymbol                 | Symbol              | 1                                                                               | v8.0.0               |
+| Int8Array/Uint8Array ... | TypedArray          | 1                                                                               | v8.0.0               |
+| JsFunction               | threadsafe function | 4                                                                               | v10.6.0              | napi4                    |
+| BigInt                   | BigInt              | 6                                                                               | v10.7.0              | napi6                    |
+
+`OsString` and `PathBuf` accept a string, a `Buffer`, or a `file:` URL as input and are always returned as a string. A URL input needs `process.getBuiltinModule` (Node.js 20.16+ or 22.3+). `Either<PathBuf, …>` now matches a `Buffer` or a `file:` URL as the path variant.
