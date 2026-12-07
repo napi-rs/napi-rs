@@ -361,11 +361,26 @@ fn os_string_from_path_bytes(bytes: Vec<u8>) -> Result<OsString> {
   {
     os_string_from_raw_bytes(bytes)
   }
-  // Windows `OsString` is WTF-16. libuv decodes a Buffer path as WTF-8, so
-  // Node also accepts the bytes of a lone surrogate (`ED A0 80`); this
-  // requires strict UTF-8 and rejects them. wasm targets whose `OsString` is
-  // UTF-8 only follow the same rule. Invalid UTF-8 is an error on both.
-  #[cfg(not(any(unix, target_os = "wasi")))]
+  // Windows `OsString` is WTF-16, and libuv decodes a Buffer path as WTF-8, so
+  // Node also accepts the bytes of a lone surrogate (`ED A0 80`). Valid UTF-8
+  // takes the plain `String` path; only the rest is decoded as WTF-8.
+  #[cfg(windows)]
+  {
+    use std::os::windows::ffi::OsStringExt;
+
+    match String::from_utf8(bytes) {
+      Ok(text) => Ok(OsString::from(text)),
+      Err(err) => match wide_from_wtf8(err.as_bytes()) {
+        Some(wide) => Ok(OsString::from_wide(&wide)),
+        None => Err(Error::new(
+          Status::InvalidArg,
+          "A Buffer path must be valid WTF-8 on Windows".to_owned(),
+        )),
+      },
+    }
+  }
+  // wasm targets whose `OsString` is UTF-8 only cannot hold a lone surrogate.
+  #[cfg(not(any(unix, target_os = "wasi", windows)))]
   {
     match String::from_utf8(bytes) {
       Ok(text) => Ok(OsString::from(text)),
@@ -375,6 +390,55 @@ fn os_string_from_path_bytes(bytes: Vec<u8>) -> Result<OsString> {
       )),
     }
   }
+}
+
+/// Decodes WTF-8 (UTF-8 that may also encode U+D800..U+DFFF) to UTF-16 code
+/// units. `None` for an overlong, truncated, or out-of-range sequence.
+#[cfg(any(windows, test))]
+fn wide_from_wtf8(bytes: &[u8]) -> Option<Vec<u16>> {
+  let mut wide = Vec::with_capacity(bytes.len());
+  let mut i = 0;
+  while i < bytes.len() {
+    let lead = bytes[i];
+    // Sequence length, and the valid range of the second byte that rules out
+    // overlong forms and code points above U+10FFFF.
+    let (len, second) = match lead {
+      0x00..=0x7F => {
+        wide.push(u16::from(lead));
+        i += 1;
+        continue;
+      }
+      0xC2..=0xDF => (2, 0x80..=0xBF),
+      0xE0 => (3, 0xA0..=0xBF),
+      0xE1..=0xEF => (3, 0x80..=0xBF),
+      0xF0 => (4, 0x90..=0xBF),
+      0xF1..=0xF3 => (4, 0x80..=0xBF),
+      0xF4 => (4, 0x80..=0x8F),
+      _ => return None,
+    };
+    let sequence = bytes.get(i..i + len)?;
+    if !second.contains(&sequence[1])
+      || !sequence[2..]
+        .iter()
+        .all(|byte| (0x80..=0xBF).contains(byte))
+    {
+      return None;
+    }
+    let lead_bits = u32::from(lead) & (0x7F >> len);
+    let code_point = sequence[1..]
+      .iter()
+      .fold(lead_bits, |acc, byte| (acc << 6) | u32::from(byte & 0x3F));
+    match u16::try_from(code_point) {
+      Ok(unit) => wide.push(unit),
+      Err(_) => {
+        let offset = code_point - 0x1_0000;
+        wide.push(0xD800 | (offset >> 10) as u16);
+        wide.push(0xDC00 | (offset & 0x3FF) as u16);
+      }
+    }
+    i += len;
+  }
+  Some(wide)
 }
 
 #[cfg(unix)]
@@ -468,4 +532,42 @@ unsafe fn js_string(env: sys::napi_env, text: &CStr) -> Result<sys::napi_value> 
     "Failed to create string"
   )?;
   Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::wide_from_wtf8;
+
+  #[test]
+  fn wtf8_matches_utf16_for_valid_utf8() {
+    for text in ["", "a/b", "é", "路径", "🦀 crab"] {
+      let expected: Vec<u16> = text.encode_utf16().collect();
+      assert_eq!(wide_from_wtf8(text.as_bytes()), Some(expected), "{text}");
+    }
+  }
+
+  #[test]
+  fn wtf8_keeps_lone_surrogates() {
+    assert_eq!(wide_from_wtf8(&[0xED, 0xA0, 0x80]), Some(vec![0xD800]));
+    assert_eq!(
+      wide_from_wtf8(&[b'a', 0xED, 0xBF, 0xBF, b'b']),
+      Some(vec![0x61, 0xDFFF, 0x62])
+    );
+  }
+
+  #[test]
+  fn wtf8_rejects_invalid_sequences() {
+    for bytes in [
+      &[0xFF][..],
+      &[0x80],
+      &[0xC0, 0x80],
+      &[0xE0, 0x80, 0x80],
+      &[0xF0, 0x80, 0x80, 0x80],
+      &[0xF4, 0x90, 0x80, 0x80],
+      &[0xED, 0xA0],
+      &[0xE1, 0x41, 0x80],
+    ] {
+      assert_eq!(wide_from_wtf8(bytes), None, "{bytes:02X?}");
+    }
+  }
 }

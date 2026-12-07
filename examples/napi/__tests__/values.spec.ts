@@ -532,7 +532,14 @@ test('PathLike buffer input', (t) => {
 
   const raw = Buffer.from([0xff, 0xfe])
   if (process.platform === 'win32') {
-    t.throws(() => appendToOsString(raw))
+    // Decoded as WTF-8, like libuv: a lone surrogate survives, junk does not.
+    t.is(
+      appendToOsString(Buffer.from([0x61, 0xed, 0xa0, 0x80])),
+      'a\ud800' + pathSuffix,
+    )
+    t.throws(() => appendToOsString(raw), {
+      message: 'A Buffer path must be valid WTF-8 on Windows',
+    })
   } else {
     t.deepEqual(osStringIntoBytes(raw), raw)
   }
