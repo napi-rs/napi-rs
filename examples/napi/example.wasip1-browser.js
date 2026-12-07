@@ -2009,6 +2009,7 @@ export const sumIndexMapping = __napiModule.exports.sumIndexMapping;
 export const sumMapping = __napiModule.exports.sumMapping;
 export const sumNums = __napiModule.exports.sumNums;
 export const systemTimeFromMillis = __napiModule.exports.systemTimeFromMillis;
+export const systemTimeJustBeforeEpoch = __napiModule.exports.systemTimeJustBeforeEpoch;
 export const systemTimeOutOfRange = __napiModule.exports.systemTimeOutOfRange;
 export const systemTimeRoundtrip = __napiModule.exports.systemTimeRoundtrip;
 export const systemTimeToMillis = __napiModule.exports.systemTimeToMillis;

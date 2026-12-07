@@ -60,18 +60,21 @@ fn system_time_out_of_range() -> Error {
   )
 }
 
-/// Milliseconds since the Unix epoch, with the sub-millisecond part truncated
-/// toward zero. Leap seconds are ignored, matching ECMAScript and
-/// [`Env::create_date`](crate::Env::create_date).
+/// Milliseconds since the Unix epoch, rounded down to the whole millisecond
+/// like `chrono::DateTime::timestamp_millis`, so an instant just before the
+/// epoch maps to `-1`, not `0`. Leap seconds are ignored, matching ECMAScript
+/// and [`Env::create_date`](crate::Env::create_date).
 ///
-/// Returns an error when the truncated instant is outside the ECMAScript time
+/// Returns an error when the rounded instant is outside the ECMAScript time
 /// range.
 fn system_time_to_epoch_millis(time: SystemTime) -> Result<i64> {
   let millis = match time.duration_since(UNIX_EPOCH) {
     Ok(duration) => i64::try_from(duration.as_millis()).map_err(|_| js_date_out_of_range())?,
     Err(earlier) => {
-      let millis =
-        i64::try_from(earlier.duration().as_millis()).map_err(|_| js_date_out_of_range())?;
+      let duration = earlier.duration();
+      let partial_millisecond = u128::from(duration.subsec_nanos() % 1_000_000 != 0);
+      let millis = i64::try_from(duration.as_millis() + partial_millisecond)
+        .map_err(|_| js_date_out_of_range())?;
       millis.checked_neg().ok_or_else(js_date_out_of_range)?
     }
   };
@@ -81,16 +84,17 @@ fn system_time_to_epoch_millis(time: SystemTime) -> Result<i64> {
   Ok(millis)
 }
 
-/// `millis` is truncated toward zero before the range check, matching
-/// `chrono::DateTime::timestamp_millis` and the `f64 as i64` cast used for
-/// `DateTime`. Non-finite values are invalid dates. An instant inside the
-/// ECMAScript range can still fail when it does not fit in the platform
-/// `SystemTime` (Windows starts at 1601-01-01).
+/// `millis` is rounded down before the range check, the same direction as
+/// [`system_time_to_epoch_millis`]. A JavaScript Date always holds a whole
+/// number, so this only matters for callers passing raw values. Non-finite
+/// values are invalid dates. An instant inside the ECMAScript range can still
+/// fail when it does not fit in the platform `SystemTime` (Windows starts at
+/// 1601-01-01).
 fn system_time_from_epoch_millis(millis: f64) -> Result<SystemTime> {
   if !millis.is_finite() {
     return Err(invalid_js_date());
   }
-  let millis = millis as i64;
+  let millis = millis.floor() as i64;
   if !(JS_DATE_MIN_MS..=JS_DATE_MAX_MS).contains(&millis) {
     return Err(js_date_out_of_range());
   }
@@ -271,7 +275,13 @@ impl ToNapiValue for SystemTime {
 
 impl FromNapiValue for SystemTime {
   unsafe fn from_napi_value(env: sys::napi_env, napi_val: sys::napi_value) -> Result<Self> {
-    system_time_from_epoch_millis(unsafe { js_date_value(env, napi_val) }?)
+    let millis = unsafe { js_date_value(env, napi_val) }.map_err(|err| {
+      Error::new(
+        err.status,
+        "Failed to convert napi value into rust type `SystemTime`".to_owned(),
+      )
+    })?;
+    system_time_from_epoch_millis(millis)
   }
 }
 
@@ -298,26 +308,62 @@ mod tests {
   }
 
   #[test]
-  fn truncates_sub_millisecond_toward_zero() {
+  fn rounds_sub_millisecond_down() {
     let after = UNIX_EPOCH + Duration::from_nanos(1_500_000);
     assert_eq!(system_time_to_epoch_millis(after).unwrap(), 1);
 
-    let just_before = UNIX_EPOCH - Duration::from_nanos(500_000);
-    assert_eq!(system_time_to_epoch_millis(just_before).unwrap(), 0);
+    let just_after = UNIX_EPOCH + Duration::from_nanos(1);
+    assert_eq!(system_time_to_epoch_millis(just_after).unwrap(), 0);
+
+    let just_before = UNIX_EPOCH - Duration::from_nanos(1);
+    assert_eq!(system_time_to_epoch_millis(just_before).unwrap(), -1);
+
+    let half_before = UNIX_EPOCH - Duration::from_nanos(500_000);
+    assert_eq!(system_time_to_epoch_millis(half_before).unwrap(), -1);
 
     let before = UNIX_EPOCH - Duration::from_nanos(1_500_000);
-    assert_eq!(system_time_to_epoch_millis(before).unwrap(), -1);
+    assert_eq!(system_time_to_epoch_millis(before).unwrap(), -2);
+
+    let whole_before = UNIX_EPOCH - Duration::from_millis(2);
+    assert_eq!(system_time_to_epoch_millis(whole_before).unwrap(), -2);
+  }
+
+  #[cfg(feature = "chrono_date")]
+  #[test]
+  fn matches_chrono_rounding() {
+    for nanos in [
+      -1_500_001_i64,
+      -1_500_000,
+      -999_999,
+      -1,
+      0,
+      1,
+      999_999,
+      1_500_000,
+    ] {
+      let time = if nanos >= 0 {
+        UNIX_EPOCH + Duration::from_nanos(nanos as u64)
+      } else {
+        UNIX_EPOCH - Duration::from_nanos(nanos.unsigned_abs())
+      };
+      let chrono = chrono::DateTime::from_timestamp_nanos(nanos);
+      assert_eq!(
+        system_time_to_epoch_millis(time).unwrap(),
+        chrono.timestamp_millis(),
+        "{nanos} ns"
+      );
+    }
   }
 
   #[test]
-  fn truncates_fractional_js_milliseconds_toward_zero() {
+  fn rounds_fractional_js_milliseconds_down() {
     assert_eq!(
       system_time_from_epoch_millis(1.9).unwrap(),
       UNIX_EPOCH + Duration::from_millis(1)
     );
     assert_eq!(
       system_time_from_epoch_millis(-1.9).unwrap(),
-      UNIX_EPOCH - Duration::from_millis(1)
+      UNIX_EPOCH - Duration::from_millis(2)
     );
   }
 

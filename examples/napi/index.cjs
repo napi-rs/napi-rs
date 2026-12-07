@@ -1487,6 +1487,7 @@ module.exports.sumIndexMapping = nativeBinding.sumIndexMapping
 module.exports.sumMapping = nativeBinding.sumMapping
 module.exports.sumNums = nativeBinding.sumNums
 module.exports.systemTimeFromMillis = nativeBinding.systemTimeFromMillis
+module.exports.systemTimeJustBeforeEpoch = nativeBinding.systemTimeJustBeforeEpoch
 module.exports.systemTimeOutOfRange = nativeBinding.systemTimeOutOfRange
 module.exports.systemTimeRoundtrip = nativeBinding.systemTimeRoundtrip
 module.exports.systemTimeToMillis = nativeBinding.systemTimeToMillis

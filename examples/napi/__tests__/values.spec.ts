@@ -240,6 +240,7 @@ import {
   systemTimeFromMillis,
   systemTimeRoundtrip,
   systemTimeWithSubmillis,
+  systemTimeJustBeforeEpoch,
   systemTimeOutOfRange,
   bufferPassThrough,
   arrayBufferPassThrough,
@@ -3809,11 +3810,24 @@ Napi5Test('Date to SystemTime', (t) => {
   t.deepEqual(systemTimeRoundtrip(beforeEpoch), beforeEpoch)
 
   t.is(systemTimeWithSubmillis().valueOf(), 1)
+  t.is(
+    systemTimeJustBeforeEpoch().toISOString(),
+    '1969-12-31T23:59:59.999Z',
+  )
 
-  t.throws(() => systemTimeToMillis(new Date(NaN)))
+  t.throws(() => systemTimeToMillis(new Date(NaN)), {
+    code: 'DateExpected',
+    message: 'Found invalid date',
+  })
   // @ts-expect-error
-  t.throws(() => systemTimeToMillis(1))
-  t.throws(() => systemTimeOutOfRange())
+  t.throws(() => systemTimeToMillis(1), {
+    code: 'DateExpected',
+    message: 'Failed to convert napi value into rust type `SystemTime`',
+  })
+  t.throws(() => systemTimeOutOfRange(), {
+    code: 'InvalidArg',
+    message: 'Date is outside the range representable by JavaScript Date',
+  })
 })
 
 Napi5Test('Date to chrono::NativeDateTime test', (t) => {
