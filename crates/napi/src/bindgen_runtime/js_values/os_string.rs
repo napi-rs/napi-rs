@@ -2,7 +2,7 @@ use std::ffi::{CStr, OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::ptr;
 
-use crate::{bindgen_prelude::*, check_pending_exception, sys};
+use crate::{bindgen_prelude::*, sys};
 
 impl TypeName for OsString {
   fn type_name() -> &'static str {
@@ -158,6 +158,35 @@ unsafe fn validate_path_like(
   }
 }
 
+/// `check_pending_exception!` for the JavaScript code these helpers run
+/// (getters, `instanceof`, `getBuiltinModule`, `fileURLToPath`). Node 22+
+/// reports a throw there as `napi_pending_exception`, but Node 20 can report
+/// `napi_generic_failure` with the exception still pending. Taking the
+/// exception on any failed status gives every Node version the same `Err` and
+/// leaves nothing pending, so `Either` can still try its next type.
+unsafe fn check_js_status(
+  env: sys::napi_env,
+  status: sys::napi_status,
+  message: impl FnOnce() -> String,
+) -> Result<()> {
+  if status == sys::Status::napi_ok {
+    return Ok(());
+  }
+  let mut is_pending = false;
+  let pending_status = unsafe { sys::napi_is_exception_pending(env, &mut is_pending) };
+  if pending_status == sys::Status::napi_ok && is_pending {
+    let mut exception = ptr::null_mut();
+    check_status!(
+      unsafe { sys::napi_get_and_clear_last_exception(env, &mut exception) },
+      "Failed to take the pending exception"
+    )?;
+    return Err(Error::from(unsafe {
+      Unknown::from_raw_unchecked(env, exception)
+    }));
+  }
+  Err(Error::new(Status::from(status), message()))
+}
+
 unsafe fn value_type_of(env: sys::napi_env, napi_val: sys::napi_value) -> Result<ValueType> {
   let mut value_type = 0;
   check_status!(
@@ -186,11 +215,13 @@ unsafe fn is_node_buffer(env: sys::napi_env, napi_val: sys::napi_value) -> Resul
   )?;
   let buffer_ctor = unsafe { named_property(env, global, c"Buffer")? };
   let mut is_instance = false;
-  check_pending_exception!(
-    env,
-    unsafe { sys::napi_instanceof(env, napi_val, buffer_ctor, &mut is_instance) },
-    "Failed to check Buffer instance"
-  )?;
+  unsafe {
+    check_js_status(
+      env,
+      sys::napi_instanceof(env, napi_val, buffer_ctor, &mut is_instance),
+      || "Failed to check Buffer instance".to_owned(),
+    )?
+  };
   Ok(is_instance)
 }
 
@@ -211,12 +242,13 @@ unsafe fn named_property(
   name: &CStr,
 ) -> Result<sys::napi_value> {
   let mut property = ptr::null_mut();
-  check_pending_exception!(
-    env,
-    unsafe { sys::napi_get_named_property(env, napi_val, name.as_ptr(), &mut property) },
-    "Failed to read property `{}`",
-    name.to_string_lossy()
-  )?;
+  unsafe {
+    check_js_status(
+      env,
+      sys::napi_get_named_property(env, napi_val, name.as_ptr(), &mut property),
+      || format!("Failed to read property `{}`", name.to_string_lossy()),
+    )?
+  };
   Ok(property)
 }
 
@@ -338,11 +370,13 @@ unsafe fn call_file_url_to_path(
 ) -> Result<sys::napi_value> {
   let (recv, file_url_to_path) = unsafe { file_url_to_path_function(env)? };
   let mut path = ptr::null_mut();
-  check_pending_exception!(
-    env,
-    unsafe { sys::napi_call_function(env, recv, file_url_to_path, 1, &napi_val, &mut path) },
-    "Failed to call `fileURLToPath`"
-  )?;
+  unsafe {
+    check_js_status(
+      env,
+      sys::napi_call_function(env, recv, file_url_to_path, 1, &napi_val, &mut path),
+      || "Failed to call `fileURLToPath`".to_owned(),
+    )?
+  };
   Ok(path)
 }
 
@@ -380,9 +414,9 @@ unsafe fn call_builtin_loader(
 ) -> Result<sys::napi_value> {
   let specifier = unsafe { js_string(env, c"node:url")? };
   let mut url_module = ptr::null_mut();
-  check_pending_exception!(
-    env,
-    unsafe {
+  unsafe {
+    check_js_status(
+      env,
       sys::napi_call_function(
         env,
         process,
@@ -390,10 +424,10 @@ unsafe fn call_builtin_loader(
         1,
         &specifier,
         &mut url_module,
-      )
-    },
-    "Failed to load `node:url`"
-  )?;
+      ),
+      || "Failed to load `node:url`".to_owned(),
+    )?
+  };
   Ok(url_module)
 }
 
