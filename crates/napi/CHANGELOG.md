@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.17.0](https://github.com/napi-rs/napi-rs/compare/napi-v3.16.3...napi-v3.17.0) - 2026-12-07
+
+### Added
+
+- *(napi)* accept PathLike inputs for PathBuf and OsString ([#3761](https://github.com/napi-rs/napi-rs/pull/3761))
+- *(napi)* add #[napi(copy)] to accept Copy classes by value ([#3755](https://github.com/napi-rs/napi-rs/pull/3755))
+- #[napi(disposable)], WASI loaders & emnapi beta.5 adoption, single-generic spawn ([#3744](https://github.com/napi-rs/napi-rs/pull/3744))
+
+### Fixed
+
+- *(napi)* keep JsDeferred UnwindSafe and RefUnwindSafe ([#3777](https://github.com/napi-rs/napi-rs/pull/3777))
+- *(napi)* don't leak the napi_ref when wrapping AbortSignal ([#3764](https://github.com/napi-rs/napi-rs/pull/3764))
+- *(napi)* handle AbortSignal aborts that reach no queued work ([#3773](https://github.com/napi-rs/napi-rs/pull/3773))
+- *(napi)* reject AsyncTask when the AbortSignal is already aborted ([#3763](https://github.com/napi-rs/napi-rs/pull/3763))
+- *(napi)* reject JsDeferred promises with a pending exception ([#3768](https://github.com/napi-rs/napi-rs/pull/3768))
+- *(napi)* cancel pending async fn futures at env teardown ([#3762](https://github.com/napi-rs/napi-rs/pull/3762))
+- *(napi)* store [-(2^53 - 1), 2^53 - 1] as integers in serde_json::Number ([#3747](https://github.com/napi-rs/napi-rs/pull/3747))
+- *(napi,wasm-runtime)* reject null wasm view pointers, keep paired plugins for frozen options, fix Uint8ClampedSlice::assign_to_this lifetime ([#3750](https://github.com/napi-rs/napi-rs/pull/3750))
+
+### Other
+
+- *(napi)* lazily resolve BufferSlice data pointer on wasm ([#3738](https://github.com/napi-rs/napi-rs/pull/3738))
+
 ## [3.16.3](https://github.com/napi-rs/napi-rs/compare/napi-v3.16.2...napi-v3.16.3) - 2026-11-23
 
 ### Fixed
