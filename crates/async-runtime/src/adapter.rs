@@ -53,11 +53,31 @@ use crate::js_callback::{InvalidReturnValue, JsCallback};
 
 struct SharedAsyncRuntime;
 
+static PROCESS_EXITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the backend that the process is exiting. On native targets every later
+/// backend `shutdown` then returns at once: it does not cancel queued tasks, does
+/// not wait for running ones, and leaves the workers parked for the process exit
+/// to end. The mark cannot be undone. A full `shutdown` joins every worker, and
+/// each runs its thread teardown while the process waits, one at a time under
+/// allocators such as mimalloc.
+///
+/// Call it only at a real process exit, for example from the main thread's
+/// `process` `exit` event when `process._exiting` is true: Electron also emits
+/// `exit` when a renderer's context goes away, and that teardown needs the full
+/// `shutdown`. It does nothing on wasm, where the loader owns the teardown, and
+/// does not change the scheduler's own [`shutdown`].
+pub fn mark_process_exiting() {
+  PROCESS_EXITING.store(true, std::sync::atomic::Ordering::Release);
+}
+
 // SAFETY: See the implementation notes in this crate's README. Shutdown closes
 // admission, waits for the scheduler generation to quiesce, joins native
-// workers, and releases active resources. Independently, napi-rs permanently
-// retains the native image after a module that registered this backend exports
-// successfully, so externally cloned wakers cannot call into unmapped code.
+// workers, and releases active resources. After `mark_process_exiting` it
+// returns at once on native and skips all of this. Independently, napi-rs
+// permanently retains the native image after a module that registered this
+// backend exports successfully, so neither the parked workers nor externally
+// cloned wakers can call into unmapped code.
 unsafe impl AsyncRuntime for SharedAsyncRuntime {
   fn spawn(
     &self,
@@ -102,6 +122,10 @@ unsafe impl AsyncRuntime for SharedAsyncRuntime {
   }
 
   fn shutdown(&self) -> napi::Result<()> {
+    #[cfg(not(target_family = "wasm"))]
+    if PROCESS_EXITING.load(std::sync::atomic::Ordering::Acquire) {
+      return Ok(());
+    }
     shutdown().map_err(|error| napi::Error::from_reason(error.to_string()))
   }
 
@@ -3436,6 +3460,72 @@ mod tests {
     );
   }
 
+  #[cfg(not(target_family = "wasm"))]
+  #[test]
+  fn process_exit_mark_skips_only_the_backend_shutdown() {
+    const CHILD_ENV: &str = "NAPI_RUNTIME_TEST_PROCESS_EXIT_MARK_CHILD";
+
+    if std::env::var_os(CHILD_ENV).is_some() {
+      use std::{
+        sync::{
+          atomic::{AtomicUsize, Ordering},
+          mpsc,
+        },
+        time::Duration,
+      };
+
+      static WORKER_EXITS: AtomicUsize = AtomicUsize::new(0);
+      assert!(crate::async_runtime::set_worker_exit_hook(|| {
+        WORKER_EXITS.fetch_add(1, Ordering::SeqCst);
+      }));
+      let run_blocking = || {
+        let (tx, rx) = mpsc::channel();
+        napi::bindgen_prelude::AsyncRuntime::spawn_blocking(
+          &SharedAsyncRuntime,
+          Box::new(move || tx.send(()).expect("test receiver must still be listening")),
+        )
+        .unwrap_or_else(|_| panic!("the running runtime must accept napi work"));
+        rx.recv_timeout(Duration::from_secs(5))
+          .expect("the running runtime must execute accepted napi work");
+      };
+
+      napi::bindgen_prelude::AsyncRuntime::start(&SharedAsyncRuntime)
+        .expect("the adapter runtime must start");
+      run_blocking();
+      super::mark_process_exiting();
+      napi::bindgen_prelude::AsyncRuntime::shutdown(&SharedAsyncRuntime)
+        .expect("the marked shutdown must succeed");
+      assert_eq!(
+        WORKER_EXITS.load(Ordering::SeqCst),
+        0,
+        "the marked shutdown must leave the workers parked"
+      );
+      run_blocking();
+
+      crate::async_runtime::shutdown().expect("the scheduler's own shutdown must still run");
+      assert!(
+        WORKER_EXITS.load(Ordering::SeqCst) > 0,
+        "the scheduler's own shutdown must still join the workers"
+      );
+      return;
+    }
+
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+      .arg("--exact")
+      .arg("adapter::tests::process_exit_mark_skips_only_the_backend_shutdown")
+      .arg("--nocapture")
+      .env(CHILD_ENV, "1")
+      .output()
+      .expect("the process-exit subprocess must start");
+    assert!(
+      output.status.success(),
+      "the process-exit child failed; status={:?}\nstdout={}\nstderr={}",
+      output.status.code(),
+      String::from_utf8_lossy(&output.stdout),
+      String::from_utf8_lossy(&output.stderr)
+    );
+  }
+
   #[cfg(all(feature = "napi-task-host", not(target_family = "wasm")))]
   #[test]
   fn native_task_host_null_env_retires_payload_and_recovers_exact_delivery() {
@@ -3753,6 +3843,7 @@ mod tests {
 
   #[cfg(all(feature = "napi-timer-host", not(target_family = "wasm")))]
   #[test]
+  #[cfg_attr(not(feature = "runnable-gauges"), ignore = "reads the runnable gauges")]
   fn timer_relay_terminal_drop_at_host_turn_budget_settles_without_later_work() {
     const CHILD_ENV: &str = "NAPI_RUNTIME_TEST_TIMER_RELAY_TERMINAL_DROP_CHILD";
     const HOST_TURN_RUNNABLE_BUDGET: usize = 64;
