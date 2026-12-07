@@ -294,6 +294,9 @@ mod tests {
   /// Windows `SystemTime` cannot represent an earlier instant.
   const WINDOWS_EPOCH_SECS_BEFORE_UNIX: i64 = 11_644_473_600;
 
+  /// Windows `SystemTime` counts 100 ns intervals and drops anything finer.
+  const SYSTEM_TIME_RESOLUTION_NANOS: u64 = if cfg!(windows) { 100 } else { 1 };
+
   #[test]
   fn epoch_and_whole_milliseconds() {
     assert_eq!(system_time_to_epoch_millis(UNIX_EPOCH).unwrap(), 0);
@@ -313,10 +316,10 @@ mod tests {
     let after = UNIX_EPOCH + Duration::from_nanos(1_500_000);
     assert_eq!(system_time_to_epoch_millis(after).unwrap(), 1);
 
-    let just_after = UNIX_EPOCH + Duration::from_nanos(1);
+    let just_after = UNIX_EPOCH + Duration::from_nanos(SYSTEM_TIME_RESOLUTION_NANOS);
     assert_eq!(system_time_to_epoch_millis(just_after).unwrap(), 0);
 
-    let just_before = UNIX_EPOCH - Duration::from_nanos(1);
+    let just_before = UNIX_EPOCH - Duration::from_nanos(SYSTEM_TIME_RESOLUTION_NANOS);
     assert_eq!(system_time_to_epoch_millis(just_before).unwrap(), -1);
 
     let half_before = UNIX_EPOCH - Duration::from_nanos(500_000);
@@ -332,14 +335,15 @@ mod tests {
   #[cfg(feature = "chrono_date")]
   #[test]
   fn matches_chrono_rounding() {
+    let step = SYSTEM_TIME_RESOLUTION_NANOS as i64;
     for nanos in [
-      -1_500_001_i64,
+      -1_500_000 - step,
       -1_500_000,
-      -999_999,
-      -1,
+      -1_000_000 + step,
+      -step,
       0,
-      1,
-      999_999,
+      step,
+      1_000_000 - step,
       1_500_000,
     ] {
       let time = if nanos >= 0 {
@@ -370,8 +374,13 @@ mod tests {
 
   #[test]
   fn accepts_javascript_date_bounds_that_fit_system_time() {
-    let max = system_time_from_epoch_millis(JS_DATE_MAX_MS as f64).unwrap();
-    assert_eq!(system_time_to_epoch_millis(max).unwrap(), JS_DATE_MAX_MS);
+    let max = system_time_from_epoch_millis(JS_DATE_MAX_MS as f64);
+    if cfg!(windows) {
+      assert_eq!(max.unwrap_err().status, Status::InvalidArg);
+    } else {
+      let max = max.unwrap();
+      assert_eq!(system_time_to_epoch_millis(max).unwrap(), JS_DATE_MAX_MS);
+    }
 
     let min = system_time_from_epoch_millis(JS_DATE_MIN_MS as f64);
     if cfg!(windows) {
@@ -389,11 +398,13 @@ mod tests {
     let past_min = system_time_from_epoch_millis((JS_DATE_MIN_MS as f64) - 1.0).unwrap_err();
     assert_eq!(past_min.status, Status::InvalidArg);
 
-    let beyond = UNIX_EPOCH + Duration::from_millis((JS_DATE_MAX_MS as u64) + 1);
-    assert_eq!(
-      system_time_to_epoch_millis(beyond).unwrap_err().status,
-      Status::InvalidArg
-    );
+    if let Some(beyond) = UNIX_EPOCH.checked_add(Duration::from_millis((JS_DATE_MAX_MS as u64) + 1))
+    {
+      assert_eq!(
+        system_time_to_epoch_millis(beyond).unwrap_err().status,
+        Status::InvalidArg
+      );
+    }
 
     if let Some(beyond_neg) =
       UNIX_EPOCH.checked_sub(Duration::from_millis(JS_DATE_MIN_MS.unsigned_abs() + 1))
