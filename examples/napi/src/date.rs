@@ -125,6 +125,7 @@ fn system_time_just_before_epoch() -> SystemTime {
 }
 
 #[napi]
-fn system_time_out_of_range() -> SystemTime {
-  UNIX_EPOCH + std::time::Duration::from_millis(8_640_000_000_000_001)
+fn system_time_out_of_range() -> Option<SystemTime> {
+  // Windows `SystemTime` ends long before the JavaScript `Date` range does.
+  UNIX_EPOCH.checked_add(std::time::Duration::from_millis(8_640_000_000_000_001))
 }
