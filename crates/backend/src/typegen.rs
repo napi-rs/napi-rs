@@ -967,6 +967,7 @@ fn process_generic_arguments(
   // `Args` generic as a single value (which may itself be `FnArgs<...>`).
   let is_fn_args = rust_ty == FUNCTION_ARG_TY;
   let is_fn_like = is_generic_function_type(rust_ty);
+  let is_map = matches!(rust_ty, "HashMap" | "BTreeMap" | "IndexMap");
 
   if let syn::PathArguments::AngleBracketed(arguments) = arguments {
     arguments
@@ -998,7 +999,11 @@ fn process_generic_arguments(
           // That direction is the opposite of `is_return_type`, which only names the slot.
           // The same direction applies inside `Vec`, `Result`, and other containers.
           let current_path_form = PATH_JS_FORM.with(|form_slot| form_slot.get());
-          let path_form = if is_fn_like {
+          // A map key is a property name (`K: From<String>`), and `Record`
+          // only takes `string | number | symbol` keys.
+          let path_form = if is_map && index == 0 {
+            PathJsForm::JsString
+          } else if is_fn_like {
             if is_return_type {
               PathJsForm::PathLike
             } else {
@@ -1930,6 +1935,38 @@ mod tests {
       syn::parse_str("Promise<Option<PathBuf>>").expect("Promise<Option<PathBuf>> must parse");
     let (ret, _) = ty_to_ts_type(&nested_option, true, false, false);
     assert_eq!(ret, "Promise<string | undefined | null>");
+  }
+
+  #[test]
+  fn map_path_keys_are_strings() {
+    let path_like = format!("string | {BUFFER_TYPE_IMPORT_SENTINEL} | URL");
+    let render = |ty: &str, is_return_ty: bool| {
+      let ty: syn::Type = syn::parse_str(ty).expect("map type must parse");
+      ty_to_ts_type(&ty, is_return_ty, false, false).0
+    };
+    assert_eq!(
+      render("HashMap<PathBuf, u32>", false),
+      "Record<string, number>"
+    );
+    assert_eq!(
+      render("BTreeMap<OsString, u32>", false),
+      "Record<string, number>"
+    );
+    assert_eq!(
+      render("IndexMap<PathBuf, PathBuf>", false),
+      format!("Record<string, {path_like}>")
+    );
+    assert_eq!(
+      render("HashMap<PathBuf, PathBuf>", true),
+      "Record<string, string>"
+    );
+
+    // An input-only object field is `PathLike`; its map key stays a string.
+    let _path_form = super::PathJsFormGuard::set(super::PathJsForm::PathLike);
+    assert_eq!(
+      render("HashMap<PathBuf, PathBuf>", false),
+      format!("Record<string, {path_like}>")
+    );
   }
 
   #[test]
