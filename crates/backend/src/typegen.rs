@@ -994,16 +994,20 @@ fn process_generic_arguments(
           if !is_fn_like && parent_is_return && is_os_string_or_path_buf(generic_ty) {
             is_return_type = true;
           }
-          // A callback parameter is sent to JavaScript (`ToNapiValue` → string).
-          // A callback return is read back (`FromNapiValue` → `string | Buffer | URL`).
-          // That direction is the opposite of `is_return_type`, which only names the slot.
-          // The same direction applies inside `Vec`, `Result`, and other containers.
           let current_path_form = PATH_JS_FORM.with(|form_slot| form_slot.get());
+          // A function JavaScript receives from Rust (a return, or inside a
+          // value sent to JavaScript) keeps `string` in both slots, as before
+          // path inputs, so code typed against it still compiles.
+          let is_output_fn = is_fn_like && path_renders_as_js_string(parent_is_return);
           // A map key is a property name (`K: From<String>`), and `Record`
           // only takes `string | number | symbol` keys.
-          let path_form = if is_map && index == 0 {
+          let path_form = if (is_map && index == 0) || is_output_fn {
             PathJsForm::JsString
           } else if is_fn_like {
+            // A callback parameter is sent to JavaScript (`ToNapiValue` → string).
+            // A callback return is read back (`FromNapiValue` → `string | Buffer | URL`).
+            // That direction is the opposite of `is_return_type`, which only names the slot.
+            // The same direction applies inside `Vec`, `Result`, and other containers.
             if is_return_type {
               PathJsForm::PathLike
             } else {
@@ -1014,11 +1018,12 @@ fn process_generic_arguments(
           } else {
             current_path_form
           };
-          let renders_as_js_string = if is_fn_like && is_os_string_or_path_buf(generic_ty) {
-            !is_return_type
-          } else {
-            is_return_type
-          };
+          let renders_as_js_string =
+            if is_fn_like && !is_output_fn && is_os_string_or_path_buf(generic_ty) {
+              !is_return_type
+            } else {
+              is_return_type
+            };
           let _path_form = PathJsFormGuard::set(path_form);
           Some(ty_to_ts_type(
             generic_ty,
@@ -1996,6 +2001,53 @@ mod tests {
       .expect("Function<'_, (), Vec<PathBuf>> must parse");
     let (ts, _) = ty_to_ts_type(&nested_result, false, false, false);
     assert_eq!(ts, format!("() => Array<{path_like}>"));
+  }
+
+  #[test]
+  fn output_function_path_buf_stays_string() {
+    let path_like = format!("string | {BUFFER_TYPE_IMPORT_SENTINEL} | URL");
+    let render = |ty: &str, is_return_ty: bool| {
+      let ty: syn::Type = syn::parse_str(ty).expect("function type must parse");
+      ty_to_ts_type(&ty, is_return_ty, false, false).0
+    };
+    // Returned to JavaScript: both slots stay `string`, as before path inputs.
+    for ty in [
+      "Function<'_, PathBuf, PathBuf>",
+      "FunctionRef<PathBuf, PathBuf>",
+    ] {
+      assert_eq!(render(ty, true), "(arg: string) => string", "{ty}");
+    }
+    assert_eq!(
+      render("Result<Function<'_, PathBuf, PathBuf>>", true),
+      "((arg: string) => string)"
+    );
+    assert_eq!(
+      render("Either<u32, Function<'_, PathBuf, PathBuf>>", true),
+      "number | ((arg: string) => string)"
+    );
+
+    // Inside a value sent to JavaScript (a class field, a callback argument).
+    {
+      let _path_form = super::PathJsFormGuard::set(super::PathJsForm::JsString);
+      assert_eq!(
+        render("FunctionRef<PathBuf, PathBuf>", false),
+        "(arg: string) => string"
+      );
+    }
+    assert_eq!(
+      render("Function<'_, Function<'_, PathBuf, PathBuf>, ()>", false),
+      "(arg: (arg: string) => string) => void"
+    );
+
+    // An input keeps the conversion direction of each slot.
+    assert_eq!(
+      render("Function<'_, PathBuf, PathBuf>", false),
+      format!("(arg: string) => {path_like}")
+    );
+    assert_eq!(
+      render("Function<'_, (), Function<'_, PathBuf, PathBuf>>", false),
+      format!("() => (arg: string) => {path_like}")
+    );
   }
 
   #[test]
