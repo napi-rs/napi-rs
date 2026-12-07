@@ -329,11 +329,6 @@ fn os_string_from_raw_bytes(bytes: Vec<u8>) -> Result<OsString> {
   Ok(OsString::from_vec(bytes))
 }
 
-/// Name the generated loader publishes `require('url').fileURLToPath` under
-/// when `process.getBuiltinModule` is missing (Node 18 and Node 20 before
-/// 20.16). The function itself stays Node's `fileURLToPath`.
-const FILE_URL_TO_PATH_SYMBOL: &CStr = c"napi-rs.PathLike.fileURLToPath";
-
 /// `fs` turns a `file:` URL into a string with `fileURLToPath` before the
 /// native call. Reimplementing the Windows drive, UNC, and IDN rules here
 /// would drift from Node, so the builtin is called instead.
@@ -351,12 +346,9 @@ unsafe fn call_file_url_to_path(
   Ok(path)
 }
 
-/// `fileURLToPath` and the `this` to call it with.
-///
-/// `process.getBuiltinModule('node:url')` is Node 20.16+ / 22.3+. Older
-/// Node still has the same function on `require('url')`: the generated
-/// loader stores it on `globalThis[Symbol.for(...)]`, and a CommonJS entry
-/// can reach it through `process.mainModule.require`.
+/// `fileURLToPath` and the `this` to call it with, from
+/// `process.getBuiltinModule('node:url')` (Node.js 20.16+ / 22.3+). Without
+/// it the conversion fails with an error and no pending JavaScript exception.
 unsafe fn file_url_to_path_function(
   env: sys::napi_env,
 ) -> Result<(sys::napi_value, sys::napi_value)> {
@@ -366,31 +358,18 @@ unsafe fn file_url_to_path_function(
     "Failed to get JavaScript global"
   )?;
   let process = unsafe { named_property(env, global, c"process")? };
-  let get_builtin_module = unsafe { named_property(env, process, c"getBuiltinModule")? };
-  if unsafe { value_type_of(env, get_builtin_module)? } == ValueType::Function {
-    let url_module = unsafe { call_builtin_loader(env, process, get_builtin_module)? };
-    let file_url_to_path = unsafe { named_property(env, url_module, c"fileURLToPath")? };
-    return Ok((url_module, file_url_to_path));
-  }
-
-  if let Some(file_url_to_path) = unsafe { published_file_url_to_path(env, global)? } {
-    let mut undefined = ptr::null_mut();
-    check_status!(
-      unsafe { sys::napi_get_undefined(env, &mut undefined) },
-      "Failed to get undefined"
-    )?;
-    return Ok((undefined, file_url_to_path));
-  }
-
-  if let Some((recv, require_fn)) = unsafe { commonjs_require(env, global, process)? } {
-    let url_module = unsafe { call_with_string(env, recv, require_fn, c"node:url")? };
-    let file_url_to_path = unsafe { named_property(env, url_module, c"fileURLToPath")? };
-    return Ok((url_module, file_url_to_path));
+  if unsafe { value_type_of(env, process)? } == ValueType::Object {
+    let get_builtin_module = unsafe { named_property(env, process, c"getBuiltinModule")? };
+    if unsafe { value_type_of(env, get_builtin_module)? } == ValueType::Function {
+      let url_module = unsafe { call_builtin_loader(env, process, get_builtin_module)? };
+      let file_url_to_path = unsafe { named_property(env, url_module, c"fileURLToPath")? };
+      return Ok((url_module, file_url_to_path));
+    }
   }
 
   Err(Error::new(
     Status::GenericFailure,
-    "Failed to load `node:url` to convert a file URL path".to_owned(),
+    "Converting a file URL to a path needs `process.getBuiltinModule` (Node.js 20.16+ or 22.3+). Pass `url.fileURLToPath(url)` instead.".to_owned(),
   ))
 }
 
@@ -416,78 +395,6 @@ unsafe fn call_builtin_loader(
     "Failed to load `node:url`"
   )?;
   Ok(url_module)
-}
-
-unsafe fn published_file_url_to_path(
-  env: sys::napi_env,
-  global: sys::napi_value,
-) -> Result<Option<sys::napi_value>> {
-  let symbol_ctor = unsafe { named_property(env, global, c"Symbol")? };
-  if unsafe { value_type_of(env, symbol_ctor)? } != ValueType::Function {
-    return Ok(None);
-  }
-  let symbol_for = unsafe { named_property(env, symbol_ctor, c"for")? };
-  if unsafe { value_type_of(env, symbol_for)? } != ValueType::Function {
-    return Ok(None);
-  }
-  let key = unsafe { js_string(env, FILE_URL_TO_PATH_SYMBOL)? };
-  let mut symbol = ptr::null_mut();
-  check_pending_exception!(
-    env,
-    unsafe { sys::napi_call_function(env, symbol_ctor, symbol_for, 1, &key, &mut symbol) },
-    "Failed to read fileURLToPath symbol"
-  )?;
-  let mut converter = ptr::null_mut();
-  check_status!(
-    unsafe { sys::napi_get_property(env, global, symbol, &mut converter) },
-    "Failed to read published fileURLToPath"
-  )?;
-  if unsafe { value_type_of(env, converter)? } == ValueType::Function {
-    Ok(Some(converter))
-  } else {
-    Ok(None)
-  }
-}
-
-/// `require` from the CommonJS entry, then a global `require` a host installed.
-unsafe fn commonjs_require(
-  env: sys::napi_env,
-  global: sys::napi_value,
-  process: sys::napi_value,
-) -> Result<Option<(sys::napi_value, sys::napi_value)>> {
-  let main_module = unsafe { named_property(env, process, c"mainModule")? };
-  if unsafe { value_type_of(env, main_module)? } == ValueType::Object {
-    let require_fn = unsafe { named_property(env, main_module, c"require")? };
-    if unsafe { value_type_of(env, require_fn)? } == ValueType::Function {
-      return Ok(Some((main_module, require_fn)));
-    }
-  }
-  let global_require = unsafe { named_property(env, global, c"require")? };
-  if unsafe { value_type_of(env, global_require)? } == ValueType::Function {
-    let mut undefined = ptr::null_mut();
-    check_status!(
-      unsafe { sys::napi_get_undefined(env, &mut undefined) },
-      "Failed to get undefined"
-    )?;
-    return Ok(Some((undefined, global_require)));
-  }
-  Ok(None)
-}
-
-unsafe fn call_with_string(
-  env: sys::napi_env,
-  recv: sys::napi_value,
-  func: sys::napi_value,
-  text: &CStr,
-) -> Result<sys::napi_value> {
-  let arg = unsafe { js_string(env, text)? };
-  let mut result = ptr::null_mut();
-  check_pending_exception!(
-    env,
-    unsafe { sys::napi_call_function(env, recv, func, 1, &arg, &mut result) },
-    "Failed to load `node:url`"
-  )?;
-  Ok(result)
 }
 
 unsafe fn js_string(env: sys::napi_env, text: &CStr) -> Result<sys::napi_value> {

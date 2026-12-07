@@ -21,17 +21,6 @@ const __napiStripBuildMetadata = (version) => {
   const plusIndex = version.indexOf('+')
   return plusIndex > 0 ? version.slice(0, plusIndex) : version
 }
-// Node 18 and Node 20 before 20.16 have no `process.getBuiltinModule`.
-// Publish `url.fileURLToPath` for the native path decoder. `require('url')`
-// (not `node:url`) stays valid on Node 12. Absent `process.versions` skips
-// this in loader unit tests that stub `require`.
-if (typeof process.getBuiltinModule !== 'function' && process.versions && process.versions.node) {
-  try {
-    globalThis[Symbol.for('napi-rs.PathLike.fileURLToPath')] = require('url').fileURLToPath
-  } catch (e) {
-    void e
-  }
-}
 
 const isMusl = () => {
   let musl = false

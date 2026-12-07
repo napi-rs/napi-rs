@@ -2,7 +2,7 @@ import { Buffer } from 'node:buffer'
 import { exec, spawnSync } from 'node:child_process'
 import { join, dirname } from 'node:path'
 import { fileURLToPath, parse as parseLegacyUrl } from 'node:url'
-import { createReadStream, existsSync } from 'node:fs'
+import { createReadStream } from 'node:fs'
 import { readFile as nodeReadFile } from 'node:fs/promises'
 import { Readable } from 'node:stream'
 import {
@@ -561,61 +561,42 @@ test('PathLike file URL input', (t) => {
   )
 })
 
-test('PathLike file URL works without process.getBuiltinModule', (t) => {
-  const root = join(__dirname, '..')
-  const loader = join(root, 'index.cjs')
-  const check = `
-    const { pathToFileURL, fileURLToPath } = require('url')
-    const url = pathToFileURL('/tmp/napi path')
-    const expected = fileURLToPath(url) + ' + Rust 🦀 string!'
-    if (appendToOsString(url) !== expected) {
-      throw new Error(JSON.stringify(appendToOsString(url)))
-    }
-  `
-  const run = (args: string[]) =>
-    spawnSync(process.execPath, args, {
-      encoding: 'utf8',
-      env: { ...process.env },
-    })
-  const viaLoader = run([
-    '-e',
-    `
-    delete process.getBuiltinModule
-    const { appendToOsString } = require(${JSON.stringify(loader)})
-    ${check}
-  `,
-  ])
-  t.is(viaLoader.status, 0, viaLoader.stderr || viaLoader.stdout)
-
-  const viaEsm = run([
-    '--input-type=module',
-    '-e',
-    `
-    delete process.getBuiltinModule
-    const { pathToFileURL: toFileURL, fileURLToPath: toPath } = await import('url')
-    const { appendToOsString } = await import(toFileURL(${JSON.stringify(loader)}).href)
-    const url = toFileURL('/tmp/napi path')
-    const expected = toPath(url) + ' + Rust 🦀 string!'
-    if (appendToOsString(url) !== expected) {
-      throw new Error(JSON.stringify(appendToOsString(url)))
-    }
-  `,
-  ])
-  t.is(viaEsm.status, 0, viaEsm.stderr || viaEsm.stdout)
-
-  const nodeFile = join(root, 'example.linux-x64-gnu.node')
-  if (!existsSync(nodeFile)) {
-    return
-  }
-  const viaMainModule = run([
-    '-e',
-    `
-    delete process.getBuiltinModule
-    const { appendToOsString } = require(${JSON.stringify(nodeFile)})
-    ${check}
-  `,
-  ])
-  t.is(viaMainModule.status, 0, viaMainModule.stderr || viaMainModule.stdout)
+test('PathLike file URL needs process.getBuiltinModule', (t) => {
+  // Node 18 and Node 20 before 20.16 have no `process.getBuiltinModule`.
+  // Spawned, because it must be gone before the addon converts a URL.
+  const loader = join(__dirname, '..', 'index.cjs')
+  const result = spawnSync(
+    process.execPath,
+    [
+      '-e',
+      `
+      delete process.getBuiltinModule
+      const { appendToOsString } = require(${JSON.stringify(loader)})
+      let error
+      try {
+        appendToOsString(new URL('file:///tmp/foo'))
+      } catch (e) {
+        error = e.message
+      }
+      console.log('no-get-builtin-module ' + JSON.stringify({
+        error,
+        fromString: appendToOsString('foo'),
+      }))
+      `,
+    ],
+    { encoding: 'utf8', env: process.env, timeout: 60_000 },
+  )
+  const output = `${result.stdout}\n${result.stderr}`
+  t.is(result.status, 0, output)
+  const line = result.stdout
+    .split('\n')
+    .find((text) => text.startsWith('no-get-builtin-module '))
+  t.truthy(line, output)
+  t.deepEqual(JSON.parse(line!.slice('no-get-builtin-module '.length)), {
+    error:
+      'Converting a file URL to a path needs `process.getBuiltinModule` (Node.js 20.16+ or 22.3+). Pass `url.fileURLToPath(url)` instead.',
+    fromString: 'foo' + pathSuffix,
+  })
 })
 
 test('JsStringLatin1::from_external tests', (t) => {
