@@ -552,8 +552,12 @@ struct DeferredHandle {
   /// The task a generated `#[napi] async fn` call runs, cancelled by the env teardown hook
   /// (see [`CancelOnTeardown`]). Set once, on the JavaScript thread, right after the deferred
   /// is made, so before the hook can run.
+  ///
+  /// In `AssertUnwindSafe` so `JsDeferred` stays `UnwindSafe` and `RefUnwindSafe`, as it was
+  /// before this field: the task (`TaskSlot`) holds `UnsafeCell`s. Only the env teardown hook
+  /// reads the slot; no `catch_unwind` caller can see a half-updated task through it.
   #[cfg(not(target_family = "wasm"))]
-  teardown_cancel: std::sync::OnceLock<Arc<dyn CancelOnTeardown>>,
+  teardown_cancel: std::sync::OnceLock<std::panic::AssertUnwindSafe<Arc<dyn CancelOnTeardown>>>,
 }
 
 /// A task cancelled synchronously by its deferred's env teardown hook, on the env's JavaScript
@@ -706,6 +710,13 @@ pub struct JsDeferred<Data: ToNapiValue, Resolver: FnOnce(Env) -> Result<Data>> 
   _resolver: PhantomData<Resolver>,
 }
 
+// `JsDeferred` is public and was `UnwindSafe` and `RefUnwindSafe` in napi 3.16.3. Removing an
+// auto trait is a breaking change, so fail the build if a new field removes them again.
+const _: fn() = || {
+  fn assert_unwind_safe<T: std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+  assert_unwind_safe::<JsDeferred<u32, fn(Env) -> Result<u32>>>();
+};
+
 // A trick to send the resolver into the `panic` handler
 // Do not use clone in the other place besides the `fn execute_tokio_future`
 impl<Data: ToNapiValue, Resolver: FnOnce(Env) -> Result<Data>> Clone
@@ -780,7 +791,11 @@ impl<Data: ToNapiValue, Resolver: FnOnce(Env) -> Result<Data>> JsDeferred<Data, 
     any(feature = "tokio_rt", feature = "async-runtime")
   ))]
   pub(crate) fn cancel_on_teardown(&self, task: Arc<dyn CancelOnTeardown>) {
-    let _ = self.inner.handle.teardown_cancel.set(task);
+    let _ = self
+      .inner
+      .handle
+      .teardown_cancel
+      .set(std::panic::AssertUnwindSafe(task));
   }
 
   fn new_with_origin(
@@ -1334,7 +1349,11 @@ unsafe extern "C" fn deferred_env_teardown_cb(data: *mut c_void) {
   hook_data.hook_registered.store(false, Ordering::Release);
   // Taken before the abort below, which lets the threadsafe function's finalize callback free
   // `hook_data`.
-  let cancel = hook_data.handle.teardown_cancel.get().cloned();
+  let cancel = hook_data
+    .handle
+    .teardown_cancel
+    .get()
+    .map(|task| Arc::clone(&task.0));
   let env = hook_data.handle.env;
 
   {
