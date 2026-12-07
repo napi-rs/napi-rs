@@ -23,8 +23,9 @@ addon's `AsyncRuntime` backend (napi's `async-runtime` SPI).
   granular features so addons can opt into only the JS surface they ship:
   - `napi-backend`: `SharedAsyncRuntime` (`AsyncRuntime` SPI backend),
     `BindingRuntimeFlavor`, `install(options)` (resolves
-    `NAPI_RUNTIME_DRAIN_LINGER_US`), and `install_exact(options)` (no
-    adapter-side env reads).
+    `NAPI_RUNTIME_DRAIN_LINGER_US`), `install_exact(options)` (no
+    adapter-side env reads), and `mark_process_exiting()` (see
+    "Lifecycle" below).
   - `napi-task-host` (implies `napi-backend`): `BindingHostRegistration`,
     `NativeCurrentThreadTaskHost`, and contract version 4's task-host exports
     (`reserveCurrentThreadHostRegistration`, `registerCurrentThreadTaskHost`,
@@ -115,7 +116,13 @@ CurrentThread builds.
   the barrier), and releases active resources before returning; generation
   identities fail closed before u64 reuse. Detached-task semantics match
   tokio: dropping a `JoinHandle` detaches, and shutdown may cancel accepted
-  work by dropping futures.
+  work by dropping futures. At a real process exit the join only makes the
+  process wait while each worker runs its thread teardown, one at a time
+  under allocators such as mimalloc. A host that knows the process is exiting
+  (for example the main thread's `exit` event with `process._exiting`) calls
+  `mark_process_exiting()`; the adapter's environment-teardown `shutdown`
+  then returns at once on native and leaves the workers parked for the
+  process exit to end.
 - **Threadless wasm** (`wasm32-wasip1`, `wasm32-unknown-unknown`): no threads,
   no `Atomics.wait`. `MultiThread` is rejected at `validate()` there. A
   `block_on` park that provably can never be woken fails loudly with the typed
