@@ -25,7 +25,8 @@ const { createContext, getDefaultContext } = emnapiRuntime
 // v2-only `@emnapi/core/plugins` package export. v1 ignores the plugins
 // option. The bundled plugins come from one v2 release and depend on private
 // core context fields; `emnapi-plugins.js` maps the 2.0.0-alpha context
-// (`napiModule`) to the beta name (`addonModule`).
+// (`napiModule`) to the beta name (`addonModule`), and gives cores before
+// 2.0.0-beta.6 the `GET_HEAP_DATA_VIEW` helper the plugins read.
 export {
   MessageHandler,
   createContext,
