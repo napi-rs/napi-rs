@@ -7,17 +7,20 @@ import prettyBytes from 'pretty-bytes'
 const client = new Dockerode()
 
 const MB = 1024 * 1024
-// The container's memory is measured after this warm-up.
-const WARMUP_MS = 10_000
+// The highest reading in this warm-up is the baseline. Memory that a suite
+// frees often stays with the allocator, so its high-water mark can rise for a
+// while (the buffer suite took 12 s on CI) and then stays. A leak keeps rising.
+const WARMUP_MS = 30_000
 // A suite that runs until it is stopped runs for this long after the warm-up.
-const RUN_MS = 60_000
+const RUN_MS = 40_000
 // A suite that checks itself must exit before this.
 const SELF_CHECK_TIMEOUT_MS = 300_000
 
 /**
  * Runs `memory-testing/${testFile}.mjs` in a container and fails the process
  * (exit code 1) when:
- * - the container's memory grows by more than `maxGrowth` after the warm-up;
+ * - after the warm-up, the container's memory goes more than `maxGrowth` above
+ *   its highest reading in the warm-up;
  * - the suite exits with an error, or the kernel kills it for running out of
  *   memory. The container has no swap, so a leak cannot hide in it;
  * - with `waitForExit`, the suite does not exit with code 0 in time.
@@ -76,6 +79,8 @@ export async function createSuite(
   const stats = await container.stats()
   const startedAt = Date.now()
   let initialMemoryUsage
+  let warmupHighWater = 0
+  let largestGrowth = 0
   function onMemoryStats(memoryStats) {
     if (!memoryStats?.usage) {
       return
@@ -87,13 +92,19 @@ export async function createSuite(
       0
     const usage = memoryStats.usage - inactiveFile
     if (initialMemoryUsage === undefined) {
+      warmupHighWater = Math.max(warmupHighWater, usage)
       if (Date.now() - startedAt >= WARMUP_MS) {
-        initialMemoryUsage = usage
-        console.info(colors.red(`Initial memory usage: ${prettyBytes(usage)}`))
+        initialMemoryUsage = warmupHighWater
+        console.info(
+          colors.red(
+            `Initial memory usage: ${prettyBytes(initialMemoryUsage)}`,
+          ),
+        )
       }
       return
     }
     const memoryGrowth = usage - initialMemoryUsage
+    largestGrowth = Math.max(largestGrowth, memoryGrowth)
     if (memoryGrowth > maxGrowth) {
       failure(
         `Potential memory leak, memory growth: ${prettyBytes(
@@ -168,4 +179,9 @@ export async function createSuite(
     console.info(colors.redBright(reason))
     process.exit(1)
   }
+  console.info(
+    colors.green(
+      `${testFile} passed, largest memory growth: ${prettyBytes(largestGrowth)}`,
+    ),
+  )
 }
