@@ -10,15 +10,21 @@ Use matching versions of `@emnapi/core` and `@emnapi/runtime`:
   plugins option. Loading this package does not resolve the v2-only
   `@emnapi/core/plugins` export.
 - v2: the peer range is exactly `2.0.0-beta.2`, `2.0.0-beta.3`,
-  `2.0.0-beta.4`, or `2.0.0-beta.5`, and this package bundles the async-work
-  and TSFN plugins from `2.0.0-beta.5`. They depend on private core context
-  fields, which are the same across these betas (`2.0.0-beta.3` changed only the
-  TSFN release order, `2.0.0-beta.4` left the plugins unchanged, and
-  `2.0.0-beta.5` added `Context.abort()` checks and the context's pending-task
-  scheduler, both used only when the context has them). `2.0.0-beta.1` renamed the
-  context field `napiModule` to `addonModule`; the bundled plugins accept both
-  names, so bindings that pin a 2.0.0 alpha keep loading. A later prerelease
-  that changes the context again needs a new release of this package.
+  `2.0.0-beta.4`, `2.0.0-beta.5`, or `2.0.0-beta.6`, and this package bundles
+  the async-work and TSFN plugins from `2.0.0-beta.6`. They depend on private
+  core context fields (`2.0.0-beta.3` changed only the TSFN release order,
+  `2.0.0-beta.4` left the plugins unchanged, and `2.0.0-beta.5` added
+  `Context.abort()` checks and the context's pending-task scheduler, both used
+  only when the context has them). Two fields are missing from older cores, and
+  the bundled plugins add them:
+  - `2.0.0-beta.1` renamed the context field `napiModule` to `addonModule`, so
+    bindings that pin a 2.0.0 alpha keep loading.
+  - `2.0.0-beta.6` added `GET_HEAP_DATA_VIEW`, one cached `DataView` of wasm
+    memory that the core shares with the plugins. On an older core, the
+    bundled plugins make their own from the context's `wasmMemory`.
+
+  A later prerelease that changes the context again needs a new release of
+  this package.
 
 The v2 peer range stays narrow on purpose. With an open range, npm can hoist a
 binding's 2.0.0 alpha core next to this package, and then v1 bindings that
