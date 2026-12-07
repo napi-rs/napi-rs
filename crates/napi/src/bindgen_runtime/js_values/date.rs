@@ -275,9 +275,10 @@ impl ToNapiValue for SystemTime {
 
 impl FromNapiValue for SystemTime {
   unsafe fn from_napi_value(env: sys::napi_env, napi_val: sys::napi_value) -> Result<Self> {
-    let millis = unsafe { js_date_value(env, napi_val) }.map_err(|err| {
+    // Node reports a non-Date as `DateExpected`, emnapi as `InvalidArg`.
+    let millis = unsafe { js_date_value(env, napi_val) }.map_err(|_| {
       Error::new(
-        err.status,
+        Status::DateExpected,
         "Failed to convert napi value into rust type `SystemTime`".to_owned(),
       )
     })?;

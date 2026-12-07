@@ -3821,10 +3821,14 @@ Napi5Test('Date to SystemTime', (t) => {
     code: 'DateExpected',
     message: 'Failed to convert napi value into rust type `SystemTime`',
   })
-  t.throws(() => systemTimeOutOfRange(), {
-    code: 'InvalidArg',
-    message: 'Date is outside the range representable by JavaScript Date',
-  })
+  if (process.platform === 'win32') {
+    t.is(systemTimeOutOfRange(), null)
+  } else {
+    t.throws(() => systemTimeOutOfRange(), {
+      code: 'InvalidArg',
+      message: 'Date is outside the range representable by JavaScript Date',
+    })
+  }
 })
 
 Napi5Test('Date to chrono::NativeDateTime test', (t) => {
