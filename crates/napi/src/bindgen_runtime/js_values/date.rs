@@ -53,6 +53,13 @@ fn invalid_js_date() -> Error {
   Error::new(Status::DateExpected, "Found invalid date".to_owned())
 }
 
+fn system_time_expected() -> Error {
+  Error::new(
+    Status::DateExpected,
+    "Failed to convert napi value into rust type `SystemTime`".to_owned(),
+  )
+}
+
 fn system_time_out_of_range() -> Error {
   Error::new(
     Status::InvalidArg,
@@ -262,7 +269,7 @@ impl TypeName for SystemTime {
 
 impl ValidateNapiValue for SystemTime {
   unsafe fn validate(env: sys::napi_env, napi_val: sys::napi_value) -> Result<sys::napi_value> {
-    unsafe { validate_js_date(env, napi_val) }
+    unsafe { validate_js_date(env, napi_val) }.map_err(|_| system_time_expected())
   }
 }
 
@@ -276,12 +283,7 @@ impl ToNapiValue for SystemTime {
 impl FromNapiValue for SystemTime {
   unsafe fn from_napi_value(env: sys::napi_env, napi_val: sys::napi_value) -> Result<Self> {
     // Node reports a non-Date as `DateExpected`, emnapi as `InvalidArg`.
-    let millis = unsafe { js_date_value(env, napi_val) }.map_err(|_| {
-      Error::new(
-        Status::DateExpected,
-        "Failed to convert napi value into rust type `SystemTime`".to_owned(),
-      )
-    })?;
+    let millis = unsafe { js_date_value(env, napi_val) }.map_err(|_| system_time_expected())?;
     system_time_from_epoch_millis(millis)
   }
 }
@@ -435,11 +437,14 @@ mod tests {
 
     let before = windows_epoch_millis - 1;
     let before_windows_epoch = system_time_from_epoch_millis(before as f64);
-    if cfg!(windows) {
-      assert_eq!(before_windows_epoch.unwrap_err().status, Status::InvalidArg);
-    } else {
+    if UNIX_EPOCH
+      .checked_sub(Duration::from_millis(before.unsigned_abs()))
+      .is_some()
+    {
       let time = before_windows_epoch.unwrap();
       assert_eq!(system_time_to_epoch_millis(time).unwrap(), before);
+    } else {
+      assert_eq!(before_windows_epoch.unwrap_err().status, Status::InvalidArg);
     }
   }
 }

@@ -101,12 +101,19 @@ fn system_time_to_millis(input: SystemTime) -> i64 {
 }
 
 #[napi]
-fn system_time_from_millis(millis: i64) -> SystemTime {
+fn system_time_from_millis(millis: i64) -> Result<SystemTime> {
+  let duration = std::time::Duration::from_millis(millis.unsigned_abs());
   if millis >= 0 {
-    UNIX_EPOCH + std::time::Duration::from_millis(millis as u64)
+    UNIX_EPOCH.checked_add(duration)
   } else {
-    UNIX_EPOCH - std::time::Duration::from_millis(millis.unsigned_abs())
+    UNIX_EPOCH.checked_sub(duration)
   }
+  .ok_or_else(|| {
+    Error::new(
+      Status::InvalidArg,
+      "SystemTime is outside the range representable on this platform".to_owned(),
+    )
+  })
 }
 
 #[napi]
