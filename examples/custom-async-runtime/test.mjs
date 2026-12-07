@@ -542,6 +542,37 @@ if (mode === 'native') {
     await worker.terminate()
   }
   assert.equal(await binding.asyncDouble(11), 22)
+
+  // napi-rs#3748: terminating a worker drops the future of a pending `async fn(&self)` from its
+  // env teardown, on the worker's JavaScript thread. A future of this custom backend is dropped
+  // inside the backend's `enter` context, so a drop that needs it (a pooled connection returning
+  // to its pool) finds it.
+  {
+    const before = binding.getRuntimeMetrics()
+    const worker = new Worker(
+      `
+        const { parentPort } = require('node:worker_threads')
+        const binding = require(${JSON.stringify(nativeBindingFile)})
+        globalThis.holder = new binding.Issue3748CustomHolder(7)
+        globalThis.holder.waitNeedingContextOnDrop()
+        parentPort.postMessage('pending')
+      `,
+      { eval: true },
+    )
+    assert.deepEqual(await once(worker, 'message'), ['pending'])
+    await worker.terminate()
+    assert.deepEqual(binding.issue3748CustomDrops(), {
+      inContext: 1,
+      withoutContext: 0,
+    })
+    const after = binding.getRuntimeMetrics()
+    assert.ok(after.enterCalls > before.enterCalls)
+    assert.equal(
+      after.exitCalls - before.exitCalls,
+      after.enterCalls - before.enterCalls,
+    )
+    assert.equal(after.activeGuards, 0)
+  }
 }
 
 if (disposeBinding) {

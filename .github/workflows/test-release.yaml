@@ -135,6 +135,7 @@ jobs:
             '2.0.0-beta.3',
             '2.0.0-beta.4',
             '2.0.0-beta.5',
+            '2.0.0-beta.6',
           ]
     steps:
       - uses: actions/checkout@v7
@@ -812,7 +813,7 @@ jobs:
       - name: Install ziglang
         uses: mlugg/setup-zig@v2
         with:
-          version: 0.15.2
+          version: 0.17.1
       - uses: jaxxstorm/action-install-gh-release@v4.0.0
         with:
           repo: rust-cross/cargo-zigbuild
@@ -848,61 +849,72 @@ jobs:
           yarn tsc -p examples/napi/tsconfig.json
           rm -rf examples/napi/__tests__
           mv examples/napi/dist/__tests__ examples/napi/
-      - name: Test
-        id: build
+      - name: Start VM
         uses: cross-platform-actions/action@v1.8.0
-        env:
-          DEBUG: 'napi:*'
-          RUSTUP_HOME: /home/runner/rustup
-          CARGO_HOME: /home/runner/cargo
-          RUSTUP_IO_THREADS: 1
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           operating_system: freebsd
           version: '15.1'
           memory: 12G
           cpu_count: 3
+          # Forwarded by the `cpa.sh` steps below, from their own `env`.
           environment_variables: 'DEBUG RUSTUP_IO_THREADS GITHUB_TOKEN'
           shell: bash
-          run: |
-            env | sort
-            sudo pkg install -y -f curl node libnghttp2 npm
-            sudo npm install -g corepack
-            sudo corepack enable
-            echo "~~~~ node -v ~~~~"
-            node -v
-            echo "~~~~ yarn --version ~~~~"
-            yarn --version
-            pwd
-            ls -lah
-            whoami
-            env
-            freebsd-version
-            export NODE_OPTIONS="--max-old-space-size=8192"
-            yarn workspace @examples/napi test-js -s
+      - name: Test
+        shell: cpa.sh {0}
+        env:
+          DEBUG: 'napi:*'
+          RUSTUP_IO_THREADS: 1
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          env | sort
+          sudo pkg install -y -f curl node libnghttp2 npm
+          sudo npm install -g corepack
+          sudo corepack enable
+          echo "~~~~ node -v ~~~~"
+          node -v
+          echo "~~~~ yarn --version ~~~~"
+          yarn --version
+          pwd
+          ls -lah
+          whoami
+          env
+          freebsd-version
+          export NODE_OPTIONS="--max-old-space-size=8192"
+          yarn workspace @examples/napi test-js -s
 
   test-freebsd-arm64:
     runs-on: ubuntu-latest
     name: Test freebsd arm64 target
     needs: audit
-    # The VM is emulated, so the native build is slow.
-    timeout-minutes: 120
+    # The VM is emulated, so it boots and runs Node slowly.
+    timeout-minutes: 45
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@v7
+      - name: Install ziglang
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - uses: jaxxstorm/action-install-gh-release@v4.0.0
+        with:
+          repo: rust-cross/cargo-zigbuild
       - name: Setup node
         uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: 'yarn'
+      # rustup ships no std for the tier 3 aarch64-unknown-freebsd target, so
+      # the build compiles std from source, which needs nightly and rust-src.
+      - name: Install
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
       - name: 'Install dependencies'
         run: yarn install --mode=skip-build --immutable
-      # `napi-raw` runs the CLI from source through @oxc-node/core, which has
-      # no FreeBSD arm64 binary, so the VM runs the bundled CLI instead.
-      - name: Build CLI
-        run: yarn workspace @napi-rs/cli build
-      - name: Test
+      - name: Build
+        run: yarn workspace @examples/shared-async-runtime build --target aarch64-unknown-freebsd -x -- -Zbuild-std=std,panic_abort
+      - name: Start VM
         uses: cross-platform-actions/action@v1.8.0
         with:
           operating_system: freebsd
@@ -911,24 +923,22 @@ jobs:
           memory: 8G
           cpu_count: 4
           shell: bash
-          # rustup ships no std for the tier 3 aarch64-unknown-freebsd target,
-          # so build natively with the toolchain from pkg.
-          run: |
-            sudo pkg install -y -f node rust
-            freebsd-version
-            node -v
-            rustc -V
-            cd examples/shared-async-runtime
-            node ../../cli/dist/cli.js build --platform --js index.cjs --dts index.d.cts
-            test -f shared_async_runtime.freebsd-arm64.node
-            node -e "
-              const b = require('./index.cjs')
-              if (b.__napiBindingTarget !== 'native') throw new Error('loaded ' + b.__napiBindingTarget)
-              b.plus100(1).then((v) => {
-                if (v !== 101) throw new Error('plus100(1) returned ' + v)
-                console.log('ok')
-              })
-            "
+      - name: Test
+        shell: cpa.sh {0}
+        run: |
+          sudo pkg install -y -f node
+          freebsd-version
+          node -v
+          cd examples/shared-async-runtime
+          test -f shared_async_runtime.freebsd-arm64.node
+          node -e "
+            const b = require('./index.cjs')
+            if (b.__napiBindingTarget !== 'native') throw new Error('loaded ' + b.__napiBindingTarget)
+            b.plus100(1).then((v) => {
+              if (v !== 101) throw new Error('plus100(1) returned ' + v)
+              console.log('ok')
+            })
+          "
 
   napi-async-runtime:
     runs-on: ubuntu-latest

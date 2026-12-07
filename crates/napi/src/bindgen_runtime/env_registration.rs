@@ -112,6 +112,16 @@ pub(crate) struct EnvRegistration {
     not(target_family = "wasm")
   ))]
   sentinel_ref: sys::napi_ref,
+  /// When the env teardown hooks of this env stop waiting for running polls of their
+  /// `async fn` tasks: set by the first hook that waits (see [`teardown_cancel_deadline`]).
+  /// Gone with the record, which this env's teardown removes after those hooks ran.
+  #[cfg(all(
+    not(feature = "noop"),
+    not(target_family = "wasm"),
+    feature = "napi4",
+    any(feature = "tokio_rt", feature = "async-runtime")
+  ))]
+  teardown_cancel_deadline: Option<std::time::Instant>,
 }
 
 /// The per-env function that creates a thenable-mode promise. See `crate::async_work::promise`.
@@ -296,6 +306,109 @@ fn new_registration(id: RegistrationId, env: sys::napi_env) -> EnvRegistration {
       not(target_family = "wasm")
     ))]
     sentinel_ref: std::ptr::null_mut(),
+    #[cfg(all(
+      not(feature = "noop"),
+      not(target_family = "wasm"),
+      feature = "napi4",
+      any(feature = "tokio_rt", feature = "async-runtime")
+    ))]
+    teardown_cancel_deadline: None,
+  }
+}
+
+/// The end of `env`'s teardown cancel budget: `budget` from the first call for `env`, kept in
+/// its registration record on this thread, so every env teardown hook of `env` shares it (see
+/// `TEARDOWN_CANCEL_BUDGET` in `tokio_runtime.rs`). The record is removed at the end of the
+/// env's teardown, so a new env at the same address starts a new budget. Without a record (it
+/// cannot be reached), `budget` from now: that hook waits on its own budget.
+#[cfg(all(
+  not(feature = "noop"),
+  not(target_family = "wasm"),
+  feature = "napi4",
+  any(feature = "tokio_rt", feature = "async-runtime")
+))]
+pub(crate) fn teardown_cancel_deadline(
+  env: sys::napi_env,
+  budget: std::time::Duration,
+) -> std::time::Instant {
+  let now = std::time::Instant::now();
+  ENV_REGISTRATIONS
+    .try_with(|registrations| {
+      let mut registrations = registrations.try_borrow_mut().ok()?;
+      let registration = registrations
+        .iter_mut()
+        .find(|registration| registration.env == env)?;
+      Some(
+        *registration
+          .teardown_cancel_deadline
+          .get_or_insert(now + budget),
+      )
+    })
+    .ok()
+    .flatten()
+    .unwrap_or(now + budget)
+}
+
+/// Records `env` on this thread like a registration, for tests of what reads the records.
+#[cfg(all(
+  test,
+  not(feature = "noop"),
+  not(target_family = "wasm"),
+  feature = "napi4",
+  any(feature = "tokio_rt", feature = "async-runtime")
+))]
+pub(crate) fn register_for_test(env: sys::napi_env) -> RegistrationId {
+  let id = NEXT_REGISTRATION_ID.fetch_add(1, Ordering::Relaxed);
+  assert!(push_registration(new_registration(id, env)));
+  id
+}
+
+/// Removes a record of [`register_for_test`], as the env's teardown does.
+#[cfg(all(
+  test,
+  not(feature = "noop"),
+  not(target_family = "wasm"),
+  feature = "napi4",
+  any(feature = "tokio_rt", feature = "async-runtime")
+))]
+pub(crate) fn unregister_for_test(id: RegistrationId) {
+  assert!(take_registration(id).is_some());
+}
+
+#[cfg(all(
+  test,
+  not(feature = "noop"),
+  not(target_family = "wasm"),
+  feature = "napi4",
+  any(feature = "tokio_rt", feature = "async-runtime")
+))]
+mod teardown_cancel_deadline_tests {
+  use std::time::Duration;
+
+  use super::*;
+
+  #[test]
+  fn one_deadline_per_env_teardown() {
+    let budget = Duration::from_millis(100);
+    let env = 0x4000usize as sys::napi_env;
+    let other = 0x5000usize as sys::napi_env;
+    let id = register_for_test(env);
+    let other_id = register_for_test(other);
+    let first = teardown_cancel_deadline(env, budget);
+    std::thread::sleep(Duration::from_millis(5));
+    // Later hooks of the same env share it; another env has its own.
+    assert_eq!(teardown_cancel_deadline(env, budget), first);
+    assert!(teardown_cancel_deadline(other, budget) > first);
+    unregister_for_test(id);
+    unregister_for_test(other_id);
+    // A new env at the same address, after the old one's teardown, starts a new budget.
+    let id = register_for_test(env);
+    assert!(teardown_cancel_deadline(env, budget) > first);
+    unregister_for_test(id);
+    // No record: every call gets its own budget.
+    let a = teardown_cancel_deadline(env, budget);
+    std::thread::sleep(Duration::from_millis(5));
+    assert!(teardown_cancel_deadline(env, budget) > a);
   }
 }
 

@@ -2665,6 +2665,15 @@ test.skip('async task with abort controller', async (t) => {
   }
 })
 
+AbortSignalTest('async task with an already aborted signal', async (t) => {
+  const ctrl = new AbortController()
+  ctrl.abort()
+  await t.throwsAsync(withAbortController(1, 2, ctrl.signal), {
+    name: 'AbortError',
+    message: 'AbortError',
+  })
+})
+
 test('async task with different resolved values', async (t) => {
   const r1 = await asyncTaskOptionalReturn()
   t.falsy(r1)

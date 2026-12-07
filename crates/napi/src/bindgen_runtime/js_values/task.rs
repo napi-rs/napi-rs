@@ -10,7 +10,7 @@ use std::{cell::Cell, panic::UnwindSafe};
 use crate::{
   async_work,
   bindgen_prelude::{FromNapiValue, JsObjectValue, ToNapiValue, TypeName, Unknown},
-  check_status, sys, Env, Error, JsError, ScopedTask, Status, Value, ValueType,
+  check_status, sys, Env, Error, JsError, JsValue, ScopedTask, Status, Value, ValueType,
 };
 
 use super::Object;
@@ -59,11 +59,20 @@ type AbortCallback = Rc<RefCell<Vec<Box<dyn Fn()>>>>;
 pub struct AbortSignal {
   raw_work: Rc<Cell<sys::napi_async_work>>,
   status: Rc<Cell<u8>>,
+  /// Whether the JavaScript signal has aborted: it was already aborted when it was converted,
+  /// or its `abort` event has fired since.
+  aborted: Rc<Cell<bool>>,
   abort: AbortCallback,
 }
 
 impl AbortSignal {
+  /// Registers `cb` to run when the signal aborts. A signal that has already aborted never
+  /// fires `abort` again, so `cb` then runs at once.
   pub fn on_abort<F: Fn() + 'static>(&self, cb: F) {
+    if self.aborted.get() {
+      cb();
+      return;
+    }
     self.abort.borrow_mut().push(Box::new(cb));
   }
 }
@@ -111,10 +120,12 @@ impl FromNapiValue for AbortSignal {
     );
     let async_work_inner: Rc<Cell<sys::napi_async_work>> = Rc::new(Cell::new(ptr::null_mut()));
     let task_status = Rc::new(Cell::new(0));
+    let aborted = Rc::new(Cell::new(false));
     let abort_cbs = Rc::new(RefCell::new(vec![]));
     let abort_signal = AbortSignal {
       raw_work: async_work_inner.clone(),
       status: task_status.clone(),
+      aborted: aborted.clone(),
       abort: abort_cbs.clone(),
     };
     let js_env = Env::from_raw(env);
@@ -145,7 +156,6 @@ impl FromNapiValue for AbortSignal {
       stack.0.push(abort_signal);
     } else {
       let stack_ptr = Box::into_raw(Box::new(AbortSignalStack(vec![abort_signal])));
-      let mut signal_ref = ptr::null_mut();
       let wrap_status = unsafe {
         sys::napi_wrap(
           env,
@@ -153,7 +163,7 @@ impl FromNapiValue for AbortSignal {
           stack_ptr.cast(),
           Some(async_task_abort_controller_finalize),
           ptr::null_mut(),
-          &mut signal_ref,
+          ptr::null_mut(),
         )
       };
       if wrap_status != sys::Status::napi_ok {
@@ -163,6 +173,14 @@ impl FromNapiValue for AbortSignal {
       check_status!(wrap_status, "Wrap AbortSignal failed")?;
       register_stack(stack_ptr);
     }
+    // An already-aborted signal never fires `abort` again, so mark the task cancelled immediately.
+    if signal
+      .get_named_property_unchecked::<Unknown>("aborted")?
+      .coerce_to_bool()?
+    {
+      aborted.set(true);
+      task_status.set(2);
+    }
     signal.set_named_property(
       "onabort",
       js_env.create_function::<(), Unknown>("onabort", on_abort)?,
@@ -171,6 +189,7 @@ impl FromNapiValue for AbortSignal {
     Ok(AbortSignal {
       raw_work: async_work_inner,
       status: task_status,
+      aborted,
       abort: abort_cbs,
     })
   }
@@ -222,17 +241,30 @@ fn on_abort_impl(
       ));
     }
     let abort_controller_stack = &*(async_task as *const AbortSignalStack);
+    // Mark every entry aborted before any callback runs: a callback can register on another
+    // entry of the same signal, and that registration must run at once too.
+    for abort_controller in abort_controller_stack.0.iter() {
+      abort_controller.aborted.set(true);
+    }
     for abort_controller in abort_controller_stack.0.iter() {
       // call abort callback
       for cb in abort_controller.abort.borrow().iter() {
         cb();
       }
 
-      // Task Completed, return now
+      // This entry's task has completed, so there is nothing to cancel. Other tasks that share
+      // the signal still need their cancellation.
       if abort_controller.status.get() == 1 {
-        return Ok(ptr::null_mut());
+        continue;
       }
       let raw_async_work = abort_controller.raw_work.get();
+      if raw_async_work.is_null() {
+        // No work is queued for this entry yet: the signal aborted while the `#[napi]` function
+        // that took it was still running. Mark the task cancelled, so `async_work::run` queues
+        // it without computing it and it rejects with `AbortError`.
+        abort_controller.status.set(2);
+        continue;
+      }
       let status = sys::napi_cancel_async_work(env, raw_async_work);
       // async work is already started, so we can't cancel it
       if status != sys::Status::napi_ok {

@@ -1106,7 +1106,17 @@ impl NapiStruct {
               // across return-value conversion and any re-entrant dispose finishes on exit.
               let _napi_native_borrow =
                 napi::bindgen_prelude::acquire_native_borrow_with_env(env, this_ptr, true)?;
-              let obj: &mut #struct_name = Box::leak(unsafe { Box::from_raw(this_ptr) });
+              // Reborrow anchored to `&this_ptr` so `obj` cannot unify with `'static`.
+              let obj: &mut #struct_name = {
+                #[inline(always)]
+                #[allow(unused_unsafe)]
+                unsafe fn __napi_reborrow_mut<'__napi_this, T>(
+                  ptr: &'__napi_this *mut T,
+                ) -> &'__napi_this mut T {
+                  unsafe { &mut **ptr }
+                }
+                unsafe { __napi_reborrow_mut(&this_ptr) }
+              };
               #to_napi_value_convert
             }
           },
@@ -1135,7 +1145,17 @@ impl NapiStruct {
               // and any re-entrant dispose finishes on exit.
               let _napi_native_borrow =
                 napi::bindgen_prelude::acquire_native_borrow_with_env(env, this_ptr, true)?;
-              let obj: &mut #struct_name = Box::leak(unsafe { Box::from_raw(this_ptr) });
+              // Reborrow anchored to `&this_ptr` so `obj` cannot unify with `'static`.
+              let obj: &mut #struct_name = {
+                #[inline(always)]
+                #[allow(unused_unsafe)]
+                unsafe fn __napi_reborrow_mut<'__napi_this, T>(
+                  ptr: &'__napi_this *mut T,
+                ) -> &'__napi_this mut T {
+                  unsafe { &mut **ptr }
+                }
+                unsafe { __napi_reborrow_mut(&this_ptr) }
+              };
               obj.#field_ident = val;
               unsafe { <() as napi::bindgen_prelude::ToNapiValue>::to_napi_value(env, ()) }
             }

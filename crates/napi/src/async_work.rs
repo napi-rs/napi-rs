@@ -22,10 +22,7 @@ pub(crate) use promise::release_deferred_pending;
   any(feature = "napi3", not(target_family = "wasm"))
 ))]
 pub(crate) use promise::release_env_promise_states;
-#[cfg(all(
-  feature = "napi4",
-  any(not(target_family = "wasm"), feature = "deferred_trace")
-))]
+#[cfg(feature = "napi4")]
 pub(crate) use promise::take_pending_exception;
 #[doc(hidden)]
 pub use promise::{
@@ -55,6 +52,11 @@ struct AsyncWork<'task, T: ScopedTask<'task>> {
   value: mem::MaybeUninit<Result<T::Output>>,
   napi_async_work: sys::napi_async_work,
   status: Rc<Cell<u8>>,
+  /// The task's `AbortSignal` was already aborted when `run` queued the work. Such a signal
+  /// never fires `abort` again, so `execute` skips `compute` and `complete_impl` completes the
+  /// work as cancelled. Written before the work is queued and never after, so the pool thread
+  /// reads it without a race.
+  skip_compute: bool,
 }
 
 pub struct AsyncWorkPromise<T> {
@@ -225,6 +227,7 @@ pub fn run<'task, T: ScopedTask<'task>>(
     value: mem::MaybeUninit::uninit(),
     napi_async_work: ptr::null_mut(),
     status: task_status.clone(),
+    skip_compute: false,
   }));
   // `run` still owns the `AsyncWork` allocation until `napi_queue_async_work` succeeds, so a
   // failed create/queue must reclaim it: the task, the promise's settle state and the
@@ -255,6 +258,12 @@ pub fn run<'task, T: ScopedTask<'task>>(
     }
     return Err(err);
   }
+  // Read the status only now, right before the queue. JavaScript can abort the signal until
+  // here: the `#[napi]` function body, a promise hook in `promise::create`, an `async_hooks`
+  // init hook in `napi_create_async_work`. An abort with no work queued yet sets status 2
+  // (`on_abort` in `task.rs`). Nothing below runs JavaScript before the work is queued.
+  let skip_compute = task_status.get() == 2;
+  result.skip_compute = skip_compute;
   if let Err(err) = check_status!(
     unsafe { sys::napi_queue_async_work(env, result.napi_async_work) },
     "Queue async work failed in async_work::run"
@@ -270,11 +279,19 @@ pub fn run<'task, T: ScopedTask<'task>>(
     }
     return Err(err);
   }
+  let napi_async_work = result.napi_async_work;
   // Only a queue that succeeded holds a waiting-request reference for a teardown to balance.
   #[cfg(all(target_family = "wasm", not(feature = "noop")))]
-  register_outstanding_async_work(env, result.napi_async_work);
+  register_outstanding_async_work(env, napi_async_work);
+  if skip_compute {
+    // The work completes as cancelled in any case. A work still waiting for a pool thread is
+    // cancelled here, so its rejection does not wait behind other work. A refusal means a
+    // thread has it already, and `execute` returns at once. `result` is not read after this:
+    // the completion owns the box.
+    unsafe { sys::napi_cancel_async_work(env, napi_async_work) };
+  }
   Ok(AsyncWorkPromise {
-    napi_async_work: result.napi_async_work,
+    napi_async_work,
     raw_promise,
     env,
     status: task_status,
@@ -291,6 +308,11 @@ unsafe extern "C" fn execute<'task, T: ScopedTask<'task>>(_env: sys::napi_env, d
   // An emnapi pool thread gets this work from the JS thread and may hold a stale memory size.
   crate::on_thread_handoff();
   let work = Box::leak(unsafe { Box::from_raw(data as *mut AsyncWork<T>) });
+  if work.skip_compute {
+    // `value` stays uninitialized: `complete_impl` completes this work as cancelled, and the
+    // cancelled path never reads it.
+    return;
+  }
   let value = work
     .inner_task
     .as_mut()
@@ -405,6 +427,14 @@ fn complete_impl<'task, T: ScopedTask<'task>>(
   // cancel sweep can never be handed a dangling one.
   #[cfg(all(target_family = "wasm", not(feature = "noop")))]
   let outstanding_entry = OutstandingAsyncWorkGuard(napi_async_work);
+  // A work queued for an already aborted signal never computed. It completes as cancelled
+  // whether `run` cancelled it in time (`napi_cancelled`) or a pool thread ran the empty
+  // `execute` first (`napi_ok`).
+  let status = if work.skip_compute {
+    sys::Status::napi_cancelled
+  } else {
+    status
+  };
   let settle_result = settle::<T>(env, status, &mut work);
   // The handle is freed below no matter how settlement went, so the shared
   // status must read terminal on every path: `on_abort` and

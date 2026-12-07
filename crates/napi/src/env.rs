@@ -1697,7 +1697,6 @@ unsafe extern "C" fn drop_buffer(
   mem::drop(unsafe { Vec::from_raw_parts(finalize_data as *mut u8, length, cap) });
 }
 
-#[cfg_attr(target_family = "wasm", allow(unused_variables))]
 pub(crate) unsafe extern "C" fn raw_finalize<T>(
   env: sys::napi_env,
   finalize_data: *mut c_void,
@@ -1705,6 +1704,20 @@ pub(crate) unsafe extern "C" fn raw_finalize<T>(
 ) {
   let tagged_object = finalize_data as *mut T;
   drop(unsafe { Box::from_raw(tagged_object) });
+  unsafe { release_size_hint(env, finalize_hint) };
+}
+
+/// The `size_hint` half of [`raw_finalize`]: frees the boxed `i64` hint and gives
+/// the external memory it reported back to the engine. Split out so a finalizer
+/// that keeps the payload (see `finalize_external_payload`) still releases the
+/// accounting while `env` is alive.
+///
+/// # Safety
+///
+/// `finalize_hint` is null or the `Box<i64>` hint of a finalizer of `env`, called
+/// at most once, on `env`'s thread while `env` is alive.
+#[cfg_attr(target_family = "wasm", allow(unused_variables))]
+pub(crate) unsafe fn release_size_hint(env: sys::napi_env, finalize_hint: *mut c_void) {
   #[cfg(not(target_family = "wasm"))]
   if !finalize_hint.is_null() {
     let size_hint = unsafe { *Box::from_raw(finalize_hint as *mut i64) };

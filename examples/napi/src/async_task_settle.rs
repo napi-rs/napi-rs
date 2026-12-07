@@ -17,7 +17,9 @@ use napi::{bindgen_prelude::*, AsyncWorkPromise};
 //   whose envs can die before the process settle through the thenable;
 // * the same for `#[napi] async fn` promises (`JsDeferred`), whose settle comes back through a
 //   threadsafe function: a worker terminated with them in flight or queued must free every
-//   promise's settle state too.
+//   promise's settle state too;
+// * an exception thrown while a `#[napi] async fn` result is converted used to stay pending, so
+//   its promise never settled.
 
 static RESOLVE_CALLS: AtomicU32 = AtomicU32::new(0);
 static FINALLY_CALLS: AtomicU32 = AtomicU32::new(0);
@@ -27,6 +29,7 @@ static SPAWNED_EXECUTING: AtomicBool = AtomicBool::new(false);
 static SPAWNED_RELEASED: AtomicBool = AtomicBool::new(false);
 static ASYNC_FN_SLEEPS_STARTED: AtomicU32 = AtomicU32::new(0);
 static ASYNC_FN_SLEEPS_FINISHED: AtomicU32 = AtomicU32::new(0);
+static ASYNC_FN_SLEEPS_DROPPED: AtomicU32 = AtomicU32::new(0);
 
 #[napi(object)]
 pub struct AsyncTaskSettleCounters {
@@ -49,9 +52,10 @@ pub struct AsyncTaskSettleCounters {
   pub js_deferred_thenable_created: u32,
   /// Thenable-mode `#[napi] async fn` promises made from a deferred instead.
   pub js_deferred_fallbacks: u32,
-  /// `asyncFnSleep` calls whose future started, and whose future finished.
+  /// `asyncFnSleep` calls whose future started, finished, and was dropped (finished or not).
   pub async_fn_sleeps_started: u32,
   pub async_fn_sleeps_finished: u32,
+  pub async_fn_sleeps_dropped: u32,
   /// `JsDeferred`s dropped unsettled and cleaned up at once, inside the drop, on their
   /// JavaScript thread.
   pub js_deferred_abandoned_sync: u32,
@@ -78,6 +82,7 @@ pub fn async_task_settle_counters() -> AsyncTaskSettleCounters {
     js_deferred_fallbacks: napi::bindgen_prelude::js_deferred_promise_fallbacks() as u32,
     async_fn_sleeps_started: ASYNC_FN_SLEEPS_STARTED.load(Ordering::SeqCst),
     async_fn_sleeps_finished: ASYNC_FN_SLEEPS_FINISHED.load(Ordering::SeqCst),
+    async_fn_sleeps_dropped: ASYNC_FN_SLEEPS_DROPPED.load(Ordering::SeqCst),
     js_deferred_abandoned_sync: napi::js_deferred_abandoned_sync() as u32,
     js_deferred_abandoned_queued: napi::js_deferred_abandoned_queued() as u32,
     js_deferred_abandon_rejected: napi::js_deferred_abandon_rejected() as u32,
@@ -88,10 +93,42 @@ pub fn async_task_settle_counters() -> AsyncTaskSettleCounters {
 /// future starts and finishes, so a test can tell that a worker was terminated while it ran.
 #[napi]
 pub async fn async_fn_sleep(ms: u32) -> u32 {
+  struct CountDrop;
+  impl Drop for CountDrop {
+    fn drop(&mut self) {
+      ASYNC_FN_SLEEPS_DROPPED.fetch_add(1, Ordering::SeqCst);
+    }
+  }
+  let _count_drop = CountDrop;
   ASYNC_FN_SLEEPS_STARTED.fetch_add(1, Ordering::SeqCst);
   tokio::time::sleep(Duration::from_millis(ms as u64)).await;
   ASYNC_FN_SLEEPS_FINISHED.fetch_add(1, Ordering::SeqCst);
   ms
+}
+
+/// A result whose conversion throws, as a setter run by a `#[napi(object)]` field assignment can.
+pub struct ThrowInConversion {
+  error: bool,
+}
+
+impl ToNapiValue for ThrowInConversion {
+  unsafe fn to_napi_value(env: sys::napi_env, val: Self) -> Result<sys::napi_value> {
+    let env = Env::from_raw(env);
+    // Leaves a JavaScript exception pending, as `ThrowInResolve` does.
+    let _ = if val.error {
+      env.throw_error("thrown in conversion", None)
+    } else {
+      env.throw("thrown in conversion")
+    };
+    Err(Error::from_status(Status::PendingException))
+  }
+}
+
+/// An `async fn` whose result throws while it is converted (an `Error`, or a string when `error`
+/// is false): the promise must reject with what was thrown.
+#[napi(ts_return_type = "Promise<void>")]
+pub async fn async_fn_throw_in_conversion(error: bool) -> ThrowInConversion {
+  ThrowInConversion { error }
 }
 
 /// How this env settles `AsyncTask` promises: `deferred` (main thread, WASI) or `thenable`
@@ -129,6 +166,102 @@ impl Task for ThrowInResolve {
 #[napi]
 pub fn async_task_throw_in_resolve() -> AsyncTask<ThrowInResolve> {
   AsyncTask::new(ThrowInResolve)
+}
+
+static ABORT_PROBE_COMPUTES: AtomicU32 = AtomicU32::new(0);
+
+pub struct AbortProbe {
+  fail_finally: bool,
+}
+
+#[napi]
+impl Task for AbortProbe {
+  type Output = u32;
+  type JsValue = u32;
+
+  fn compute(&mut self) -> Result<Self::Output> {
+    ABORT_PROBE_COMPUTES.fetch_add(1, Ordering::SeqCst);
+    Ok(1)
+  }
+
+  fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
+    Ok(output)
+  }
+
+  fn finally(self, _env: Env) -> Result<()> {
+    if self.fail_finally {
+      return Err(Error::from_reason("finally failed"));
+    }
+    Ok(())
+  }
+}
+
+/// A task that counts its `compute` calls and can fail in `finally`. An already aborted `signal`
+/// must reject it with `AbortError` without computing, and a failing `finally` must be an
+/// uncaught exception whether the signal was aborted or not.
+#[napi]
+pub fn async_task_abort_probe(signal: AbortSignal, fail_finally: bool) -> AsyncTask<AbortProbe> {
+  AsyncTask::with_signal(AbortProbe { fail_finally }, signal)
+}
+
+/// How many times an [`async_task_abort_probe`] task has computed in this process.
+#[napi]
+pub fn async_task_abort_probe_computes() -> u32 {
+  ABORT_PROBE_COMPUTES.load(Ordering::SeqCst)
+}
+
+/// Like [`async_task_abort_probe`], but calls `before_queue` first: it runs while this function
+/// still runs, before the task is queued, so it can abort the signal in that window.
+#[napi]
+pub fn async_task_abort_probe_after(
+  signal: AbortSignal,
+  before_queue: Function<(), ()>,
+) -> Result<AsyncTask<AbortProbe>> {
+  before_queue.call(())?;
+  Ok(AsyncTask::with_signal(
+    AbortProbe {
+      fail_finally: false,
+    },
+    signal,
+  ))
+}
+
+static ON_ABORT_CALLS: AtomicU32 = AtomicU32::new(0);
+
+/// Registers a Rust `AbortSignal::on_abort` callback that counts its calls.
+#[napi]
+pub fn abort_signal_count_on_abort(signal: AbortSignal) {
+  signal.on_abort(|| {
+    ON_ABORT_CALLS.fetch_add(1, Ordering::SeqCst);
+  });
+}
+
+/// How many times the callbacks of [`abort_signal_count_on_abort`] have run in this process.
+#[napi]
+pub fn abort_signal_on_abort_calls() -> u32 {
+  ON_ABORT_CALLS.load(Ordering::SeqCst)
+}
+
+/// 0: not run yet. 1: the nested callback ran at once. 2: it was stored for later.
+static NESTED_ON_ABORT: AtomicU32 = AtomicU32::new(0);
+
+/// `first` and `second` are two conversions of one signal. When it aborts, the callback on
+/// `first` registers a callback on `second` and records if that callback ran at once.
+#[napi]
+pub fn abort_signal_nested_on_abort(first: AbortSignal, second: AbortSignal) {
+  NESTED_ON_ABORT.store(0, Ordering::SeqCst);
+  first.on_abort(move || {
+    let ran = std::rc::Rc::new(std::cell::Cell::new(false));
+    let ran_in_cb = ran.clone();
+    second.on_abort(move || ran_in_cb.set(true));
+    NESTED_ON_ABORT.store(if ran.get() { 1 } else { 2 }, Ordering::SeqCst);
+  });
+}
+
+/// The state that [`abort_signal_nested_on_abort`] recorded.
+#[napi]
+pub fn abort_signal_nested_on_abort_state() -> u32 {
+  NESTED_ON_ABORT.load(Ordering::SeqCst)
 }
 
 pub struct SpawnedSignalWhenExecuting(u32);
