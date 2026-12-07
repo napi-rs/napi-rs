@@ -220,7 +220,6 @@ pub fn run<'task, T: ScopedTask<'task>>(
     }
   };
   let task_status = abort_status.unwrap_or_else(|| Rc::new(Cell::new(0)));
-  let skip_compute = task_status.get() == 2;
   let result = Box::leak(Box::new(AsyncWork {
     inner_task: Some(task),
     borrow_lease,
@@ -228,7 +227,7 @@ pub fn run<'task, T: ScopedTask<'task>>(
     value: mem::MaybeUninit::uninit(),
     napi_async_work: ptr::null_mut(),
     status: task_status.clone(),
-    skip_compute,
+    skip_compute: false,
   }));
   // `run` still owns the `AsyncWork` allocation until `napi_queue_async_work` succeeds, so a
   // failed create/queue must reclaim it: the task, the promise's settle state and the
@@ -259,6 +258,12 @@ pub fn run<'task, T: ScopedTask<'task>>(
     }
     return Err(err);
   }
+  // Read the status only now, right before the queue. JavaScript can abort the signal until
+  // here: the `#[napi]` function body, a promise hook in `promise::create`, an `async_hooks`
+  // init hook in `napi_create_async_work`. An abort with no work queued yet sets status 2
+  // (`on_abort` in `task.rs`). Nothing below runs JavaScript before the work is queued.
+  let skip_compute = task_status.get() == 2;
+  result.skip_compute = skip_compute;
   if let Err(err) = check_status!(
     unsafe { sys::napi_queue_async_work(env, result.napi_async_work) },
     "Queue async work failed in async_work::run"

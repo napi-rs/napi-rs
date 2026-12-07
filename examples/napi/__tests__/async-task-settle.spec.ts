@@ -1,3 +1,4 @@
+import { createHook } from 'node:async_hooks'
 import { spawnSync } from 'node:child_process'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -5,11 +6,16 @@ import { fileURLToPath } from 'node:url'
 import test from 'ava'
 
 import {
+  abortSignalCountOnAbort,
+  abortSignalNestedOnAbort,
+  abortSignalNestedOnAbortState,
+  abortSignalOnAbortCalls,
   asyncFnThrowInConversion,
   asyncFnSleep,
   asyncMultiTwo,
   asyncPlus100,
   asyncTaskAbortProbe,
+  asyncTaskAbortProbeAfter,
   asyncTaskAbortProbeComputes,
   asyncTaskCounted,
   asyncTaskPromiseSettleMode,
@@ -199,6 +205,108 @@ test.serial.skipIf(Boolean(process.env.WASI_TEST))(
       Promise.all(blockers.map(({ promise }) => promise)),
     )
     t.is(values.length, poolSize)
+  },
+)
+
+// One signal shared by a completed task and a queued one: aborting it must still cancel the
+// queued one.
+test.serial.skipIf(Boolean(process.env.WASI_TEST))(
+  'aborting a signal cancels a queued task after a completed task on the same signal',
+  async (t) => {
+    const controller = new AbortController()
+    t.is(await settledWithin(asyncTaskAbortProbe(controller.signal, false)), 1)
+    // Every pool thread is taken by a blocker queued first, so the second task stays queued
+    // until the abort cancels it.
+    const poolSize = Number(process.env.UV_THREADPOOL_SIZE) || 4
+    const blockers = Array.from({ length: poolSize }, () => spawnAsyncTask(1))
+    try {
+      const queued = asyncTaskAbortProbe(controller.signal, false)
+      controller.abort()
+      await t.throwsAsync(settledWithin(queued, 2000), {
+        name: 'AbortError',
+        message: 'AbortError',
+      })
+    } finally {
+      blockers[0].task.release()
+    }
+    const values = await settledWithin(
+      Promise.all(blockers.map(({ promise }) => promise)),
+    )
+    t.is(values.length, poolSize)
+  },
+)
+
+// The signal aborts while the function that took it still runs, before its task is queued.
+test.serial(
+  'aborting the signal before its task is queued rejects the task without computing it',
+  async (t) => {
+    const controller = new AbortController()
+    const before = asyncTaskAbortProbeComputes()
+    await t.throwsAsync(
+      settledWithin(
+        asyncTaskAbortProbeAfter(controller.signal, () => controller.abort()),
+      ),
+      { name: 'AbortError', message: 'AbortError' },
+    )
+    t.is(asyncTaskAbortProbeComputes(), before)
+  },
+)
+
+// `napi_create_async_work` runs `async_hooks` init hooks: JavaScript inside `async_work::run`,
+// after the task was converted and before it is queued.
+test.serial.skipIf(Boolean(process.env.WASI_TEST))(
+  'aborting the signal from an async_hooks init hook rejects the task without computing it',
+  async (t) => {
+    const controller = new AbortController()
+    const before = asyncTaskAbortProbeComputes()
+    let fired = false
+    const hook = createHook({
+      init(_asyncId, type) {
+        // The work's resource name is `undefined`, so its type is the string 'undefined'.
+        if (!fired && type === 'undefined') {
+          fired = true
+          controller.abort()
+        }
+      },
+    })
+    hook.enable()
+    let promise: Promise<number>
+    try {
+      promise = asyncTaskAbortProbe(controller.signal, false)
+    } finally {
+      hook.disable()
+    }
+    t.true(fired)
+    await t.throwsAsync(settledWithin(promise), {
+      name: 'AbortError',
+      message: 'AbortError',
+    })
+    t.is(asyncTaskAbortProbeComputes(), before)
+  },
+)
+
+test.serial(
+  'AbortSignal::on_abort runs at once for a signal that has already aborted',
+  (t) => {
+    const before = abortSignalOnAbortCalls()
+    abortSignalCountOnAbort(AbortSignal.abort())
+    t.is(abortSignalOnAbortCalls(), before + 1)
+    const controller = new AbortController()
+    abortSignalCountOnAbort(controller.signal)
+    t.is(abortSignalOnAbortCalls(), before + 1)
+    controller.abort()
+    t.is(abortSignalOnAbortCalls(), before + 2)
+  },
+)
+
+test.serial(
+  'AbortSignal::on_abort runs at once when an abort callback registers it on the same signal',
+  (t) => {
+    const controller = new AbortController()
+    abortSignalNestedOnAbort(controller.signal, controller.signal)
+    t.is(abortSignalNestedOnAbortState(), 0)
+    controller.abort()
+    t.is(abortSignalNestedOnAbortState(), 1)
   },
 )
 
