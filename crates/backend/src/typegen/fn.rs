@@ -136,26 +136,35 @@ impl ToTypeDef for NapiFn {
 }
 
 fn gen_callback_type(callback: &CallbackArg) -> String {
-  format!(
-    "({args}) => {ret}",
-    args = callback
-      .args
-      .iter()
-      .enumerate()
-      .map(|(i, arg)| {
-        let (ts_type, is_optional) = ty_to_ts_type(arg, false, false, false);
-        FnArg {
-          arg: format!("arg{i}"),
-          ts_type,
-          is_optional,
-        }
-      })
-      .collect::<FnArgList>(),
-    ret = match &callback.ret {
-      Some(ty) => ty_to_ts_type(ty, true, false, false).0,
-      None => "void".to_owned(),
+  let args = callback
+    .args
+    .iter()
+    .enumerate()
+    .map(|(i, arg)| {
+      // A trait-callback parameter is sent to JavaScript (`ToNapiValue`), so a
+      // `PathBuf` is a string. The guard ends with this argument; the return
+      // below stays `PathLike`.
+      let _path_form = super::PathJsFormGuard::set(super::PathJsForm::JsString);
+      let (ts_type, is_optional) = ty_to_ts_type(arg, false, false, false);
+      FnArg {
+        arg: format!("arg{i}"),
+        ts_type,
+        is_optional,
+      }
+    })
+    .collect::<FnArgList>();
+  // A trait callback return is `FromNapiValue`. `is_return_ty` still selects
+  // `void` and `| null`, but the path form must stay `PathLike` so a returned
+  // tuple accepts a buffer. A native function return leaves the form as
+  // `Inherit`, which the tuple branch turns into a string.
+  let ret = match &callback.ret {
+    Some(ty) => {
+      let _path_form = super::PathJsFormGuard::set(super::PathJsForm::PathLike);
+      ty_to_ts_type(ty, true, false, false).0
     }
-  )
+    None => "void".to_owned(),
+  };
+  format!("({args}) => {ret}")
 }
 
 fn gen_ts_func_arg(pat: &Pat) -> String {

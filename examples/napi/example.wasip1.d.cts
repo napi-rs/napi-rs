@@ -991,7 +991,7 @@ export interface AllOptionalObject {
 
 export declare function appendBuffer(buf: import("buffer").Buffer): import("buffer").Buffer
 
-export declare function appendToOsString(s: string): string
+export declare function appendToOsString(s: string | import("buffer").Buffer | URL): string
 
 export declare function apply0(ctx: Animal, callback: () => void): void
 
@@ -2121,7 +2121,7 @@ export declare function issue3748WaitArg(pending: Issue3748Pending): Promise<num
 /** Waits at the gate, then reads the payload. */
 export declare function issue3748WaitExternal(ext: ExternalObject<unknown>): Promise<number>
 
-export declare function joinPath(path: string, segment: string): string
+export declare function joinPath(path: string | import("buffer").Buffer | URL, segment: string): string
 
 export declare function jsErrorCallback(value: unknown): Array<Error>
 
@@ -2293,6 +2293,12 @@ export declare function optionStart(callback: (arg0: string | undefined | null, 
 
 export declare function optionStartEnd(callback: (arg0: string | undefined | null, arg1: string, arg2?: string | undefined | null) => void): void
 
+/**
+ * Bytes of an `OsString`. On Unix and WASI these are the raw path bytes.
+ * On other platforms they are the lossy UTF-8 of the string.
+ */
+export declare function osStringIntoBytes(s: string | import("buffer").Buffer | URL): import("buffer").Buffer
+
 export declare function overrideIndividualArgOnFunction(notOverridden: string, f: () => string, notOverridden2: number): string
 
 export declare function overrideIndividualArgOnFunctionWithCbArg(callback: (town: string, name?: string | undefined | null) => string, notOverridden: number): object
@@ -2318,7 +2324,13 @@ export declare function passSetToRust(set: Set<string>): void
 
 export declare function passSetWithHasherToJs(): Set<string>
 
-export declare function pathParent(path: string): string | null
+/**
+ * A string, a Node `Buffer`, or a `file:` URL is the path. Any other object,
+ * including an `http:` URL, is the object.
+ */
+export declare function pathOrObject(value: string | import("buffer").Buffer | URL | object): string
+
+export declare function pathParent(path: string | import("buffer").Buffer | URL): string | null
 
 export interface Pet {
   name: string

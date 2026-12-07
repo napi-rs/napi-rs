@@ -1,7 +1,7 @@
 import { Buffer } from 'node:buffer'
-import { exec } from 'node:child_process'
+import { exec, spawnSync } from 'node:child_process'
 import { join, dirname } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, parse as parseLegacyUrl } from 'node:url'
 import { createReadStream } from 'node:fs'
 import { readFile as nodeReadFile } from 'node:fs/promises'
 import { Readable } from 'node:stream'
@@ -49,6 +49,8 @@ import {
   roundtripStr,
   appendToOsString,
   joinPath,
+  osStringIntoBytes,
+  pathOrObject,
   pathParent,
   getNums,
   getWords,
@@ -512,6 +514,142 @@ test('PathBuf / Path', (t) => {
   const nested = join('tmp', 'dir', 'baz.txt')
   t.is(pathParent(nested), dirname(nested))
   t.is(pathParent('baz.txt'), '')
+})
+
+const pathSuffix = ' + Rust 🦀 string!'
+
+test('PathLike buffer input', (t) => {
+  t.is(appendToOsString(Buffer.from('foo')), 'foo' + pathSuffix)
+  t.is(appendToOsString(Buffer.alloc(0)), pathSuffix)
+  t.is(joinPath(Buffer.from('foo'), 'bar'), join('foo', 'bar'))
+  t.is(appendToOsString(Buffer.from('xxfoo').subarray(2)), 'foo' + pathSuffix)
+
+  t.throws(() =>
+    appendToOsString(new Uint8Array(Buffer.from('foo')) as unknown as string),
+  )
+  t.throws(() => appendToOsString(new Uint16Array([1]) as unknown as string))
+  t.throws(() => appendToOsString(1 as unknown as string))
+
+  const raw = Buffer.from([0xff, 0xfe])
+  if (process.platform === 'win32') {
+    // Decoded as WTF-8, like libuv: a lone surrogate survives, junk does not.
+    t.is(
+      appendToOsString(Buffer.from([0x61, 0xed, 0xa0, 0x80])),
+      'a\ud800' + pathSuffix,
+    )
+    t.throws(() => appendToOsString(raw), {
+      message: 'A Buffer path must be valid WTF-8 on Windows',
+    })
+  } else {
+    t.deepEqual(osStringIntoBytes(raw), raw)
+  }
+})
+
+test('PathLike file URL input', (t) => {
+  const fileUrl =
+    process.platform === 'win32'
+      ? new URL('file:///C:/foo/bar')
+      : new URL('file:///tmp/foo%20bar')
+  t.is(appendToOsString(fileUrl), fileURLToPath(fileUrl) + pathSuffix)
+  t.is(joinPath(fileUrl, 'baz.txt'), join(fileURLToPath(fileUrl), 'baz.txt'))
+
+  // Not a path in `Either`, but a plain `PathBuf` argument keeps Node's error.
+  // WASI builds are checked for the message only.
+  const schemeError = t.throws(() =>
+    appendToOsString(new URL('http://example.com/')),
+  )
+  t.is(schemeError?.message, 'The URL must be of scheme file')
+  if (!process.env.WASI_TEST) {
+    t.is(
+      (schemeError as NodeJS.ErrnoException | undefined)?.code,
+      'ERR_INVALID_URL_SCHEME',
+    )
+  }
+  t.throws(() =>
+    appendToOsString(
+      process.platform === 'win32'
+        ? new URL('file:///C:/foo%2Fbar')
+        : new URL('file:///tmp/a%2Fb'),
+    ),
+  )
+  if (process.platform === 'win32') {
+    t.throws(() => appendToOsString(new URL('file:///C:/foo%5Cbar')))
+  }
+  t.throws(() =>
+    appendToOsString(parseLegacyUrl('file:///tmp/a') as unknown as string),
+  )
+})
+
+test('PathLike in Either', (t) => {
+  t.is(pathOrObject('foo'), 'path:foo')
+  t.is(pathOrObject(Buffer.from('foo')), 'path:foo')
+  const fileUrl =
+    process.platform === 'win32'
+      ? new URL('file:///C:/foo/bar')
+      : new URL('file:///tmp/foo')
+  t.is(pathOrObject(fileUrl), `path:${fileURLToPath(fileUrl)}`)
+  // Only a `file:` URL validates as a path; `fileURLToPath` would throw.
+  t.is(pathOrObject(new URL('http://example.com/')), 'object')
+  t.is(pathOrObject({}), 'object')
+  // The getter's exception is taken (on Node 20 too), so `Object` is tried.
+  t.is(
+    pathOrObject({
+      get href(): string {
+        throw new RangeError('href')
+      },
+    }),
+    'object',
+  )
+  // A cyclic `cause` must not overflow the stack while it is captured.
+  const cyclicHref = {
+    get href(): string {
+      const error = new Error('cyclic href') as Error & { cause?: unknown }
+      error.cause = error
+      throw error
+    },
+  }
+  t.is(pathOrObject(cyclicHref), 'object')
+  t.throws(() => pathParent(cyclicHref as unknown as string), {
+    message: 'cyclic href',
+  })
+})
+
+test('PathLike file URL needs process.getBuiltinModule', (t) => {
+  // Node 18 and Node 20 before 20.16 have no `process.getBuiltinModule`.
+  // Spawned, because it must be gone before the addon converts a URL.
+  const loader = join(__dirname, '..', 'index.cjs')
+  const result = spawnSync(
+    process.execPath,
+    [
+      '-e',
+      `
+      delete process.getBuiltinModule
+      const { appendToOsString } = require(${JSON.stringify(loader)})
+      let error
+      try {
+        appendToOsString(new URL('file:///tmp/foo'))
+      } catch (e) {
+        error = e.message
+      }
+      console.log('no-get-builtin-module ' + JSON.stringify({
+        error,
+        fromString: appendToOsString('foo'),
+      }))
+      `,
+    ],
+    { encoding: 'utf8', env: process.env, timeout: 60_000 },
+  )
+  const output = `${result.stdout}\n${result.stderr}`
+  t.is(result.status, 0, output)
+  const line = result.stdout
+    .split('\n')
+    .find((text) => text.startsWith('no-get-builtin-module '))
+  t.truthy(line, output)
+  t.deepEqual(JSON.parse(line!.slice('no-get-builtin-module '.length)), {
+    error:
+      'Converting a file URL to a path needs `process.getBuiltinModule` (Node.js 20.16+ or 22.3+). Pass `url.fileURLToPath(url)` instead.',
+    fromString: 'foo' + pathSuffix,
+  })
 })
 
 test('JsStringLatin1::from_external tests', (t) => {
