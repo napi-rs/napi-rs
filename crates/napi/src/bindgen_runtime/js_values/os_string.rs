@@ -359,9 +359,10 @@ fn os_string_from_path_bytes(bytes: Vec<u8>) -> Result<OsString> {
   {
     os_string_from_raw_bytes(bytes)
   }
-  // Windows `OsString` is WTF-16, and Node decodes a buffer path as UTF-8
-  // (`MultiByteToWideChar(CP_UTF8)`). wasm targets whose `OsString` is UTF-8
-  // only follow the same rule. Invalid UTF-8 is an error on both.
+  // Windows `OsString` is WTF-16. libuv decodes a Buffer path as WTF-8, so
+  // Node also accepts the bytes of a lone surrogate (`ED A0 80`); this
+  // requires strict UTF-8 and rejects them. wasm targets whose `OsString` is
+  // UTF-8 only follow the same rule. Invalid UTF-8 is an error on both.
   #[cfg(not(any(unix, target_os = "wasi")))]
   {
     match String::from_utf8(bytes) {
