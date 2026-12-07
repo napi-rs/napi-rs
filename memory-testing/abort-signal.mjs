@@ -36,16 +36,11 @@ const growth = (await settledRss()) - rssBefore
 console.info(
   `RSS growth over ${MEASURED_CALLS} calls: ${prettyBytes(growth, { signed: true })}`,
 )
+displayMemoryUsageFromNode(initialMemoryUsage)
 if (growth > MAX_GROWTH) {
   console.error(
     `Potential memory leak: RSS grew more than ${prettyBytes(MAX_GROWTH)}`,
   )
   process.exit(1)
 }
-
-// The harness stops the container when its time is up, and fails if the
-// container has already exited, so keep running until then.
-while (true) {
-  await run(100_000)
-  displayMemoryUsageFromNode(initialMemoryUsage)
-}
+// The harness runs this suite with `waitForExit`: exit code 0 is the pass.
