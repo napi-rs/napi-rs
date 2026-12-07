@@ -547,9 +547,13 @@ test('PathLike file URL input', (t) => {
   t.is(joinPath(fileUrl, 'baz.txt'), join(fileURLToPath(fileUrl), 'baz.txt'))
 
   // Not a path in `Either`, but a plain `PathBuf` argument keeps Node's error.
-  t.throws(() => appendToOsString(new URL('http://example.com/')), {
-    code: 'ERR_INVALID_URL_SCHEME',
-  })
+  // On wasm, `Error::from(Unknown)` keeps only the message, not the JS object.
+  t.throws(
+    () => appendToOsString(new URL('http://example.com/')),
+    process.env.WASI_TEST
+      ? { message: 'The URL must be of scheme file' }
+      : { code: 'ERR_INVALID_URL_SCHEME' },
+  )
   t.throws(() =>
     appendToOsString(
       process.platform === 'win32'
