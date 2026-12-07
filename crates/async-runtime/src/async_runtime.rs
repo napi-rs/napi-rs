@@ -5649,6 +5649,50 @@ impl WorkerLifecycle {
   }
 }
 
+/// Per-worker queues of [`MultiThreadExecutor::local`]. Any thread may take
+/// from any of them; a worker pushes to and first takes from its own.
+#[cfg(napi_runtime_os_threads)]
+struct LocalQueues {
+  queues: Box<[Injector<Runnable>]>,
+}
+
+#[cfg(napi_runtime_os_threads)]
+impl LocalQueues {
+  fn new(workers: usize) -> Self {
+    Self {
+      queues: (0..workers.max(1)).map(|_| Injector::new()).collect(),
+    }
+  }
+
+  /// This thread's queue: its index in its rayon pool. A thread outside
+  /// any pool (tests drive the executor from one) uses queue 0.
+  fn own_index(&self) -> usize {
+    rayon::current_thread_index().unwrap_or(0) % self.queues.len()
+  }
+
+  fn push(&self, runnable: Runnable) {
+    self.queues[self.own_index()].push(runnable);
+  }
+
+  fn len(&self) -> usize {
+    self.queues.iter().map(Injector::len).sum()
+  }
+
+  fn is_empty(&self) -> bool {
+    self.queues.iter().all(Injector::is_empty)
+  }
+
+  /// Take from the queues in order, starting at `start`.
+  fn steal_from_index(
+    &self,
+    start: usize,
+    steal: impl Fn(&Injector<Runnable>) -> Option<Runnable>,
+  ) -> Option<Runnable> {
+    let n = self.queues.len();
+    (0..n).find_map(|k| steal(&self.queues[(start + k) % n]))
+  }
+}
+
 #[cfg(napi_runtime_os_threads)]
 struct MultiThreadExecutor {
   generation: u64,
@@ -5665,11 +5709,14 @@ struct MultiThreadExecutor {
   // silently breaks the pairing.
   injector: Injector<Runnable>,
   // Runnables that a pool worker of this executor scheduled while running
-  // (spawns, wakes) and its LIFO slot did not keep. Taken before `injector`
-  // (other threads' wakes), so a new task's first poll, which usually only
-  // starts I/O, does not wait behind CPU work. Same push and emptiness-check
-  // invariant as `injector`.
-  local: Injector<Runnable>,
+  // (spawns, wakes) and its LIFO slot did not keep, one queue per worker. A
+  // worker takes its own queue before `injector` (other threads' wakes), so a
+  // new task's first poll, which usually only starts I/O, does not wait
+  // behind CPU work, and a task woken on a worker tends to stay there (its
+  // data stays in that core's cache). Other workers' queues are taken after
+  // `injector`. Same push and emptiness-check invariant as `injector`: every
+  // emptiness check reads all of them.
+  local: LocalQueues,
   blocking_queue: Mutex<BlockingQueue>,
   active_drainers: AtomicUsize,
   // Lingering drainers woken by a push that have not looked at the queue yet.
@@ -5881,7 +5928,7 @@ impl MultiThreadExecutor {
       id,
       pool,
       injector: Injector::new(),
-      local: Injector::new(),
+      local: LocalQueues::new(pool_threads),
       blocking_queue: Mutex::new(BlockingQueue {
         closed: false,
         head: None,
@@ -6607,10 +6654,13 @@ impl MultiThreadExecutor {
       takes.set(next);
       next % 61 == 0
     });
+    let own = self.local.own_index();
     if foreign_first {
-      steal_from(&self.injector).or_else(|| steal_from(&self.local))
+      steal_from(&self.injector).or_else(|| self.local.steal_from_index(own, steal_from))
     } else {
-      steal_from(&self.local).or_else(|| steal_from(&self.injector))
+      steal_from(&self.local.queues[own])
+        .or_else(|| steal_from(&self.injector))
+        .or_else(|| self.local.steal_from_index(own + 1, steal_from))
     }
   }
 
