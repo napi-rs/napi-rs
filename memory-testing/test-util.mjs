@@ -76,13 +76,7 @@ export async function createSuite(
   const stats = await container.stats()
   const startedAt = Date.now()
   let initialMemoryUsage
-  stats.on('data', (d) => {
-    let memoryStats
-    try {
-      memoryStats = JSON.parse(d.toString('utf8')).memory_stats
-    } catch {
-      return
-    }
+  function onMemoryStats(memoryStats) {
     if (!memoryStats?.usage) {
       return
     }
@@ -106,6 +100,31 @@ export async function createSuite(
           memoryGrowth,
         )}, test file: ${testFile}`,
       )
+    }
+  }
+
+  // The stream is newline-delimited JSON, and a `data` chunk can end in the
+  // middle of a record. Parse complete lines only. A reading that cannot be
+  // parsed fails the suite, so a lost reading cannot hide a leak.
+  let pending = ''
+  stats.setEncoding('utf8')
+  stats.on('data', (chunk) => {
+    pending += chunk
+    let newline
+    while ((newline = pending.indexOf('\n')) !== -1) {
+      const line = pending.slice(0, newline).trim()
+      pending = pending.slice(newline + 1)
+      if (!line) {
+        continue
+      }
+      let record
+      try {
+        record = JSON.parse(line)
+      } catch (err) {
+        failure(`Cannot parse the memory stats of ${testFile}: ${err.message}`)
+        return
+      }
+      onMemoryStats(record.memory_stats)
     }
   })
   stats.on('error', (err) => failure(`Memory stats failed: ${err}`))
