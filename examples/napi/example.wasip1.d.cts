@@ -111,6 +111,8 @@ export declare class ArgRefHolder {
   pendingForever(): Promise<number>
   /** An async `&self` method that resolves at once. */
   resolveNow(): Promise<number>
+  /** A `&mut self` method: it throws while another call still borrows the holder. */
+  touch(): number
 }
 
 export declare class Asset {
@@ -608,6 +610,40 @@ export declare class Issue3608Wide {
   sum(): number
 }
 
+/**
+ * Disposed (`[Symbol.dispose]()`) while an `async fn` borrows it: its finalize is deferred until
+ * the borrow is released, which the env teardown does from its cleanup hook. The finalize makes
+ * a handle, or returns an error (which the release throws): both need a handle scope.
+ */
+export declare class Issue3748Disposable {
+  [globalThis.Symbol.dispose](): void
+  /** `fail`: the finalize returns an error instead of making a handle. */
+  constructor(fail: boolean)
+  /** Waits at the gate, then reads `self`. */
+  wait(): Promise<number>
+}
+
+/**
+ * Holds an `ExternalRef` made after the instance. Env teardown finalizes the newer external
+ * first, while the `ExternalRef` in this instance still borrows it.
+ */
+export declare class Issue3748ExternalHolder {
+  constructor()
+  hold(): void
+}
+
+export declare class Issue3748Pending {
+  constructor()
+  wait(): Promise<number>
+  waitMut(): Promise<number>
+  /** Holds a value whose drop spawns a task, and waits at the gate. */
+  waitSpawningOnDrop(): Promise<number>
+  /** Blocks a runtime thread inside one poll (see `issue3748_release_poll`). */
+  waitInPoll(): Promise<number>
+  /** A synchronous `&mut self` call: fails while another borrow of this address is active. */
+  bump(): number
+}
+
 export declare class JsClassForEither {
   constructor()
 }
@@ -854,6 +890,12 @@ export interface A {
   foo: number
 }
 
+/** Registers a Rust `AbortSignal::on_abort` callback that counts its calls. */
+export declare function abortSignalCountOnAbort(signal: AbortSignal): void
+
+/** How many times the callbacks of [`abort_signal_count_on_abort`] have run in this process. */
+export declare function abortSignalOnAbortCalls(): number
+
 export declare function acceptArraybuffer(fixture: ArrayBuffer): bigint
 
 export declare function acceptCopyPoint(point: CopyPoint): number
@@ -1009,6 +1051,12 @@ export declare function asyncFnResolveNow(): Promise<number>
  */
 export declare function asyncFnSleep(ms: number): Promise<number>
 
+/**
+ * An `async fn` whose result throws while it is converted (an `Error`, or a string when `error`
+ * is false): the promise must reject with what was thrown.
+ */
+export declare function asyncFnThrowInConversion(error: boolean): Promise<void>
+
 export declare function asyncMultiTwo(arg: number): Promise<number>
 
 export declare function asyncPlus100(p: Promise<number>): Promise<number>
@@ -1016,6 +1064,22 @@ export declare function asyncPlus100(p: Promise<number>): Promise<number>
 export declare function asyncReduceBuffer(buf: import("buffer").Buffer): Promise<number>
 
 export declare function asyncResolveArray(inner: number): Promise<unknown[]>
+
+/**
+ * A task that counts its `compute` calls and can fail in `finally`. An already aborted `signal`
+ * must reject it with `AbortError` without computing, and a failing `finally` must be an
+ * uncaught exception whether the signal was aborted or not.
+ */
+export declare function asyncTaskAbortProbe(signal: AbortSignal, failFinally: boolean): Promise<number>
+
+/**
+ * Like [`async_task_abort_probe`], but calls `before_queue` first: it runs while this function
+ * still runs, before the task is queued, so it can abort the signal in that window.
+ */
+export declare function asyncTaskAbortProbeAfter(signal: AbortSignal, beforeQueue: () => void): Promise<number>
+
+/** How many times an [`async_task_abort_probe`] task has computed in this process. */
+export declare function asyncTaskAbortProbeComputes(): number
 
 export declare function asyncTaskArraybuffer(data: Array<number>): Promise<ArrayBuffer>
 
@@ -1076,9 +1140,10 @@ export interface AsyncTaskSettleCounters {
   jsDeferredThenableCreated: number
   /** Thenable-mode `#[napi] async fn` promises made from a deferred instead. */
   jsDeferredFallbacks: number
-  /** `asyncFnSleep` calls whose future started, and whose future finished. */
+  /** `asyncFnSleep` calls whose future started, finished, and was dropped (finished or not). */
   asyncFnSleepsStarted: number
   asyncFnSleepsFinished: number
+  asyncFnSleepsDropped: number
   /**
    * `JsDeferred`s dropped unsettled and cleaned up at once, inside the drop, on their
    * JavaScript thread.
@@ -1987,6 +2052,65 @@ export declare function issue3655RejectedCallsCalleeHandled(callback: () => void
  * dropped.
  */
 export declare function issue3655RejectedPayloadLocksHandle(callback: () => void): number
+
+export declare function issue3748Counters(): Issue3748Counters
+
+export interface Issue3748Counters {
+  started: number
+  resumed: number
+  resumedAfterDrop: number
+  tagMismatch: number
+  dropped: number
+  finalizedOnOwnerThread: number
+  futuresDropped: number
+  futuresDroppedAfterInstance: number
+  spawnedCleanups: number
+  spawnInDropPanicked: number
+  disposeFinalized: number
+  disposeHandlesMade: number
+}
+
+export declare function issue3748CreateExternal(): ExternalObject<unknown>
+
+/** How many futures block inside `block_in_poll` now. */
+export declare function issue3748InPoll(): number
+
+/**
+ * Adds an env cleanup hook that records when it ran, as the first (`last == false`) or the last
+ * mark. Hooks run last in, first out: one added after some calls runs before their teardown
+ * hooks, one added before them runs after. The first mark also starts the poll release of
+ * `issue3748_release_poll_on_teardown`.
+ */
+export declare function issue3748MarkTeardown(last: boolean): void
+
+/** Lets `permits` waiting futures go on. */
+export declare function issue3748OpenGate(permits: number): void
+
+/**
+ * Blocks a runtime thread inside its first poll until `issue3748_release_poll`, then reads the
+ * payload in the same poll and completes.
+ */
+export declare function issue3748ReadExternalInPoll(ext: ExternalObject<unknown>): Promise<number>
+
+/** Lets the poll blocked in `block_in_poll` return. */
+export declare function issue3748ReleasePoll(): void
+
+/**
+ * Makes the poll blocked in `block_in_poll` return 20 ms after this env's teardown started
+ * (see `issue3748_mark_teardown`).
+ */
+export declare function issue3748ReleasePollOnTeardown(): void
+
+/** The worker threads of the async runtime: at most this many polls can block at once. */
+export declare function issue3748RuntimeWorkers(): Promise<number>
+
+/** Milliseconds between the first and the last teardown mark, or -1. */
+export declare function issue3748TeardownHooksMs(): number
+
+export declare function issue3748WaitArg(pending: Issue3748Pending): Promise<number>
+
+/** Waits at the gate, then reads the payload. */
+export declare function issue3748WaitExternal(ext: ExternalObject<unknown>): Promise<number>
 
 export declare function joinPath(path: string, segment: string): string
 
