@@ -547,13 +547,17 @@ test('PathLike file URL input', (t) => {
   t.is(joinPath(fileUrl, 'baz.txt'), join(fileURLToPath(fileUrl), 'baz.txt'))
 
   // Not a path in `Either`, but a plain `PathBuf` argument keeps Node's error.
-  // On wasm, `Error::from(Unknown)` keeps only the message, not the JS object.
-  t.throws(
-    () => appendToOsString(new URL('http://example.com/')),
-    process.env.WASI_TEST
-      ? { message: 'The URL must be of scheme file' }
-      : { code: 'ERR_INVALID_URL_SCHEME' },
+  // WASI builds are checked for the message only.
+  const schemeError = t.throws(() =>
+    appendToOsString(new URL('http://example.com/')),
   )
+  t.is(schemeError?.message, 'The URL must be of scheme file')
+  if (!process.env.WASI_TEST) {
+    t.is(
+      (schemeError as NodeJS.ErrnoException | undefined)?.code,
+      'ERR_INVALID_URL_SCHEME',
+    )
+  }
   t.throws(() =>
     appendToOsString(
       process.platform === 'win32'
@@ -589,6 +593,18 @@ test('PathLike in Either', (t) => {
     }),
     'object',
   )
+  // A cyclic `cause` must not overflow the stack while it is captured.
+  const cyclicHref = {
+    get href(): string {
+      const error = new Error('cyclic href') as Error & { cause?: unknown }
+      error.cause = error
+      throw error
+    },
+  }
+  t.is(pathOrObject(cyclicHref), 'object')
+  t.throws(() => pathParent(cyclicHref as unknown as string), {
+    message: 'cyclic href',
+  })
 })
 
 test('PathLike file URL needs process.getBuiltinModule', (t) => {

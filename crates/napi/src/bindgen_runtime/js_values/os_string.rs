@@ -168,7 +168,9 @@ unsafe fn validate_path_like(
 /// reports a throw there as `napi_pending_exception`, but Node 20 can report
 /// `napi_generic_failure` with the exception still pending. Taking the
 /// exception on any failed status gives every Node version the same `Err` and
-/// leaves nothing pending, so `Either` can still try its next type.
+/// leaves nothing pending, so `Either` can still try its next type. The
+/// exception is captured without coercion: no user `toString` runs, and a
+/// cyclic `cause` chain is cut instead of overflowing the stack.
 unsafe fn check_js_status(
   env: sys::napi_env,
   status: sys::napi_status,
@@ -185,7 +187,7 @@ unsafe fn check_js_status(
       unsafe { sys::napi_get_and_clear_last_exception(env, &mut exception) },
       "Failed to take the pending exception"
     )?;
-    return Err(Error::from(unsafe {
+    return Err(Error::from_unknown_without_coercion(unsafe {
       Unknown::from_raw_unchecked(env, exception)
     }));
   }
