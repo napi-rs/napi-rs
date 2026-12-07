@@ -242,6 +242,28 @@ pub fn abort_signal_on_abort_calls() -> u32 {
   ON_ABORT_CALLS.load(Ordering::SeqCst)
 }
 
+/// 0: not run yet. 1: the nested callback ran at once. 2: it was stored for later.
+static NESTED_ON_ABORT: AtomicU32 = AtomicU32::new(0);
+
+/// `first` and `second` are two conversions of one signal. When it aborts, the callback on
+/// `first` registers a callback on `second` and records if that callback ran at once.
+#[napi]
+pub fn abort_signal_nested_on_abort(first: AbortSignal, second: AbortSignal) {
+  NESTED_ON_ABORT.store(0, Ordering::SeqCst);
+  first.on_abort(move || {
+    let ran = std::rc::Rc::new(std::cell::Cell::new(false));
+    let ran_in_cb = ran.clone();
+    second.on_abort(move || ran_in_cb.set(true));
+    NESTED_ON_ABORT.store(if ran.get() { 1 } else { 2 }, Ordering::SeqCst);
+  });
+}
+
+/// The state that [`abort_signal_nested_on_abort`] recorded.
+#[napi]
+pub fn abort_signal_nested_on_abort_state() -> u32 {
+  NESTED_ON_ABORT.load(Ordering::SeqCst)
+}
+
 pub struct SpawnedSignalWhenExecuting(u32);
 
 #[napi]

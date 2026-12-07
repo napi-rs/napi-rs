@@ -242,8 +242,12 @@ fn on_abort_impl(
       ));
     }
     let abort_controller_stack = &*(async_task as *const AbortSignalStack);
+    // Mark every entry aborted before any callback runs: a callback can register on another
+    // entry of the same signal, and that registration must run at once too.
     for abort_controller in abort_controller_stack.0.iter() {
       abort_controller.aborted.set(true);
+    }
+    for abort_controller in abort_controller_stack.0.iter() {
       // call abort callback
       for cb in abort_controller.abort.borrow().iter() {
         cb();

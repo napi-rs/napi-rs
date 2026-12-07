@@ -894,6 +894,15 @@ export interface A {
 /** Registers a Rust `AbortSignal::on_abort` callback that counts its calls. */
 export declare function abortSignalCountOnAbort(signal: AbortSignal): void
 
+/**
+ * `first` and `second` are two conversions of one signal. When it aborts, the callback on
+ * `first` registers a callback on `second` and records if that callback ran at once.
+ */
+export declare function abortSignalNestedOnAbort(first: AbortSignal, second: AbortSignal): void
+
+/** The state that [`abort_signal_nested_on_abort`] recorded. */
+export declare function abortSignalNestedOnAbortState(): number
+
 /** How many times the callbacks of [`abort_signal_count_on_abort`] have run in this process. */
 export declare function abortSignalOnAbortCalls(): number
 

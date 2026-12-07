@@ -7,6 +7,8 @@ import test from 'ava'
 
 import {
   abortSignalCountOnAbort,
+  abortSignalNestedOnAbort,
+  abortSignalNestedOnAbortState,
   abortSignalOnAbortCalls,
   asyncFnThrowInConversion,
   asyncFnSleep,
@@ -294,6 +296,17 @@ test.serial(
     t.is(abortSignalOnAbortCalls(), before + 1)
     controller.abort()
     t.is(abortSignalOnAbortCalls(), before + 2)
+  },
+)
+
+test.serial(
+  'AbortSignal::on_abort runs at once when an abort callback registers it on the same signal',
+  (t) => {
+    const controller = new AbortController()
+    abortSignalNestedOnAbort(controller.signal, controller.signal)
+    t.is(abortSignalNestedOnAbortState(), 0)
+    controller.abort()
+    t.is(abortSignalNestedOnAbortState(), 1)
   },
 )
 
