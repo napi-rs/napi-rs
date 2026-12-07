@@ -21,7 +21,9 @@ use arc_swap::ArcSwapOption;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::MAX_ASYNC_RUNTIME_WORKER_THREADS;
-use crate::sync::{BoundedWaits, Condvar, Mutex, MutexGuard, UnboundedCondvar};
+#[cfg(not(napi_runtime_os_threads))]
+use crate::sync::UnboundedCondvar;
+use crate::sync::{BoundedWaits, Condvar, Mutex, MutexGuard};
 // Both users are MultiThread pool tests.
 #[cfg(all(test, napi_runtime_os_threads))]
 use async_task::Task;
@@ -2164,10 +2166,17 @@ impl<T> JoinHandle<T> {
     match inner {
       JoinHandleInner::Task {
         task,
-        awaiter: _,
+        awaiter,
         #[cfg(napi_runtime_os_threads)]
         dependency,
       } => {
+        // A handle that never waited registered no waiter and propagated no
+        // dependency: it detaches without the dependency lock, as a host's JS
+        // thread does right after it spawns.
+        if awaiter.is_none() {
+          task.detach();
+          return;
+        }
         #[cfg(napi_runtime_os_threads)]
         let current_dependencies = dependency.snapshot_all_live();
         #[cfg(napi_runtime_os_threads)]
@@ -2846,14 +2855,20 @@ impl PendingRead {
 }
 
 struct GenerationWorkState {
-  closed: bool,
   next_task_id: u64,
-  active: usize,
   abort_handles: FxHashMap<u64, AbortHandle>,
 }
 
+/// Set in [`GenerationWork::admission`] once the generation admits no more work.
+const GENERATION_CLOSED: usize = 1 << (usize::BITS - 1);
+
 struct GenerationWork {
   id: u64,
+  // The registered work (tasks and blocking closures), plus
+  // `GENERATION_CLOSED`. An atomic, so submitting work takes no lock: the
+  // submitting thread may be one that must never wait. A task publishes its
+  // abort handle under `state` at its first poll, on a scheduler thread.
+  admission: AtomicUsize,
   state: Mutex<GenerationWorkState>,
   idle: Condvar,
 }
@@ -2862,68 +2877,80 @@ impl GenerationWork {
   fn new() -> Arc<Self> {
     Arc::new(Self {
       id: next_runtime_generation(),
+      admission: AtomicUsize::new(0),
       state: Mutex::new(GenerationWorkState {
-        closed: false,
         next_task_id: 0,
-        active: 0,
         abort_handles: FxHashMap::default(),
       }),
       idle: Condvar::new(),
     })
   }
 
+  /// Count one more piece of work, unless the generation is closed.
+  fn try_admit(&self) -> bool {
+    let mut current = self.admission.load(Ordering::Acquire);
+    loop {
+      if current & GENERATION_CLOSED != 0 {
+        return false;
+      }
+      assert!(
+        current + 1 < GENERATION_CLOSED,
+        "async runtime generation work count exhausted"
+      );
+      match self.admission.compare_exchange_weak(
+        current,
+        current + 1,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+      ) {
+        Ok(_) => return true,
+        Err(actual) => current = actual,
+      }
+    }
+  }
+
+  fn active(&self) -> usize {
+    self.admission.load(Ordering::Acquire) & !GENERATION_CLOSED
+  }
+
   fn try_register_async(self: &Arc<Self>) -> Option<(AbortRegistration, GenerationWorkGuard)> {
-    let (abort_handle, abort_registration) = AbortHandle::new_pair();
-    let mut state = self
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if state.closed {
+    if !self.try_admit() {
       return None;
     }
-    let task_id = state.next_task_id;
-    let Some(next_task_id) = state.next_task_id.checked_add(1) else {
-      drop(state);
-      panic!("async runtime generation task id space exhausted");
-    };
-    state.next_task_id = next_task_id;
-    state.active += 1;
-    state.abort_handles.insert(task_id, abort_handle);
+    let (abort_handle, abort_registration) = AbortHandle::new_pair();
     Some((
       abort_registration,
       GenerationWorkGuard {
         work: Arc::clone(self),
-        task_id: Some(task_id),
+        task_id: None,
+        unpublished_abort: Some(abort_handle),
       },
     ))
   }
 
   fn try_register_work(self: &Arc<Self>) -> Option<GenerationWorkGuard> {
-    let mut state = self
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if state.closed {
+    if !self.try_admit() {
       return None;
     }
-    state.active += 1;
     Some(GenerationWorkGuard {
       work: Arc::clone(self),
       task_id: None,
+      unpublished_abort: None,
     })
   }
 
   fn close_and_abort(&self) {
     // Take the handles out instead of cloning them into a new `Vec`: nothing
     // is allocated under the state lock, and no guard retiring later frees a
-    // handle under it (see `GenerationWorkGuard::drop`). Admission is closed
-    // in the same critical section, so no handle can be added afterwards.
+    // handle under it (see `GenerationWorkGuard::drop`). The generation
+    // closes under the same lock, so a task's first poll either published its
+    // handle before (aborted below) or sees it closed and aborts itself.
     let abort_handles = {
       let mut state = self
         .state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-      state.closed = true;
+      self.admission.fetch_or(GENERATION_CLOSED, Ordering::AcqRel);
       std::mem::take(&mut state.abort_handles)
     };
     for abort_handle in abort_handles.values() {
@@ -2935,10 +2962,9 @@ impl GenerationWork {
     self.wait_until_idle_retiring(|| false, || {});
   }
 
-  /// The predicate `wait_until_idle` sleeps on, read without sleeping;
-  /// `read` decides whether it may wait for the state lock.
-  fn has_active_work(&self, read: PendingRead) -> bool {
-    read.read(&self.state, |state| state.active != 0)
+  /// The predicate `wait_until_idle` sleeps on, read without sleeping.
+  fn has_active_work(&self) -> bool {
+    self.active() != 0
   }
 
   /// Wait until every registered guard has retired, retiring deferred work
@@ -2953,7 +2979,7 @@ impl GenerationWork {
       .state
       .lock()
       .unwrap_or_else(std::sync::PoisonError::into_inner);
-    while state.active != 0 {
+    while self.active() != 0 {
       if has_deferred() {
         drop(state);
         retire();
@@ -2982,34 +3008,67 @@ impl GenerationWork {
 struct GenerationWorkGuard {
   work: Arc<GenerationWork>,
   task_id: Option<u64>,
+  // A task's abort handle until its first poll publishes it.
+  unpublished_abort: Option<AbortHandle>,
+}
+
+impl GenerationWorkGuard {
+  /// At a task's first poll: from now on shutdown can abort the task, or, if
+  /// shutdown already took the handles, the task aborts at once.
+  fn publish_abort(&mut self) {
+    let Some(abort_handle) = self.unpublished_abort.take() else {
+      return;
+    };
+    let mut state = self
+      .work
+      .state
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if self.work.admission.load(Ordering::Acquire) & GENERATION_CLOSED != 0 {
+      drop(state);
+      abort_handle.abort();
+      return;
+    }
+    let task_id = state.next_task_id;
+    let Some(next_task_id) = task_id.checked_add(1) else {
+      drop(state);
+      panic!("async runtime generation task id space exhausted");
+    };
+    state.next_task_id = next_task_id;
+    state.abort_handles.insert(task_id, abort_handle);
+    self.task_id = Some(task_id);
+  }
 }
 
 impl Drop for GenerationWorkGuard {
   fn drop(&mut self) {
     // The removed handle is usually the last owner of the task's abort state,
     // so dropping it frees memory and drops the waker parked there. Neither
-    // runs under the state lock: the host's work-pending poll reads it, and
-    // on `wasm32-wasip1-threads` a trap in there unwinds nothing, which
-    // would leave the lock held for good.
-    let abort_handle = {
-      let mut state = self
+    // runs under the state lock: on `wasm32-wasip1-threads` a trap in there
+    // unwinds nothing, which would leave the lock held for good.
+    let abort_handle = self.task_id.and_then(|task_id| {
+      self
+        .work
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .abort_handles
+        .remove(&task_id)
+    });
+    drop(abort_handle);
+    let previous = self.work.admission.fetch_sub(1, Ordering::AcqRel);
+    let active = previous & !GENERATION_CLOSED;
+    assert!(active != 0, "generation work count underflow");
+    if active == 1 {
+      // A waiter reads the count under the state lock, so taking it here
+      // orders this notify after a waiter that saw a non-zero count sleeps.
+      let _state = self
         .work
         .state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-      let abort_handle = self
-        .task_id
-        .and_then(|task_id| state.abort_handles.remove(&task_id));
-      state.active = state
-        .active
-        .checked_sub(1)
-        .expect("generation work count underflow");
-      if state.active == 0 {
-        self.work.idle.notify_all();
-      }
-      abort_handle
-    };
-    drop(abort_handle);
+      self.work.idle.notify_all();
+    }
   }
 }
 
@@ -3041,6 +3100,9 @@ impl<F: Future> Future for RegisteredTaskFuture<F> {
     // SAFETY: `future` is never moved after `RegisteredTaskFuture` is pinned.
     let this = unsafe { self.get_unchecked_mut() };
     let _generation = RuntimeGenerationGuard::enter(this.generation);
+    if let Some(registration) = &mut this.registration {
+      registration.publish_abort();
+    }
     // SAFETY: `ManuallyDrop<F>` has the same layout as `F`, and the field is
     // structurally pinned for the lifetime of `self`.
     unsafe { Pin::new_unchecked(&mut *this.future) }.poll(cx)
@@ -5239,6 +5301,8 @@ thread_local! {
   /// prevention. It is deliberately separate from `ON_POOL_WORKER`: the
   /// timer thread must never become a cooperative Rayon scheduler driver.
   static ON_TIMER_THREAD: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+  /// Identifies the executor's wake helper thread (`WakeHelper`).
+  static ON_WAKE_HELPER: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 // Identifies scheduler-driver frames on a pool worker. Unlike
@@ -5778,12 +5842,15 @@ struct MultiThreadExecutor {
   local: LocalQueues,
   blocking_queue: Mutex<BlockingQueue>,
   active_drainers: AtomicUsize,
-  // Lingering drainers woken by a push that have not looked at the queue yet.
-  // While one is on its way, a push wakes nobody; it wakes the next one if
-  // more is queued (`resolve_wake_in_flight`). Only lingering drainers count:
-  // each owns a parked pool thread, so it always arrives, while a drainer job
-  // queued in Rayon may never start.
+  // Lingering drainers woken by a push that have not looked at the queue yet,
+  // plus the drainer spinning in `spin_for_work`. While one is on its way, a
+  // push wakes nobody; it wakes the next one if more is queued
+  // (`resolve_wake_in_flight`). Only these count: each holds a pool thread
+  // that is sure to look at the queue, while a drainer job queued in Rayon
+  // may never start.
   in_flight: AtomicUsize,
+  lingerers: LingerSlots,
+  wake_helper: Arc<WakeHelper>,
   // Set while one idle drainer spins in `spin_for_work`.
   spinning: AtomicBool,
   spin_hit_rate: SpinHitRate,
@@ -5810,14 +5877,13 @@ struct MultiThreadExecutor {
   #[cfg(test)]
   owner_lending_attempts: AtomicUsize,
   // Linger-lifecycle observability for tests (see the idle-linger block in
-  // `drain`): counts every linger-parker REGISTRATION into `parked_drivers`
-  // and every idle-budget EXPIRY exit (the deadline-elapsed `break` paths,
-  // counted AFTER the parker is deregistered, so `expiries` rising implies
-  // the linger parker has permanently left the registry for that episode).
+  // `drain`): counts every time a drainer marks its linger slot waiting
+  // (`LingerSlots::register`) and every idle-budget EXPIRY exit (the
+  // deadline-elapsed `break` paths, counted while the slot is idle, so
+  // `expiries` rising means that drainer has left its slot for that episode).
   // Tests that must observe a lingering drainer's full register->expire
-  // lifecycle wait on these instead of sampling the non-monotonic registry
-  // count, which is transiently at its settled value BEFORE the linger
-  // parker registers.
+  // lifecycle wait on these: the slot state is transient, and the
+  // parked-driver registry never holds a lingering drainer.
   #[cfg(test)]
   drain_linger_registrations: AtomicUsize,
   #[cfg(test)]
@@ -5907,7 +5973,7 @@ impl MultiThreadExecutor {
   fn new(
     options: &RuntimeOptions,
     metrics: Arc<RuntimeMetrics>,
-  ) -> Result<Self, RuntimeConfigError> {
+  ) -> Result<Arc<Self>, RuntimeConfigError> {
     Self::new_for_generation(
       options,
       metrics,
@@ -5921,12 +5987,13 @@ impl MultiThreadExecutor {
     metrics: Arc<RuntimeMetrics>,
     generation: u64,
     stop: Arc<GenerationStop>,
-  ) -> Result<Self, RuntimeConfigError> {
+  ) -> Result<Arc<Self>, RuntimeConfigError> {
     let id = next_unique_id(
       &NEXT_RUNTIME_EXECUTOR_ID,
       "async runtime executor id space exhausted",
     );
     let thread_name_prefix = options.thread_name_prefix.clone();
+    let wake_thread_name = format!("{thread_name_prefix}-wake");
     let deadlock_state = Arc::new(MultiThreadDeadlockState::new(
       options.park_deadline.is_some(),
     ));
@@ -5982,7 +6049,7 @@ impl MultiThreadExecutor {
         worker_lifecycle.wait_for_all_workers();
         RuntimeConfigError(format!("failed to create runtime workers: {error}"))
       })?;
-    Ok(Self {
+    let executor = Arc::new(Self {
       generation,
       stop,
       id,
@@ -5997,6 +6064,8 @@ impl MultiThreadExecutor {
       }),
       active_drainers: AtomicUsize::new(0),
       in_flight: AtomicUsize::new(0),
+      lingerers: LingerSlots::new(pool_threads),
+      wake_helper: Arc::new(WakeHelper::default()),
       spinning: AtomicBool::new(false),
       spin_hit_rate: SpinHitRate::new(),
       active_blocking: AtomicUsize::new(0),
@@ -6026,7 +6095,14 @@ impl MultiThreadExecutor {
       deadlock_state,
       timers,
       metrics,
-    })
+    });
+    if let Err(error) = WakeHelper::start(&executor, wake_thread_name) {
+      let worker_lifecycle = Arc::clone(&executor.worker_lifecycle);
+      drop(executor);
+      worker_lifecycle.wait_for_all_workers();
+      return Err(error);
+    }
+    Ok(executor)
   }
 
   fn begin_deadlock_admission(&self) -> Option<MultiThreadDeadlockAdmissionGuard> {
@@ -6143,24 +6219,51 @@ impl MultiThreadExecutor {
     self.wake_for_new_work();
   }
 
-  /// Queue-wake tail shared by `schedule` and `schedule_blocking`: wake ONE
-  /// parked cooperative driver; when none is parked, fall back to spawning a
-  /// drainer. A single wake suffices because the woken driver re-checks
-  /// every work source in its loop before re-parking, and a wake it absorbs
-  /// without consuming is handed on at `cooperative_block_on` exit (miss
-  /// compensation). MUST be called AFTER the work was pushed
-  /// under its queue mutex -- see the lost-wakeup argument at
-  /// [`ParkedDrivers::wake_one`].
+  /// Queue-wake tail shared by `schedule` and the drainers: wake ONE driver
+  /// for new queue work. A lingering drainer is claimed without a lock from
+  /// any thread. Otherwise a parked cooperative driver is woken or a drainer
+  /// started, which takes the registry lock or goes through Rayon's sleep
+  /// protocol: a thread outside the pool hands that to the wake helper. A
+  /// single wake suffices because the woken driver re-checks every work
+  /// source before it parks again, and a wake it absorbs without consuming is
+  /// handed on at `cooperative_block_on` exit (miss compensation). MUST be
+  /// called AFTER the push and its SeqCst fence -- see the lost-wakeup
+  /// argument at [`ParkedDrivers::wake_one`] and [`LingerSlots::register`].
   fn wake_for_new_work(self: &Arc<Self>) {
     // Pairs with the SeqCst fence after the push and the SeqCst decrement in
     // `resolve_wake_in_flight`: either that driver sees this push, or this
     // load sees its decrement and wakes someone.
-    if self.in_flight.load(Ordering::SeqCst) > 0 {
+    if self.in_flight.load(Ordering::SeqCst) > 0 || self.lingerers.wake_one(Some(&self.in_flight)) {
       return;
     }
-    if !self.parked_drivers.wake_one_counted(&self.in_flight) {
-      self.ensure_drainer();
+    self.wake_parked_or_start_drainer();
+  }
+
+  /// Wake a parked cooperative driver, else start a drainer. A thread that
+  /// must not wait asks the wake helper to do it.
+  fn wake_parked_or_start_drainer(self: &Arc<Self>) {
+    if self.may_wait_here() {
+      if !self.parked_drivers.wake_one() {
+        self.ensure_drainer();
+      }
+    } else if self.parked_drivers.count.load(Ordering::SeqCst) != 0
+      || self.active_drainers.load(Ordering::SeqCst) < self.max_drainers
+    {
+      self.wake_helper.request_wake();
     }
+    // Otherwise nobody is parked and every lane runs a drainer: each one
+    // looks at the queue again before it stops (`finish_draining`).
+  }
+
+  /// Whether this thread may take the scheduler's locks and enter Rayon's
+  /// sleep protocol: a pool worker, the wake helper or the timekeeper. Any
+  /// other thread (the JS thread, a host's I/O thread) may be one that must
+  /// never wait, like a browser main thread, where `memory.atomic.wait`
+  /// traps, so it only pushes, claims lingering drainers and asks the helper.
+  fn may_wait_here(&self) -> bool {
+    ON_POOL_WORKER.with(std::cell::Cell::get) == Some(self.id)
+      || ON_WAKE_HELPER.with(std::cell::Cell::get) == Some(self.id)
+      || ON_TIMER_THREAD.with(std::cell::Cell::get) == Some(self.id)
   }
 
   /// A lingering drainer woken by a counted wake calls this before it looks at
@@ -6168,18 +6271,58 @@ impl MultiThreadExecutor {
   /// about to take is queued, it wakes the next driver before running anything.
   fn resolve_wake_in_flight(self: &Arc<Self>) {
     self.in_flight.fetch_sub(1, Ordering::SeqCst);
-    if self.injector.len() + self.local.len() > 1
-      && !self.parked_drivers.wake_one_counted(&self.in_flight)
+    if self.injector.len() + self.local.len() > 1 && !self.lingerers.wake_one(Some(&self.in_flight))
     {
+      self.wake_parked_or_start_drainer();
+    }
+  }
+
+  /// Called only where waiting is allowed: blocking work from a thread that
+  /// must not wait reaches the queue through the wake helper.
+  fn wake_for_blocking_work(self: &Arc<Self>) {
+    // Prefer a driver that can consume the blocking FIFO; otherwise arm a
+    // normal Rayon drainer.
+    if !self.lingerers.wake_one(None) && !self.parked_drivers.wake_one_blocking() {
       self.ensure_drainer();
     }
   }
 
-  fn wake_for_blocking_work(self: &Arc<Self>) {
-    // Prefer a cooperative driver that can consume the blocking FIFO;
-    // otherwise arm a normal Rayon drainer.
-    if !self.parked_drivers.wake_one_blocking() {
-      self.ensure_drainer();
+  /// Queue one blocking job, or drop it when shutdown closed the queue.
+  fn enqueue_blocking(&self, queued: QueuedBlocking) -> bool {
+    let rejected = {
+      let mut queue = self
+        .blocking_queue
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      if queue.closed {
+        Some(queued)
+      } else {
+        queue.push(queued);
+        None
+      }
+    };
+    let Some(rejected) = rejected else {
+      return true;
+    };
+    // Shutdown may close the queue after the controller registered this
+    // generation work but before it reaches the executor. Drop captured user
+    // values outside the queue lock and contain hostile destructors, matching
+    // the queued-job shutdown path.
+    let _generation = RuntimeGenerationGuard::enter(self.generation);
+    let _ = catch_unwind_contained(|| drop(rejected));
+    false
+  }
+
+  /// The wake helper's turn: queue the blocking jobs other threads handed
+  /// over, then do the wakes they asked for.
+  fn run_handed_over_wakes(self: &Arc<Self>) {
+    while let Some(queued) = steal_from(&self.wake_helper.blocking_jobs) {
+      if self.enqueue_blocking(queued) {
+        self.wake_for_blocking_work();
+      }
+    }
+    for _ in 0..self.wake_helper.wakes.swap(0, Ordering::AcqRel) {
+      self.wake_for_new_work();
     }
   }
 
@@ -6221,26 +6364,14 @@ impl MultiThreadExecutor {
         let _ = sender.send(result);
       }),
     };
-    let rejected = {
-      let mut queue = self
-        .blocking_queue
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-      if queue.closed {
-        Some(queued)
-      } else {
-        queue.push(queued);
-        None
+    if !self.may_wait_here() {
+      // The queue lock may be held by a worker: let the wake helper queue it.
+      self.wake_helper.blocking_jobs.push(queued);
+      self.wake_helper.parker.unpark();
+      if let Some(admission) = admission.as_mut() {
+        admission.mark_published();
       }
-    };
-    if let Some(rejected) = rejected {
-      // Shutdown may close the queue after the controller registered this
-      // generation work but before it reaches the executor. Drop captured
-      // user values outside the queue lock and contain hostile destructors,
-      // matching the queued-job shutdown path.
-      let _generation = RuntimeGenerationGuard::enter(self.generation);
-      let _ = catch_unwind_contained(|| drop(rejected));
-    } else {
+    } else if self.enqueue_blocking(queued) {
       // Wake a blocking-capable cooperative driver, or arm a normal drainer.
       self.wake_for_blocking_work();
       if let Some(admission) = admission.as_mut() {
@@ -6267,6 +6398,8 @@ impl MultiThreadExecutor {
         .compare_exchange_weak(active, active + 1, Ordering::AcqRel, Ordering::Relaxed)
         .is_ok()
       {
+        #[cfg(test)]
+        crate::sync::must_not_wait::check("starting a drainer through Rayon");
         let executor = Arc::clone(self);
         self.pool.spawn_fifo(move || executor.drain());
         return;
@@ -6298,7 +6431,7 @@ impl MultiThreadExecutor {
     let _slot_backstop = LifoSlotFlushGuard(&self);
 
     let linger_budget = self.drain_linger.filter(|_| on_pool_worker && !nested);
-    // Linger state (parker + generation-stop registration), created lazily on
+    // Linger state (slot + generation-stop registration), created lazily on
     // this frame's first idle episode and reused for the rest of the frame.
     let mut linger: Option<DrainLinger> = None;
     // Absolute exit deadline of the CURRENT idle episode, armed on the first
@@ -6333,26 +6466,24 @@ impl MultiThreadExecutor {
         // the stranding invariant by construction.
         self.flush_lifo_slot();
         // IDLE LINGER: instead of exiting and paying a full
-        // spawn_fifo/rayon-idle-protocol round trip on the NEXT wave, park on
-        // our own parker, registered in `parked_drivers` so
-        // `wake_for_new_work`/`wake_for_blocking_work` deliver ONE targeted
-        // wake. `active_drainers` stays counted for the whole linger: this
-        // frame is still a live drainer, so `ensure_drainer`'s cap and the
-        // idle-wait predicate keep their meaning.
+        // spawn_fifo/rayon-idle-protocol round trip on the NEXT wave, wait in
+        // this worker's linger slot: `wake_for_new_work` /
+        // `wake_for_blocking_work` on any thread claim it with one
+        // compare-exchange and unpark it, without a lock. `active_drainers`
+        // stays counted for the whole linger: this frame is still a live
+        // drainer, so `ensure_drainer`'s cap and the idle-wait predicate keep
+        // their meaning.
         //
-        // LOST-WAKEUP ARGUMENT (identical protocol to a cooperative driver's
-        // park): register FIRST (the registry `count` store), THEN re-check
-        // the shared queues (`has_queued_work_for_role`'s SeqCst fence pairs
-        // with `push_to_queue_and_wake`'s post-push fence), THEN park -- see
-        // [`ParkedDrivers::wake_one`]. On the timeout path, `wake_one` may
-        // have popped this parker (counting the wake as DELIVERED, so the
-        // producer spawned no drainer) while its `unpark` is still in flight:
-        // the pop precedes our `deregister` on the registry mutex, so the
-        // producer's push (made BEFORE its wake) is visible to the
-        // post-deregister permit/queue re-checks below, which then RESUME
-        // draining instead of exiting. Only a truly empty re-check falls
+        // LOST-WAKEUP ARGUMENT (see [`LingerSlots::register`]): mark the slot
+        // waiting FIRST, THEN re-check the shared queues
+        // (`has_queued_work_for_role`'s SeqCst fence pairs with
+        // `push_to_queue_and_wake`'s post-push fence), THEN park. A waker may
+        // claim the slot after the park timed out: `leave_linger` still
+        // reports the claim (and resolves a counted one), and the waker
+        // pushed before it claimed, so the frame RESUMES draining instead of
+        // exiting. Only an unclaimed timeout with an empty re-check falls
         // through to `finish_draining`, whose own post-decrement re-check
-        // remains the existing final net for pushes racing the exit.
+        // remains the final net for pushes racing the exit.
         let Some(budget) = linger_budget else {
           break 'frame;
         };
@@ -6376,9 +6507,8 @@ impl MultiThreadExecutor {
           // Deadline EXPIRY observed at the top: either a wake consumed the
           // rest of the episode's idle budget, or the frame residence bound
           // elapsed while work kept re-arming the episode deadline. Either
-          // way this frame's lingering is over, and the linger parker of the
-          // previous episode -- if one registered -- was already deregistered
-          // after its park.
+          // way this frame's lingering is over, and the linger slot of the
+          // previous episode, if it waited, was already left after its park.
           #[cfg(test)]
           self.drain_linger_expiries.fetch_add(1, Ordering::SeqCst);
           break 'frame;
@@ -6398,18 +6528,17 @@ impl MultiThreadExecutor {
           self.drain_linger_expiries.fetch_add(1, Ordering::SeqCst);
           break 'frame;
         }
-        let state = match &linger {
-          Some(state) => state,
-          None => linger.insert(DrainLinger::new(&self)),
+        let slot = match &linger {
+          Some(state) => state.slot,
+          None => linger.insert(DrainLinger::new(&self)).slot,
         };
-        self.parked_drivers.register_linger(&state.parker);
+        self.lingerers.register(slot);
         #[cfg(test)]
         self
           .drain_linger_registrations
           .fetch_add(1, Ordering::SeqCst);
         if self.has_queued_work_for_role(true) {
-          self.parked_drivers.deregister(&state.parker);
-          self.take_counted_wake(&state.parker);
+          self.leave_linger(slot);
           continue 'frame;
         }
         // Stop re-check AFTER registering: `begin_shutdown` unparks every
@@ -6417,20 +6546,19 @@ impl MultiThreadExecutor {
         // `DrainLinger`'s registration), so a stop publishing after this
         // check still cuts the park short instead of waiting out the budget.
         if self.stop.is_stopping() {
-          self.parked_drivers.deregister(&state.parker);
-          self.take_counted_wake(&state.parker);
+          self.leave_linger(slot);
           break 'frame;
         }
-        let woken = state.parker.park_timeout(deadline - now);
-        self.parked_drivers.deregister(&state.parker);
-        self.take_counted_wake(&state.parker);
-        if woken || state.parker.consume_permit() || self.has_queued_work_for_role(true) {
+        let parker = self.lingerers.parker(slot);
+        let woken = parker.park_timeout(deadline - now);
+        let claimed = self.leave_linger(slot);
+        if woken || claimed || parker.consume_permit() || self.has_queued_work_for_role(true) {
           continue 'frame;
         }
         // Idle-budget EXPIRY: the park timed out with no wake, no permit and
-        // no queued work. Counted AFTER the deregister above, so a test
-        // observing `drain_linger_expiries` rise knows the linger parker has
-        // permanently left the registry for this idle episode.
+        // no queued work. Counted AFTER `leave_linger` above, so a test
+        // observing `drain_linger_expiries` rise knows this drainer has left
+        // its linger slot for this idle episode.
         #[cfg(test)]
         self.drain_linger_expiries.fetch_add(1, Ordering::SeqCst);
         break 'frame;
@@ -6507,9 +6635,17 @@ impl MultiThreadExecutor {
     found || self.has_queued_runnable()
   }
 
-  fn take_counted_wake(self: &Arc<Self>, parker: &DriverParker) {
-    if parker.counted.swap(false, Ordering::SeqCst) {
-      self.resolve_wake_in_flight();
+  /// Leave this worker's linger slot; returns whether a waker claimed it. A
+  /// counted claim is resolved here, before the queue is looked at.
+  fn leave_linger(self: &Arc<Self>, slot: usize) -> bool {
+    match self.lingerers.deregister(slot) {
+      None => false,
+      Some(counted) => {
+        if counted {
+          self.resolve_wake_in_flight();
+        }
+        true
+      }
     }
   }
 
@@ -7521,25 +7657,102 @@ impl Drop for LifoSlotFlushGuard<'_> {
 }
 
 /// Per-drain-frame idle-linger state, created lazily on the frame's first
-/// idle episode (see the linger block in `MultiThreadExecutor::drain`): the
-/// parker queue wakes are delivered to while this drainer lingers, plus its
-/// generation-stop registration so `begin_shutdown` cuts a linger short
-/// instead of `wait_until_scheduler_idle` waiting out the idle budget. The
-/// registration guard deregisters on drop when the drain frame exits.
+/// idle episode (see the linger block in `MultiThreadExecutor::drain`): this
+/// worker's linger slot, whose parker queue wakes unpark while this drainer
+/// lingers, plus its generation-stop registration so `begin_shutdown` cuts a
+/// linger short instead of `wait_until_scheduler_idle` waiting out the idle
+/// budget. The registration guard deregisters on drop when the drain frame
+/// exits.
 #[cfg(napi_runtime_os_threads)]
 struct DrainLinger {
-  parker: Arc<DriverParker>,
+  slot: usize,
   _stop_registration: GenerationStopGuard,
 }
 
 #[cfg(napi_runtime_os_threads)]
 impl DrainLinger {
   fn new(executor: &MultiThreadExecutor) -> Self {
-    let parker = Arc::new(DriverParker::default());
-    let stop_registration = executor.stop.register(&parker);
+    let slot = executor.lingerers.own_index();
+    let stop_registration = executor.stop.register(executor.lingerers.parker(slot));
     Self {
-      parker,
+      slot,
       _stop_registration: stop_registration,
+    }
+  }
+}
+
+/// Does, for threads that must not wait, the part of a wake that may wait:
+/// waking a parked cooperative driver (registry lock), starting a drainer
+/// (Rayon's sleep protocol locks to wake a sleeping worker), and queueing
+/// blocking work (queue lock). Such a thread adds to `wakes` or
+/// `blocking_jobs` and unparks the helper's thread, which is a swap and at
+/// most one thread wake (see `DriverParker`). The thread starts with the
+/// pool, so nothing has to start a thread later. See the README, "Waking from
+/// outside the pool".
+#[cfg(napi_runtime_os_threads)]
+#[derive(Default)]
+struct WakeHelper {
+  wakes: AtomicUsize,
+  blocking_jobs: Injector<QueuedBlocking>,
+  parker: DriverParker,
+  exit: AtomicBool,
+}
+
+#[cfg(napi_runtime_os_threads)]
+impl WakeHelper {
+  fn start(executor: &Arc<MultiThreadExecutor>, name: String) -> Result<(), RuntimeConfigError> {
+    let helper = Arc::clone(&executor.wake_helper);
+    let weak = Arc::downgrade(executor);
+    let id = executor.id;
+    let generation = executor.generation;
+    let handle = std::thread::Builder::new()
+      .name(name)
+      .spawn(move || {
+        ON_WAKE_HELPER.with(|current| current.set(Some(id)));
+        let _generation = RuntimeGenerationGuard::enter(generation);
+        loop {
+          helper.parker.park();
+          if helper.exit.load(Ordering::Acquire) {
+            return;
+          }
+          let Some(executor) = weak.upgrade() else {
+            return;
+          };
+          // Contained: a panic here must not end the thread other threads'
+          // wakes depend on.
+          let _ = catch_unwind_contained(|| executor.run_handed_over_wakes());
+        }
+      })
+      .map_err(|error| {
+        RuntimeConfigError(format!("failed to create runtime wake thread: {error}"))
+      })?;
+    executor.worker_lifecycle.retain(handle);
+    Ok(())
+  }
+
+  fn request_wake(&self) {
+    self.wakes.fetch_add(1, Ordering::AcqRel);
+    self.parker.unpark();
+  }
+}
+
+#[cfg(napi_runtime_os_threads)]
+impl Drop for MultiThreadExecutor {
+  fn drop(&mut self) {
+    // The helper may run this drop itself, after its last upgrade: then it
+    // finds `exit` on its next turn.
+    self.wake_helper.exit.store(true, Ordering::Release);
+    self.wake_helper.parker.unpark();
+  }
+}
+
+#[cfg(napi_runtime_os_threads)]
+fn steal_from<T>(injector: &Injector<T>) -> Option<T> {
+  loop {
+    match injector.steal() {
+      Steal::Success(item) => return Some(item),
+      Steal::Empty => return None,
+      Steal::Retry => {}
     }
   }
 }
@@ -7568,20 +7781,30 @@ impl DrainLinger {
 const PARKER_EMPTY: usize = 0;
 /// A wake permit is stored; the next `park` consumes it without sleeping.
 const PARKER_NOTIFIED: usize = 1;
-/// The driver is sleeping on the condvar (or committing to sleep under `lock`).
+/// The driver is sleeping (or committing to sleep).
 const PARKER_SLEEPING: usize = 2;
 
-/// One driver's private parker: a saturating one-permit token plus a condvar
-/// to sleep on when no permit is stored. Also the `Waker` for the future that
-/// driver's `cooperative_block_on` / CurrentThread `block_on` frame awaits.
+/// One driver's private parker: a saturating one-permit token. Also the
+/// `Waker` for the future that driver's `cooperative_block_on` /
+/// CurrentThread `block_on` frame awaits.
+///
+/// With OS threads the driver sleeps in `std::thread::park`, and `unpark` is
+/// an atomic swap plus `Thread::unpark` when the driver sleeps (a futex wake
+/// on Linux, Windows and wasm, a semaphore signal on Apple): it takes no lock
+/// and never waits, so any thread may wake a driver, a browser main thread
+/// too. Threadless wasm sleeps on a condvar, whose wait fails loudly there,
+/// where a thread park would return at once and spin.
 #[derive(Default)]
 struct DriverParker {
-  // Set by `ParkedDrivers::wake_one_counted` before it unparks a lingering
-  // drainer; that drainer takes it after it deregisters.
-  #[cfg(napi_runtime_os_threads)]
-  counted: AtomicBool,
   state: AtomicUsize,
+  // The thread sleeping here, stored by every park before it publishes
+  // `PARKER_SLEEPING`. One thread parks at a time, but not always the same
+  // one (a restarted timekeeper parks on the timer parker).
+  #[cfg(napi_runtime_os_threads)]
+  sleeper: ArcSwapOption<std::thread::Thread>,
+  #[cfg(not(napi_runtime_os_threads))]
   lock: Mutex<()>,
+  #[cfg(not(napi_runtime_os_threads))]
   condvar: UnboundedCondvar,
   #[cfg(napi_runtime_os_threads)]
   owner_handoff_pending: AtomicBool,
@@ -7624,6 +7847,32 @@ impl DriverParker {
   /// lost. Multiple grants coalesce into one permit, which is safe because a
   /// woken driver re-checks every work source in its loop before it can park
   /// again.
+  #[cfg(napi_runtime_os_threads)]
+  fn unpark(&self) {
+    // The sleeper stored itself before it published PARKER_SLEEPING, and a
+    // thread unparked before it parks returns from its next park at once,
+    // so no lock is needed to close the window before it sleeps.
+    if self.state.swap(PARKER_NOTIFIED, Ordering::SeqCst) == PARKER_SLEEPING
+      && let Some(sleeper) = &*self.sleeper.load()
+    {
+      sleeper.unpark();
+    }
+  }
+
+  #[cfg(napi_runtime_os_threads)]
+  fn record_sleeper(&self) {
+    let current = std::thread::current();
+    if self
+      .sleeper
+      .load()
+      .as_ref()
+      .is_none_or(|sleeper| sleeper.id() != current.id())
+    {
+      self.sleeper.store(Some(Arc::new(current)));
+    }
+  }
+
+  #[cfg(not(napi_runtime_os_threads))]
   fn unpark(&self) {
     if self.state.swap(PARKER_NOTIFIED, Ordering::SeqCst) == PARKER_SLEEPING {
       // The sleeper publishes PARKER_SLEEPING while holding `lock` and
@@ -7659,6 +7908,87 @@ impl DriverParker {
   /// Block until the permit is granted, consuming it. Returns immediately if
   /// a permit is already stored. Only the owning driver calls `park`, so at
   /// most one thread ever sleeps here.
+  #[cfg(napi_runtime_os_threads)]
+  fn park(&self) {
+    if !self.begin_sleep() {
+      return;
+    }
+    // A thread park may return spuriously or for another user of this
+    // thread's token: only a permit ends the sleep.
+    while !self.consume_permit() {
+      std::thread::park();
+    }
+  }
+
+  /// Publish PARKER_SLEEPING, or consume the permit that arrived first and
+  /// return `false`.
+  #[cfg(napi_runtime_os_threads)]
+  fn begin_sleep(&self) -> bool {
+    if self.consume_permit() {
+      return false;
+    }
+    #[cfg(test)]
+    crate::sync::must_not_wait::check("a parker sleep");
+    self.record_sleeper();
+    if self
+      .state
+      .compare_exchange(
+        PARKER_EMPTY,
+        PARKER_SLEEPING,
+        Ordering::SeqCst,
+        Ordering::SeqCst,
+      )
+      .is_err()
+    {
+      // Only this thread stores PARKER_SLEEPING, so this is PARKER_NOTIFIED.
+      self.state.store(PARKER_EMPTY, Ordering::SeqCst);
+      return false;
+    }
+    true
+  }
+
+  /// Like [`Self::park`], but bounded: returns `true` when woken by a permit
+  /// (consumed) and `false` when `timeout` elapsed with no permit granted.
+  /// A `false` return has retracted the SLEEPING claim and left the parker
+  /// EMPTY, so the caller may park again.
+  #[cfg(napi_runtime_os_threads)]
+  fn park_timeout(&self, timeout: Duration) -> bool {
+    if !self.begin_sleep() {
+      return true;
+    }
+    let Some(deadline) = Instant::now().checked_add(timeout) else {
+      // Farther away than this platform can observe: an unbounded wait.
+      while !self.consume_permit() {
+        std::thread::park();
+      }
+      return true;
+    };
+    loop {
+      if self.consume_permit() {
+        return true;
+      }
+      let now = Instant::now();
+      if now >= deadline {
+        // Retract the SLEEPING claim, unless a permit landed meanwhile: then
+        // this is the wake it was meant to be.
+        return match self.state.compare_exchange(
+          PARKER_SLEEPING,
+          PARKER_EMPTY,
+          Ordering::SeqCst,
+          Ordering::SeqCst,
+        ) {
+          Ok(_) => false,
+          Err(_) => {
+            self.state.store(PARKER_EMPTY, Ordering::SeqCst);
+            true
+          }
+        };
+      }
+      std::thread::park_timeout(deadline - now);
+    }
+  }
+
+  #[cfg(not(napi_runtime_os_threads))]
   fn park(&self) {
     // Fast path: consume a stored permit without touching the lock.
     if self.consume_permit() {
@@ -7704,11 +8034,7 @@ impl DriverParker {
     }
   }
 
-  /// Like [`Self::park`], but bounded: returns `true` when woken by a permit
-  /// (consumed) and `false` when `timeout` elapsed with no permit granted.
-  /// A `false` return has retracted the SLEEPING claim and left the parker
-  /// EMPTY, so the caller may park again. Used by the deadline-based deadlock
-  /// detection.
+  #[cfg(not(napi_runtime_os_threads))]
   fn park_timeout(&self, timeout: Duration) -> bool {
     if self.consume_permit() {
       return true;
@@ -8025,6 +8351,162 @@ fn run_owner_handoff_selected_test_hook() {
   }
 }
 
+#[cfg(napi_runtime_os_threads)]
+const LINGER_IDLE: u8 = 0;
+#[cfg(napi_runtime_os_threads)]
+const LINGER_WAITING: u8 = 1;
+#[cfg(napi_runtime_os_threads)]
+const LINGER_WOKEN: u8 = 2;
+#[cfg(napi_runtime_os_threads)]
+const LINGER_WOKEN_COUNTED: u8 = 3;
+
+/// The lingering drainers, one slot per pool worker: a worker runs at most
+/// one lingering frame (only the outermost frame lingers). A drainer marks its
+/// slot waiting before its last queue check, then parks on the slot's parker;
+/// a waker claims a waiting slot with one compare-exchange and unparks it.
+/// Neither side takes a lock, so any thread can wake a lingering drainer.
+#[cfg(napi_runtime_os_threads)]
+struct LingerSlots {
+  slots: Box<[LingerSlot]>,
+  // Bit `i` is set while slot `i` may be waiting: a hint for claimers. Only
+  // slot `i`'s own worker sets or clears it, so no waiting slot loses its bit.
+  waiting: Box<[AtomicU64]>,
+  // Registration order. A waker claims the drainer that started waiting last:
+  // it is the likeliest not to sleep yet (no syscall to wake it) and its caches
+  // are the warmest, as the registry of parked drivers does it.
+  sequence: AtomicU64,
+}
+
+// One cache line each: every worker writes its own slot on every idle episode.
+#[cfg(napi_runtime_os_threads)]
+#[repr(align(128))]
+struct LingerSlot {
+  state: std::sync::atomic::AtomicU8,
+  since: AtomicU64,
+  parker: Arc<DriverParker>,
+}
+
+#[cfg(napi_runtime_os_threads)]
+impl LingerSlots {
+  fn new(workers: usize) -> Self {
+    let workers = workers.max(1);
+    Self {
+      slots: (0..workers)
+        .map(|_| LingerSlot {
+          state: std::sync::atomic::AtomicU8::new(LINGER_IDLE),
+          since: AtomicU64::new(0),
+          parker: Arc::new(DriverParker::default()),
+        })
+        .collect(),
+      waiting: (0..workers.div_ceil(64))
+        .map(|_| AtomicU64::new(0))
+        .collect(),
+      sequence: AtomicU64::new(0),
+    }
+  }
+
+  /// This worker's slot.
+  fn own_index(&self) -> usize {
+    rayon::current_thread_index().unwrap_or(0) % self.slots.len()
+  }
+
+  fn parker(&self, index: usize) -> &Arc<DriverParker> {
+    &self.slots[index].parker
+  }
+
+  /// Mark slot `index` waiting. MUST precede the drainer's last queue check:
+  /// with the SeqCst fence there and the one after a push, either that check
+  /// sees the push or the pusher sees this bit.
+  fn register(&self, index: usize) {
+    let slot = &self.slots[index];
+    debug_assert_eq!(slot.state.load(Ordering::Relaxed), LINGER_IDLE);
+    slot.since.store(
+      self.sequence.fetch_add(1, Ordering::Relaxed),
+      Ordering::Relaxed,
+    );
+    slot.state.store(LINGER_WAITING, Ordering::SeqCst);
+    self.waiting[index / 64].fetch_or(1 << (index % 64), Ordering::SeqCst);
+  }
+
+  /// Leave the waiting state. `None`: nobody claimed the slot. `Some(counted)`:
+  /// a waker did, and `counted` says it raised `in_flight` for this drainer.
+  fn deregister(&self, index: usize) -> Option<bool> {
+    let previous = self.slots[index].state.swap(LINGER_IDLE, Ordering::SeqCst);
+    self.waiting[index / 64].fetch_and(!(1 << (index % 64)), Ordering::SeqCst);
+    match previous {
+      LINGER_WOKEN => Some(false),
+      LINGER_WOKEN_COUNTED => Some(true),
+      _ => None,
+    }
+  }
+
+  /// Claim the waiting drainer that started waiting last and unpark it.
+  /// Returns whether one was found. With `in_flight`, the claim is counted
+  /// there until the drainer resolves it
+  /// (`MultiThreadExecutor::resolve_wake_in_flight`).
+  fn wake_one(&self, in_flight: Option<&AtomicUsize>) -> bool {
+    loop {
+      let mut newest: Option<(u64, usize)> = None;
+      for (word_index, word) in self.waiting.iter().enumerate() {
+        let mut bits = word.load(Ordering::SeqCst);
+        while bits != 0 {
+          let index = word_index * 64 + bits.trailing_zeros() as usize;
+          bits &= bits - 1;
+          let slot = &self.slots[index];
+          if slot.state.load(Ordering::SeqCst) == LINGER_WAITING {
+            let since = slot.since.load(Ordering::Relaxed);
+            if newest.is_none_or(|(best, _)| since > best) {
+              newest = Some((since, index));
+            }
+          }
+        }
+      }
+      // A failed claim means that drainer left or was claimed: look again.
+      match newest {
+        None => return false,
+        Some((_, index)) if self.claim(index, in_flight) => return true,
+        Some(_) => {}
+      }
+    }
+  }
+
+  fn claim(&self, index: usize, in_flight: Option<&AtomicUsize>) -> bool {
+    let slot = &self.slots[index];
+    let claimed = if in_flight.is_some() {
+      LINGER_WOKEN_COUNTED
+    } else {
+      LINGER_WOKEN
+    };
+    // Counted before the claim, so no other push sees the drainer unclaimed
+    // and uncounted. A failed claim takes it back; a push that skipped its wake
+    // meanwhile is covered by this caller, which goes on to wake someone.
+    if let Some(in_flight) = in_flight {
+      in_flight.fetch_add(1, Ordering::SeqCst);
+    }
+    if slot
+      .state
+      .compare_exchange(LINGER_WAITING, claimed, Ordering::SeqCst, Ordering::Relaxed)
+      .is_err()
+    {
+      if let Some(in_flight) = in_flight {
+        in_flight.fetch_sub(1, Ordering::SeqCst);
+      }
+      return false;
+    }
+    slot.parker.unpark();
+    true
+  }
+
+  #[cfg(test)]
+  fn waiting_count(&self) -> usize {
+    self
+      .slots
+      .iter()
+      .filter(|slot| slot.state.load(Ordering::SeqCst) == LINGER_WAITING)
+      .count()
+  }
+}
+
 /// Registry of parked (or committed-to-parking) cooperative drivers, used by
 /// queue-wakes to wake exactly one of them.
 #[cfg(napi_runtime_os_threads)]
@@ -8041,7 +8523,6 @@ struct ParkedDriver {
   parker: Arc<DriverParker>,
   can_run_blocking: bool,
   dependency: Option<Arc<TaskDependency>>,
-  linger: bool,
 }
 
 #[cfg(napi_runtime_os_threads)]
@@ -8067,7 +8548,6 @@ impl ParkedDrivers {
       parker: Arc::clone(parker),
       can_run_blocking,
       dependency,
-      linger: false,
     });
     self.count.store(parked.len(), Ordering::SeqCst);
   }
@@ -8089,53 +8569,6 @@ impl ParkedDrivers {
       removed
     };
     drop(removed);
-  }
-
-  fn register_linger(&self, parker: &Arc<DriverParker>) {
-    let mut parked = self
-      .parked
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
-    parked.push(ParkedDriver {
-      parker: Arc::clone(parker),
-      can_run_blocking: true,
-      dependency: None,
-      linger: true,
-    });
-    self.count.store(parked.len(), Ordering::SeqCst);
-  }
-
-  /// `wake_one`, but a lingering drainer it wakes counts in `in_flight` until
-  /// that drainer resolves it (`MultiThreadExecutor::take_counted_wake`).
-  fn wake_one_counted(&self, in_flight: &AtomicUsize) -> bool {
-    if self.count.load(Ordering::SeqCst) == 0 {
-      return false;
-    }
-    let driver = {
-      let mut parked = self
-        .parked
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-      let driver = parked.pop();
-      self.count.store(parked.len(), Ordering::SeqCst);
-      // Under the registry lock: the drainer takes the flag only after its
-      // `deregister`, which takes this lock, so it cannot have passed that
-      // point already and leave the count raised for good.
-      if let Some(driver) = &driver
-        && driver.linger
-      {
-        in_flight.fetch_add(1, Ordering::SeqCst);
-        driver.parker.counted.store(true, Ordering::SeqCst);
-      }
-      driver
-    };
-    match driver {
-      Some(driver) => {
-        driver.parker.unpark();
-        true
-      }
-      None => false,
-    }
   }
 
   /// Wake one parked driver -- most recently parked first, its stack and
@@ -10617,6 +11050,11 @@ impl MultiThreadExecutor {
     for queued in queued {
       let _ = catch_unwind_contained(|| drop(queued));
     }
+    // Jobs handed to the wake helper that it has not queued yet: the helper
+    // would find the queue closed and drop them too.
+    while let Some(queued) = steal_from(&self.wake_helper.blocking_jobs) {
+      let _ = catch_unwind_contained(|| drop(queued));
+    }
     self.shutdown_timers();
   }
 
@@ -11009,9 +11447,9 @@ impl RuntimeBackend {
       RuntimeFlavor::MultiThread => {
         #[cfg(napi_runtime_os_threads)]
         {
-          RuntimeExecutor::MultiThread(Arc::new(MultiThreadExecutor::new_for_generation(
+          RuntimeExecutor::MultiThread(MultiThreadExecutor::new_for_generation(
             options, metrics, work.id, stop,
-          )?))
+          )?)
         }
         #[cfg(not(napi_runtime_os_threads))]
         {
@@ -11151,7 +11589,7 @@ impl RuntimeBackend {
   /// `read` decides whether the sources that live under a lock may wait for
   /// it; the MultiThread scheduler source is an atomic either way.
   fn work_pending(&self, read: PendingRead) -> bool {
-    if self.work.has_active_work(read) {
+    if self.work.has_active_work() {
       return true;
     }
     match &self.executor {
@@ -11524,13 +11962,13 @@ struct RuntimeController {
   pool_workers: AtomicU32,
 }
 
-/// How many pool threads the options run the scheduler on: `worker_threads`
-/// under [`RuntimeFlavor::MultiThread`], 0 under
+/// How many threads the options start with the scheduler: `worker_threads`
+/// plus the wake helper under [`RuntimeFlavor::MultiThread`], 0 under
 /// [`RuntimeFlavor::CurrentThread`], which runs on the host's thread. Expects
-/// validated options, so MultiThread is never below 2.
+/// validated options, so MultiThread is never below 3.
 fn pool_workers_for(options: &RuntimeOptions) -> u32 {
   match options.flavor {
-    RuntimeFlavor::MultiThread => u32::try_from(options.worker_threads).unwrap_or(u32::MAX),
+    RuntimeFlavor::MultiThread => u32::try_from(options.worker_threads + 1).unwrap_or(u32::MAX),
     RuntimeFlavor::CurrentThread => 0,
   }
 }
@@ -13303,13 +13741,17 @@ mod tests {
       state.next_task_id = u64::MAX;
     }
 
-    let exhausted = catch_unwind(AssertUnwindSafe(|| work.try_register_async()));
+    // Task ids are taken when a task's first poll publishes its abort handle.
+    let (_registration, mut guard) = work.try_register_async().unwrap();
+    let exhausted = catch_unwind(AssertUnwindSafe(|| guard.publish_abort()));
     assert!(exhausted.is_err());
-
-    let state = work.state.lock().unwrap();
-    assert_eq!(state.next_task_id, u64::MAX);
-    assert_eq!(state.active, 0);
-    assert!(state.abort_handles.is_empty());
+    {
+      let state = work.state.lock().unwrap();
+      assert_eq!(state.next_task_id, u64::MAX);
+      assert!(state.abort_handles.is_empty());
+    }
+    drop(guard);
+    assert_eq!(work.active(), 0);
   }
 
   /// A waker that records, when its last reference drops, whether `work`'s
@@ -13345,9 +13787,10 @@ mod tests {
   fn register_task_with_state_lock_probe(
     work: &Arc<GenerationWork>,
   ) -> (GenerationWorkGuard, Arc<Mutex<Option<bool>>>) {
-    let (registration, guard) = work
+    let (registration, mut guard) = work
       .try_register_async()
       .expect("an open generation must accept the task");
+    guard.publish_abort();
     let dropped_with_lock_free = Arc::new(Mutex::new(None));
     let waker = Waker::from(Arc::new(GenerationStateLockProbe {
       work: Arc::downgrade(work),
@@ -13391,10 +13834,16 @@ mod tests {
     // state itself. Taking the handles out at close frees it after the lock
     // is released, and a guard retiring later finds nothing to free under it.
     let work = GenerationWork::new();
-    let (registration, guard) = work
+    let (registration, mut guard) = work
       .try_register_async()
       .expect("an open generation must accept the task");
+    guard.publish_abort();
     let task = Abortable::new(std::future::pending::<()>(), registration);
+    // Admitted before the close, first polled after it.
+    let (late_registration, mut late_guard) = work
+      .try_register_async()
+      .expect("an open generation must accept the task");
+    let late_task = Abortable::new(std::future::pending::<()>(), late_registration);
 
     work.close_and_abort();
     assert!(task.is_aborted(), "close must abort the registered task");
@@ -13402,9 +13851,18 @@ mod tests {
       work.state.lock().unwrap().abort_handles.is_empty(),
       "close must take the handles out of the state, not leave them for the guards"
     );
+    assert!(work.try_register_async().is_none());
+    late_guard.publish_abort();
+    assert!(
+      late_task.is_aborted(),
+      "a first poll after close must abort"
+    );
+    assert!(work.state.lock().unwrap().abort_handles.is_empty());
+    drop(late_task);
+    drop(late_guard);
     drop(task);
     drop(guard);
-    assert_eq!(work.state.lock().unwrap().active, 0);
+    assert_eq!(work.active(), 0);
   }
 
   #[cfg(panic = "unwind")]
@@ -16197,7 +16655,7 @@ mod tests {
       "async runtime stopped before the task completed",
       "terminal host failure must settle the original operation as cancelled"
     );
-    assert_eq!(backend.work.state.lock().unwrap().active, 0);
+    assert_eq!(backend.work.active(), 0);
 
     let later_registration = backend
       .work
@@ -16396,7 +16854,7 @@ mod tests {
         futures::executor::block_on(task_b.fallible()).is_none(),
         "B's rejected wake must still cancel B"
       );
-      assert_eq!(backend.work.state.lock().unwrap().active, 0);
+      assert_eq!(backend.work.active(), 0);
       drop(shared);
       done_tx.send(()).unwrap();
     });
@@ -17144,7 +17602,7 @@ mod tests {
         0,
         "B must be parked and unscheduled after its first poll"
       );
-      assert_eq!(backend.work.state.lock().unwrap().active, 1);
+      assert_eq!(backend.work.active(), 1);
 
       // The producer queues one runnable from inside every publication. The
       // publication already owns `dispatch_pending`, so each of those drain
@@ -17220,7 +17678,7 @@ mod tests {
         "B must still be pending: nothing may be dropped on the waker's stack"
       );
       assert_eq!(
-        backend.work.state.lock().unwrap().active,
+        backend.work.active(),
         1,
         "B's generation guard rides with its parked runnable"
       );
@@ -17230,7 +17688,7 @@ mod tests {
       // no drain request, no unregistration.
       backend.wait_until_idle();
       assert!(!executor.has_rejected_work());
-      assert_eq!(backend.work.state.lock().unwrap().active, 0);
+      assert_eq!(backend.work.active(), 0);
       assert_eq!(metrics.queued_runnables.load(Ordering::Relaxed), 0);
       assert!(
         poll_ready_within(&mut task_b, WAIT)
@@ -17366,7 +17824,7 @@ mod tests {
       );
       service(0);
       assert_eq!(metrics.queued_runnables.load(Ordering::Relaxed), 0);
-      assert_eq!(backend.work.state.lock().unwrap().active, 1);
+      assert_eq!(backend.work.active(), 1);
 
       let (queue_one_tx, queue_one_rx) = mpsc::channel::<()>();
       let (queued_tx, queued_rx) = mpsc::channel::<()>();
@@ -17438,7 +17896,7 @@ mod tests {
       let mut task_b = Box::pin(task_b);
       assert!(poll_ready_within(&mut task_b, Duration::ZERO).is_none());
       assert!(!dropped.load(Ordering::SeqCst));
-      assert_eq!(backend.work.state.lock().unwrap().active, 1);
+      assert_eq!(backend.work.active(), 1);
 
       // The ONLY continuation: the host serves the final offer. No submission,
       // no drain request, no unregistration, no shutdown.
@@ -17459,7 +17917,7 @@ mod tests {
       );
       assert_eq!(metrics.queued_runnables.load(Ordering::Relaxed), 0);
       assert_eq!(
-        backend.work.state.lock().unwrap().active,
+        backend.work.active(),
         0,
         "no GenerationWorkGuard may outlive the retirement"
       );
@@ -17568,7 +18026,7 @@ mod tests {
       );
       service(0);
       assert_eq!(metrics.queued_runnables.load(Ordering::Relaxed), 0);
-      assert_eq!(backend.work.state.lock().unwrap().active, 1);
+      assert_eq!(backend.work.active(), 1);
 
       // The wake's publication, its one replacement, and the first retirement
       // offer are lost. The host is healthy from the second offer on, and no
@@ -17605,7 +18063,7 @@ mod tests {
       );
       assert!(dropped.load(Ordering::SeqCst));
       assert_eq!(metrics.queued_runnables.load(Ordering::Relaxed), 0);
-      assert_eq!(backend.work.state.lock().unwrap().active, 0);
+      assert_eq!(backend.work.active(), 0);
       drop(shared);
 
       registry.unregister(registration);
@@ -17728,7 +18186,7 @@ mod tests {
       );
       service(0);
       assert_eq!(metrics.queued_runnables.load(Ordering::Relaxed), 0);
-      assert_eq!(backend.work.state.lock().unwrap().active, 1);
+      assert_eq!(backend.work.active(), 1);
 
       // The wake's publication, its one replacement and every budgeted turn
       // are refused. The delivery right after them is the final offer, and the
@@ -17796,7 +18254,7 @@ mod tests {
       );
       assert!(dropped.load(Ordering::SeqCst));
       assert_eq!(metrics.queued_runnables.load(Ordering::Relaxed), 0);
-      assert_eq!(backend.work.state.lock().unwrap().active, 0);
+      assert_eq!(backend.work.active(), 0);
       drop(shared);
 
       registry.unregister(registration);
@@ -17882,7 +18340,7 @@ mod tests {
       "a submission's own stack is not a waker's: the rejected work must be        cancelled here, because nothing else will"
     );
     assert_eq!(metrics.queued_runnables.load(Ordering::Relaxed), 0);
-    assert_eq!(backend.work.state.lock().unwrap().active, 0);
+    assert_eq!(backend.work.active(), 0);
 
     let mut task = Box::pin(task);
     assert_eq!(
@@ -17936,7 +18394,7 @@ mod tests {
         drain_linger: DEFAULT_DRAIN_LINGER,
         async_lanes: None,
       };
-      let executor = Arc::new(MultiThreadExecutor::new(&options, Arc::clone(&metrics)).unwrap());
+      let executor = MultiThreadExecutor::new(&options, Arc::clone(&metrics)).unwrap();
       let backend =
         RuntimeBackend::from_executor(RuntimeExecutor::MultiThread(Arc::clone(&executor)));
       let generation = backend.generation();
@@ -18022,7 +18480,7 @@ mod tests {
         futures::executor::block_on(task_b.fallible()).is_none(),
         "B's late wake must still cancel B"
       );
-      assert_eq!(backend.work.state.lock().unwrap().active, 0);
+      assert_eq!(backend.work.active(), 0);
       drop(shared);
       done_tx.send(()).unwrap();
     });
@@ -18244,7 +18702,7 @@ mod tests {
     drop_entered_rx
       .recv_timeout(Duration::from_secs(2))
       .expect("terminal dispatch cancellation must destroy the queued blocking capture");
-    let active_during_drop = backend.work.state.lock().unwrap().active;
+    let active_during_drop = backend.work.active();
     let cancellation_blocked = cancel_done_rx.try_recv().is_err();
 
     release_drop_tx.send(()).unwrap();
@@ -18261,11 +18719,11 @@ mod tests {
     );
     assert!(futures::executor::block_on(cancelled).is_err());
     assert!(futures::executor::block_on(pending).is_err());
-    assert_eq!(backend.work.state.lock().unwrap().active, 1);
+    assert_eq!(backend.work.active(), 1);
 
     release_holder_tx.send(()).unwrap();
     holder.join().unwrap();
-    assert_eq!(backend.work.state.lock().unwrap().active, 0);
+    assert_eq!(backend.work.active(), 0);
   }
 
   #[test]
@@ -20008,8 +20466,7 @@ mod tests {
       drain_linger: DEFAULT_DRAIN_LINGER,
       async_lanes: None,
     };
-    let executor =
-      Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+    let executor = MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap();
     let id = executor.id;
     let (tx, rx) = mpsc::sync_channel(1);
 
@@ -20055,7 +20512,7 @@ mod tests {
         drain_linger: DEFAULT_DRAIN_LINGER,
         async_lanes: None,
       };
-      let executor = Arc::new(MultiThreadExecutor::new(&options, metrics).unwrap());
+      let executor = MultiThreadExecutor::new(&options, metrics).unwrap();
 
       let task_count = 2usize;
       // Guarantees every task is being polled on its own pool worker *before*
@@ -20106,18 +20563,18 @@ mod tests {
     // R onto the SAME pool (it lands in worker B's rayon deque) and then
     // cooperatively block_on's R's completion -- so worker B never returns to
     // rayon's scheduler. Worker A's drain frame runs the queues empty and
-    // lingers on its own parker. A producer then publishes one trivial
+    // lingers in its linger slot. A producer then publishes one trivial
     // runnable every ~200us (< the 500us idle budget), stopping only after R
-    // ran. Every wake pops the MOST recently registered parker -- the
-    // lingering drainer, which re-registers on top after each task -- and
-    // every executed task clears the idle deadline, so without a bound on the
-    // frame's TOTAL lingering residence worker A never exits its drain frame,
-    // never returns its thread to rayon, and R (which only an idle rayon
-    // worker can steal) starves indefinitely: producer never stops, worker B
-    // never unparks. The frame residence bound must force the drainer out
-    // through `finish_draining` (exit-and-respawn through rayon's queue is
-    // exactly the interleaving point that lets R run), well inside the
-    // watchdog below.
+    // ran. Every wake claims the lingering drainer (a queue wake tries the
+    // linger slots before the parked-driver registry, and the drainer lingers
+    // again after each task), and every executed task clears the idle
+    // deadline, so without a bound on the frame's TOTAL lingering residence
+    // worker A never exits its drain frame, never returns its thread to
+    // rayon, and R (which only an idle rayon worker can steal) starves
+    // indefinitely: producer never stops, worker B never unparks. The frame
+    // residence bound must force the drainer out through `finish_draining`
+    // (exit-and-respawn through rayon's queue is exactly the interleaving
+    // point that lets R run), well inside the watchdog below.
     use std::sync::mpsc;
 
     for round in 0..3 {
@@ -20131,7 +20588,7 @@ mod tests {
         drain_linger: DEFAULT_DRAIN_LINGER,
         async_lanes: None,
       };
-      let executor = Arc::new(MultiThreadExecutor::new(&options, metrics).unwrap());
+      let executor = MultiThreadExecutor::new(&options, metrics).unwrap();
 
       let r_done = Arc::new(AtomicBool::new(false));
       let give_up = Arc::new(AtomicBool::new(false));
@@ -20139,9 +20596,8 @@ mod tests {
 
       // T1 pins worker A until the cooperative driver (worker B, inside the
       // blocking closure's re-entrant block_on) has parked. Worker A's drain
-      // frame then observes empty queues and starts lingering AFTER the
-      // cooperative driver registered, making the lingering drainer the
-      // most-recently-registered (i.e. wake-preferred) parker.
+      // frame then observes empty queues and lingers while B stays parked, so
+      // every queue wake claims A.
       let t1_executor = Arc::clone(&executor);
       let t1_started = Arc::new(AtomicBool::new(false));
       let t1_started_setter = Arc::clone(&t1_started);
@@ -20180,11 +20636,12 @@ mod tests {
         let _ = done_tx.send(started.elapsed());
       });
 
-      // Wait until both the cooperative driver and the lingering drainer are
-      // registered; if the linger expired first (R already ran), that round
-      // completed without ever reaching the adversarial interleaving.
+      // Wait until the cooperative driver is parked and the lingering drainer
+      // waits in its slot; if the linger expired first (R already ran), that
+      // round completed without ever reaching the adversarial interleaving.
       let arm_deadline = Instant::now() + Duration::from_secs(15);
-      while executor.parked_drivers.count.load(Ordering::SeqCst) != 2
+      while (executor.parked_drivers.count.load(Ordering::SeqCst) != 1
+        || executor.lingerers.waiting_count() != 1)
         && !r_done.load(Ordering::SeqCst)
       {
         assert!(
@@ -20234,53 +20691,41 @@ mod tests {
   #[cfg(napi_runtime_os_threads)]
   #[test]
   #[ignore = "microbenchmark: run explicitly in release mode"]
-  fn parked_drivers_registry_cycle_microbench() {
-    // Isolates the registry traffic of one steady-state linger cycle at
-    // various registry sizes: wake_one pops the LIFO top (O(1)), the woken
-    // drainer deregisters (the entry is already gone, so the position scan
-    // walks the WHOLE vector and fails), then re-registers (push). Also
-    // measures the timeout-path deregister (entry present) and a
-    // wake_one_owner_dependency sweep over dependency-less lingerers.
+  fn linger_slots_cycle_microbench() {
+    // The slot traffic of one steady-state linger cycle with `n` drainers
+    // waiting: a counted wake scans the waiting bits for the slot that
+    // started waiting last and claims it, the woken drainer leaves its slot,
+    // resolves the count and waits again. Also measures the timeout path
+    // (leave unclaimed, wait again).
     for &n in &[8usize, 64, 256] {
-      let registry = ParkedDrivers::default();
-      let parkers: Vec<Arc<DriverParker>> =
-        (0..n).map(|_| Arc::new(DriverParker::default())).collect();
-      for parker in &parkers {
-        registry.register_with_role(parker, true, None);
+      let slots = LingerSlots::new(n);
+      for index in 0..n {
+        slots.register(index);
       }
-      let hot = &parkers[n - 1];
+      let hot = n - 1;
+      let in_flight = AtomicUsize::new(0);
 
       let iters = 2_000_000u32;
       let start = Instant::now();
       for _ in 0..iters {
-        assert!(registry.wake_one());
-        registry.deregister(hot);
-        assert!(hot.consume_permit());
-        registry.register_with_role(hot, true, None);
+        assert!(slots.wake_one(Some(&in_flight)));
+        assert_eq!(slots.deregister(hot), Some(true));
+        in_flight.fetch_sub(1, Ordering::SeqCst);
+        assert!(slots.parker(hot).consume_permit());
+        slots.register(hot);
       }
       let wake_cycle = start.elapsed() / iters;
 
       let start = Instant::now();
       for _ in 0..iters {
-        registry.deregister(hot);
-        registry.register_with_role(hot, true, None);
+        assert_eq!(slots.deregister(hot), None);
+        slots.register(hot);
       }
       let timeout_cycle = start.elapsed() / iters;
 
-      let owner = BlockingOwnerToken {
-        executor_id: u64::MAX,
-        frame: u64::MAX,
-      };
-      let start = Instant::now();
-      for _ in 0..iters {
-        assert!(!registry.wake_one_owner_dependency(owner));
-      }
-      let owner_sweep = start.elapsed() / iters;
-
       eprintln!(
-        "N={n:>3}: wake+failed-deregister+re-register {wake_cycle:?}, \
-         timeout-deregister+re-register {timeout_cycle:?}, \
-         owner-dependency sweep {owner_sweep:?}"
+        "N={n:>3}: claim+leave+wait {wake_cycle:?}, \
+         timeout leave+wait {timeout_cycle:?}"
       );
     }
   }
@@ -20300,7 +20745,7 @@ mod tests {
       drain_linger: DEFAULT_DRAIN_LINGER,
       async_lanes: None,
     };
-    let executor = Arc::new(MultiThreadExecutor::new(&options, metrics).unwrap());
+    let executor = MultiThreadExecutor::new(&options, metrics).unwrap();
 
     let mut output = None;
     let mut future = std::pin::pin!(async {
@@ -20373,7 +20818,7 @@ mod tests {
         drain_linger: DEFAULT_DRAIN_LINGER,
         async_lanes: None,
       };
-      let executor = Arc::new(MultiThreadExecutor::new(&options, metrics).unwrap());
+      let executor = MultiThreadExecutor::new(&options, metrics).unwrap();
 
       // The pool task's inner future is GATED on a oneshot: its first poll on a pool
       // worker registers the gate waker and returns `Pending`. When the releaser sends
@@ -20455,7 +20900,7 @@ mod tests {
         drain_linger: DEFAULT_DRAIN_LINGER,
         async_lanes: None,
       };
-      let executor = Arc::new(MultiThreadExecutor::new(&options, metrics).unwrap());
+      let executor = MultiThreadExecutor::new(&options, metrics).unwrap();
 
       let task_count = 2usize;
       let barrier = Arc::new(Barrier::new(task_count));
@@ -21538,7 +21983,7 @@ mod tests {
         drain_linger: DEFAULT_DRAIN_LINGER,
         async_lanes: None,
       };
-      let executor = Arc::new(MultiThreadExecutor::new(&options, metrics).unwrap());
+      let executor = MultiThreadExecutor::new(&options, metrics).unwrap();
 
       let (tx1, rx1) = oneshot::channel::<usize>();
       let (tx2, rx2) = oneshot::channel::<usize>();
@@ -21595,25 +22040,19 @@ mod tests {
         "D2 must still be parked: its future was never completed"
       );
       // D1's drain frame LINGERS after T1 retires (see `drain`'s idle
-      // linger): its linger parker joins the registry alongside D2 for the
-      // idle budget. The registry count is NON-MONOTONIC here -- it reads 1
-      // in the window between the cooperative parker's wake-deregistration
-      // and the drain frame's linger registration, then 2 while lingering,
-      // then 1 again after expiry -- so a `count == 1` wait can return
-      // during the transient window and prove nothing about the linger.
-      // Observe the lifecycle itself instead, via the test counters that
-      // `drain` maintains: the linger parker must REGISTER, and its idle
-      // budget must EXPIRE (`drain_linger_expiries` is incremented only
-      // after the expiry path deregistered the parker, and no further work
-      // exists to start another episode), after which the registry has
-      // deterministically settled: EXACTLY the untargeted driver D2 remains
-      // (a misrouted wake would have left D1 cooperatively parked instead,
-      // already excluded by the `t1_done` wait above, and a linger parker
-      // stranded in the registry would read 2 here).
-      wait_until(
-        "the retiring drain frame registered its linger parker",
-        || executor.drain_linger_registrations.load(Ordering::SeqCst) >= 1,
-      );
+      // linger). A lingering drainer waits in its linger slot, not in the
+      // parked-driver registry, so the registry count reads 1 (D2) during
+      // and after the linger and proves nothing about it. Observe the
+      // lifecycle itself instead, via the test counters that `drain`
+      // maintains: the drainer must mark its slot waiting, and its idle
+      // budget must EXPIRE (`drain_linger_expiries` is incremented only after
+      // the drainer left its slot, and no further work exists to start
+      // another episode). Then EXACTLY the untargeted driver D2 must remain
+      // parked (a misrouted wake would have left D1 cooperatively parked
+      // instead, already excluded by the `t1_done` wait above).
+      wait_until("the retiring drain frame waited in its linger slot", || {
+        executor.drain_linger_registrations.load(Ordering::SeqCst) >= 1
+      });
       wait_until("the lingering drainer's idle budget expired", || {
         executor.drain_linger_expiries.load(Ordering::SeqCst) >= 1
       });
@@ -21667,7 +22106,7 @@ mod tests {
         drain_linger: DEFAULT_DRAIN_LINGER,
         async_lanes: None,
       };
-      let executor = Arc::new(MultiThreadExecutor::new(&options, metrics).unwrap());
+      let executor = MultiThreadExecutor::new(&options, metrics).unwrap();
 
       // Park the sole worker as a cooperative driver awaiting a gate.
       let (gate_tx, gate_rx) = oneshot::channel::<()>();
@@ -21759,8 +22198,7 @@ mod tests {
       drain_linger: DEFAULT_DRAIN_LINGER,
       async_lanes: None,
     };
-    let executor =
-      Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+    let executor = MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap();
     let ready = Arc::new(AtomicBool::new(false));
     let (entered_tx, entered_rx) = mpsc::channel();
     let (returned_tx, returned_rx) = mpsc::channel();
@@ -21785,13 +22223,13 @@ mod tests {
 
     // The cooperative frame must be PARKED (registered) before the timer task
     // is scheduled, so that schedule's wake targets the frame instead of
-    // spawning a second drainer. A second drainer would later LINGER as a
-    // registered blocking-capable parker, and `wake_one_blocking` prefers the
-    // most recently parked candidate: on a starved runner (observed on the
-    // Windows CI) the linger parker absorbs the blocking wake below, the
-    // drainer services the job, and the frame -- whose exit compensation is
-    // the subject under test -- sleeps in its timer-bounded park until the
-    // 120s heap timer, far past any sane recv bound.
+    // spawning a second drainer. A second drainer would later LINGER, and a
+    // blocking wake claims a lingering drainer before it looks at the
+    // parked-driver registry: on a starved runner (observed on the Windows
+    // CI) the lingering drainer absorbs the blocking wake below, services the
+    // job, and the frame, whose exit compensation is the subject under test,
+    // sleeps in its timer-bounded park until the 120s heap timer, far past
+    // any sane recv bound.
     wait_until("the cooperative frame parked", || {
       executor.parked_drivers.count.load(Ordering::SeqCst) == 1
     });
@@ -21855,8 +22293,7 @@ mod tests {
       drain_linger: DEFAULT_DRAIN_LINGER,
       async_lanes: None,
     };
-    let executor =
-      Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+    let executor = MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap();
     let ran = Arc::new(AtomicBool::new(false));
     let blocking_ran = Arc::clone(&ran);
 
@@ -21869,7 +22306,15 @@ mod tests {
     let blocking = executor.schedule_blocking(move || {
       blocking_ran.store(true, Ordering::SeqCst);
     });
-    assert!(!executor.blocking_queue.lock().unwrap().is_empty());
+    // This test thread is outside the pool, so the wake helper queues the job.
+    let queued_by = Instant::now() + Duration::from_secs(5);
+    while executor.blocking_queue.lock().unwrap().is_empty() {
+      assert!(
+        Instant::now() < queued_by,
+        "the wake helper never queued the job"
+      );
+      std::thread::yield_now();
+    }
 
     executor.stop.begin_shutdown();
     executor.compensate_queued_work_wake(true);
@@ -21966,8 +22411,7 @@ mod tests {
       drain_linger: DEFAULT_DRAIN_LINGER,
       async_lanes: None,
     };
-    let executor =
-      Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+    let executor = MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap();
     let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
 
     // Older work, pushed RAW onto the FIFO (so no drainer is spawned that
@@ -22025,8 +22469,7 @@ mod tests {
       drain_linger: DEFAULT_DRAIN_LINGER,
       async_lanes: None,
     };
-    let executor =
-      Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+    let executor = MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap();
     let observed_owner = Arc::new(Mutex::new(None));
     let observed = Arc::clone(&observed_owner);
     let (runnable, task) = async_task::spawn(
@@ -22077,7 +22520,7 @@ mod tests {
         async_lanes: None,
       };
       let executor =
-        Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+        MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap();
       let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
 
       let p_exec = Arc::clone(&executor);
@@ -22158,8 +22601,7 @@ mod tests {
       drain_linger: DEFAULT_DRAIN_LINGER,
       async_lanes: None,
     };
-    let executor =
-      Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+    let executor = MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap();
     executor
       .active_drainers
       .store(executor.max_drainers, Ordering::SeqCst);
@@ -22215,10 +22657,8 @@ mod tests {
       drain_linger: DEFAULT_DRAIN_LINGER,
       async_lanes: None,
     };
-    let exec1 =
-      Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
-    let exec2 =
-      Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+    let exec1 = MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap();
+    let exec2 = MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap();
     assert_ne!(exec1.id, exec2.id, "executors must get distinct ids");
     exec1
       .active_drainers
@@ -22328,7 +22768,7 @@ mod tests {
         drain_linger: DEFAULT_DRAIN_LINGER,
         async_lanes: None,
       };
-      let executor = Arc::new(MultiThreadExecutor::new(&options, Arc::clone(&metrics)).unwrap());
+      let executor = MultiThreadExecutor::new(&options, Arc::clone(&metrics)).unwrap();
 
       let counter = Arc::new(AtomicU64::new(0));
       let (chain_tx, chain_rx) = mpsc::channel();
@@ -22369,8 +22809,7 @@ mod tests {
       drain_linger: DEFAULT_DRAIN_LINGER,
       async_lanes: None,
     };
-    let executor =
-      Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+    let executor = MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap();
     executor
       .active_drainers
       .store(executor.max_drainers, Ordering::SeqCst);
@@ -22406,17 +22845,16 @@ mod tests {
       drain_linger: DEFAULT_DRAIN_LINGER,
       async_lanes: None,
     };
-    let executor =
-      Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+    let executor = MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap();
     executor
       .active_drainers
       .store(executor.max_drainers, Ordering::SeqCst);
-    let lingerer = Arc::new(DriverParker::default());
-    executor.parked_drivers.register_linger(&lingerer);
+    executor.lingerers.register(0);
+    let lingerer = Arc::clone(executor.lingerers.parker(0));
 
     // Nothing arrives: the spin ends without waking anyone.
     assert!(!executor.spin_for_work(Duration::from_micros(50)));
-    assert_eq!(executor.parked_drivers.count.load(Ordering::SeqCst), 1);
+    assert_eq!(executor.lingerers.waiting_count(), 1);
     assert_eq!(executor.in_flight.load(Ordering::SeqCst), 0);
     assert!(!lingerer.consume_permit());
 
@@ -22426,10 +22864,10 @@ mod tests {
     task.detach();
     executor.injector.push(runnable);
     assert!(executor.spin_for_work(Duration::from_millis(10)));
-    assert_eq!(executor.parked_drivers.count.load(Ordering::SeqCst), 1);
+    assert_eq!(executor.lingerers.waiting_count(), 1);
     assert_eq!(executor.in_flight.load(Ordering::SeqCst), 0);
     assert!(!lingerer.consume_permit());
-    executor.parked_drivers.deregister(&lingerer);
+    assert_eq!(executor.lingerers.deregister(0), None);
     while let Some(runnable) = executor.steal_one() {
       runnable.run();
     }
@@ -22447,8 +22885,7 @@ mod tests {
       drain_linger: DEFAULT_DRAIN_LINGER,
       async_lanes: None,
     };
-    let executor =
-      Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+    let executor = MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap();
     // No drainer may start: the queued runnable below must stay for the spins.
     executor
       .active_drainers
@@ -22505,7 +22942,7 @@ mod tests {
         async_lanes: None,
       };
       let executor =
-        Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+        MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap();
       executor.spin_hit_rate.share.store(0, Ordering::Relaxed);
       let done = Arc::new(AtomicUsize::new(0));
       let total = 400;
@@ -22582,8 +23019,7 @@ mod tests {
       drain_linger: DEFAULT_DRAIN_LINGER,
       async_lanes: None,
     };
-    let executor =
-      Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+    let executor = MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap();
     executor
       .active_drainers
       .store(executor.max_drainers, Ordering::SeqCst);
@@ -22640,8 +23076,7 @@ mod tests {
       drain_linger: DEFAULT_DRAIN_LINGER,
       async_lanes: None,
     };
-    let executor =
-      Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+    let executor = MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap();
     let observed = Arc::new(Mutex::new(None::<Option<BlockingOwnerToken>>));
 
     let _on_pool = OnPoolWorkerGuard::enter(executor.id);
@@ -22769,7 +23204,7 @@ mod tests {
         async_lanes: None,
       };
       let executor =
-        Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+        MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap();
 
       let shared = Arc::new(PingPongShared {
         count: AtomicU64::new(0),
@@ -22849,7 +23284,7 @@ mod tests {
         async_lanes: None,
       };
       let executor =
-        Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+        MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap();
 
       let shared = Arc::new(PingPongShared {
         count: AtomicU64::new(0),
@@ -22914,8 +23349,7 @@ mod tests {
       drain_linger: DEFAULT_DRAIN_LINGER,
       async_lanes: None,
     };
-    let executor =
-      Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+    let executor = MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap();
     let stop = Arc::new(AtomicBool::new(false));
     let scheduler = Arc::clone(&executor);
     let (runnable, task) = async_task::spawn(
@@ -22980,8 +23414,7 @@ mod tests {
       drain_linger: DEFAULT_DRAIN_LINGER,
       async_lanes: None,
     };
-    let executor =
-      Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+    let executor = MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap();
     let stop = Arc::new(AtomicBool::new(false));
     let (queued_tx, queued_rx) = mpsc::channel();
     let (exact_tx, exact_rx) = mpsc::channel();
@@ -23069,8 +23502,7 @@ mod tests {
       drain_linger: DEFAULT_DRAIN_LINGER,
       async_lanes: None,
     };
-    let executor =
-      Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+    let executor = MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap();
 
     let released = Arc::new((Mutex::new(false), Condvar::new()));
     let (blocker_started_tx, blocker_started_rx) = mpsc::channel();
@@ -23216,8 +23648,7 @@ mod tests {
     .validate()
     .expect("production options must reserve a runnable lane");
     assert_eq!((options.worker_threads, options.max_blocking_tasks), (2, 1));
-    let executor =
-      Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+    let executor = MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap();
     let (release_tx, release_rx) = mpsc::channel();
     let (started_tx, started_rx) = mpsc::channel();
     let first = executor.schedule_blocking(move || {
@@ -23304,7 +23735,7 @@ mod tests {
         async_lanes: None,
       };
       let executor =
-        Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+        MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap();
 
       let (child_tx, child_rx) = mpsc::channel::<u64>();
       {
@@ -23385,7 +23816,7 @@ mod tests {
         async_lanes: None,
       };
       let executor =
-        Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+        MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap();
 
       let stop = Arc::new(AtomicBool::new(false));
       let hops = Arc::new(AtomicU64::new(0));
@@ -23480,7 +23911,7 @@ mod tests {
         async_lanes: None,
       };
       let executor =
-        Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+        MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap();
       executor
         .active_drainers
         .store(executor.max_drainers, Ordering::SeqCst);
@@ -23541,7 +23972,7 @@ mod tests {
         async_lanes: None,
       };
       let executor =
-        Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+        MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap();
 
       // Closure spawns a child and BLOCKS on the channel the child must fill.
       // A spare worker exists; only a real FIFO push + wake can reach it.
@@ -23617,7 +24048,7 @@ mod tests {
         drain_linger: DEFAULT_DRAIN_LINGER,
         async_lanes: None,
       };
-      let executor = Arc::new(MultiThreadExecutor::new(&options, metrics).unwrap());
+      let executor = MultiThreadExecutor::new(&options, metrics).unwrap();
 
       let outer_count = 2usize; // saturates max_blocking_tasks
       let barrier = Arc::new(Barrier::new(outer_count));
@@ -23705,8 +24136,7 @@ mod tests {
       drain_linger: DEFAULT_DRAIN_LINGER,
       async_lanes: None,
     };
-    let executor =
-      Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+    let executor = MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap();
     let owners_saturated = Arc::new(Barrier::new(3));
     let (dependency_queued_tx, dependency_queued_rx) = mpsc::channel();
     let begin_lending = Arc::new(Barrier::new(3));
@@ -23806,8 +24236,7 @@ mod tests {
       drain_linger: DEFAULT_DRAIN_LINGER,
       async_lanes: None,
     };
-    let executor =
-      Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+    let executor = MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap();
     let (parked_tx, parked_rx) = mpsc::channel();
     let (release_parked_tx, release_parked_rx) = mpsc::channel();
     executor.pool.spawn(move || {
@@ -23892,8 +24321,7 @@ mod tests {
       drain_linger: DEFAULT_DRAIN_LINGER,
       async_lanes: None,
     };
-    let executor =
-      Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+    let executor = MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap();
     let releases = Arc::new((Mutex::new([false; 2]), Condvar::new()));
     let (job_started_tx, job_started_rx) = mpsc::channel();
     let owner_executor = Arc::clone(&executor);
@@ -24045,8 +24473,7 @@ mod tests {
       drain_linger: DEFAULT_DRAIN_LINGER,
       async_lanes: None,
     };
-    let executor =
-      Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+    let executor = MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap();
     let ran = Arc::new(AtomicBool::new(false));
     let (claim_entered_tx, claim_entered_rx) = mpsc::channel();
     let (release_claim_tx, release_claim_rx) = mpsc::channel();
@@ -24117,8 +24544,7 @@ mod tests {
       drain_linger: DEFAULT_DRAIN_LINGER,
       async_lanes: None,
     };
-    let executor =
-      Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+    let executor = MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap();
     let completed = Arc::new(AtomicUsize::new(0));
 
     for index in 0..DEPENDENCY_COUNT {
@@ -24435,7 +24861,7 @@ mod tests {
         async_lanes: None,
       };
       let executor =
-        Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+        MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap();
       let outer_exec = Arc::clone(&executor);
       let (sibling_started_tx, sibling_started_rx) = mpsc::channel();
       let (release_sibling_tx, release_sibling_rx) = mpsc::channel();
@@ -25336,9 +25762,11 @@ mod tests {
       futures::future::pending::<Result<ContainedTaskOutput<()>, JoinError>>(),
       |_| {},
     );
+    // Only a handle's own pending poll registers the waiter, and that poll
+    // keeps the handle's awaiter.
     drop(JoinHandle(JoinHandleInner::Task {
       task: task.fallible(),
-      awaiter: None,
+      awaiter: Some(PanicContainedWakerCache::new(Waker::noop())),
       dependency: Arc::clone(&dependency),
     }));
     assert!(
@@ -25583,7 +26011,7 @@ mod tests {
         drain_linger: DEFAULT_DRAIN_LINGER,
         async_lanes: None,
       };
-      let executor = Arc::new(MultiThreadExecutor::new(&options, Arc::clone(&metrics)).unwrap());
+      let executor = MultiThreadExecutor::new(&options, Arc::clone(&metrics)).unwrap();
 
       let holder_count = 2usize; // saturates max_blocking_tasks
       let driver_count = 2usize;
@@ -25691,7 +26119,7 @@ mod tests {
         drain_linger: DEFAULT_DRAIN_LINGER,
         async_lanes: None,
       };
-      let executor = Arc::new(MultiThreadExecutor::new(&options, Arc::clone(&metrics)).unwrap());
+      let executor = MultiThreadExecutor::new(&options, Arc::clone(&metrics)).unwrap();
 
       let saturated = Arc::new(Barrier::new(2));
       let release = Arc::new(Barrier::new(2));
@@ -25783,7 +26211,7 @@ mod tests {
         drain_linger: DEFAULT_DRAIN_LINGER,
         async_lanes: None,
       };
-      let executor = Arc::new(MultiThreadExecutor::new(&options, Arc::clone(&metrics)).unwrap());
+      let executor = MultiThreadExecutor::new(&options, Arc::clone(&metrics)).unwrap();
 
       // O and H signal once they each hold a counted slot (cap saturated), then
       // wait so U is queued before O nests. H stays held until the very end.
@@ -25875,10 +26303,8 @@ mod tests {
       drain_linger: DEFAULT_DRAIN_LINGER,
       async_lanes: None,
     };
-    let exec1 =
-      Arc::new(MultiThreadExecutor::new(&opts, Arc::new(RuntimeMetrics::default())).unwrap());
-    let exec2 =
-      Arc::new(MultiThreadExecutor::new(&opts, Arc::new(RuntimeMetrics::default())).unwrap());
+    let exec1 = MultiThreadExecutor::new(&opts, Arc::new(RuntimeMetrics::default())).unwrap();
+    let exec2 = MultiThreadExecutor::new(&opts, Arc::new(RuntimeMetrics::default())).unwrap();
     assert_ne!(exec1.id, exec2.id, "executors must get distinct ids");
 
     let holder_count = opts.max_blocking_tasks;
@@ -26301,10 +26727,8 @@ mod tests {
       drain_linger: DEFAULT_DRAIN_LINGER,
       async_lanes: None,
     };
-    let exec1 =
-      Arc::new(MultiThreadExecutor::new(&opts, Arc::new(RuntimeMetrics::default())).unwrap());
-    let exec2 =
-      Arc::new(MultiThreadExecutor::new(&opts, Arc::new(RuntimeMetrics::default())).unwrap());
+    let exec1 = MultiThreadExecutor::new(&opts, Arc::new(RuntimeMetrics::default())).unwrap();
+    let exec2 = MultiThreadExecutor::new(&opts, Arc::new(RuntimeMetrics::default())).unwrap();
     assert_ne!(exec1.id, exec2.id, "executors must get distinct ids");
 
     // Simulate being on exec1's pool worker for the whole scenario.
@@ -26402,7 +26826,7 @@ mod tests {
       .validate()
       .expect("production MultiThread options must provide a reserve lane");
       let executor =
-        Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+        MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap();
 
       let (tx, rx) = mpsc::channel::<Option<usize>>();
       let (started_tx, started_rx) = mpsc::sync_channel(1);
@@ -26490,13 +26914,7 @@ mod tests {
     });
 
     wait_until("both CurrentThread blocking calls to be accepted", || {
-      backend
-        .work
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .active
-        == 2
+      backend.work.active() == 2
     });
     assert!(
       second_started_rx
@@ -27367,13 +27785,7 @@ mod tests {
         .unwrap();
     });
     wait_until("both CurrentThread blocking calls to be accepted", || {
-      backend
-        .work
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .active
-        == 2
+      backend.work.active() == 2
     });
 
     let (shutdown_tx, shutdown_rx) = mpsc::channel();
@@ -27655,8 +28067,7 @@ mod tests {
       drain_linger: DEFAULT_DRAIN_LINGER,
       async_lanes: None,
     };
-    let executor =
-      Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+    let executor = MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap();
     let spawn = |future: futures::future::BoxFuture<'static, ()>| {
       let scheduler = Arc::clone(&executor);
       let (runnable, task) = async_task::spawn(future, move |r| scheduler.schedule(r));
@@ -28114,9 +28525,10 @@ mod tests {
         .validate_with_rayon_max_threads(Some(MAX_ASYNC_RUNTIME_WORKER_THREADS))
         .expect("options must validate")
     };
-    assert_eq!(pool_workers_for(&validate(multi_thread_options(3))), 3);
+    // The workers plus the wake helper.
+    assert_eq!(pool_workers_for(&validate(multi_thread_options(3))), 4);
     // MultiThread is clamped to at least two lanes.
-    assert_eq!(pool_workers_for(&validate(multi_thread_options(1))), 2);
+    assert_eq!(pool_workers_for(&validate(multi_thread_options(1))), 3);
     // CurrentThread runs on the host's thread: no pool Worker.
     assert_eq!(
       pool_workers_for(&validate(RuntimeOptions {
@@ -28140,7 +28552,7 @@ mod tests {
     controller
       .configure(multi_thread_options(3))
       .expect("configure before the backend exists must succeed");
-    assert_eq!(controller.pool_workers(), 3);
+    assert_eq!(controller.pool_workers(), 4);
 
     controller
       .configure_partial(RuntimeOptionsPatch {
@@ -28148,7 +28560,7 @@ mod tests {
         ..RuntimeOptionsPatch::default()
       })
       .expect("partial configure before the backend exists must succeed");
-    assert_eq!(controller.pool_workers(), 5);
+    assert_eq!(controller.pool_workers(), 6);
 
     controller
       .configure_partial(RuntimeOptionsPatch {
@@ -28156,7 +28568,7 @@ mod tests {
         ..RuntimeOptionsPatch::default()
       })
       .expect("a MultiThread count below two is clamped, not rejected");
-    assert_eq!(controller.pool_workers(), 2);
+    assert_eq!(controller.pool_workers(), 3);
 
     controller
       .configure_partial(RuntimeOptionsPatch {
@@ -28169,7 +28581,7 @@ mod tests {
     controller
       .configure(multi_thread_options(4))
       .expect("configure before the backend exists must succeed");
-    assert_eq!(controller.pool_workers(), 4);
+    assert_eq!(controller.pool_workers(), 5);
 
     // A configure that fails validation changes nothing.
     controller
@@ -28181,7 +28593,7 @@ mod tests {
         ..RuntimeOptionsPatch::default()
       })
       .expect_err("zero workers must be rejected");
-    assert_eq!(controller.pool_workers(), 4);
+    assert_eq!(controller.pool_workers(), 5);
   }
 
   #[test]
@@ -28211,9 +28623,9 @@ mod tests {
     controller
       .configure(multi_thread_options(3))
       .expect("configure before the backend exists must succeed");
-    assert_eq!(controller.pool_workers(), 3);
+    assert_eq!(controller.pool_workers(), 4);
 
-    // Building the backend spawns all three pool threads.
+    // Building the backend spawns the three workers and the wake helper.
     drop(controller.backend());
     assert_eq!(controller.pool_workers(), 0);
 
@@ -29669,12 +30081,7 @@ mod tests {
 
     impl Drop for BlockingDropFuture {
       fn drop(&mut self) {
-        let active = self
-          .work
-          .state
-          .lock()
-          .unwrap_or_else(std::sync::PoisonError::into_inner)
-          .active;
+        let active = self.work.active();
         self
           .entered
           .send((ACTIVE_RUNTIME_GENERATION.with(std::cell::Cell::get), active))
@@ -29795,12 +30202,7 @@ mod tests {
 
     impl Drop for BlockingDrop {
       fn drop(&mut self) {
-        let active = self
-          .work
-          .state
-          .lock()
-          .unwrap_or_else(std::sync::PoisonError::into_inner)
-          .active;
+        let active = self.work.active();
         self
           .entered
           .send((ACTIVE_RUNTIME_GENERATION.with(std::cell::Cell::get), active))
@@ -31563,8 +31965,7 @@ mod tests {
       drain_linger: DEFAULT_DRAIN_LINGER,
       async_lanes: None,
     };
-    let executor =
-      Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+    let executor = MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap();
     let (started_tx, started_rx) = mpsc::channel();
     let (dropped_tx, dropped_rx) = mpsc::channel();
     let handle = executor.schedule_blocking(move || {
@@ -33078,18 +33479,25 @@ mod tests {
 
   #[cfg(napi_runtime_os_threads)]
   #[test]
-  fn work_pending_poll_does_not_wait_for_a_held_generation_lock() {
+  fn generation_work_is_admitted_and_read_without_the_generation_lock() {
+    // The count is an atomic: submitting work and the work-pending poll never
+    // read the generation state lock, so a held one (a crashed thread) blocks
+    // neither and the poll still answers exactly.
     for controller in [
       current_thread_controller("poll-held-generation-lock-ct"),
       multi_thread_controller("poll-held-generation-lock-mt", 2, 1),
     ] {
-      assert_poll_reports_pending_while_held(
-        controller,
-        "the generation state lock",
-        |_, backend| {
-          std::mem::forget(backend.work.state.lock().unwrap());
-        },
-      );
+      let backend = controller.backend();
+      std::mem::forget(backend.work.state.lock().unwrap());
+      assert!(!backend.work.has_active_work());
+      let guard = backend
+        .work
+        .try_register_work()
+        .expect("an open generation must admit work");
+      assert!(backend.work.has_active_work());
+      std::mem::forget(guard);
+      std::mem::forget(backend);
+      std::mem::forget(controller);
     }
   }
 
@@ -33302,7 +33710,7 @@ mod tests {
         drain_linger: DEFAULT_DRAIN_LINGER,
         async_lanes: None,
       };
-      let executor = Arc::new(MultiThreadExecutor::new(&options, Arc::clone(&metrics)).unwrap());
+      let executor = MultiThreadExecutor::new(&options, Arc::clone(&metrics)).unwrap();
 
       let holder_count = options.max_blocking_tasks; // saturates the cap exactly
       let extra_count = 4usize; // beyond-cap jobs that must NOT run while held
@@ -33409,7 +33817,7 @@ mod tests {
         drain_linger: DEFAULT_DRAIN_LINGER,
         async_lanes: None,
       };
-      let executor = Arc::new(MultiThreadExecutor::new(&options, Arc::clone(&metrics)).unwrap());
+      let executor = MultiThreadExecutor::new(&options, Arc::clone(&metrics)).unwrap();
 
       let task_count = 200usize; // > RUNNABLE_BUDGET (64): forces budget re-drain
       let completed = Arc::new(AtomicU64::new(0));
@@ -33487,7 +33895,7 @@ mod tests {
         drain_linger: DEFAULT_DRAIN_LINGER,
         async_lanes: None,
       };
-      let executor = Arc::new(MultiThreadExecutor::new(&options, metrics).unwrap());
+      let executor = MultiThreadExecutor::new(&options, metrics).unwrap();
 
       let scheduler = Arc::clone(&executor);
       let wrapped = async {
@@ -33994,7 +34402,7 @@ mod tests {
         async_lanes: None,
       };
       let executor =
-        Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+        MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap();
 
       let payload = {
         let _on_pool = OnPoolWorkerGuard::enter(executor.id);
@@ -34070,7 +34478,7 @@ mod tests {
         drain_linger: DEFAULT_DRAIN_LINGER,
         async_lanes: None,
       };
-      let executor = Arc::new(MultiThreadExecutor::new(&options, Arc::clone(&metrics)).unwrap());
+      let executor = MultiThreadExecutor::new(&options, Arc::clone(&metrics)).unwrap();
 
       // Park the sole worker as a cooperative driver awaiting a gate (same
       // topology as the miss-compensation test).
@@ -34150,7 +34558,7 @@ mod tests {
         async_lanes: None,
       };
       let executor =
-        Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+        MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap();
 
       let (value_tx, value_rx) = oneshot::channel::<usize>();
       let waker_thread = std::thread::spawn(move || {
@@ -34225,7 +34633,7 @@ mod tests {
         async_lanes: None,
       };
       let executor =
-        Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+        MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap();
 
       // Until the racing job sends this gate, the awaited future is Pending.
       let (gate_tx, gate_rx) = oneshot::channel::<usize>();
@@ -34324,7 +34732,7 @@ mod tests {
         async_lanes: None,
       };
       let executor =
-        Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+        MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap();
       executor
         .active_drainers
         .store(executor.max_drainers, Ordering::SeqCst);
@@ -34420,7 +34828,7 @@ mod tests {
         async_lanes: None,
       };
       let executor =
-        Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+        MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap();
 
       let ready = Arc::new(AtomicBool::new(false));
       let baseline_fingerprint = executor.metrics.progress_fingerprint();
@@ -35550,7 +35958,7 @@ mod tests {
       drain_linger: DEFAULT_DRAIN_LINGER,
       async_lanes: None,
     };
-    Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap())
+    MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap()
   }
 
   /// Local driver registry holding exactly `driver` (the common single-host
@@ -36197,8 +36605,7 @@ mod tests {
       drain_linger: DEFAULT_DRAIN_LINGER,
       async_lanes: None,
     };
-    let executor =
-      Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+    let executor = MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap();
 
     let timer_exec = Arc::clone(&executor);
     let (timer_tx, timer_rx) = mpsc::channel();
@@ -38707,5 +39114,183 @@ mod tests {
       outcome.expect("a concurrent blocking submission must be queued, not rejected"),
       7
     );
+  }
+
+  /// Runs `future` on `executor` as a detached task and returns its first
+  /// runnable, so the caller decides which thread schedules it.
+  #[cfg(napi_runtime_os_threads)]
+  fn task_on(
+    executor: &Arc<MultiThreadExecutor>,
+    future: impl Future<Output = ()> + Send + 'static,
+  ) -> Runnable {
+    let scheduler = Arc::clone(executor);
+    let (runnable, task) = async_task::spawn(future, move |runnable| scheduler.schedule(runnable));
+    task.detach();
+    runnable
+  }
+
+  /// A thread outside the pool that must never lock or wait (a browser main
+  /// thread, where `memory.atomic.wait` traps) schedules, wakes and submits
+  /// blocking work in every scheduler state: no drainer yet, drainers still
+  /// lingering, every drainer gone, a cooperative driver parked. Inside
+  /// `must_not_wait` any lock, wait, parker sleep or Rayon drainer start on
+  /// this thread panics.
+  #[cfg(napi_runtime_os_threads)]
+  #[test]
+  fn a_thread_that_must_not_wait_schedules_and_wakes_without_waiting() {
+    use crate::sync::must_not_wait;
+    let options = RuntimeOptions {
+      flavor: RuntimeFlavor::MultiThread,
+      worker_threads: 2,
+      max_blocking_tasks: 1,
+      thread_name_prefix: "no-wait-wake".to_string(),
+      park_deadline: None,
+      drain_linger: DEFAULT_DRAIN_LINGER,
+      async_lanes: None,
+    };
+    let executor = MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<u32>();
+    let done = |id: u32| {
+      let done_tx = done_tx.clone();
+      async move {
+        done_tx.send(id).unwrap();
+      }
+    };
+    let expect = |ids: std::ops::Range<u32>| {
+      let mut seen = ids.clone().map(|_| false).collect::<Vec<_>>();
+      for _ in ids.clone() {
+        let id = done_rx
+          .recv_timeout(Duration::from_secs(10))
+          .expect("a task scheduled from the no-wait thread never ran");
+        seen[(id - ids.start) as usize] = true;
+      }
+      assert!(seen.into_iter().all(|ran| ran));
+    };
+
+    // No drainer has ever run: the wake helper starts one.
+    let runnable = task_on(&executor, done(0));
+    {
+      let _scope = must_not_wait::enter();
+      runnable.schedule();
+    }
+    expect(0..1);
+
+    // Drainers are lingering, then every one of them is gone.
+    for (round, pause) in [Duration::ZERO, Duration::from_millis(20)]
+      .into_iter()
+      .enumerate()
+    {
+      std::thread::sleep(pause);
+      let base = 1 + 100 * round as u32;
+      let runnables = (base..base + 100)
+        .map(|id| task_on(&executor, done(id)))
+        .collect::<Vec<_>>();
+      {
+        let _scope = must_not_wait::enter();
+        for runnable in runnables {
+          runnable.schedule();
+        }
+      }
+      expect(base..base + 100);
+    }
+
+    // A task waiting for this thread: the wake comes from the no-wait thread.
+    let (tx, rx) = oneshot::channel::<u32>();
+    let waiter_done = done_tx.clone();
+    let runnable = task_on(&executor, async move {
+      waiter_done.send(rx.await.unwrap()).unwrap();
+    });
+    runnable.schedule();
+    std::thread::sleep(Duration::from_millis(20));
+    {
+      let _scope = must_not_wait::enter();
+      tx.send(300).unwrap();
+    }
+    expect(300..301);
+
+    // A cooperative driver parked in `block_on` on a pool worker: the
+    // no-wait thread wakes its future, and schedules work while it is parked.
+    let (tx, rx) = oneshot::channel::<()>();
+    let driver_executor = Arc::clone(&executor);
+    let driver_done = done_tx.clone();
+    let runnable = task_on(&executor, async move {
+      let mut waiting = std::pin::pin!(async move {
+        rx.await.unwrap();
+      });
+      assert!(matches!(
+        driver_executor.block_on(waiting.as_mut()),
+        BlockOnOutcome::Completed
+      ));
+      driver_done.send(400).unwrap();
+    });
+    runnable.schedule();
+    let parked_by = Instant::now() + Duration::from_secs(10);
+    while executor.parked_drivers.count.load(Ordering::SeqCst) == 0 {
+      assert!(
+        Instant::now() < parked_by,
+        "the cooperative driver never parked"
+      );
+      std::thread::yield_now();
+    }
+    let runnable = task_on(&executor, done(401));
+    {
+      let _scope = must_not_wait::enter();
+      runnable.schedule();
+      tx.send(()).unwrap();
+    }
+    expect(400..402);
+
+    // Blocking work from the no-wait thread goes through the wake helper.
+    std::thread::sleep(Duration::from_millis(20));
+    let blocking = {
+      let _scope = must_not_wait::enter();
+      executor.schedule_blocking(|| 500u32)
+    };
+    assert_eq!(futures::executor::block_on(blocking).unwrap(), 500);
+  }
+
+  /// The same for submissions through the runtime: spawning and spawning
+  /// blocking work from a thread that must never lock or wait. Only the
+  /// first submission, which builds the pool, is outside the scope.
+  #[cfg(napi_runtime_os_threads)]
+  #[test]
+  fn a_thread_that_must_not_wait_spawns_without_waiting() {
+    use crate::sync::must_not_wait;
+    let controller = multi_thread_controller("no-wait-spawn", 2, 1);
+    assert_eq!(
+      futures::executor::block_on(controller.spawn(async { 0u32 })).unwrap(),
+      0
+    );
+    for round in 0..50u32 {
+      if round % 10 == 9 {
+        // Let every drainer stop lingering.
+        std::thread::sleep(Duration::from_millis(5));
+      }
+      let (detached_tx, detached_rx) = std::sync::mpsc::channel();
+      let (task, blocking) = {
+        let _scope = must_not_wait::enter();
+        let task = controller
+          .try_spawn(async move { round })
+          .unwrap_or_else(|_| panic!("spawn rejected"));
+        let blocking = controller
+          .try_spawn_blocking(move || round + 1000)
+          .unwrap_or_else(|_| panic!("spawn_blocking rejected"));
+        // Spawned and detached at once, as napi's async exports do.
+        controller
+          .try_spawn(async move {
+            detached_tx.send(round).unwrap();
+          })
+          .unwrap_or_else(|_| panic!("spawn rejected"))
+          .detach();
+        (task, blocking)
+      };
+      assert_eq!(futures::executor::block_on(task).unwrap(), round);
+      assert_eq!(futures::executor::block_on(blocking).unwrap(), round + 1000);
+      assert_eq!(
+        detached_rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+        round
+      );
+    }
+    controller.shutdown().unwrap();
   }
 }
