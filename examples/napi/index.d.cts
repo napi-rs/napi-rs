@@ -1065,6 +1065,16 @@ export declare function asyncReduceBuffer(buf: Buffer): Promise<number>
 
 export declare function asyncResolveArray(inner: number): Promise<unknown[]>
 
+/**
+ * A task that counts its `compute` calls and can fail in `finally`. An already aborted `signal`
+ * must reject it with `AbortError` without computing, and a failing `finally` must be an
+ * uncaught exception whether the signal was aborted or not.
+ */
+export declare function asyncTaskAbortProbe(signal: AbortSignal, failFinally: boolean): Promise<number>
+
+/** How many times an [`async_task_abort_probe`] task has computed in this process. */
+export declare function asyncTaskAbortProbeComputes(): number
+
 export declare function asyncTaskArraybuffer(data: Array<number>): Promise<ArrayBuffer>
 
 /** A task that counts its creation and its drop, for the worker-terminate test. */
