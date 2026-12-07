@@ -41,15 +41,17 @@ impl ToNapiValue for OsString {
 impl FromNapiValue for OsString {
   unsafe fn from_napi_value(env: sys::napi_env, napi_val: sys::napi_value) -> Result<Self> {
     // `string | Buffer | URL`, the same three inputs Node's `PathLike` names.
-    // A WHATWG `file:` URL is handed to `node:url`'s `fileURLToPath` and then
-    // follows the string branch, which is what `fs` does in `toPathIfFileURL`.
+    // A WHATWG URL is handed to `node:url`'s `fileURLToPath` and then follows
+    // the string branch, which is what `fs` does in `toPathIfFileURL`. A URL
+    // that is not `file:` reaches `fileURLToPath` too, so Node's own
+    // `ERR_INVALID_URL_SCHEME` is the error.
     match unsafe { value_type_of(env, napi_val)? } {
       ValueType::String => unsafe { os_string_from_js_string(env, napi_val) },
       ValueType::Object => {
         if unsafe { is_node_buffer(env, napi_val)? } {
           return unsafe { os_string_from_buffer(env, napi_val) };
         }
-        if unsafe { is_whatwg_url(env, napi_val)? } {
+        if unsafe { whatwg_url_protocol(env, napi_val)? }.is_some() {
           let path = unsafe { call_file_url_to_path(env, napi_val)? };
           return unsafe { os_string_from_js_string(env, path) };
         }
@@ -141,6 +143,9 @@ fn invalid_path_arg(received: ValueType) -> Error {
   )
 }
 
+/// A URL passes only when its `protocol` is `file:`, so `Either<PathBuf, T>`
+/// hands an `http:` URL to `T` and `return_if_invalid` returns for it.
+/// `from_napi_value` still takes any URL.
 unsafe fn validate_path_like(
   env: sys::napi_env,
   napi_val: sys::napi_value,
@@ -148,7 +153,7 @@ unsafe fn validate_path_like(
   match unsafe { value_type_of(env, napi_val)? } {
     ValueType::String => Ok(ptr::null_mut()),
     ValueType::Object => {
-      if unsafe { is_node_buffer(env, napi_val)? } || unsafe { is_whatwg_url(env, napi_val)? } {
+      if unsafe { is_node_buffer(env, napi_val)? } || unsafe { is_file_url(env, napi_val)? } {
         Ok(ptr::null_mut())
       } else {
         Err(invalid_path_arg(ValueType::Object))
@@ -227,13 +232,29 @@ unsafe fn is_node_buffer(env: sys::napi_env, napi_val: sys::napi_value) -> Resul
 
 /// Node's `isURL`: a WHATWG `URL` has `href` and `protocol`, and leaves the
 /// legacy `auth` and `path` properties undefined. A legacy `url.Url` has both.
-unsafe fn is_whatwg_url(env: sys::napi_env, napi_val: sys::napi_value) -> Result<bool> {
-  Ok(
-    unsafe { string_property_is_nonempty(env, napi_val, c"href")? }
-      && unsafe { string_property_is_nonempty(env, napi_val, c"protocol")? }
-      && unsafe { property_is_undefined(env, napi_val, c"auth")? }
-      && unsafe { property_is_undefined(env, napi_val, c"path")? },
-  )
+/// Returns the `protocol` string of a URL and `None` for anything else.
+unsafe fn whatwg_url_protocol(
+  env: sys::napi_env,
+  napi_val: sys::napi_value,
+) -> Result<Option<sys::napi_value>> {
+  let href = unsafe { named_property(env, napi_val, c"href")? };
+  if !unsafe { is_nonempty_string(env, href)? } {
+    return Ok(None);
+  }
+  let protocol = unsafe { named_property(env, napi_val, c"protocol")? };
+  if !unsafe { is_nonempty_string(env, protocol)? } {
+    return Ok(None);
+  }
+  let is_url = unsafe { property_is_undefined(env, napi_val, c"auth")? }
+    && unsafe { property_is_undefined(env, napi_val, c"path")? };
+  Ok(is_url.then_some(protocol))
+}
+
+unsafe fn is_file_url(env: sys::napi_env, napi_val: sys::napi_value) -> Result<bool> {
+  match unsafe { whatwg_url_protocol(env, napi_val)? } {
+    Some(protocol) => Ok(unsafe { String::from_napi_value(env, protocol)? } == "file:"),
+    None => Ok(false),
+  }
 }
 
 unsafe fn named_property(
@@ -252,19 +273,14 @@ unsafe fn named_property(
   Ok(property)
 }
 
-unsafe fn string_property_is_nonempty(
-  env: sys::napi_env,
-  napi_val: sys::napi_value,
-  name: &CStr,
-) -> Result<bool> {
-  let property = unsafe { named_property(env, napi_val, name)? };
-  if unsafe { value_type_of(env, property)? } != ValueType::String {
+unsafe fn is_nonempty_string(env: sys::napi_env, napi_val: sys::napi_value) -> Result<bool> {
+  if unsafe { value_type_of(env, napi_val)? } != ValueType::String {
     return Ok(false);
   }
   let mut len = 0;
   check_status!(
-    unsafe { sys::napi_get_value_string_utf8(env, property, ptr::null_mut(), 0, &mut len) },
-    "Failed to read string property length"
+    unsafe { sys::napi_get_value_string_utf8(env, napi_val, ptr::null_mut(), 0, &mut len) },
+    "Failed to read string length"
   )?;
   Ok(len > 0)
 }
