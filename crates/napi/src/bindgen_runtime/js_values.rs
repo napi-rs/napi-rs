@@ -13,7 +13,7 @@ mod bigint;
 mod boolean;
 mod buffer;
 mod class;
-#[cfg(all(feature = "chrono_date", feature = "napi5"))]
+#[cfg(feature = "napi5")]
 mod date;
 mod either;
 mod external;
@@ -45,6 +45,8 @@ pub use arraybuffer::*;
 pub use bigint::*;
 pub use buffer::*;
 pub use class::*;
+#[cfg(feature = "napi5")]
+pub(crate) use date::{create_js_date, js_date_value, validate_js_date};
 pub use either::*;
 pub use external::*;
 pub use function::*;
