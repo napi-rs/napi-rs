@@ -98,6 +98,18 @@ CurrentThread builds.
   execution lane always stays available for runnable futures and timer
   service. There is no hidden reserve worker, and napi never creates fallback
   threads when `spawn_blocking` declines.
+- **Idle spin.** A MultiThread drainer that runs out of work lingers for
+  `RuntimeOptions::drain_linger` (500 us by default) before it gives its
+  worker back. Before it parks, one drainer at a time spins for a tenth of
+  that (at most 100 us), so a push from another thread (the JS thread with a
+  hook result, a file reader) needs no wake. This pays only when work comes
+  during the spin, so the scheduler keeps the share of recent spins that
+  found work, an average weighted toward the last ~8. A drainer spins while
+  that share is at least one half and parks at once below it; every 8th
+  skipped spin still runs, so the share can rise again. Once spins are off
+  only these probes raise it, so the real cutoff is soft, near a 0.7-0.8 hit
+  rate. Fast JS hooks, where almost every spin finds work, keep the spin;
+  slow file reads, where most spins find nothing, mostly skip it.
 - **Lifecycle.** `shutdown` closes admission, waits for the scheduler
   generation to quiesce, JOINS native workers (TLS destructors retire inside
   the barrier), and releases active resources before returning; generation
