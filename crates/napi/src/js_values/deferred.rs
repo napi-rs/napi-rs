@@ -1007,7 +1007,15 @@ impl<Data: ToNapiValue, Resolver: FnOnce(Env) -> Result<Data>> JsDeferred<Data, 
       match DeferredHandleScope::open(env) {
         Some(_scope) => {
           drop(pending);
+          // Unlike the dispatch, nothing here clears the exception state before or after the
+          // settle. An exception already pending (left by the caller, or by the settle-time
+          // callback of an earlier inline settle) is not this promise's: set it aside, so the
+          // settle does not reject with it, and throw it again afterwards.
+          let foreign = crate::async_work::take_pending_exception(env);
           settle_deferred::<Data, Resolver>(env, data);
+          if let Some(exception) = foreign {
+            unsafe { sys::napi_throw(env, exception) };
+          }
           return;
         }
         // No scope, so nothing here may create a `napi_value`. Fall back to the queue: worse,
