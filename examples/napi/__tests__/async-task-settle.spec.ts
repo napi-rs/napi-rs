@@ -1,3 +1,4 @@
+import { createHook } from 'node:async_hooks'
 import { spawnSync } from 'node:child_process'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -245,6 +246,39 @@ test.serial(
       ),
       { name: 'AbortError', message: 'AbortError' },
     )
+    t.is(asyncTaskAbortProbeComputes(), before)
+  },
+)
+
+// `napi_create_async_work` runs `async_hooks` init hooks: JavaScript inside `async_work::run`,
+// after the task was converted and before it is queued.
+test.serial.skipIf(Boolean(process.env.WASI_TEST))(
+  'aborting the signal from an async_hooks init hook rejects the task without computing it',
+  async (t) => {
+    const controller = new AbortController()
+    const before = asyncTaskAbortProbeComputes()
+    let fired = false
+    const hook = createHook({
+      init(_asyncId, type) {
+        // The work's resource name is `undefined`, so its type is the string 'undefined'.
+        if (!fired && type === 'undefined') {
+          fired = true
+          controller.abort()
+        }
+      },
+    })
+    hook.enable()
+    let promise: Promise<number>
+    try {
+      promise = asyncTaskAbortProbe(controller.signal, false)
+    } finally {
+      hook.disable()
+    }
+    t.true(fired)
+    await t.throwsAsync(settledWithin(promise), {
+      name: 'AbortError',
+      message: 'AbortError',
+    })
     t.is(asyncTaskAbortProbeComputes(), before)
   },
 )
