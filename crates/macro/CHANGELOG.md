@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.8.0](https://github.com/napi-rs/napi-rs/compare/napi-derive-v3.7.2...napi-derive-v3.8.0) - 2026-12-07
+
+### Added
+
+- *(napi)* add #[napi(copy)] to accept Copy classes by value ([#3755](https://github.com/napi-rs/napi-rs/pull/3755))
+- #[napi(disposable)], WASI loaders & emnapi beta.5 adoption, single-generic spawn ([#3744](https://github.com/napi-rs/napi-rs/pull/3744))
+
+### Fixed
+
+- *(macro)* stop fabricating &'static method receivers via Box::leak ([#3760](https://github.com/napi-rs/napi-rs/pull/3760))
+
 ## [3.7.2](https://github.com/napi-rs/napi-rs/compare/napi-derive-v3.7.1...napi-derive-v3.7.2) - 2026-11-23
 
 ### Fixed
