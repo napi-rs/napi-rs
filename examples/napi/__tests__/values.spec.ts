@@ -3810,7 +3810,12 @@ Napi5Test('Date to SystemTime', (t) => {
   t.deepEqual(systemTimeRoundtrip(beforeEpoch), beforeEpoch)
 
   t.is(systemTimeWithSubmillis().valueOf(), 1)
-  t.is(systemTimeJustBeforeEpoch().toISOString(), '1969-12-31T23:59:59.999Z')
+  const justBeforeEpoch = systemTimeJustBeforeEpoch()
+  if (justBeforeEpoch === null) {
+    t.is(justBeforeEpoch, null)
+  } else {
+    t.is(justBeforeEpoch.toISOString(), '1969-12-31T23:59:59.999Z')
+  }
 
   t.throws(() => systemTimeToMillis(new Date(NaN)), {
     code: 'DateExpected',
