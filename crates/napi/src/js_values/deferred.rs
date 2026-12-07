@@ -1014,6 +1014,10 @@ impl<Data: ToNapiValue, Resolver: FnOnce(Env) -> Result<Data>> JsDeferred<Data, 
           let foreign = crate::async_work::take_pending_exception(env);
           settle_deferred::<Data, Resolver>(env, data);
           if let Some(exception) = foreign {
+            // `napi_throw` is refused while another exception is pending, so drop one the
+            // settle left (its settle-time callback threw). The first exception wins, as it
+            // would have if the settle had run with it pending.
+            let _ = crate::async_work::take_pending_exception(env);
             unsafe { sys::napi_throw(env, exception) };
           }
           return;
