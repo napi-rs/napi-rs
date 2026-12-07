@@ -120,6 +120,11 @@ fn system_time_with_submillis() -> SystemTime {
 }
 
 #[napi]
+fn system_time_just_before_epoch() -> SystemTime {
+  UNIX_EPOCH - std::time::Duration::from_nanos(500_000)
+}
+
+#[napi]
 fn system_time_out_of_range() -> SystemTime {
   UNIX_EPOCH + std::time::Duration::from_millis(8_640_000_000_000_001)
 }

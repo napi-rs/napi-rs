@@ -2766,6 +2766,8 @@ export declare function sumNums(nums: Array<number>): number
 
 export declare function systemTimeFromMillis(millis: number): Date
 
+export declare function systemTimeJustBeforeEpoch(): Date
+
 export declare function systemTimeOutOfRange(): Date
 
 export declare function systemTimeRoundtrip(input: Date): Date
