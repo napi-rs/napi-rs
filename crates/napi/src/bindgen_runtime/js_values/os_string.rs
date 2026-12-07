@@ -211,14 +211,23 @@ unsafe fn is_node_buffer(env: sys::napi_env, napi_val: sys::napi_value) -> Resul
     return Ok(false);
   }
   // `napi_is_buffer` is true for every `ArrayBufferView` (`Uint8Array`,
-  // `DataView`, …). Node's `PathLike` is only `node::Buffer`, the same check
-  // as `Buffer.isBuffer` (`instanceof Buffer`).
+  // `DataView`, …); emnapi's is `ArrayBuffer.isView(v) || Buffer.isBuffer(v)`.
+  // Node's `fs` accepts any `Uint8Array`, but this accepts only a Node
+  // `Buffer` (what the `PathLike` type names; `instanceof Buffer`, like
+  // `Buffer.isBuffer`), so a plain `Uint8Array` still goes to the `Uint8Array`
+  // type of `Either<PathBuf, Uint8Array>`.
   let mut global = ptr::null_mut();
   check_status!(
     unsafe { sys::napi_get_global(env, &mut global) },
     "Failed to get JavaScript global"
   )?;
   let buffer_ctor = unsafe { named_property(env, global, c"Buffer")? };
+  // Without a global `Buffer` function (a browser WASI host gives emnapi its
+  // `Buffer` without a global one, or a script deleted it) no value is a Node
+  // `Buffer`, and `instanceof` would throw.
+  if unsafe { value_type_of(env, buffer_ctor)? } != ValueType::Function {
+    return Ok(false);
+  }
   let mut is_instance = false;
   unsafe {
     check_js_status(
