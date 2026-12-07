@@ -23,6 +23,8 @@ impl ToTypeDef for NapiType {
       name: self.js_name.to_owned(),
       original_name: Some(self.name.to_string()),
       def: with_type_params(&self.type_params, || {
+        // An alias can name a return, so `PathBuf` and `OsString` stay strings.
+        let _path_form = super::PathJsFormGuard::set(super::PathJsForm::JsString);
         ty_to_ts_type(&self.value, false, false, false).0
       }),
       js_mod: self.js_mod.to_owned(),

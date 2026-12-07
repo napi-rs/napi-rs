@@ -2177,7 +2177,7 @@ mod tests {
     let def = napi.to_type_def().expect("type def").def;
     assert_eq!(
       def,
-      format!("Iterator<Array<string>, Array<{path_like}>, {path_like}>")
+      format!("Iterator<Array<string>, Array<string>, {path_like}>")
     );
 
     let mut async_generator = impl_item("PathAsyncGenerator");
@@ -2185,6 +2185,9 @@ mod tests {
       Some(syn::parse_str("(PathBuf, u32)").expect("tuple must parse"));
     async_generator.async_iterator_next_type =
       Some(syn::parse_str("Vec<PathBuf>").expect("Vec<PathBuf> must parse"));
+    // The return slot is also what `next()` and `return()` resolve to.
+    async_generator.async_iterator_return_type =
+      Some(syn::parse_str("PathBuf").expect("PathBuf must parse"));
     let napi = crate::Napi {
       item: crate::NapiItem::Impl(async_generator),
     };
@@ -2192,9 +2195,44 @@ mod tests {
     assert_eq!(
       def,
       format!(
-        "[Symbol.asyncIterator](): AsyncGenerator<[string, number], void, Array<{path_like}>>"
+        "[Symbol.asyncIterator](): AsyncGenerator<[string, number], string, Array<{path_like}>>"
       )
     );
+  }
+
+  #[test]
+  fn const_and_type_alias_paths_are_strings() {
+    // JavaScript reads an exported constant, and an alias can name a return.
+    let constant = crate::Napi {
+      item: crate::NapiItem::Const(crate::NapiConst {
+        name: syn::Ident::new("PATH_CONST", proc_macro2::Span::call_site()),
+        js_name: "PATH_CONST".to_owned(),
+        type_name: syn::parse_str("PathBuf").expect("PathBuf must parse"),
+        value: syn::parse_str("PathBuf::new()").expect("value must parse"),
+        js_mod: None,
+        comments: vec![],
+        skip_typescript: false,
+        register_name: syn::Ident::new("PATH_CONST", proc_macro2::Span::call_site()),
+      }),
+    };
+    assert_eq!(
+      constant.to_type_def().expect("type def").def,
+      "export const PATH_CONST: string"
+    );
+
+    let alias = crate::Napi {
+      item: crate::NapiItem::Type(crate::NapiType {
+        name: syn::Ident::new("PathAlias", proc_macro2::Span::call_site()),
+        js_name: "PathAlias".to_owned(),
+        type_params: vec![],
+        value: syn::parse_str("Vec<OsString>").expect("Vec<OsString> must parse"),
+        register_name: syn::Ident::new("PathAlias", proc_macro2::Span::call_site()),
+        skip_typescript: false,
+        js_mod: None,
+        comments: vec![],
+      }),
+    };
+    assert_eq!(alias.to_type_def().expect("type def").def, "Array<string>");
   }
 
   fn path_struct_def(kind: crate::NapiStructKind) -> String {

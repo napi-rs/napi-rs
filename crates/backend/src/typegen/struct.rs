@@ -132,6 +132,9 @@ impl ToTypeDef for NapiImpl {
         "void".to_owned()
       };
       let return_type = if let Some(ref ty) = self.iterator_return_type {
+        // `next()` and `return()` results share this slot and JavaScript reads
+        // them, so `PathBuf` and `OsString` stay strings.
+        let _path_form = super::PathJsFormGuard::set(super::PathJsForm::JsString);
         let ty = ty_to_ts_type(ty, false, false, false).0;
         if ty == "undefined" {
           "void".to_owned()
@@ -166,6 +169,8 @@ impl ToTypeDef for NapiImpl {
         "undefined".to_owned()
       };
       let return_type = if let Some(ref ty) = self.async_iterator_return_type {
+        // Read by JavaScript, like the sync iterator's return slot above.
+        let _path_form = super::PathJsFormGuard::set(super::PathJsForm::JsString);
         let ty = ty_to_ts_type(ty, false, false, false).0;
         if ty == "undefined" {
           "void".to_owned()
