@@ -1899,7 +1899,7 @@ __metadata:
   dependencies:
     "@emnapi/core": "npm:2.0.0-beta.6"
     "@emnapi/runtime": "npm:2.0.0-beta.6"
-    "@tybys/wasm-util": "npm:^0.10.3"
+    "@tybys/wasm-util": "npm:^0.11.0"
     buffer: "npm:^6.0.3"
     esbuild: "npm:^0.28.1"
     events: "npm:^3.3.0"
@@ -3626,12 +3626,10 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@tybys/wasm-util@npm:^0.10.3":
-  version: 0.10.5
-  resolution: "@tybys/wasm-util@npm:0.10.5"
-  dependencies:
-    tslib: "npm:^2.4.0"
-  checksum: 10c0/3734c712e0ccc926f319b8965b93208def4e5faaf0124bb5ae540d9919ebfd28a7183d72792a5b002b01e05b0e8c71c78d9432732dbc7f3f2b1de0c407d85e9a
+"@tybys/wasm-util@npm:^0.11.0":
+  version: 0.11.0
+  resolution: "@tybys/wasm-util@npm:0.11.0"
+  checksum: 10c0/58e0a01d25f2cc2a0c775b355c862676cec8a2a1c57afbdfcd388d796a8012a4abebaf7701a26b41c8f16ab368bb3bb06904cd000e51b36de85569f63f415c10
   languageName: node
   linkType: hard
 
