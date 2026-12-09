@@ -1382,6 +1382,54 @@ jobs:
           NODE_OPTIONS: '--max-old-space-size=8192'
           SKIP_UNWIND_TEST: 1
 
+  test-emscripten:
+    runs-on: ubuntu-latest
+    name: Test Emscripten target
+    timeout-minutes: 15
+    needs: audit
+    permissions:
+      contents: read
+    env:
+      EMSDK_VERSION: '6.0.12'
+    steps:
+      - uses: actions/checkout@v7
+      - name: Setup node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: 'yarn'
+          cache-dependency-path: 'yarn.lock'
+      - name: Install
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-emscripten
+      - name: Cache emsdk
+        id: cache-emsdk
+        uses: actions/cache@v6
+        with:
+          path: ~/emsdk
+          key: emsdk-linux-x64-${{ env.EMSDK_VERSION }}
+      - name: Setup emsdk ${{ env.EMSDK_VERSION }}
+        shell: bash
+        run: |
+          if [ "${{ steps.cache-emsdk.outputs.cache-hit }}" != "true" ]; then
+            git clone --depth 1 https://github.com/emscripten-core/emsdk.git "$HOME/emsdk"
+            "$HOME/emsdk/emsdk" install "${EMSDK_VERSION}"
+          fi
+          "$HOME/emsdk/emsdk" activate "${EMSDK_VERSION}"
+          echo "EMSDK=$HOME/emsdk" >> "$GITHUB_ENV"
+      - name: Install dependencies
+        run: yarn install --immutable --mode=skip-build
+      - name: Check napi on wasm32-unknown-emscripten
+        run: >
+          cargo check -p napi --target wasm32-unknown-emscripten
+          --features "napi10,async,tokio_rt,tokio_time,tokio_macros,tokio_io_util,async-runtime,serde-json,latin1,chrono_date,object_indexmap,deferred_trace,web_stream,error_anyhow"
+      - name: Build CLI and run Emscripten E2E tests
+        run: |
+          yarn build
+          node .github/test-emscripten.mjs
+
   test-latest-bun:
     runs-on: ubuntu-latest
     name: Test latest bun
@@ -1476,6 +1524,7 @@ jobs:
       - test-shared-async-runtime-wasi
       - test-node-wasi
       - wasi-sdk
+      - test-emscripten
       - test-latest-bun
     steps:
       # `skipped` is included because a failed `audit` (or a failed
