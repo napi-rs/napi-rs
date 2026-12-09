@@ -1399,7 +1399,6 @@ mod emscripten_hosted_tokio {
   use std::ffi::c_void;
   use std::future::Future;
   use std::io;
-  use std::mem::ManuallyDrop;
   use std::os::fd::{AsRawFd, RawFd};
   use std::rc::{Rc, Weak};
   use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering::Relaxed};
@@ -1490,8 +1489,10 @@ mod emscripten_hosted_tokio {
     }
     for host in DEFERRED.take() {
       if let Some(host) = host.upgrade() {
-        let _ = host.listen(true);
-        host.schedule();
+        if !host.closed.get() {
+          let _ = host.listen(true);
+          host.schedule();
+        }
       }
     }
   }
@@ -1542,9 +1543,10 @@ mod emscripten_hosted_tokio {
     this: Weak<Host>,
     id: Id,
     handle: Handle,
-    rt: RefCell<ManuallyDrop<LocalEventLoop>>,
+    rt: RefCell<Option<LocalEventLoop>>,
     epfd: Option<RawFd>,
     listening: Cell<bool>,
+    closed: Cell<bool>,
     deadline: Cell<Option<(i32, Instant)>>,
     immediate: Cell<Option<i32>>,
     hold: Arc<Hold>,
@@ -1566,9 +1568,10 @@ mod emscripten_hosted_tokio {
         this: this.clone(),
         id,
         handle,
-        rt: RefCell::new(ManuallyDrop::new(rt)),
+        rt: RefCell::new(Some(rt)),
         epfd,
         listening: Cell::new(false),
+        closed: Cell::new(false),
         deadline: Cell::new(None),
         immediate: Cell::new(None),
         hold,
@@ -1586,8 +1589,17 @@ mod emscripten_hosted_tokio {
       F::Output: 'static,
     {
       match self.rt.try_borrow() {
-        Ok(rt) => rt.spawn_local(future),
-        Err(_) => tokio::task::spawn_local(future),
+        Ok(slot) => slot
+          .as_ref()
+          .expect("Cannot spawn on a shut-down EmscriptenEventLoop")
+          .spawn_local(future),
+        Err(_) => {
+          assert!(
+            !self.closed.get(),
+            "Cannot spawn on a shut-down EmscriptenEventLoop"
+          );
+          tokio::task::spawn_local(future)
+        }
       }
     }
 
@@ -1600,9 +1612,41 @@ mod emscripten_hosted_tokio {
 
     fn turn(&self) {
       let _driving = Driving::enter();
-      if let Ok(mut rt) = self.rt.try_borrow_mut() {
-        rt.tick(BATCH);
-        self.after_turn(&rt);
+      if self.closed.get() {
+        return;
+      }
+      if let Ok(mut slot) = self.rt.try_borrow_mut() {
+        if let Some(rt) = slot.as_mut() {
+          rt.tick(BATCH);
+          if self.closed.get() {
+            let rt = slot.take();
+            drop(slot);
+            if let Some(rt) = rt {
+              rt.shutdown_background();
+            }
+          } else {
+            self.after_turn(rt);
+          }
+        }
+      }
+    }
+
+    fn shutdown(&self) {
+      self.closed.set(true);
+      self.disarm();
+      if let Some(id) = self.immediate.take() {
+        // SAFETY: pending immediate id created by `schedule()`.
+        unsafe { emscripten_clear_immediate(id) };
+      }
+      let _ = self.listen(false);
+      self.hold.detach();
+      // If `turn()` currently holds `self.rt`, it observes `self.closed` as
+      // soon as `rt.tick(BATCH)` returns and runs `shutdown_background()` then.
+      if let Ok(mut slot) = self.rt.try_borrow_mut() {
+        if let Some(rt) = slot.take() {
+          drop(slot);
+          rt.shutdown_background();
+        }
       }
     }
 
@@ -1640,13 +1684,16 @@ mod emscripten_hosted_tokio {
     }
 
     fn listen(&self, on: bool) -> io::Result<()> {
+      if on && self.closed.get() {
+        return Ok(());
+      }
       let Some(epfd) = self.epfd else {
         return Ok(());
       };
       if self.listening.get() == on {
         return Ok(());
       }
-      // SAFETY: `epfd` belongs to the live `LocalEventLoop`; removed in `Drop`
+      // SAFETY: `epfd` belongs to the live `LocalEventLoop`; removed in `shutdown()`
       // before `LocalEventLoop` is shut down.
       let rc = unsafe {
         if on {
@@ -1663,10 +1710,10 @@ mod emscripten_hosted_tokio {
     }
 
     fn schedule(&self) {
-      if self.immediate.get().is_some() {
+      if self.closed.get() || self.immediate.get().is_some() {
         return;
       }
-      // SAFETY: `user_data` points to `self`; cleared in `Drop`.
+      // SAFETY: `user_data` points to `self`; cleared in `shutdown()`.
       self.immediate.set(Some(unsafe {
         emscripten_set_immediate(immediate_cb, self.user_data())
       }));
@@ -1702,16 +1749,7 @@ mod emscripten_hosted_tokio {
 
   impl Drop for Host {
     fn drop(&mut self) {
-      self.disarm();
-      if let Some(id) = self.immediate.take() {
-        // SAFETY: pending immediate id created by `schedule()`.
-        unsafe { emscripten_clear_immediate(id) };
-      }
-      let _ = self.listen(false);
-      self.hold.detach();
-      // SAFETY: taken once here in `Drop`.
-      let rt = unsafe { ManuallyDrop::take(self.rt.get_mut()) };
-      rt.shutdown_background();
+      self.shutdown();
     }
   }
 
@@ -1777,7 +1815,7 @@ mod emscripten_hosted_tokio {
     /// Return this thread's ambient event loop, initializing it lazily.
     pub fn ambient() -> Self {
       AMBIENT.with(|slot| {
-        if let Some(loop_ref) = slot.borrow().as_ref() {
+        if let Some(loop_ref) = slot.borrow().as_ref().filter(|l| !l.0.closed.get()) {
           return loop_ref.clone();
         }
         let created = Self::new();
@@ -1797,12 +1835,20 @@ mod emscripten_hosted_tokio {
             .iter()
             .find(|(loop_id, _)| *loop_id == id)
             .and_then(|(_, weak)| weak.upgrade())
+            .filter(|host| !host.closed.get())
         });
         if let Some(host) = task_loop {
           return Self(host);
         }
       }
-      if let Some(entered) = ENTERED.with(|entered| entered.borrow().last().cloned()) {
+      if let Some(entered) = ENTERED.with(|entered| {
+        entered
+          .borrow()
+          .iter()
+          .rev()
+          .find(|loop_ref| !loop_ref.0.closed.get())
+          .cloned()
+      }) {
         return entered;
       }
       Self::ambient()
@@ -1864,9 +1910,20 @@ mod emscripten_hosted_tokio {
   }
 
   pub(super) fn shutdown() {
-    AMBIENT.with(|slot| {
-      slot.borrow_mut().take();
+    let ambient = AMBIENT.with(|slot| slot.borrow_mut().take());
+    if let Some(ambient) = ambient {
+      ambient.0.shutdown();
+    }
+    let live_loops: Vec<Rc<Host>> = LOOPS.with(|loops| {
+      loops
+        .borrow_mut()
+        .drain(..)
+        .filter_map(|(_, weak)| weak.upgrade())
+        .collect()
     });
+    for host in live_loops {
+      host.shutdown();
+    }
     // Release any runtime parked via `create_custom_tokio_runtime` without constructing `RT`.
     if let Some(user_rt) = super::USER_DEFINED_RT
       .get()

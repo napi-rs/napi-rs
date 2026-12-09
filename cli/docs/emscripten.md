@@ -145,7 +145,7 @@ they were explicitly enabled).
    Emscripten's timers, immediates, keepalive, and epoll readiness listeners
    and detaches cleanly on `__napiDispose()` / `dispose()`. For multiplexed
    hosts (such as concurrent Workers requests or per-instance Durable Objects
-   sharing an isolate), use `napi::EmscriptenEventLoop::new()`,
+   sharing an isolate), use `napi::bindgen_prelude::EmscriptenEventLoop::new()`,
    `event_loop.enter(|| ...)`, and `event_loop.spawn_local(...)` to isolate
    each context's loop and keep it alive until its work settles. Does not
    support `target_feature = "atomics"`.

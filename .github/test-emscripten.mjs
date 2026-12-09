@@ -3,7 +3,8 @@
 // Builds a self-contained NAPI-RS addon in a temporary directory against the
 // workspace crates and built CLI, then verifies:
 //   1. Default `node` environment (`--release --strip`):
-//      - `exnref` panic unwinding (`catch_unwind` without poisoning the module)
+//      - Legacy Wasm EH panic unwinding (`catch_unwind` and `#[napi(catch_unwind)]`
+//        without poisoning the module)
 //      - `NODERAWFS` (`std::fs` against the host filesystem)
 //      - `NODERAWSOCKETS` (`std::net::TcpListener` bound through `node:net`)
 //      - `NODE_HOST_ENV` (`std::env::var` reading host `process.env`)
@@ -13,8 +14,9 @@
 //        invalid Wasm rejection, and generated `.d.mts` / `-deferred.d.ts`
 //      - Execution inside a real `workerd` (`Miniflare`) isolate with
 //        `nodejs_compat`
-//   2. Non-node (`environment: "web,worker"`) build:
+//   2. Non-node (`environment: "web,worker"`, opt-in `exnref: true`) build:
 //      - `NODERAWFS`/`NODERAWSOCKETS`/`NODE_HOST_ENV` default off cleanly
+//      - Emits `-browser.js` and `browser.js`
 //      - Execution inside `workerd` (`Miniflare`) without `nodejs_compat`
 
 import assert from 'node:assert/strict'
