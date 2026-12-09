@@ -1455,19 +1455,11 @@ jobs:
             --features async-runtime \
             --dts index.d.cts
           node examples/custom-async-runtime/test-workerd.mjs emscripten
+      # The harness builds this lane itself: the environment changes which
+      # loaders are packaged, so it must come from the NAPI-RS config.
       - name: Test the workerd loader (web,worker,node + exnref, with and without nodejs_compat)
-        run: |
-          node cli/cli.mjs build \
-            --cwd examples/custom-async-runtime \
-            --target wasm32-unknown-emscripten \
-            --platform \
-            --js index.cjs \
-            --no-default-features \
-            --features async-runtime \
-            --dts index.d.cts
-          node examples/custom-async-runtime/test-workerd.mjs emscripten
+        run: node examples/custom-async-runtime/test-workerd.mjs emscripten --environment web,worker,node
         env:
-          NAPI_EMSCRIPTEN_ENVIRONMENT: 'web,worker,node'
           NAPI_EMSCRIPTEN_EXNREF: '1'
       # The experimental hosted Tokio event loop needs tokio-rs/tokio#8479,
       # which is not merged yet. Patch it in only for this check, so nothing

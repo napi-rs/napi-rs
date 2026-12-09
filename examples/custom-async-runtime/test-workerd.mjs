@@ -27,6 +27,18 @@ const napiCli = join(repoDir, 'cli/cli.mjs')
 const mode = process.argv[2] ?? 'wasi'
 assert.ok(mode === 'wasi' || mode === 'emscripten', `Unknown mode: ${mode}`)
 const isEmscripten = mode === 'emscripten'
+// `emscripten --environment <list>` builds the package itself with
+// `napi.wasm.emscripten.environment` set through `--config-path`, since the
+// release commands read the environment only from the config. Without it the
+// harness tests the prebuilt default (`node`) package.
+let emscriptenEnvironment
+if (process.argv[3] !== undefined) {
+  assert.ok(
+    isEmscripten && process.argv[3] === '--environment' && process.argv[4],
+    `Usage: test-workerd.mjs [wasi | emscripten [--environment <list>]]`,
+  )
+  emscriptenEnvironment = process.argv[4]
+}
 const packageName = '@examples/custom-async-runtime'
 const flavor = isEmscripten ? 'wasm32-emscripten' : 'wasm32-wasip1'
 const flavorPackageName = `${packageName}-${flavor}`
@@ -35,10 +47,10 @@ const rootFiles = isEmscripten
   ? ['index.cjs', 'index.d.cts']
   : ['index.cjs', 'index.d.cts', 'browser.js']
 // A default (`node`) Emscripten build needs `nodejs_compat` in workerd. A build
-// whose NAPI_EMSCRIPTEN_ENVIRONMENT includes `worker` must also run without it.
+// whose environment includes `worker` must also run without it.
 const compatibilityFlagSets = !isEmscripten
   ? [[]]
-  : process.env.NAPI_EMSCRIPTEN_ENVIRONMENT?.includes('worker')
+  : emscriptenEnvironment?.split(',').some((entry) => entry.trim() === 'worker')
     ? [[], ['nodejs_compat']]
     : [['nodejs_compat']]
 const maxBuffer = 64 * 1024 * 1024
@@ -149,6 +161,48 @@ function resolvePnpm(packageJson, consumerDir) {
   )
 }
 
+function withEmscriptenEnvironment(napiConfig) {
+  return {
+    ...napiConfig,
+    wasm: {
+      ...napiConfig.wasm,
+      emscripten: {
+        ...napiConfig.wasm?.emscripten,
+        environment: emscriptenEnvironment,
+      },
+    },
+  }
+}
+
+async function buildWithEmscriptenEnvironment() {
+  const packageJson = JSON.parse(
+    await readFile(join(packageDir, 'package.json'), 'utf8'),
+  )
+  const configPath = join(tempDir, 'napi.config.json')
+  await writeFile(
+    configPath,
+    `${JSON.stringify(withEmscriptenEnvironment(packageJson.napi), null, 2)}\n`,
+  )
+  // Same flags as the prebuilt `node` lane in CI.
+  await runNapi([
+    'build',
+    '--cwd',
+    packageDir,
+    '--config-path',
+    configPath,
+    '--target',
+    'wasm32-unknown-emscripten',
+    '--platform',
+    '--js',
+    'index.cjs',
+    '--no-default-features',
+    '--features',
+    'async-runtime',
+    '--dts',
+    'index.d.cts',
+  ])
+}
+
 async function stageRelease(releaseDir) {
   await mkdir(releaseDir, { recursive: true })
   const packageJson = JSON.parse(
@@ -157,6 +211,9 @@ async function stageRelease(releaseDir) {
   packageJson.files = rootFiles
   if (isEmscripten) {
     packageJson.napi.targets = ['wasm32-unknown-emscripten']
+  }
+  if (emscriptenEnvironment) {
+    packageJson.napi = withEmscriptenEnvironment(packageJson.napi)
   }
   await writeFile(
     join(releaseDir, 'package.json'),
@@ -203,6 +260,9 @@ try {
     mkdir(consumerWorkerdDir, { recursive: true }),
   ])
 
+  if (emscriptenEnvironment) {
+    await buildWithEmscriptenEnvironment()
+  }
   const flavorDir = await stageRelease(releaseDir)
   const [flavorTarball, rootTarball, wasmRuntimeTarball] = await Promise.all([
     packPackage(flavorDir, tarballDir),

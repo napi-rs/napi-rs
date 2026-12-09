@@ -35,6 +35,7 @@ import {
   EMNAPI_WASI_SDK_34_LINK_DIR,
   ensureBindingTargetDeclaration,
   generateTypeDef,
+  hasCargoTargetSelection,
   inspectWasiBinaryMemory,
   napiCrossToolchainEnvs,
   resolveNapiCrossHostTriple,
@@ -6217,4 +6218,22 @@ test('emscripten wasm artifacts always carry the platform suffix', (t) => {
       'my-addon.wasm32-emscripten.wasm',
     )
   }
+})
+
+test('hasCargoTargetSelection finds cargo target-selection flags', (t) => {
+  t.false(hasCargoTargetSelection(undefined))
+  t.false(hasCargoTargetSelection(['--locked', '--offline']))
+  t.false(hasCargoTargetSelection(['--', '--bin', 'tool']))
+  for (const flag of [
+    '--lib',
+    '--bins',
+    '--examples',
+    '--tests',
+    '--benches',
+    '--all-targets',
+  ]) {
+    t.true(hasCargoTargetSelection([flag]), flag)
+  }
+  t.true(hasCargoTargetSelection(['--bin', 'tool']))
+  t.true(hasCargoTargetSelection(['--example=demo']))
 })

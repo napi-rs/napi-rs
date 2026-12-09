@@ -112,7 +112,10 @@ Add `wasm32-unknown-emscripten` to `napi.targets` in `package.json`:
 
 `NAPI_EMSCRIPTEN_ENVIRONMENT`, `NAPI_EMSCRIPTEN_EXNREF` and
 `NAPI_EMSCRIPTEN_JSPI` override `environment`, `exnref` and `jspi` for both the
-CLI and `napi-build`. When `exnref` or `tokioHostedEventLoop` needs extra
+CLI and `napi-build`. `napi build` rejects a `NAPI_EMSCRIPTEN_ENVIRONMENT` that
+adds or drops browser support (`web`, `webview` or `worker`) compared to
+`environment`, because `create-npm-dirs`, `artifacts` and `pre-publish` read only
+the config; change `environment` in the config for that. When `exnref` or `tokioHostedEventLoop` needs extra
 rustflags and no `RUSTFLAGS` is set, the CLI sets
 `CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUSTFLAGS`, which makes Cargo ignore
 `[build] rustflags` for this target.

@@ -316,6 +316,32 @@ async function readObservedEmittedCrates(
   }
 }
 
+const CARGO_TARGET_SELECTION_FLAGS = new Set([
+  '--lib',
+  '--bin',
+  '--bins',
+  '--example',
+  '--examples',
+  '--test',
+  '--tests',
+  '--bench',
+  '--benches',
+  '--all-targets',
+])
+
+/** Whether extra cargo args already pick which targets of the package build. */
+export function hasCargoTargetSelection(cargoOptions?: string[]): boolean {
+  for (const option of cargoOptions ?? []) {
+    if (option === '--') {
+      return false
+    }
+    if (CARGO_TARGET_SELECTION_FLAGS.has(option.split('=', 1)[0])) {
+      return true
+    }
+  }
+  return false
+}
+
 export function stripWindowsVerbatimPrefix(path: string): string {
   if (path.length >= 8 && path.slice(0, 8).toUpperCase() === '\\\\?\\UNC\\') {
     return `\\\\${path.slice(8)}`
@@ -2999,6 +3025,15 @@ class Builder {
 
     if (this.binName) {
       args.push('--bin', this.binName)
+    } else if (
+      this.target.platform === 'emscripten' &&
+      this.cdyLibName &&
+      !hasCargoTargetSelection(this.options.cargoOptions)
+    ) {
+      // napi-build's link args (including `-o <lib>.mjs`) also reach the
+      // package's bin targets; build only the lib so a bin cannot overwrite
+      // the addon.
+      args.push('--lib')
     }
 
     if (args.length) {
@@ -3445,11 +3480,21 @@ class Builder {
       if (/^(?:0|false|no)$/i.test(raw)) return false
       return undefined
     }
+    const configEnvironment = config?.environment?.trim() || 'node'
+    const envEnvironment = process.env.NAPI_EMSCRIPTEN_ENVIRONMENT?.trim()
+    // create-npm-dirs, artifacts and pre-publish only read the config, so an
+    // override must not change which loaders (`-browser.js`) the build emits.
+    if (
+      envEnvironment &&
+      emscriptenEnvironmentSupportsBrowser(envEnvironment) !==
+        emscriptenEnvironmentSupportsBrowser(configEnvironment)
+    ) {
+      throw new Error(
+        `NAPI_EMSCRIPTEN_ENVIRONMENT=${envEnvironment} changes browser support from napi.wasm.emscripten.environment (${configEnvironment}), so the release commands would package different files than this build emits. Set \`napi.wasm.emscripten.environment\` to ${JSON.stringify(envEnvironment)} in the NAPI-RS config instead.`,
+      )
+    }
     return {
-      environment:
-        process.env.NAPI_EMSCRIPTEN_ENVIRONMENT?.trim() ||
-        config?.environment?.trim() ||
-        'node',
+      environment: envEnvironment || configEnvironment,
       exnref: envFlag('NAPI_EMSCRIPTEN_EXNREF') ?? config?.exnref === true,
       jspi: envFlag('NAPI_EMSCRIPTEN_JSPI') ?? config?.jspi === true,
     }
