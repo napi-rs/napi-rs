@@ -1620,10 +1620,22 @@ export function collectStaleWasiBuildOutputNames(
   return staleNames
 }
 
+/**
+ * Whether a custom section only carries debug info: DWARF or the `name`
+ * section. The released WASI module drops both; see `copyArtifact`.
+ */
+export function isWasmDebugSection(sectionName: string) {
+  return sectionName === 'name' || sectionName.startsWith('.debug_')
+}
+
 export function removeWasmCustomSection(
   binary: Uint8Array,
-  sectionName: string,
+  sectionName: string | ((name: string) => boolean),
 ): Uint8Array {
+  const matches =
+    typeof sectionName === 'string'
+      ? (name: string) => name === sectionName
+      : sectionName
   if (
     binary.length < 8 ||
     binary[0] !== 0x00 ||
@@ -1656,10 +1668,11 @@ export function removeWasmCustomSection(
       if (nameEnd > sectionEnd) {
         throw new Error('Invalid WebAssembly custom section name')
       }
-      shouldRemove =
+      shouldRemove = matches(
         Buffer.from(binary.subarray(nameSize.nextOffset, nameEnd)).toString(
           'utf8',
-        ) === sectionName
+        ),
+      )
     }
 
     if (shouldRemove) {
@@ -4113,7 +4126,25 @@ class Builder {
             )
           }
         }
-        await copyFileAtomic(wasmSrc, dest)
+        // Like the WASI flow: a build with debug info ships the module
+        // without DWARF and names, and keeps the full one as `.debug.wasm`.
+        const wasmBinary = await readFileAsync(wasmSrc)
+        const releaseWasmBinary = removeWasmCustomSection(
+          wasmBinary,
+          isWasmDebugSection,
+        )
+        if (releaseWasmBinary === wasmBinary) {
+          await copyFileAtomic(wasmSrc, dest)
+          retiredArtifactPaths.add(
+            join(
+              this.finalOutputDir,
+              destName.replace(/\.wasm$/, '.debug.wasm'),
+            ),
+          )
+        } else {
+          await writeFileAtomic(debugDest!, wasmBinary)
+          await writeFileAtomic(dest, releaseWasmBinary)
+        }
         artifactReplaced = true
         const glueDest = dest.replace(/\.wasm$/, '.mjs')
         const rawGlue = await readFileAsync(glueSrc, 'utf8')

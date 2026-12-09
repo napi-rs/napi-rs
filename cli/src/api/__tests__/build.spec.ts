@@ -37,9 +37,11 @@ import {
   generateTypeDef,
   hasCargoTargetSelection,
   inspectWasiBinaryMemory,
+  isWasmDebugSection,
   napiCrossToolchainEnvs,
   resolveNapiCrossHostTriple,
   prepareWasiBindingTypeDef,
+  removeWasmCustomSection,
   resolveBuildFormat,
   resolveEmscriptenMemoryBytes,
   resolveWasmMemory,
@@ -6236,6 +6238,31 @@ exit 0
     }
   },
 )
+
+test('removeWasmCustomSection drops the debug sections of a module', (t) => {
+  const customSection = (name: string) => [
+    0,
+    name.length + 2,
+    name.length,
+    ...Buffer.from(name),
+    0xaa,
+  ]
+  const header = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
+  const module = Uint8Array.from([
+    ...header,
+    ...customSection('.debug_info'),
+    ...customSection('producers'),
+    ...customSection('name'),
+    ...customSection('.debug_line'),
+  ])
+  t.deepEqual(
+    removeWasmCustomSection(module, isWasmDebugSection),
+    Uint8Array.from([...header, ...customSection('producers')]),
+  )
+  // a module without debug info comes back as is
+  const release = Uint8Array.from([...header, ...customSection('producers')])
+  t.is(removeWasmCustomSection(release, isWasmDebugSection), release)
+})
 
 test('emscripten wasm artifacts always carry the platform suffix', (t) => {
   const target = parseTriple('wasm32-unknown-emscripten')

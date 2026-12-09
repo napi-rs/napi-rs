@@ -136,6 +136,7 @@ napi build --platform --release --target wasm32-unknown-emscripten
 The build emits:
 
 - `<binaryName>.wasm32-emscripten.wasm` — compiled WebAssembly module
+- `<binaryName>.wasm32-emscripten.debug.wasm` — the same module with its DWARF and names, only when the profile has debug info (the `.wasm` above ships without them, as on WASI)
 - `<binaryName>.wasm32-emscripten.mjs` — Emscripten ES6 modular glue factory
 - `<binaryName>.emscripten.mjs` / `.d.mts` — Node.js ESM loader (top-level `await`, exporting `__napiModule` and `__napiDispose`)
 - `<binaryName>.emscripten-browser.js` and `browser.js` — browser ESM loaders (emitted only when `environment` includes `web`, `webview`, or `worker`, since the default `'node'` build strips browser glue)
