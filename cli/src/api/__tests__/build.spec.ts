@@ -41,6 +41,7 @@ import {
   resolveNapiCrossHostTriple,
   prepareWasiBindingTypeDef,
   resolveBuildFormat,
+  resolveEmscriptenMemoryBytes,
   resolveWasmMemory,
   resolveWasmStackSize,
   selectEmnapiLinkDir,
@@ -4383,6 +4384,37 @@ test('resolveWasmMemory gives the threadless flavor its own floor', (t) => {
   t.is(
     resolveWasmMemory({ threadlessInitialMemory: 1027 }, true).initialMemory,
     undefined,
+  )
+})
+
+test('resolveEmscriptenMemoryBytes takes the threadless initial memory', (t) => {
+  t.deepEqual(resolveEmscriptenMemoryBytes(undefined), {
+    initialMemory: undefined,
+    maximumMemory: undefined,
+  })
+  // the threaded size is only the fallback
+  t.deepEqual(resolveEmscriptenMemoryBytes({ initialMemory: 16384 }), {
+    initialMemory: 16384 * 65536,
+    maximumMemory: undefined,
+  })
+  t.deepEqual(
+    resolveEmscriptenMemoryBytes({
+      initialMemory: 16384,
+      threadlessInitialMemory: 128,
+      maximumMemory: 65536,
+    }),
+    { initialMemory: 128 * 65536, maximumMemory: 65536 * 65536 },
+  )
+  t.throws(
+    () =>
+      resolveEmscriptenMemoryBytes({
+        threadlessInitialMemory: 2048,
+        maximumMemory: 1024,
+      }),
+    {
+      message:
+        'napi.wasm.threadlessInitialMemory (2048 pages) must not exceed napi.wasm.maximumMemory (1024 pages)',
+    },
   )
 })
 

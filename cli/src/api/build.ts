@@ -1265,6 +1265,28 @@ export function resolveWasmMemory(
   }
 }
 
+/**
+ * The `-sINITIAL_MEMORY` and `-sMAXIMUM_MEMORY` bytes of an Emscripten build.
+ * It runs on one thread with a growable memory, like the threadless WASI
+ * loaders, so `napi.wasm.threadlessInitialMemory` comes before
+ * `napi.wasm.initialMemory`, which is sized for the threaded pool.
+ */
+export function resolveEmscriptenMemoryBytes(
+  wasm: NapiConfig['wasm'],
+): ResolvedWasmMemory {
+  const { initialMemory, maximumMemory } = resolveWasmMemory(wasm, false)
+  return {
+    initialMemory:
+      initialMemory === undefined
+        ? undefined
+        : initialMemory * WASM32_PAGE_BYTES,
+    maximumMemory:
+      maximumMemory === undefined
+        ? undefined
+        : maximumMemory * WASM32_PAGE_BYTES,
+  }
+}
+
 export function resolveWasmStackSize(
   wasm: NapiConfig['wasm'],
   hasThreads: boolean,
@@ -3717,16 +3739,19 @@ class Builder {
       )
     }
     this.envs.NAPI_EMSCRIPTEN_JSPI = settings.jspi ? '1' : '0'
-    if (this.config.wasm?.initialMemory !== undefined) {
+    const { initialMemory, maximumMemory } = resolveEmscriptenMemoryBytes(
+      this.config.wasm,
+    )
+    if (initialMemory !== undefined) {
       this.setEnvIfNotExists(
         'NAPI_EMSCRIPTEN_INITIAL_MEMORY',
-        String(this.config.wasm.initialMemory * 65536),
+        String(initialMemory),
       )
     }
-    if (this.config.wasm?.maximumMemory !== undefined) {
+    if (maximumMemory !== undefined) {
       this.setEnvIfNotExists(
         'NAPI_EMSCRIPTEN_MAXIMUM_MEMORY',
-        String(this.config.wasm.maximumMemory * 65536),
+        String(maximumMemory),
       )
     }
 

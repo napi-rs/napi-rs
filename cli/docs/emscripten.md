@@ -120,6 +120,13 @@ rustflags and no `RUSTFLAGS` is set, the CLI sets
 `CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUSTFLAGS`, which makes Cargo ignore
 `[build] rustflags` for this target.
 
+The build runs on one thread and grows its memory on demand, like the
+threadless WASI loaders. So `-sINITIAL_MEMORY` comes from
+`napi.wasm.threadlessInitialMemory` (or `napi.wasm.initialMemory` when it is
+not set), and `-sMAXIMUM_MEMORY` from `napi.wasm.maximumMemory`, all in 64 KiB
+pages. `NAPI_EMSCRIPTEN_INITIAL_MEMORY` and `NAPI_EMSCRIPTEN_MAXIMUM_MEMORY`
+(in bytes) override them.
+
 ## Building
 
 ```bash

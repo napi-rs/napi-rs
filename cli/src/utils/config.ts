@@ -176,7 +176,8 @@ export interface UserNapiConfig {
     /**
      * Initial linear memory, in 64 KiB pages, for the **threadless**
      * (`wasm32-wasip1`) loaders only: the Node CJS loader, the browser loader
-     * and the deferred `./workerd` loader.
+     * and the deferred `./workerd` loader. The single-threaded
+     * `wasm32-unknown-emscripten` build uses it too.
      *
      * The threaded loaders allocate one `shared: true` memory that every
      * wasi-threads worker maps, so every worker stack and every thread's
