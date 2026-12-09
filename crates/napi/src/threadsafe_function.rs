@@ -912,8 +912,19 @@ unsafe extern "C" fn call_js_cb<
 ) where
   R: 'static + FnMut(ThreadsafeCallContext<T>) -> Result<V>,
 {
-  // env and/or callback can be null when shutting down
+  // env and/or callback are null when the threadsafe function is torn down
+  // (aborted, or its env is) with calls still queued: Node-API hands back the
+  // data of each such call, which is ours to free.
   if raw_env.is_null() || js_callback.is_null() {
+    unsafe {
+      if CalleeHandled {
+        drop(Box::<
+          Result<ThreadsafeFunctionCallJsBackData<T, Return>, ErrorStatus>,
+        >::from_raw(data.cast()));
+      } else {
+        drop(Box::<ThreadsafeFunctionCallJsBackData<T, Return>>::from_raw(data.cast()));
+      }
+    }
     return;
   }
 

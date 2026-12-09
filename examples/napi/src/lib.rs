@@ -144,6 +144,7 @@ mod symbol;
 mod task;
 mod threadsafe_function;
 mod transparent;
+mod tsfn_teardown_queued;
 mod r#type;
 mod type_tag;
 mod typed_array;
