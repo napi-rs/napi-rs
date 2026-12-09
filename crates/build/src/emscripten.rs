@@ -347,6 +347,11 @@ fn read_emnapi_version(dist_dir: &Path) -> String {
     .to_string()
 }
 
+/// An emcc `--js-library` that fails the link with `message`.
+fn failing_js_library(message: &str) -> String {
+  format!("throw new Error({message:?});\n")
+}
+
 fn find_emnapi_dist_dir(emnapi_link_dir: &Path) -> Option<PathBuf> {
   // Expected layout inside the `emnapi` npm package:
   //   <emnapi>/lib/wasm32-emscripten  ->  <emnapi>/dist
@@ -472,11 +477,20 @@ pub(crate) fn setup(stack_size: Option<u32>) {
     println!("cargo:rustc-link-arg=-Wl,--export-if-defined={symbol}");
   }
 
-  let emnapi_link_dir = PathBuf::from(env_var_non_empty("EMNAPI_LINK_DIR").unwrap_or_else(|| {
-    panic!(
-      "EMNAPI_LINK_DIR must be set for wasm32-unknown-emscripten. `napi build` sets it; for a plain cargo build, set it to <emnapi>/lib/wasm32-emscripten ({EMNAPI_REQUIREMENT})"
+  let Some(emnapi_link_dir) = env_var_non_empty("EMNAPI_LINK_DIR").map(PathBuf::from) else {
+    // `cargo check`, clippy and rust-analyzer never link, so they work without emnapi. A link
+    // fails in emcc with this message instead.
+    let library = out_dir.join("emnapi-link-dir-missing.js");
+    fs::write(
+      &library,
+      failing_js_library(&format!(
+        "EMNAPI_LINK_DIR must be set for wasm32-unknown-emscripten. `napi build` sets it; for a plain cargo build, set it to <emnapi>/lib/wasm32-emscripten ({EMNAPI_REQUIREMENT})"
+      )),
     )
-  }));
+    .unwrap_or_else(|e| panic!("failed to write {}: {e}", library.display()));
+    println!("cargo:rustc-link-arg=--js-library={}", library.display());
+    return;
+  };
   let dist_dir = find_emnapi_dist_dir(&emnapi_link_dir).unwrap_or_else(|| {
     panic!(
       "library_napi.js not found in {}/../../dist or $EMNAPI_PACKAGE_DIR/dist ({EMNAPI_REQUIREMENT})",
@@ -686,6 +700,14 @@ mod tests {
     assert_eq!(
       resolve_out_js_path(Some(cli_out), Some("my-addon"), "shared-dep", out_dir),
       (out_dir.join("shared_dep.mjs"), false)
+    );
+  }
+
+  #[test]
+  fn failing_js_library_quotes_the_message() {
+    assert_eq!(
+      failing_js_library("set `X` to \"a\\b\""),
+      "throw new Error(\"set `X` to \\\"a\\\\b\\\"\");\n"
     );
   }
 
