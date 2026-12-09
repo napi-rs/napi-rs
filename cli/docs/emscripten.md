@@ -36,8 +36,10 @@ Compared to `wasm32-wasip1`, the Emscripten target provides:
 
 2. Install and activate the Emscripten SDK (`emsdk`) so `emcc` is on `PATH` (or
    set `EMSDK` to your emsdk root directory). Emscripten 6.0.12 or later is
-   recommended (required for the default `-sNODERAWSOCKETS=1` setting; pass
-   `"nodeRawSockets": false` on older Emscripten releases).
+   recommended (required for the default `-sNODERAWSOCKETS=1` setting;
+   `-sNODE_HOST_ENV=1` requires Emscripten 4.0.21+. Set `"nodeRawSockets": false`
+   — and `"nodeHostEnv": false` on Emscripten older than 4.0.21 — when building
+   with older Emscripten releases).
 
 3. Call `napi_build::setup()` (or `napi_build::setup_with(...)`) from your
    crate's `build.rs`, and include `@emnapi/runtime` in your dependencies.
@@ -73,16 +75,16 @@ Add `wasm32-unknown-emscripten` to `napi.targets` in `package.json`:
 
 ### Options under `napi.wasm.emscripten`
 
-| Option                 | Default                                   | Description                                                                                                                                                                                                  |
-| ---------------------- | ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `environment`          | `'node'`                                  | Passed to `-sENVIRONMENT=...`. Defaults to `'node'` (covering Node.js and Cloudflare Workers with `nodejs_compat`). Set `'web,worker'` for pure browser builds.                                              |
-| `stackSizeBytes`       | `1048576` (1 MiB)                         | Linear-memory stack size (`-sSTACK_SIZE`) in bytes. Must be a positive 16-byte multiple below 4 GiB. Emscripten's default 64 KiB is too small for typical Rust async state machines.                         |
-| `exnref`               | `true`                                    | Enables standard `exnref` Wasm exception handling (`-C llvm-args=-wasm-use-legacy-eh=false`, `-fwasm-exceptions`, `-sWASM_LEGACY_EXCEPTIONS=0`, `-sBINARYEN_EXTRA_PASSES=--translate-to-exnref`).            |
-| `nodeRawFs`            | `true` when `environment` includes `node` | Enables `-sNODERAWFS=1` to map Rust `std::fs` directly onto `node:fs`.                                                                                                                                       |
-| `nodeRawSockets`       | `true` when `environment` includes `node` | Enables `-sNODERAWSOCKETS=1` to map POSIX sockets and `epoll` directly onto `node:net` (requires Emscripten 6.0.12+).                                                                                        |
-| `nodeHostEnv`          | `true` when `environment` includes `node` | Enables `-sNODE_HOST_ENV=1` to expose host `process.env` through POSIX `environ` (`std::env`).                                                                                                               |
-| `jspi`                 | `false`                                   | Enables `-sJSPI=1` (JavaScript Promise Integration).                                                                                                                                                         |
-| `tokioHostedEventLoop` | `false`                                   | Passes `--cfg=tokio_unstable --cfg=napi_unstable_emscripten_tokio` so `napi` drives `#[napi] async fn` and `napi::spawn` through a hosted Tokio `LocalEventLoop` (`Builder::build_hosted_local_event_loop`). |
+| Option                 | Default                               | Description                                                                                                                                                                                                  |
+| ---------------------- | ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `environment`          | `'node'`                              | Passed to `-sENVIRONMENT=...`. Defaults to `'node'` (covering Node.js and Cloudflare Workers with `nodejs_compat`). Set `'web,worker'` for pure browser builds.                                              |
+| `stackSizeBytes`       | `1048576` (1 MiB)                     | Linear-memory stack size (`-sSTACK_SIZE`) in bytes. Must be a positive 16-byte multiple below 4 GiB. Emscripten's default 64 KiB is too small for typical Rust async state machines.                         |
+| `exnref`               | `true`                                | Enables standard `exnref` Wasm exception handling (`-C llvm-args=-wasm-use-legacy-eh=false`, `-fwasm-exceptions`, `-sWASM_LEGACY_EXCEPTIONS=0`, `-sBINARYEN_EXTRA_PASSES=--translate-to-exnref`).            |
+| `nodeRawFs`            | `true` when `environment` is `'node'` | Enables `-sNODERAWFS=1` to map Rust `std::fs` directly onto `node:fs`.                                                                                                                                       |
+| `nodeRawSockets`       | `true` when `environment` is `'node'` | Enables `-sNODERAWSOCKETS=1` to map POSIX sockets and `epoll` directly onto `node:net` (requires Emscripten 6.0.12+).                                                                                        |
+| `nodeHostEnv`          | `true` when `environment` is `'node'` | Enables `-sNODE_HOST_ENV=1` to expose host `process.env` through POSIX `environ` (`std::env`; requires Emscripten 4.0.21+).                                                                                  |
+| `jspi`                 | `false`                               | Enables `-sJSPI=1` (JavaScript Promise Integration).                                                                                                                                                         |
+| `tokioHostedEventLoop` | `false`                               | Passes `--cfg=tokio_unstable --cfg=napi_unstable_emscripten_tokio` so `napi` drives `#[napi] async fn` and `napi::spawn` through a hosted Tokio `LocalEventLoop` (`Builder::build_hosted_local_event_loop`). |
 
 ## Building
 
@@ -124,7 +126,9 @@ export default {
 With the default `node` environment (`NODERAWFS`, `NODERAWSOCKETS`,
 `NODE_HOST_ENV`), enable `nodejs_compat` in your `wrangler.toml` /
 `wrangler.jsonc`. For Workers without `nodejs_compat` or browser-only builds,
-set `"environment": "web,worker"` under `napi.wasm.emscripten`.
+set `"environment": "web,worker"` under `napi.wasm.emscripten` (and omit
+`nodeRawFs`, `nodeRawSockets`, and `nodeHostEnv`, or set them to `false`, if
+they were explicitly enabled).
 
 ## Async execution on Emscripten
 

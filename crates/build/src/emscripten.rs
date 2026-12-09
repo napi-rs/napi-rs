@@ -27,6 +27,7 @@ const OPTIONAL_EXPORTS: &[&str] = &[
   "napi_prepare_wasm_env_cleanup_begin",
   "napi_prepare_wasm_env_cleanup_finish",
   "napi_wasm_env_cleanup_pending",
+  "napi_wasm_runtime_work_pending",
   "napi_wasm_async_work_pending",
   "napi_wasm_cancel_pending_async_work",
 ];
@@ -52,8 +53,12 @@ fn env_flag_disabled(name: &str) -> bool {
   )
 }
 
-fn environment_includes_node(environment: &str) -> bool {
-  environment.split(',').any(|entry| entry.trim() == "node")
+fn environment_is_node_only(environment: &str) -> bool {
+  let mut entries = environment
+    .split(',')
+    .map(str::trim)
+    .filter(|entry| !entry.is_empty());
+  matches!(entries.next(), Some("node")) && entries.next().is_none()
 }
 
 fn resolve_bool_flag(name: &str, default_value: bool) -> bool {
@@ -340,15 +345,18 @@ pub(crate) fn setup(stack_size: Option<u32>) {
 
   let environment = env_var_non_empty("NAPI_EMSCRIPTEN_ENVIRONMENT")
     .unwrap_or_else(|| DEFAULT_ENVIRONMENT.to_string());
-  let includes_node = environment_includes_node(&environment);
+  let node_only = environment_is_node_only(&environment);
   // Enable Emscripten's Node host integration flags (`NODERAWFS`,
-  // `NODERAWSOCKETS`, `NODE_HOST_ENV`) by default whenever `node` is targeted
-  // (covering both Node.js and runtimes with Node.js compatibility layers such
-  // as Cloudflare Workers with `nodejs_compat`). Each can be opted out via
-  // `NAPI_EMSCRIPTEN_*=0` or `napi.wasm.emscripten.*: false`.
-  let node_raw_fs = resolve_bool_flag("NAPI_EMSCRIPTEN_NODERAWFS", includes_node);
-  let node_raw_sockets = resolve_bool_flag("NAPI_EMSCRIPTEN_NODERAWSOCKETS", includes_node);
-  let node_host_env = resolve_bool_flag("NAPI_EMSCRIPTEN_NODE_HOST_ENV", includes_node);
+  // `NODERAWSOCKETS`, `NODE_HOST_ENV`) by default for Node-only builds
+  // (the default `node` environment, covering both Node.js and runtimes with
+  // Node.js compatibility layers such as Cloudflare Workers with
+  // `nodejs_compat`). Mixed environments such as `web,worker,node` keep them
+  // off by default because `NODERAWFS` asserts `ENVIRONMENT_IS_NODE` at init.
+  // Each flag can still be set explicitly via `NAPI_EMSCRIPTEN_*=1|0` or
+  // `napi.wasm.emscripten.*`.
+  let node_raw_fs = resolve_bool_flag("NAPI_EMSCRIPTEN_NODERAWFS", node_only);
+  let node_raw_sockets = resolve_bool_flag("NAPI_EMSCRIPTEN_NODERAWSOCKETS", node_only);
+  let node_host_env = resolve_bool_flag("NAPI_EMSCRIPTEN_NODE_HOST_ENV", node_only);
 
   println!("cargo:rustc-cdylib-link-arg=-sMODULARIZE=1");
   println!("cargo:rustc-cdylib-link-arg=-sEXPORT_ES6=1");
@@ -411,31 +419,38 @@ pub(crate) fn setup(stack_size: Option<u32>) {
     let st_archive = emnapi_link_dir.join("libemnapi.a");
 
     if has_atomics && mt_archive.is_file() {
+      println!("cargo::rerun-if-changed={}", mt_archive.display());
       println!(
         "cargo:rustc-link-search=native={}",
         emnapi_link_dir.display()
       );
       println!("cargo:rustc-link-lib=static=emnapi-mt");
       if let Some(dist_dir) = find_emnapi_dist_dir(&emnapi_link_dir) {
+        let napi_js = dist_dir.join("library_napi.js");
+        println!("cargo::rerun-if-changed={}", napi_js.display());
         println!(
           "cargo:rustc-cdylib-link-arg=--js-library={}",
-          dist_dir.join("library_napi.js").display()
+          napi_js.display()
         );
       }
     } else if st_archive.is_file() {
+      println!("cargo::rerun-if-changed={}", st_archive.display());
       let objs = prepare_emnapi_single_thread_objects(&st_archive, &out_dir)
         .unwrap_or_else(|e| panic!("Failed to unpack {}: {e}", st_archive.display()));
       for obj in objs {
         println!("cargo:rustc-cdylib-link-arg={}", obj.display());
       }
       if let Some(dist_dir) = find_emnapi_dist_dir(&emnapi_link_dir) {
+        let napi_js = dist_dir.join("library_napi.js");
+        println!("cargo::rerun-if-changed={}", napi_js.display());
         println!(
           "cargo:rustc-cdylib-link-arg=--js-library={}",
-          dist_dir.join("library_napi.js").display()
+          napi_js.display()
         );
         for lib_name in ["library_async_work.js", "library_threadsafe_function.js"] {
           let src = dist_dir.join(lib_name);
           if src.is_file() {
+            println!("cargo::rerun-if-changed={}", src.display());
             let sanitized = prepare_sanitized_js_library(&src, &out_dir, lib_name)
               .unwrap_or_else(|e| panic!("Failed to prepare {lib_name}: {e}"));
             println!(
@@ -554,11 +569,12 @@ mod tests {
   }
 
   #[test]
-  fn detects_node_in_environment_list() {
-    assert!(environment_includes_node("node"));
-    assert!(environment_includes_node("web,worker,node"));
-    assert!(environment_includes_node("web, node"));
-    assert!(!environment_includes_node("web,worker"));
-    assert!(!environment_includes_node("web"));
+  fn detects_node_only_environment() {
+    assert!(environment_is_node_only("node"));
+    assert!(environment_is_node_only(" node "));
+    assert!(!environment_is_node_only("web,worker,node"));
+    assert!(!environment_is_node_only("web, node"));
+    assert!(!environment_is_node_only("web,worker"));
+    assert!(!environment_is_node_only("web"));
   }
 }

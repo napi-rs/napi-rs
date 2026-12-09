@@ -310,26 +310,26 @@ export interface UserNapiConfig {
       stackSizeBytes?: number
       /**
        * Enable `-sNODERAWFS=1` so Rust `std::fs` maps directly onto `node:fs`.
-       * Defaults to `true` when `environment` includes `node`, and `false`
-       * otherwise.
+       * Defaults to `true` only when `environment` is `'node'` (since
+       * `NODERAWFS` requires Node.js at runtime), and `false` otherwise.
        *
-       * @default true (when `environment` includes `node`)
+       * @default true (when `environment` is `'node'`)
        */
       nodeRawFs?: boolean
       /**
        * Enable `-sNODERAWSOCKETS=1` so POSIX sockets and `epoll` map directly
-       * onto `node:net` (requires Emscripten 6.0.12+). Defaults to `true` when
-       * `environment` includes `node`, and `false` otherwise.
+       * onto `node:net` (requires Emscripten 6.0.12+). Defaults to `true` only
+       * when `environment` is `'node'`, and `false` otherwise.
        *
-       * @default true (when `environment` includes `node`)
+       * @default true (when `environment` is `'node'`)
        */
       nodeRawSockets?: boolean
       /**
        * Enable `-sNODE_HOST_ENV=1` so host `process.env` is exposed as POSIX
-       * `environ` (`std::env`). Defaults to `true` when `environment` includes
-       * `node`, and `false` otherwise.
+       * `environ` (`std::env`; requires Emscripten 4.0.21+). Defaults to `true`
+       * only when `environment` is `'node'`, and `false` otherwise.
        *
-       * @default true (when `environment` includes `node`)
+       * @default true (when `environment` is `'node'`)
        */
       nodeHostEnv?: boolean
       /**

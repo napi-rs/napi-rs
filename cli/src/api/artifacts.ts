@@ -189,6 +189,35 @@ async function collectArtifactsUnlocked(
     }
   }
 
+  const emscriptenTargets = targets.filter(
+    (target) => target.platform === 'emscripten',
+  )
+  const emscriptenSources = new Map<string, WasiArtifactSource>()
+  for (const target of emscriptenTargets) {
+    const artifactPath = artifactsByIdentity.get(
+      artifactName(binaryName, target),
+    )![0]
+    const candidates = options.buildOutputDir
+      ? [buildOutputDir]
+      : [...new Set([dirname(artifactPath), cwd])]
+    try {
+      emscriptenSources.set(
+        target.platformArchABI,
+        await findEmscriptenArtifactSource(candidates, binaryName, target),
+      )
+    } catch (error) {
+      await removeTargetDestinations(
+        resolvedPaths.boundary,
+        packageRoot,
+        npmDir,
+        binaryName,
+        [target],
+        protectedSourcePaths,
+      )
+      throw error
+    }
+  }
+
   const pendingWrites = new Map<string, PendingWrite>()
   for (const target of targets) {
     const identity = artifactName(binaryName, target)
@@ -202,30 +231,22 @@ async function collectArtifactsUnlocked(
     )
     addPendingWrite(pendingWrites, join(packageRoot, identity), source, content)
     if (target.platform === 'emscripten') {
-      const emscriptenFiles = allManagedEmscriptenFiles(binaryName, target)
-      const searchDirs = options.buildOutputDir
-        ? [buildOutputDir]
-        : [...new Set([dirname(source), cwd])]
-      for (const fileName of emscriptenFiles) {
-        for (const dir of searchDirs) {
-          const candidatePath = join(dir, fileName)
-          if (await fileExists(candidatePath)) {
-            const fileContent = await readFileAsync(candidatePath)
-            addPendingWrite(
-              pendingWrites,
-              join(npmDir, target.platformArchABI, fileName),
-              candidatePath,
-              fileContent,
-            )
-            addPendingWrite(
-              pendingWrites,
-              join(packageRoot, fileName),
-              candidatePath,
-              fileContent,
-            )
-            break
-          }
-        }
+      const emscriptenSource = emscriptenSources.get(target.platformArchABI)!
+      for (const fileName of allManagedEmscriptenFiles(binaryName, target)) {
+        const filePath = emscriptenSource.files.get(fileName)!
+        const fileContent = await readFileAsync(filePath)
+        addPendingWrite(
+          pendingWrites,
+          join(npmDir, target.platformArchABI, fileName),
+          filePath,
+          fileContent,
+        )
+        addPendingWrite(
+          pendingWrites,
+          join(packageRoot, fileName),
+          filePath,
+          fileContent,
+        )
       }
     }
   }
@@ -253,6 +274,19 @@ async function collectArtifactsUnlocked(
         protectedSourcePaths,
       )
       throw error
+    }
+  } else if (emscriptenTargets.length > 0) {
+    const emscriptenBrowserTarget = emscriptenTargets[0]
+    const browserSource = emscriptenSources
+      .get(emscriptenBrowserTarget.platformArchABI)
+      ?.files.get('browser.js')
+    if (browserSource) {
+      addPendingWrite(
+        pendingWrites,
+        join(packageRoot, 'browser.js'),
+        browserSource,
+        await readFileAsync(browserSource),
+      )
     }
   }
   const previouslyManagedRootEntries = await collectManagedRootEntries(
@@ -392,6 +426,48 @@ async function findWasiArtifactSource(
   target: Target,
 ): Promise<WasiArtifactSource> {
   const requiredFiles = requiredWasiFiles(binaryName, target)
+  const failures: string[] = []
+  for (const dir of candidateDirs) {
+    const files = new Map<string, string>()
+    const missing: string[] = []
+    for (const fileName of requiredFiles) {
+      const path = join(dir, fileName)
+      if (await fileExists(path)) {
+        files.set(fileName, path)
+      } else {
+        missing.push(fileName)
+      }
+    }
+    const browserPath = join(dir, 'browser.js')
+    if (await fileExists(browserPath)) {
+      files.set('browser.js', browserPath)
+    }
+    if (missing.length === 0) {
+      return { dir, files }
+    }
+    const failure = `${dir} (missing ${missing.join(', ')})`
+    // A candidate containing part of a loader set is authoritative but
+    // incomplete. Falling through would combine it with stale local outputs.
+    if (files.size > 0) {
+      throw new Error(
+        `Incomplete artifact source found for ${target.triple}: ${failure}`,
+      )
+    }
+    failures.push(failure)
+  }
+  throw new Error(
+    `No complete artifact source found for ${target.triple}: ${failures.join(
+      '; ',
+    )}`,
+  )
+}
+
+async function findEmscriptenArtifactSource(
+  candidateDirs: string[],
+  binaryName: string,
+  target: Target,
+): Promise<WasiArtifactSource> {
+  const requiredFiles = allManagedEmscriptenFiles(binaryName, target)
   const failures: string[] = []
   for (const dir of candidateDirs) {
     const files = new Map<string, string>()
@@ -1285,15 +1361,29 @@ async function collectStaleManagedDestinations(
   }
 
   if (await fileExists(packageRoot)) {
+    const emscriptenGlueName = `${binaryName}.wasm32-emscripten.mjs`
+    const emscriptenWasmName = `${binaryName}.wasm32-emscripten.wasm`
+    const hasManagedEmscriptenPresence =
+      targets.some((target) => target.platform === 'emscripten') ||
+      (await fileExists(join(packageRoot, emscriptenWasmName))) ||
+      (await fileExists(join(npmDir, 'wasm32-emscripten')))
     for (const entry of await readdirAsync(packageRoot, {
       withFileTypes: true,
     })) {
       const path = join(packageRoot, entry.name)
-      if (
-        entry.isFile() &&
-        (managedBinaryFiles.has(entry.name) ||
-          managedEmscriptenFiles.has(entry.name)) &&
-        !pendingWrites.has(path)
+      if (!entry.isFile() || pendingWrites.has(path)) {
+        continue
+      }
+      if (managedBinaryFiles.has(entry.name)) {
+        stalePaths.push(path)
+      } else if (
+        managedEmscriptenFiles.has(entry.name) &&
+        (await isOwnedEmscriptenRootFile(
+          path,
+          entry.name,
+          emscriptenGlueName,
+          hasManagedEmscriptenPresence,
+        ))
       ) {
         stalePaths.push(path)
       }
@@ -1324,6 +1414,32 @@ async function collectStaleManagedDestinations(
       stalePaths.filter((path) => !protectedSourcePaths.has(resolve(path))),
     ),
   ]
+}
+
+async function isOwnedEmscriptenRootFile(
+  filePath: string,
+  fileName: string,
+  emscriptenGlueName: string,
+  hasManagedEmscriptenPresence: boolean,
+): Promise<boolean> {
+  // Never delete a same-named handwritten file in a package that has no
+  // Emscripten build markers. Generated loaders and declarations carry the
+  // NAPI-RS banner; the paired Emscripten glue `.mjs` is only removed when
+  // Emscripten build artifacts/dirs are present alongside it.
+  if (fileName === emscriptenGlueName) {
+    return hasManagedEmscriptenPresence
+  }
+  try {
+    const content = await readFileAsync(filePath, 'utf8')
+    const header = content.slice(0, 512)
+    return (
+      header.includes('auto-generated by NAPI-RS') ||
+      content.includes("__napiBindingTarget = 'wasm32-emscripten'") ||
+      content.includes("__napiBindingTarget: 'wasm32-emscripten'")
+    )
+  } catch {
+    return false
+  }
 }
 
 function allManagedEmscriptenFiles(

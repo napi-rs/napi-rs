@@ -1377,7 +1377,7 @@ fn create_runtime() -> Runtime {
   napi_unstable_emscripten_tokio
 ))]
 mod emscripten_hosted_tokio {
-  use std::cell::RefCell;
+  use std::cell::{Cell, RefCell};
 
   /// Matches Tokio's default `event_interval` (and `wasm-bindgen-futures`) so
   /// a top-level JS call synchronously polls ready work and arms the host
@@ -1389,6 +1389,7 @@ mod emscripten_hosted_tokio {
       const { RefCell::new(None) };
     static HOSTED_EVENT_LOOP_HANDLE: RefCell<Option<tokio::runtime::Handle>> =
       const { RefCell::new(None) };
+    static PENDING_SHUTDOWN: Cell<bool> = const { Cell::new(false) };
   }
 
   fn build_hosted_event_loop() -> tokio::runtime::LocalEventLoop {
@@ -1402,6 +1403,7 @@ mod emscripten_hosted_tokio {
   pub(super) fn ensure_started() {
     let needs_init = HOSTED_EVENT_LOOP_HANDLE.with(|slot| slot.borrow().is_none());
     if needs_init {
+      PENDING_SHUTDOWN.with(|flag| flag.set(false));
       let el = build_hosted_event_loop();
       let handle = el.handle().clone();
       HOSTED_EVENT_LOOP.with(|slot| {
@@ -1435,6 +1437,14 @@ mod emscripten_hosted_tokio {
         }
       }
     });
+    // Complete a shutdown requested while `tick()` held the loop borrow above.
+    if PENDING_SHUTDOWN.with(|flag| flag.replace(false)) {
+      HOSTED_EVENT_LOOP.with(|slot| {
+        if let Ok(mut guard) = slot.try_borrow_mut() {
+          guard.take();
+        }
+      });
+    }
   }
 
   pub(super) fn shutdown() {
@@ -1443,9 +1453,20 @@ mod emscripten_hosted_tokio {
     });
     HOSTED_EVENT_LOOP.with(|slot| {
       if let Ok(mut guard) = slot.try_borrow_mut() {
+        PENDING_SHUTDOWN.with(|flag| flag.set(false));
         guard.take();
+      } else {
+        // Active `tick()` holds the borrow; defer dropping the loop until it returns.
+        PENDING_SHUTDOWN.with(|flag| flag.set(true));
       }
     });
+    // Release any runtime parked via `create_custom_tokio_runtime` without constructing `RT`.
+    if let Some(user_rt) = super::USER_DEFINED_RT
+      .get()
+      .and_then(|rt| rt.write().ok().and_then(|mut rt| rt.take()))
+    {
+      super::shutdown_tokio_runtime(user_rt);
+    }
   }
 }
 

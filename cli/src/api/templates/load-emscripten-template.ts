@@ -36,24 +36,34 @@ async function __drainEmscriptenWasmExports(wasmExports) {
   }
   const pendingAsyncWork = wasmExports.napi_wasm_async_work_pending
   const cancelAsyncWork = wasmExports.napi_wasm_cancel_pending_async_work
-  if (readCount(pendingAsyncWork) > 0) {
-    if (typeof cancelAsyncWork === 'function') {
-      try {
-        cancelAsyncWork()
-      } catch {}
-    }
-    while (readCount(pendingAsyncWork) > 0) {
-      await new Promise((resolve) => __scheduleTimer(resolve, __EMSCRIPTEN_POLL_INTERVAL_MS))
+  const drainAsyncWork = async () => {
+    if (readCount(pendingAsyncWork) > 0) {
+      if (typeof cancelAsyncWork === 'function') {
+        try {
+          cancelAsyncWork()
+        } catch {}
+      }
+      while (readCount(pendingAsyncWork) > 0) {
+        await new Promise((resolve) => __scheduleTimer(resolve, __EMSCRIPTEN_POLL_INTERVAL_MS))
+      }
     }
   }
+  await drainAsyncWork()
   const prepareBegin = wasmExports.napi_prepare_wasm_env_cleanup_begin
   const prepareFinish = wasmExports.napi_prepare_wasm_env_cleanup_finish
   const prepareCleanup = wasmExports.napi_prepare_wasm_env_cleanup
+  const runtimeWorkPending = wasmExports.napi_wasm_runtime_work_pending
   if (typeof prepareBegin === 'function' && typeof prepareFinish === 'function') {
     try {
       const needsTurn = prepareBegin()
       if (needsTurn) {
-        await new Promise((resolve) => __scheduleTimer(resolve, 0))
+        if (typeof runtimeWorkPending === 'function') {
+          while (readCount(runtimeWorkPending) !== 0) {
+            await new Promise((resolve) => __scheduleTimer(resolve, 0))
+          }
+        } else {
+          await new Promise((resolve) => __scheduleTimer(resolve, 0))
+        }
       }
       prepareFinish()
     } catch (error) {
@@ -71,8 +81,15 @@ async function __drainEmscriptenWasmExports(wasmExports) {
     }
   }
   const pendingCleanup = wasmExports.napi_wasm_env_cleanup_pending
-  while (readCount(pendingCleanup) > 0) {
-    await new Promise((resolve) => __scheduleTimer(resolve, __EMSCRIPTEN_POLL_INTERVAL_MS))
+  // Re-drain async work as well as deferred cleanup in case a JS callback
+  // running during the disposal yield queued additional work.
+  while (readCount(pendingAsyncWork) > 0 || readCount(pendingCleanup) > 0) {
+    if (readCount(pendingAsyncWork) > 0) {
+      await drainAsyncWork()
+    }
+    if (readCount(pendingCleanup) > 0) {
+      await new Promise((resolve) => __scheduleTimer(resolve, __EMSCRIPTEN_POLL_INTERVAL_MS))
+    }
   }
 }
 
@@ -208,20 +225,27 @@ ${wasmSetup}
 const __emnapiContext = new __EmnapiContext()
 let __disposed = false
 let __disposePromise
-${asyncRuntime ? 'let __asyncRuntimeHandle\n' : ''}
-const __emscriptenModule = await __loadEmscriptenModule(
-  __createEmscriptenModule,
-  ${instantiateExpr},
-)
-
-const __napiExports = __emscriptenModule.emnapiInit({
-  context: __emnapiContext,
-})
-${installAsyncRuntime}${NAPI_BINDING_TARGET_STAMP_FN}(__napiExports, '${platformArchABI}')
+${asyncRuntime ? 'let __asyncRuntimeHandle\n' : ''}let __emscriptenModule
+let __napiExports
+try {
+  __emscriptenModule = await __loadEmscriptenModule(
+    __createEmscriptenModule,
+    ${instantiateExpr},
+  )
+  __napiExports = __emscriptenModule.emnapiInit({
+    context: __emnapiContext,
+  })
+${installAsyncRuntime}  ${NAPI_BINDING_TARGET_STAMP_FN}(__napiExports, '${platformArchABI}')
+} catch (error) {
+${disposeAsyncRuntime}  try {
+    __emnapiContext.destroy()
+  } catch {}
+  throw error
+}
 
 export const ${NAPI_BINDING_TARGET_EXPORT} = '${platformArchABI}'
 export const __napiModule = __emscriptenModule
-export async function dispose() {
+export async function __napiDispose() {
   if (__disposed) {
     return
   }
@@ -388,22 +412,28 @@ export function instantiate(wasmSource, moduleOverrides) {
   if (__singletonPromise) {
     return __singletonPromise
   }
-  const currentPromise = createInstance(wasmSource, moduleOverrides).then(
-    async (instance) => {
-      if (__singletonPromise !== currentPromise) {
-        await instance.dispose()
-        throw new Error('Emscripten binding was disposed during instantiation')
-      }
-      __singletonInstance = instance
-      return instance.exports
-    },
-    (error) => {
-      if (__singletonPromise === currentPromise) {
-        __singletonPromise = undefined
-      }
-      throw error
-    },
-  )
+  // Defer createInstance to a microtask so __singletonPromise is recorded
+  // before any getter on moduleOverrides can invoke dispose().
+  const currentPromise = Promise.resolve()
+    .then(() => createInstance(wasmSource, moduleOverrides))
+    .then(
+      async (instance) => {
+        if (__singletonPromise !== currentPromise) {
+          await instance.dispose()
+          throw new Error(
+            'Emscripten binding was disposed during instantiation',
+          )
+        }
+        __singletonInstance = instance
+        return instance.exports
+      },
+      (error) => {
+        if (__singletonPromise === currentPromise) {
+          __singletonPromise = undefined
+        }
+        throw error
+      },
+    )
   __singletonPromise = currentPromise
   return currentPromise
 }
@@ -430,14 +460,31 @@ export async function dispose() {
 `
 }
 
+export function appendEmscriptenLoaderDeclarations(typeDef: string): string {
+  const declarations: string[] = []
+  if (!/\bdeclare\s+(?:const|let|var)\s+__napiModule\b/.test(typeDef)) {
+    declarations.push(
+      'export declare const __napiModule: Record<string, unknown>',
+    )
+  }
+  if (!/\bdeclare\s+function\s+__napiDispose\b/.test(typeDef)) {
+    declarations.push('export declare function __napiDispose(): Promise<void>')
+  }
+  if (declarations.length === 0) {
+    return typeDef
+  }
+  const separator = typeDef.endsWith('\n') ? '' : '\n'
+  return `${typeDef}${separator}${declarations.join('\n')}\n`
+}
+
 export function createEmscriptenDeferredBindingTypeDef(
   bindingEntrySpecifier: string,
   enableTypeDef: boolean,
   platformArchABI = 'wasm32-emscripten',
 ): string {
-  const bindingType = enableTypeDef
-    ? `typeof import('${bindingEntrySpecifier}')`
-    : 'Record<string, unknown>'
+  const addonExportsType = enableTypeDef
+    ? `Omit<typeof import('${bindingEntrySpecifier}'), '__napiModule' | '__napiDispose' | '${NAPI_BINDING_TARGET_EXPORT}'> & { readonly ${NAPI_BINDING_TARGET_EXPORT}?: '${platformArchABI}' }`
+    : `Record<string, unknown> & { readonly ${NAPI_BINDING_TARGET_EXPORT}?: '${platformArchABI}' }`
   return `/* auto-generated by NAPI-RS */
 /* eslint-disable */
 
@@ -445,8 +492,10 @@ export declare const ${NAPI_BINDING_TARGET_EXPORT}: '${platformArchABI}'
 
 export type EmscriptenWasmSource = WebAssembly.Module | BufferSource
 
+export type EmscriptenAddonExports = ${addonExportsType}
+
 export interface EmscriptenInstance {
-  readonly exports: ${bindingType}
+  readonly exports: EmscriptenAddonExports
   readonly emscriptenModule: Record<string, unknown>
   dispose(): Promise<void>
 }
@@ -459,7 +508,7 @@ export declare function createInstance(
 export declare function instantiate(
   wasmSource: EmscriptenWasmSource,
   moduleOverrides?: Record<string, unknown>,
-): Promise<${bindingType}>
+): Promise<EmscriptenAddonExports>
 
 export declare function dispose(): Promise<void>
 `

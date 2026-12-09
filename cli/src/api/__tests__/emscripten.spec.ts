@@ -20,6 +20,7 @@ import { collectArtifacts } from '../artifacts.js'
 import { createArtifactDestinationName } from '../build.js'
 import { createNpmDirs } from '../create-npm-dirs.js'
 import {
+  appendEmscriptenLoaderDeclarations,
   createEmscriptenBrowserBinding,
   createEmscriptenDeferredBinding,
   createEmscriptenDeferredBindingTypeDef,
@@ -129,7 +130,7 @@ test('patchEmscriptenGlueJs guards import.meta.url, process.binding, and rewrite
 test('emscripten templates emit expected loaders and bindings', (t) => {
   const nodeLoader = createEmscriptenNodeBinding(
     'demo.wasm32-emscripten',
-    ['add', 'greet'],
+    ['add', 'greet', 'dispose'],
     'wasm32-emscripten',
     false,
   )
@@ -145,12 +146,15 @@ test('emscripten templates emit expected loaders and bindings', (t) => {
   )
   t.true(nodeLoader.includes('export const add = __napiExports.add'))
   t.true(nodeLoader.includes('export const greet = __napiExports.greet'))
+  t.true(nodeLoader.includes('export const dispose = __napiExports.dispose'))
   t.true(
     nodeLoader.includes(
       "export const __napiBindingTarget = 'wasm32-emscripten'",
     ),
   )
-  t.true(nodeLoader.includes('export async function dispose()'))
+  t.true(nodeLoader.includes('export const __napiModule = __emscriptenModule'))
+  t.true(nodeLoader.includes('export async function __napiDispose()'))
+  t.false(nodeLoader.includes('export async function dispose()'))
   t.false(nodeLoader.includes('@napi-rs/async-runtime'))
 
   const browserLoader = createEmscriptenBrowserBinding(
@@ -172,12 +176,31 @@ test('emscripten templates emit expected loaders and bindings', (t) => {
   t.true(deferredLoader.includes('export async function dispose()'))
   t.true(deferredLoader.includes('__instantiateWasmSource'))
 
+  const augmentedDts = appendEmscriptenLoaderDeclarations(
+    'export declare function add(a: number, b: number): number\n',
+  )
+  t.true(
+    augmentedDts.includes(
+      'export declare const __napiModule: Record<string, unknown>',
+    ),
+  )
+  t.true(
+    augmentedDts.includes(
+      'export declare function __napiDispose(): Promise<void>',
+    ),
+  )
+  t.is(appendEmscriptenLoaderDeclarations(augmentedDts), augmentedDts)
+
   const deferredDts = createEmscriptenDeferredBindingTypeDef(
     './demo.emscripten.mjs',
     true,
     'wasm32-emscripten',
   )
-  t.true(deferredDts.includes("typeof import('./demo.emscripten.mjs')"))
+  t.true(
+    deferredDts.includes(
+      "Omit<typeof import('./demo.emscripten.mjs'), '__napiModule' | '__napiDispose' | '__napiBindingTarget'>",
+    ),
+  )
   t.true(
     deferredDts.includes(
       "export declare const __napiBindingTarget: 'wasm32-emscripten'",
@@ -333,7 +356,80 @@ test('deferred emscripten loader rejects cleanly when wasm instantiation fails',
   }
 })
 
-test('collectArtifacts copies emscripten artifacts and cleans stale files', async (t) => {
+test('deferred instantiate cleans up if dispose() runs from a moduleOverrides getter', async (t) => {
+  const tmpDir = await mkdtemp(join(os.tmpdir(), 'napi-rs-emscripten-race-'))
+  try {
+    await writeFile(
+      join(tmpDir, 'package.json'),
+      JSON.stringify({ type: 'module' }),
+    )
+    const emnapiStubDir = join(tmpDir, 'node_modules', '@emnapi', 'runtime')
+    await mkdir(emnapiStubDir, { recursive: true })
+    await writeFile(
+      join(emnapiStubDir, 'package.json'),
+      JSON.stringify({
+        name: '@emnapi/runtime',
+        type: 'module',
+        main: 'index.js',
+      }),
+    )
+    await writeFile(
+      join(emnapiStubDir, 'index.js'),
+      `export let destroyed = 0
+export class Context {
+  destroy() {
+    destroyed += 1
+  }
+}
+`,
+    )
+    await writeFile(
+      join(tmpDir, 'demo.wasm32-emscripten.mjs'),
+      `export default async function createModule() {
+  return {
+    wasmExports: {},
+    emnapiInit() {
+      return { ok: true }
+    },
+  }
+}
+`,
+    )
+    const deferredPath = join(tmpDir, 'demo.emscripten-deferred.js')
+    await writeFile(
+      deferredPath,
+      createEmscriptenDeferredBinding(
+        'demo.wasm32-emscripten',
+        'wasm32-emscripten',
+        false,
+      ),
+    )
+
+    const mod = await import(pathToFileURL(deferredPath).href)
+    const emnapiStub = await import(
+      pathToFileURL(join(emnapiStubDir, 'index.js')).href
+    )
+
+    let disposePromise: Promise<void> | undefined
+    const overrides = {
+      get trigger() {
+        disposePromise = mod.dispose()
+        return true
+      },
+    }
+
+    await t.throwsAsync(
+      () => mod.instantiate(new Uint8Array([0, 1, 2, 3]), overrides),
+      { message: /disposed during instantiation/ },
+    )
+    await disposePromise
+    t.is(emnapiStub.destroyed, 1)
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('collectArtifacts copies complete emscripten artifacts, stages browser.js, and guards stale cleanup', async (t) => {
   const tmpDir = await mkdtemp(join(os.tmpdir(), 'napi-rs-emscripten-art-'))
   try {
     const pkgJsonPath = join(tmpDir, 'package.json')
@@ -345,7 +441,7 @@ test('collectArtifacts copies emscripten artifacts and cleans stale files', asyn
           version: '1.0.0',
           napi: {
             binaryName: 'demo',
-            targets: ['wasm32-unknown-emscripten', 'x86_64-unknown-linux-gnu'],
+            targets: ['wasm32-unknown-emscripten'],
           },
         },
         null,
@@ -367,9 +463,17 @@ test('collectArtifacts copies emscripten artifacts and cleans stale files', asyn
       'demo.emscripten-deferred.d.ts',
     ]
     for (const fileName of emscriptenArtifacts) {
-      await writeFile(join(artifactsDir, fileName), `// ${fileName}\n`)
+      const content =
+        fileName.endsWith('.wasm') ||
+        fileName.endsWith('.wasm32-emscripten.mjs')
+          ? `// ${fileName}\n`
+          : `/* auto-generated by NAPI-RS */\n// ${fileName}\n`
+      await writeFile(join(artifactsDir, fileName), content)
     }
-    await writeFile(join(artifactsDir, 'demo.linux-x64-gnu.node'), 'native')
+    await writeFile(
+      join(artifactsDir, 'browser.js'),
+      `/* auto-generated by NAPI-RS */\nexport * from '@test/emscripten-art-wasm32-emscripten'\n`,
+    )
 
     await collectArtifacts({
       cwd: tmpDir,
@@ -387,24 +491,29 @@ test('collectArtifacts copies emscripten artifacts and cleans stale files', asyn
         `expected package root ${fileName}`,
       )
     }
-
-    // Reconcile when a previously emitted optional emscripten file is absent:
-    // stale copies should be cleaned from both npm/wasm32-emscripten and root.
-    await rm(join(artifactsDir, 'demo.emscripten-deferred.js'))
-    await collectArtifacts({
-      cwd: tmpDir,
-      outputDir: artifactsDir,
-      npmDir: 'npm',
-    })
-    t.false(
-      await fileExists(
-        join(tmpDir, 'npm', 'wasm32-emscripten', 'demo.emscripten-deferred.js'),
-      ),
+    t.true(
+      await fileExists(join(tmpDir, 'browser.js')),
+      'expected root browser.js to be staged for emscripten-only package',
     )
-    t.false(await fileExists(join(tmpDir, 'demo.emscripten-deferred.js')))
 
-    // Reconcile after removing wasm32-unknown-emscripten from configured targets:
-    // stale emscripten files at the package root should be removed.
+    // Removing a required file from the authoritative artifact source must fail
+    // instead of silently mixing with stale local copies in cwd.
+    await rm(join(artifactsDir, 'demo.emscripten-deferred.js'))
+    await t.throwsAsync(
+      () =>
+        collectArtifacts({
+          cwd: tmpDir,
+          outputDir: artifactsDir,
+          npmDir: 'npm',
+        }),
+      {
+        message:
+          /Incomplete artifact source found for wasm32-unknown-emscripten/,
+      },
+    )
+
+    // Re-add a native target, drop wasm32-unknown-emscripten, and keep one
+    // handwritten file matching a managed name without the NAPI-RS marker.
     await writeFile(
       pkgJsonPath,
       JSON.stringify(
@@ -420,21 +529,36 @@ test('collectArtifacts copies emscripten artifacts and cleans stale files', asyn
         2,
       ),
     )
+    await createNpmDirs({ cwd: tmpDir })
+    await writeFile(join(artifactsDir, 'demo.linux-x64-gnu.node'), 'native')
     for (const fileName of emscriptenArtifacts) {
       await rm(join(artifactsDir, fileName), { force: true })
     }
+    await rm(join(artifactsDir, 'browser.js'), { force: true })
+    // Re-seed root files: one handwritten demo.emscripten.mjs and generated ones.
+    await writeFile(
+      join(tmpDir, 'demo.emscripten.mjs'),
+      'export const handwritten = true\n',
+    )
+    await writeFile(
+      join(tmpDir, 'demo.emscripten-browser.js'),
+      '/* auto-generated by NAPI-RS */\nexport default {}\n',
+    )
+
     await collectArtifacts({
       cwd: tmpDir,
       outputDir: artifactsDir,
       npmDir: 'npm',
     })
 
-    for (const fileName of emscriptenArtifacts) {
-      t.false(
-        await fileExists(join(tmpDir, fileName)),
-        `expected stale root ${fileName} to be removed`,
-      )
-    }
+    t.true(
+      await fileExists(join(tmpDir, 'demo.emscripten.mjs')),
+      'handwritten file without NAPI-RS banner must not be deleted',
+    )
+    t.false(
+      await fileExists(join(tmpDir, 'demo.emscripten-browser.js')),
+      'auto-generated stale emscripten loader should be removed',
+    )
     t.true(
       await fileExists(
         join(tmpDir, 'npm', 'linux-x64-gnu', 'demo.linux-x64-gnu.node'),

@@ -75,6 +75,7 @@ import {
 } from '../utils/index.js'
 
 import {
+  appendEmscriptenLoaderDeclarations,
   assertBindingTargetIdentFree,
   createCjsBinding,
   createEmscriptenBrowserBinding,
@@ -3444,28 +3445,69 @@ class Builder {
 
     const exnref = emscriptenConfig?.exnref ?? true
     const tokioHostedEventLoop = emscriptenConfig?.tokioHostedEventLoop === true
-    const rustFlagsEnv = 'CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUSTFLAGS'
-    const existingRustFlags = (
-      this.envs[rustFlagsEnv] ??
-      process.env[rustFlagsEnv] ??
-      ''
-    ).trim()
-    const rustFlags: string[] = existingRustFlags ? [existingRustFlags] : []
-    if (!existingRustFlags.includes('relocation-model=')) {
-      rustFlags.push('-C relocation-model=static')
-    }
-    if (exnref && !existingRustFlags.includes('wasm-use-legacy-eh')) {
-      rustFlags.push('-C llvm-args=-wasm-use-legacy-eh=false')
+    const requiredRustFlags: Array<{ check: string; flag: string }> = [
+      { check: 'relocation-model=', flag: '-Crelocation-model=static' },
+    ]
+    if (exnref) {
+      requiredRustFlags.push({
+        check: 'wasm-use-legacy-eh',
+        flag: '-Cllvm-args=-wasm-use-legacy-eh=false',
+      })
     }
     if (tokioHostedEventLoop) {
-      if (!existingRustFlags.includes('tokio_unstable')) {
-        rustFlags.push('--cfg=tokio_unstable')
-      }
-      if (!existingRustFlags.includes('napi_unstable_emscripten_tokio')) {
-        rustFlags.push('--cfg=napi_unstable_emscripten_tokio')
-      }
+      requiredRustFlags.push(
+        { check: 'tokio_unstable', flag: '--cfg=tokio_unstable' },
+        {
+          check: 'napi_unstable_emscripten_tokio',
+          flag: '--cfg=napi_unstable_emscripten_tokio',
+        },
+      )
     }
-    this.envs[rustFlagsEnv] = rustFlags.join(' ')
+    // Cargo gives `CARGO_ENCODED_RUSTFLAGS` precedence over `RUSTFLAGS`, which
+    // in turn overrides `CARGO_TARGET_<TRIPLE>_RUSTFLAGS`. Merge our required
+    // flags into whichever source is active (e.g. `RUSTFLAGS` when `--strip`
+    // or a user env var set it) so they are never shadowed.
+    const encodedRustFlags =
+      this.envs.CARGO_ENCODED_RUSTFLAGS ??
+      process.env.CARGO_ENCODED_RUSTFLAGS ??
+      ''
+    const globalRustFlags = (
+      this.envs.RUSTFLAGS ??
+      process.env.RUSTFLAGS ??
+      ''
+    ).trim()
+    const targetRustFlagsEnv =
+      'CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUSTFLAGS'
+    if (encodedRustFlags.length > 0) {
+      const parts = encodedRustFlags.split('\x1f')
+      for (const { check, flag } of requiredRustFlags) {
+        if (!encodedRustFlags.includes(check)) {
+          parts.push(flag)
+        }
+      }
+      this.envs.CARGO_ENCODED_RUSTFLAGS = parts.join('\x1f')
+    } else if (globalRustFlags.length > 0) {
+      const parts = [globalRustFlags]
+      for (const { check, flag } of requiredRustFlags) {
+        if (!globalRustFlags.includes(check)) {
+          parts.push(flag)
+        }
+      }
+      this.envs.RUSTFLAGS = parts.join(' ')
+    } else {
+      const existingTargetFlags = (
+        this.envs[targetRustFlagsEnv] ??
+        process.env[targetRustFlagsEnv] ??
+        ''
+      ).trim()
+      const parts = existingTargetFlags ? [existingTargetFlags] : []
+      for (const { check, flag } of requiredRustFlags) {
+        if (!existingTargetFlags.includes(check)) {
+          parts.push(flag)
+        }
+      }
+      this.envs[targetRustFlagsEnv] = parts.join(' ')
+    }
 
     if (exnref) {
       const existingEmccCflags = (
@@ -3886,17 +3928,32 @@ class Builder {
         await copyFileAtomic(src, dest)
         artifactReplaced = true
         const cdyLib = this.cdyLibName!.replace(/-/g, '_')
+        const configuredOutJs = (
+          this.envs.NAPI_EMSCRIPTEN_OUT_JS ??
+          process.env.NAPI_EMSCRIPTEN_OUT_JS ??
+          ''
+        ).trim()
+        const resolvedOutJsCandidates = configuredOutJs
+          ? isAbsolute(configuredOutJs)
+            ? [configuredOutJs]
+            : [
+                resolve(this.options.cwd, configuredOutJs),
+                resolve(dirname(this.crate.manifest_path), configuredOutJs),
+              ]
+          : []
         const glueCandidates = [
-          this.envs.NAPI_EMSCRIPTEN_OUT_JS,
-          join(
-            this.targetDir,
-            this.cargoTriple,
-            profile,
-            'deps',
-            `${cdyLib}.mjs`,
-          ),
-          join(this.targetDir, this.cargoTriple, profile, `${cdyLib}.mjs`),
-        ].filter((candidate): candidate is string => Boolean(candidate))
+          ...new Set([
+            ...resolvedOutJsCandidates,
+            join(
+              this.targetDir,
+              this.cargoTriple,
+              profile,
+              'deps',
+              `${cdyLib}.mjs`,
+            ),
+            join(this.targetDir, this.cargoTriple, profile, `${cdyLib}.mjs`),
+          ]),
+        ]
         const glueSrc = glueCandidates.find((candidate) =>
           existsSync(candidate),
         )
@@ -4625,10 +4682,23 @@ export = binding
 declare const binding: Record<string, unknown>
 export default binding
 `
-    const bindingTypeDef = ensureBindingTargetDeclaration(
-      removeNodeStreamWebTypeImports(sourceTypeDef),
-      platformArchABI,
-      this.typeDefRenderedHeader,
+    const strippedTypeDef = removeNodeStreamWebTypeImports(sourceTypeDef)
+    const rebasedTypeDef = this.enableTypeDef
+      ? rebaseDeclarationSpecifiers(
+          strippedTypeDef,
+          join(this.finalOutputDir, this.options.dts ?? 'index.d.ts'),
+          join(
+            this.finalOutputDir,
+            relative(this.outputDir, bindingTypeDefPath),
+          ),
+        )
+      : strippedTypeDef
+    const bindingTypeDef = appendEmscriptenLoaderDeclarations(
+      ensureBindingTargetDeclaration(
+        rebasedTypeDef,
+        platformArchABI,
+        this.typeDefRenderedHeader,
+      ),
     )
     await writeFileAtomic(bindingTypeDefPath, bindingTypeDef, 'utf8')
 
