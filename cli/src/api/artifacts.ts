@@ -490,7 +490,9 @@ async function findEmscriptenArtifactSource(
     const failure = `${dir} (missing ${missing.join(', ')})`
     // A candidate containing part of a loader set is authoritative but
     // incomplete. Falling through would combine it with stale local outputs.
-    if (files.size > 0) {
+    // Count only required Emscripten files so an unrelated `browser.js` alone
+    // does not prevent falling through to the next candidate.
+    if (missing.length < requiredFiles.length) {
       throw new Error(
         `Incomplete artifact source found for ${target.triple}: ${failure}`,
       )

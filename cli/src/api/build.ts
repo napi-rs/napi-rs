@@ -3416,14 +3416,23 @@ class Builder {
 
     const effectivePath = this.envs.PATH ?? process.env.PATH ?? ''
     try {
-      execFileSync(
-        process.platform === 'win32' ? 'emcc.bat' : 'emcc',
-        ['--version'],
-        {
+      if (process.platform === 'win32') {
+        // Node >= 18.20.2 / 20.12.2 / 22.13 rejects spawning `.bat` files
+        // directly via execFileSync without cmd.exe (CVE-2024-27980).
+        execFileSync(
+          process.env.ComSpec || 'cmd.exe',
+          ['/d', '/s', '/c', 'emcc.bat --version'],
+          {
+            env: { ...process.env, PATH: effectivePath },
+            stdio: 'ignore',
+          },
+        )
+      } else {
+        execFileSync('emcc', ['--version'], {
           env: { ...process.env, PATH: effectivePath },
           stdio: 'ignore',
-        },
-      )
+        })
+      }
     } catch {
       throw new Error(
         'emcc not found on PATH (and EMSDK is not configured). Install and activate the Emscripten SDK (https://emscripten.org/docs/getting_started/downloads.html) before building for wasm32-unknown-emscripten.',

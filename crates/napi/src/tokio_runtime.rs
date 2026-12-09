@@ -1390,6 +1390,7 @@ mod emscripten_hosted_tokio {
     static HOSTED_EVENT_LOOP_HANDLE: RefCell<Option<tokio::runtime::Handle>> =
       const { RefCell::new(None) };
     static PENDING_SHUTDOWN: Cell<bool> = const { Cell::new(false) };
+    static PENDING_RESTART: Cell<bool> = const { Cell::new(false) };
   }
 
   fn build_hosted_event_loop() -> tokio::runtime::LocalEventLoop {
@@ -1402,17 +1403,27 @@ mod emscripten_hosted_tokio {
 
   pub(super) fn ensure_started() {
     let needs_init = HOSTED_EVENT_LOOP_HANDLE.with(|slot| slot.borrow().is_none());
-    if needs_init {
+    if !needs_init {
+      return;
+    }
+    HOSTED_EVENT_LOOP.with(|slot| {
+      let Ok(mut guard) = slot.try_borrow_mut() else {
+        // Active `tick()` still holds the loop borrow (e.g. a task called
+        // `shutdown_async_runtime()` followed by `start_async_runtime()`).
+        // Keep `PENDING_SHUTDOWN` set and defer creating the replacement loop
+        // until `tick_if_outside()` releases and drops the old one.
+        PENDING_RESTART.with(|flag| flag.set(true));
+        return;
+      };
       PENDING_SHUTDOWN.with(|flag| flag.set(false));
+      PENDING_RESTART.with(|flag| flag.set(false));
       let el = build_hosted_event_loop();
       let handle = el.handle().clone();
-      HOSTED_EVENT_LOOP.with(|slot| {
-        *slot.borrow_mut() = Some(el);
+      *guard = Some(el);
+      HOSTED_EVENT_LOOP_HANDLE.with(|handle_slot| {
+        *handle_slot.borrow_mut() = Some(handle);
       });
-      HOSTED_EVENT_LOOP_HANDLE.with(|slot| {
-        *slot.borrow_mut() = Some(handle);
-      });
-    }
+    });
   }
 
   pub(super) fn handle() -> tokio::runtime::Handle {
@@ -1437,13 +1448,17 @@ mod emscripten_hosted_tokio {
         }
       }
     });
-    // Complete a shutdown requested while `tick()` held the loop borrow above.
+    // Complete a shutdown (and optional restart) requested while `tick()` held
+    // the loop borrow above.
     if PENDING_SHUTDOWN.with(|flag| flag.replace(false)) {
       HOSTED_EVENT_LOOP.with(|slot| {
         if let Ok(mut guard) = slot.try_borrow_mut() {
           guard.take();
         }
       });
+      if PENDING_RESTART.with(|flag| flag.replace(false)) {
+        ensure_started();
+      }
     }
   }
 
@@ -1452,6 +1467,7 @@ mod emscripten_hosted_tokio {
       slot.borrow_mut().take();
     });
     HOSTED_EVENT_LOOP.with(|slot| {
+      PENDING_RESTART.with(|flag| flag.set(false));
       if let Ok(mut guard) = slot.try_borrow_mut() {
         PENDING_SHUTDOWN.with(|flag| flag.set(false));
         guard.take();
