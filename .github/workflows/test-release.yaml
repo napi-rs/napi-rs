@@ -1382,15 +1382,21 @@ jobs:
           NODE_OPTIONS: '--max-old-space-size=8192'
           SKIP_UNWIND_TEST: 1
 
+  # Mirrors test-node-wasi: build examples/napi for wasm32-unknown-emscripten
+  # and run the same ava suite through emscripten-test-setup.mjs. The async
+  # runtime examples then cover the Emscripten loaders (eager, deferred and
+  # workerd), a `web,worker,node` + exnref build, and asyncRuntime hosts.
   test-emscripten:
     runs-on: ubuntu-latest
     name: Test Emscripten target
-    timeout-minutes: 15
+    timeout-minutes: 40
     needs: audit
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Setup node
         uses: actions/setup-node@v7
         with:
@@ -1402,20 +1408,80 @@ jobs:
         with:
           toolchain: stable
           targets: wasm32-unknown-emscripten
+          components: clippy
       - name: Setup emsdk
         uses: emscripten-core/setup-emsdk@v16
         with:
           version: '7.0.4'
+          actions-cache-folder: 'emsdk-cache'
       - name: Install dependencies
         run: yarn install --immutable --mode=skip-build
       - name: Check napi on wasm32-unknown-emscripten
         run: >
           cargo check -p napi --target wasm32-unknown-emscripten
           --features "napi10,async,tokio_rt,tokio_time,tokio_macros,tokio_io_util,async-runtime,serde-json,latin1,chrono_date,object_indexmap,deferred_trace,web_stream,error_anyhow"
-      - name: Build CLI and run Emscripten E2E tests
+      - name: Build
         run: |
           yarn build
-          node .github/test-emscripten.mjs
+          yarn workspace @examples/napi build --target wasm32-unknown-emscripten --release
+      - name: Test
+        run: >
+          yarn workspace @examples/napi test -s
+          --node-arguments=--import=./emscripten-test-setup.mjs
+          '__tests__/**/*.spec.{ts,cts,js,cjs,mjs}'
+          '!__tests__/wasi-binding-target-conflict.spec.ts'
+          '!__tests__/wasi-eager-before-exit.spec.ts'
+          '!__tests__/wasi-env-cleanup-export.spec.ts'
+          '!__tests__/wasi-heap-sync-exports.spec.ts'
+          '!__tests__/wasi-worker-termination.spec.ts'
+        env:
+          WASI_TEST: 'true'
+          EMSCRIPTEN_TEST: 'true'
+          NODE_OPTIONS: '--max-old-space-size=8192'
+      - name: Test asyncRuntime hosts and the deferred loader
+        run: |
+          yarn workspace @examples/shared-async-runtime build:emscripten
+          yarn workspace @examples/shared-async-runtime test:wasi
+        env:
+          EMSCRIPTEN_TEST: 'true'
+      - name: Test the workerd loader (node environment, nodejs_compat)
+        run: |
+          node cli/cli.mjs build \
+            --cwd examples/custom-async-runtime \
+            --target wasm32-unknown-emscripten \
+            --platform \
+            --js index.cjs \
+            --no-default-features \
+            --features async-runtime \
+            --dts index.d.cts
+          node examples/custom-async-runtime/test-workerd.mjs emscripten
+      - name: Test the workerd loader (web,worker,node + exnref, with and without nodejs_compat)
+        run: |
+          node cli/cli.mjs build \
+            --cwd examples/custom-async-runtime \
+            --target wasm32-unknown-emscripten \
+            --platform \
+            --js index.cjs \
+            --no-default-features \
+            --features async-runtime \
+            --dts index.d.cts
+          node examples/custom-async-runtime/test-workerd.mjs emscripten
+        env:
+          NAPI_EMSCRIPTEN_ENVIRONMENT: 'web,worker,node'
+          NAPI_EMSCRIPTEN_EXNREF: '1'
+      # The experimental hosted Tokio event loop needs tokio-rs/tokio#8479,
+      # which is not merged yet. Patch it in only for this check, so nothing
+      # in Cargo.toml changes. Last, because the patch rewrites Cargo.lock.
+      - name: Type-check the hosted Tokio event loop (tracks tokio-rs/tokio#8479)
+        continue-on-error: false
+        run: >
+          cargo clippy -p napi --target wasm32-unknown-emscripten
+          --features "napi10,async,tokio_rt,tokio_time,tokio_macros,tokio_io_util,async-runtime,serde-json,tokio_net,tokio_fs"
+          --config 'patch.crates-io.tokio.git="https://github.com/tokio-rs/tokio"'
+          --config 'patch.crates-io.tokio.rev="250002e83fdeb77a9cd3971ad306b2225a3f3c58"'
+          -- -D warnings
+        env:
+          RUSTFLAGS: '--cfg tokio_unstable --cfg napi_unstable_emscripten_tokio'
 
   test-latest-bun:
     runs-on: ubuntu-latest

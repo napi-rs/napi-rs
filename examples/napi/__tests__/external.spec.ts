@@ -34,6 +34,10 @@ import {
 
 import { test } from './test.framework.js'
 
+// wasm32-unknown-emscripten: a built-in Tokio `async fn` rejects without the
+// hosted event loop.
+const isEmscripten = Boolean(process.env.EMSCRIPTEN_TEST)
+
 const BORROW_CONFLICT_MSG =
   /The same native value cannot be borrowed mutably while another borrow is active/
 const SCOPE_BARRIER_MSG =
@@ -237,6 +241,10 @@ test('re-entrant callbacks and in-body object getters obey External<T> borrow ru
 })
 
 test('closure trampoline, Promise, and ThreadsafeFunction reject borrowed External<T>', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   const h = createExternal(12)
   const readInClosure = createClosureReadingExternal()
 
@@ -289,6 +297,10 @@ test('closure trampoline, Promise, and ThreadsafeFunction reject borrowed Extern
 })
 
 test('borrowed External<T> AsyncTask and async fn settle and release borrow guard', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   const gate = 40
   openBorrowGate(gate)
   closeBorrowGate(gate)

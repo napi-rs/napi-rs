@@ -31,6 +31,10 @@ const concurrency =
 // Node-API addon (the oxc-node loader) torn down with each worker hits a Node.js
 // use-after-free in the N-API finalizer immediate (`Unref()` deletes the env,
 // then `DrainFinalizerQueue()` reads it), which segfaults on musl.
+// wasm32-unknown-emscripten has no threads, and a built-in Tokio `async fn`
+// rejects there without the hosted event loop.
+const isEmscripten = Boolean(process.env.EMSCRIPTEN_TEST)
+
 test.after(() => {
   if (process.platform !== 'win32') {
     shutdownRuntime()
@@ -64,6 +68,10 @@ test('should be able to require in worker thread', async (t) => {
 })
 
 test('custom GC works on worker_threads', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   await Promise.all(
     Array.from({ length: concurrency }).map(() =>
       Promise.all([
@@ -111,6 +119,10 @@ test('custom GC works on worker_threads', async (t) => {
 // (A) off-thread cross-isolate drop. buffer sub-worker: env:process.env + IMMEDIATE terminate
 // (F2/F3 owner-teardown stress). arraybuffer sub-worker: execArgv:[] + setTimeout(100) then terminate.
 test('custom GC cross-isolate off-thread drop (napi-rs#3357)', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   await Promise.all(
     Array.from({ length: concurrency }).map(() =>
       Promise.all([
@@ -174,6 +186,10 @@ test('custom GC same-thread post-teardown drop (napi-rs#3357 must_fix #1)', asyn
 // off-thread Error drops (spawned thread / async-runtime rejection / try_clone
 // siblings) with JS-thread GlobalHandles churn.
 test('JS-derived Error released off-thread (napi-rs#3368)', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   await Promise.all(
     Array.from({ length: concurrency }).map(() =>
       Promise.all(

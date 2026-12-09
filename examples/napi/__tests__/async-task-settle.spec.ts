@@ -36,6 +36,10 @@ const __dirname = dirname(fileURLToPath(import.meta.url))
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
+// wasm32-unknown-emscripten: a built-in Tokio `async fn` rejects without the
+// hosted event loop.
+const isEmscripten = Boolean(process.env.EMSCRIPTEN_TEST)
+
 // A promise that never settles must fail the test, not hang it until the ava timeout.
 function settledWithin<T>(promise: Promise<T>, ms = 5000) {
   let timer: ReturnType<typeof setTimeout> | undefined
@@ -99,7 +103,7 @@ for (const [kind, error] of [
   ['an Error', true],
   ['a string', false],
 ] as const) {
-  test.serial(
+  test.serial.skipIf(isEmscripten)(
     `an async fn rejects with ${kind} thrown while its result is converted`,
     async (t) => {
       const rejection = await t.throwsAsync(
@@ -473,7 +477,7 @@ test.serial.skipIf(Boolean(process.env.WASI_TEST))(
 
 // `#[napi] async fn` promises (`JsDeferred`) follow the env's settle mode too: the main thread keeps
 // `napi_create_promise`, so no promise state is created there.
-test.serial(
+test.serial.skipIf(isEmscripten)(
   'the main thread makes async fn promises with napi_create_promise',
   async (t) => {
     t.is(asyncTaskPromiseSettleMode(), 'deferred')

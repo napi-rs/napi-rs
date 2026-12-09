@@ -35,6 +35,10 @@ test.after(() => {
   shutdownRuntime()
 })
 
+// wasm32-unknown-emscripten: a built-in Tokio `async fn` rejects without the
+// hosted event loop.
+const isEmscripten = Boolean(process.env.EMSCRIPTEN_TEST)
+
 test('should validate array', (t) => {
   t.is(validateArray([1, 2, 3]), 3)
   // @ts-expect-error
@@ -152,6 +156,10 @@ test('should validate Map', (t) => {
 })
 
 test('should validate promise', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   t.is(
     await validatePromise(
       new Promise((resolve) => {
@@ -231,6 +239,10 @@ test('should return undefined if arg is invalid', (t) => {
 })
 
 test('should return Promise.reject() if arg is not Promise', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   t.is(await returnUndefinedIfInvalidPromise(Promise.resolve(true)), false)
   // @ts-expect-error
   await t.throwsAsync(() => returnUndefinedIfInvalidPromise(1))

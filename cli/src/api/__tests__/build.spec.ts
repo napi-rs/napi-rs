@@ -31,6 +31,7 @@ import {
   bindingTargetDeclarationPredicate,
   buildProject,
   checkAsyncRuntimeHostContract,
+  createArtifactDestinationName,
   EMNAPI_WASI_SDK_34_LINK_DIR,
   ensureBindingTargetDeclaration,
   generateTypeDef,
@@ -47,7 +48,11 @@ import {
   verifyWasiReactor,
   writeJsBinding,
 } from '../build.js'
-import { getSystemDefaultTarget, scanExportedName } from '../../utils/index.js'
+import {
+  getSystemDefaultTarget,
+  parseTriple,
+  scanExportedName,
+} from '../../utils/index.js'
 import { createBuildCommand } from '../../index.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
@@ -6198,3 +6203,18 @@ exit 0
     }
   },
 )
+
+test('emscripten wasm artifacts always carry the platform suffix', (t) => {
+  const target = parseTriple('wasm32-unknown-emscripten')
+  for (const platform of [false, true]) {
+    t.is(
+      createArtifactDestinationName(
+        'my-addon',
+        target,
+        'my_addon.wasm',
+        platform,
+      ),
+      'my-addon.wasm32-emscripten.wasm',
+    )
+  }
+})

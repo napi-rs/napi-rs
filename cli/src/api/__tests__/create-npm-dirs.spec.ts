@@ -1150,3 +1150,58 @@ test.serial(
     }
   },
 )
+
+test('should write an ESM wasm32-emscripten package without @napi-rs/wasm-runtime', async (t) => {
+  const { tmpDir, packageJsonPath } = t.context
+  const writeConfig = (napi: Record<string, unknown>) =>
+    writeFile(
+      packageJsonPath,
+      JSON.stringify({ name: '@test/emscripten-demo', version: '1.0.0', napi }),
+    )
+  const readManifest = async () =>
+    JSON.parse(
+      await readFile(
+        join(tmpDir, 'npm', 'wasm32-emscripten', 'package.json'),
+        'utf8',
+      ),
+    )
+
+  await writeConfig({
+    binaryName: 'demo',
+    targets: ['wasm32-unknown-emscripten', 'x86_64-unknown-linux-gnu'],
+  })
+  await createNpmDirs({ cwd: tmpDir })
+  const manifest = await readManifest()
+  t.is(manifest.name, '@test/emscripten-demo-wasm32-emscripten')
+  t.is(manifest.type, 'module')
+  t.is(manifest.main, 'demo.emscripten.mjs')
+  t.is(manifest.types, 'demo.emscripten.d.mts')
+  // The default `node` environment has no browser glue, so no browser entry.
+  t.is(manifest.browser, undefined)
+  t.is(manifest.exports['.'].browser, undefined)
+  t.deepEqual(manifest.cpu, ['wasm32'])
+  for (const file of [
+    'demo.wasm32-emscripten.wasm',
+    'demo.wasm32-emscripten.mjs',
+    'demo.emscripten.mjs',
+    'demo.emscripten-deferred.js',
+  ]) {
+    t.true(manifest.files.includes(file), file)
+  }
+  t.false(manifest.files.includes('demo.emscripten-browser.js'))
+  t.is(manifest.exports['./workerd'].default, './demo.emscripten-deferred.js')
+  t.is(manifest.exports['./wasm.wasm'].default, './demo.wasm32-emscripten.wasm')
+  t.truthy(manifest.dependencies['@emnapi/runtime'])
+  t.is(manifest.dependencies['@napi-rs/wasm-runtime'], undefined)
+
+  await writeConfig({
+    binaryName: 'demo',
+    targets: ['wasm32-unknown-emscripten'],
+    wasm: { emscripten: { environment: 'web,worker' } },
+  })
+  await createNpmDirs({ cwd: tmpDir })
+  const webManifest = await readManifest()
+  t.is(webManifest.browser, 'demo.emscripten-browser.js')
+  t.is(webManifest.exports['.'].browser, './demo.emscripten-browser.js')
+  t.true(webManifest.files.includes('demo.emscripten-browser.js'))
+})

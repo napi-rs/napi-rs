@@ -13,6 +13,12 @@ import {
   rustBundledWasiLibc,
   wasiSdkMajorVersion,
   AVAILABLE_TARGETS,
+  NEW_PROJECT_TARGETS,
+  isEmscriptenTarget,
+  isWasmTarget,
+  wasiIsOnlyTarget,
+  wasiLoaderSuffix,
+  wasiPackageCpu,
 } from '../target.js'
 
 async function withWasiSdkDir(
@@ -294,4 +300,28 @@ posixOnly('returns null when the compiler cannot be run', (t) => {
       process.env.RUSTC = previous
     }
   }
+})
+
+test('wasm32-unknown-emscripten is a wasm target with its own loader suffix', (t) => {
+  const target = parseTriple('wasm32-unknown-emscripten')
+  t.true(isEmscriptenTarget(target))
+  t.true(isEmscriptenTarget('wasm32-unknown-emscripten'))
+  t.false(isEmscriptenTarget('wasm32-wasip1'))
+  t.true(isWasmTarget(target))
+  t.is(wasiLoaderSuffix(target.platformArchABI), 'emscripten')
+  t.true(wasiIsOnlyTarget([target]))
+  t.is(wasiPackageCpu([target]), undefined)
+  t.deepEqual(
+    wasiPackageCpu([target, parseTriple('x86_64-unknown-linux-gnu')]),
+    ['wasm32'],
+  )
+})
+
+test('napi new offers every target except wasm32-unknown-emscripten', (t) => {
+  t.deepEqual(
+    NEW_PROJECT_TARGETS,
+    AVAILABLE_TARGETS.filter(
+      (target) => target !== 'wasm32-unknown-emscripten',
+    ),
+  )
 })

@@ -17,6 +17,7 @@ import {
   validateReleasePackageContents,
   validateRootFacadePacklist,
 } from '../pre-publish.js'
+import { createNpmDirs } from '../create-npm-dirs.js'
 import { parseTriple } from '../../utils/index.js'
 
 const PACKAGE_NAME = '@scope/pkg'
@@ -790,4 +791,85 @@ test('pre-publish removes cpu when napi.wasm.cpu is false', async (t) => {
   t.teardown(() => rm(rootDir, { recursive: true, force: true }))
 
   t.false('cpu' in wasiPackageJson)
+})
+
+// `create-npm-dirs` writes the wasm32-emscripten manifest; pre-publish must
+// accept exactly that, with the browser entry only when the build has one.
+for (const supportsBrowser of [false, true]) {
+  test(`accepts the wasm32-emscripten manifest create-npm-dirs writes (browser: ${supportsBrowser})`, async (t) => {
+    const rootDir = mkdtempSync(join(tmpdir(), 'napi-emscripten-release-spec-'))
+    t.teardown(() => rm(rootDir, { recursive: true, force: true }))
+    await writeFile(
+      join(rootDir, 'package.json'),
+      JSON.stringify({
+        name: PACKAGE_NAME,
+        version: VERSION,
+        napi: {
+          binaryName: BINARY_NAME,
+          targets: ['wasm32-unknown-emscripten'],
+          wasm: supportsBrowser
+            ? { emscripten: { environment: 'web,worker,node' } }
+            : undefined,
+        },
+      }),
+    )
+    await createNpmDirs({ cwd: rootDir })
+    const pkgDir = join(rootDir, 'npm', 'wasm32-emscripten')
+    const manifest = JSON.parse(
+      await readFile(join(pkgDir, 'package.json'), 'utf8'),
+    )
+    for (const file of manifest.files) {
+      await writeFile(join(pkgDir, file), '// stub\n')
+    }
+    const validate = (emscriptenSupportsBrowser: boolean) =>
+      validateReleasePackageContents({
+        pkgDir,
+        rootDir,
+        packageName: PACKAGE_NAME,
+        binaryName: BINARY_NAME,
+        target: parseTriple('wasm32-unknown-emscripten'),
+        requireDirectBufferDependency: false,
+        emscriptenSupportsBrowser,
+      })
+
+    await t.notThrowsAsync(() => validate(supportsBrowser))
+    await t.throwsAsync(() => validate(!supportsBrowser), {
+      message: /has stale browser entry/,
+    })
+  })
+}
+
+test('rejects a wasm32-emscripten package that declares @napi-rs/wasm-runtime', async (t) => {
+  const rootDir = mkdtempSync(join(tmpdir(), 'napi-emscripten-release-spec-'))
+  t.teardown(() => rm(rootDir, { recursive: true, force: true }))
+  await writeFile(
+    join(rootDir, 'package.json'),
+    JSON.stringify({
+      name: PACKAGE_NAME,
+      version: VERSION,
+      napi: { binaryName: BINARY_NAME, targets: ['wasm32-unknown-emscripten'] },
+    }),
+  )
+  await createNpmDirs({ cwd: rootDir })
+  const pkgDir = join(rootDir, 'npm', 'wasm32-emscripten')
+  const manifestPath = join(pkgDir, 'package.json')
+  const manifest = JSON.parse(await readFile(manifestPath, 'utf8'))
+  for (const file of manifest.files) {
+    await writeFile(join(pkgDir, file), '// stub\n')
+  }
+  manifest.dependencies['@napi-rs/wasm-runtime'] = '^1.0.0'
+  await writeFile(manifestPath, JSON.stringify(manifest))
+
+  await t.throwsAsync(
+    () =>
+      validateReleasePackageContents({
+        pkgDir,
+        rootDir,
+        packageName: PACKAGE_NAME,
+        binaryName: BINARY_NAME,
+        target: parseTriple('wasm32-unknown-emscripten'),
+        requireDirectBufferDependency: false,
+      }),
+    { message: /must omit @napi-rs\/wasm-runtime/ },
+  )
 })

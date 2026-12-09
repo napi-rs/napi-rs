@@ -22,10 +22,25 @@ const execFileAsync = promisify(execFile)
 const packageDir = dirname(fileURLToPath(import.meta.url))
 const repoDir = resolve(packageDir, '../..')
 const napiCli = join(repoDir, 'cli/cli.mjs')
+// `emscripten` runs the same worker against the wasm32-unknown-emscripten
+// package, which has no root facade: the worker imports that package directly.
+const mode = process.argv[2] ?? 'wasi'
+assert.ok(mode === 'wasi' || mode === 'emscripten', `Unknown mode: ${mode}`)
+const isEmscripten = mode === 'emscripten'
 const packageName = '@examples/custom-async-runtime'
-const flavorPackageName = `${packageName}-wasm32-wasip1`
+const flavor = isEmscripten ? 'wasm32-emscripten' : 'wasm32-wasip1'
+const flavorPackageName = `${packageName}-${flavor}`
 const publicWasmSpecifier = `${packageName}/wasm.wasm`
-const rootFiles = ['index.cjs', 'index.d.cts', 'browser.js']
+const rootFiles = isEmscripten
+  ? ['index.cjs', 'index.d.cts']
+  : ['index.cjs', 'index.d.cts', 'browser.js']
+// A default (`node`) Emscripten build needs `nodejs_compat` in workerd. A build
+// whose NAPI_EMSCRIPTEN_ENVIRONMENT includes `worker` must also run without it.
+const compatibilityFlagSets = !isEmscripten
+  ? [[]]
+  : process.env.NAPI_EMSCRIPTEN_ENVIRONMENT?.includes('worker')
+    ? [[], ['nodejs_compat']]
+    : [['nodejs_compat']]
 const maxBuffer = 64 * 1024 * 1024
 const requestDeadlineMilliseconds = 15_000
 const tempDir = await mkdtemp(join(tmpdir(), 'napi-rs-workerd-'))
@@ -140,6 +155,9 @@ async function stageRelease(releaseDir) {
     await readFile(join(packageDir, 'package.json'), 'utf8'),
   )
   packageJson.files = rootFiles
+  if (isEmscripten) {
+    packageJson.napi.targets = ['wasm32-unknown-emscripten']
+  }
   await writeFile(
     join(releaseDir, 'package.json'),
     `${JSON.stringify(packageJson, null, 2)}\n`,
@@ -151,7 +169,7 @@ async function stageRelease(releaseDir) {
   )
 
   await runNapi(['create-npm-dirs', '--cwd', releaseDir])
-  const flavorDir = join(releaseDir, 'npm', 'wasm32-wasip1')
+  const flavorDir = join(releaseDir, 'npm', flavor)
   const flavorManifest = JSON.parse(
     await readFile(join(flavorDir, 'package.json'), 'utf8'),
   )
@@ -200,9 +218,9 @@ try {
         private: true,
         type: 'module',
         packageManager: 'pnpm@11.10.0',
-        dependencies: {
-          [packageName]: fileDependency(consumerDir, rootTarball),
-        },
+        dependencies: isEmscripten
+          ? { [flavorPackageName]: fileDependency(consumerDir, flavorTarball) }
+          : { [packageName]: fileDependency(consumerDir, rootTarball) },
       },
       null,
       2,
@@ -238,27 +256,50 @@ try {
     },
   )
 
-  await assert.rejects(
-    access(join(consumerDir, 'node_modules', flavorPackageName)),
-    (error) => error?.code === 'ENOENT',
-  )
-
   const workerPath = join(consumerWorkerdDir, 'worker.mjs')
   const consumerRequire = createRequire(pathToFileURL(workerPath))
-  const publicWorkerdPath = consumerRequire.resolve(`${packageName}/workerd`)
-  const publicWasmPath = consumerRequire.resolve(publicWasmSpecifier)
-  assert.match(publicWorkerdPath, /\.wasm32-wasip1\.workerd\.mjs$/)
-  assert.match(publicWasmPath, /\.wasm32-wasip1\.wasm$/)
-  assert.match(
-    await readFile(publicWorkerdPath, 'utf8'),
-    new RegExp(`${flavorPackageName.replaceAll('/', '\\/')}/workerd`),
+  const importedPackageName = isEmscripten ? flavorPackageName : packageName
+  const publicWorkerdPath = consumerRequire.resolve(
+    `${importedPackageName}/workerd`,
   )
+  const publicWasmPath = consumerRequire.resolve(
+    `${importedPackageName}/wasm.wasm`,
+  )
+  if (isEmscripten) {
+    assert.match(publicWorkerdPath, /\.emscripten-deferred\.js$/)
+    assert.match(publicWasmPath, /\.wasm32-emscripten\.wasm$/)
+  } else {
+    await assert.rejects(
+      access(join(consumerDir, 'node_modules', flavorPackageName)),
+      (error) => error?.code === 'ENOENT',
+    )
+    assert.match(publicWorkerdPath, /\.wasm32-wasip1\.workerd\.mjs$/)
+    assert.match(publicWasmPath, /\.wasm32-wasip1\.wasm$/)
+    assert.match(
+      await readFile(publicWorkerdPath, 'utf8'),
+      new RegExp(`${flavorPackageName.replaceAll('/', '\\/')}/workerd`),
+    )
+  }
 
   const bundlePath = join(consumerWorkerdDir, 'worker.bundle.mjs')
   const compiledWasmPath = join(
     consumerWorkerdDir,
     'custom_async_runtime.public.wasm',
   )
+  // Without `nodejs_compat` workerd has no `Buffer`, and the Emscripten loader
+  // does not polyfill one, so give the bundle one, as a user would.
+  const inject = []
+  if (isEmscripten && compatibilityFlagSets.some((f) => f.length === 0)) {
+    const bufferPath = createRequire(
+      new URL('../napi/package.json', import.meta.url),
+    ).resolve('buffer/')
+    const shimPath = join(consumerWorkerdDir, 'buffer-shim.mjs')
+    await writeFile(
+      shimPath,
+      `import { Buffer } from ${JSON.stringify(bufferPath)}\nglobalThis.Buffer ??= Buffer\n`,
+    )
+    inject.push(shimPath)
+  }
   const buildResult = await build({
     absWorkingDir: consumerDir,
     entryPoints: [workerPath],
@@ -267,6 +308,10 @@ try {
     platform: 'browser',
     outfile: bundlePath,
     metafile: true,
+    alias: isEmscripten ? { [packageName]: flavorPackageName } : {},
+    // The Emscripten glue imports `node:*` only when it runs on Node.
+    external: isEmscripten ? ['node:*'] : [],
+    inject,
     plugins: [
       {
         name: 'workerd-compiled-wasm',
@@ -289,84 +334,95 @@ try {
     // released bound-host function path directly and would regress to
     // "Illegal invocation" if the host callback lost its receiver.
   })
+  if (!isEmscripten) {
+    assert.ok(
+      Object.keys(buildResult.metafile.inputs).some((path) =>
+        path.endsWith('.wasm32-wasip1.workerd.mjs'),
+      ),
+      'bundle must traverse the root package workerd facade',
+    )
+  }
   assert.ok(
     Object.keys(buildResult.metafile.inputs).some((path) =>
-      path.endsWith('.wasm32-wasip1.workerd.mjs'),
-    ),
-    'bundle must traverse the root package workerd facade',
-  )
-  assert.ok(
-    Object.keys(buildResult.metafile.inputs).some((path) =>
-      path.endsWith('.wasip1-deferred.js'),
+      path.endsWith(
+        isEmscripten ? '.emscripten-deferred.js' : '.wasip1-deferred.js',
+      ),
     ),
     'bundle must resolve the transitive flavor workerd loader',
   )
 
-  mf = new Miniflare({
-    compatibilityDate: '2026-06-01',
-    modulesRoot: consumerDir,
-    modules: [
-      {
-        type: 'ESModule',
-        path: bundlePath,
-      },
-      {
-        type: 'CompiledWasm',
-        path: compiledWasmPath,
-        contents: await readFile(publicWasmPath),
-      },
-    ],
-  })
+  for (const compatibilityFlags of compatibilityFlagSets) {
+    mf = new Miniflare({
+      compatibilityDate: '2026-06-01',
+      compatibilityFlags,
+      modulesRoot: consumerDir,
+      modules: [
+        {
+          type: 'ESModule',
+          path: bundlePath,
+        },
+        {
+          type: 'CompiledWasm',
+          path: compiledWasmPath,
+          contents: await readFile(publicWasmPath),
+        },
+      ],
+    })
 
-  const res = await dispatchFetch('/')
-  if (res.status !== 200) {
-    // Surface the workerd error page in CI logs before failing.
-    assert.fail(`worker returned ${res.status}: ${await res.text()}`)
-  }
-  const body = await res.json()
-  console.log('workerd result:', body)
-  assert.equal(body.isWasm, true)
-  // Mirror test.mjs semantics: asyncDouble doubles, spawnFuture/blockOnValue
-  // return value + 1.
-  assert.deepEqual(body.results, [42, 200, 8])
-  assert.equal(body.blockOn, 6)
-  assert.deepEqual(body.buffer, [0, 1, 255])
-  assert.equal(body.isBuffer, true)
-  assert.equal(body.rejected, true)
-  // 4 async tasks were spawned: 2x asyncDouble, 1x spawnFuture, 1x asyncError.
-  assert.ok(body.spawnCalls >= 4, `spawnCalls: ${body.spawnCalls}`)
-  assert.equal(body.hasGlobalBuffer, false)
-  assert.equal(body.hasNodeProcess, false)
+    const res = await dispatchFetch('/')
+    if (res.status !== 200) {
+      // Surface the workerd error page in CI logs before failing.
+      assert.fail(`worker returned ${res.status}: ${await res.text()}`)
+    }
+    const body = await res.json()
+    console.log('workerd result:', body)
+    assert.equal(body.isWasm, true)
+    // Mirror test.mjs semantics: asyncDouble doubles, spawnFuture/blockOnValue
+    // return value + 1.
+    assert.deepEqual(body.results, [42, 200, 8])
+    assert.equal(body.blockOn, 6)
+    assert.deepEqual(body.buffer, [0, 1, 255])
+    assert.equal(body.isBuffer, true)
+    assert.equal(body.rejected, true)
+    // 4 async tasks were spawned: 2x asyncDouble, 1x spawnFuture, 1x asyncError.
+    assert.ok(body.spawnCalls >= 4, `spawnCalls: ${body.spawnCalls}`)
+    if (compatibilityFlags.length === 0) {
+      assert.equal(body.hasGlobalBuffer, isEmscripten)
+      assert.equal(body.hasNodeProcess, false)
+    }
 
-  const reloadResponse = await dispatchFetch('/dispose-reload')
-  if (reloadResponse.status !== 200) {
-    assert.fail(
-      `worker dispose/reload returned ${reloadResponse.status}: ${await reloadResponse.text()}`,
+    const reloadResponse = await dispatchFetch('/dispose-reload')
+    if (reloadResponse.status !== 200) {
+      assert.fail(
+        `worker dispose/reload returned ${reloadResponse.status}: ${await reloadResponse.text()}`,
+      )
+    }
+    const reloadBody = await reloadResponse.json()
+    console.log('workerd dispose/reload result:', reloadBody)
+    // In-flight work settled before dispose must complete normally.
+    assert.equal(reloadBody.settledBeforeDispose, 22)
+    // Work left pending across dispose is best-effort on the minimal SPI base
+    // (no env-cleanup preparation hook — napi-side follow-up): it may be
+    // cancelled or stay pending forever, but it must never be resolved with a
+    // value and must not prevent dispose + reload from completing.
+    assert.ok(
+      reloadBody.strandedState === 'pending' ||
+        reloadBody.strandedState === 'rejected',
+      `strandedState: ${reloadBody.strandedState}`,
     )
+    assert.equal(reloadBody.freshExports, true)
+    assert.equal(reloadBody.result, 46)
+    assert.ok(
+      reloadBody.spawnCallsBeforeDispose >= 5,
+      `spawnCallsBeforeDispose: ${reloadBody.spawnCallsBeforeDispose}`,
+    )
+    assert.ok(
+      reloadBody.spawnCallsAfterReload >= 1,
+      `spawnCallsAfterReload: ${reloadBody.spawnCallsAfterReload}`,
+    )
+    await mf.dispose()
+    mf = undefined
   }
-  const reloadBody = await reloadResponse.json()
-  console.log('workerd dispose/reload result:', reloadBody)
-  // In-flight work settled before dispose must complete normally.
-  assert.equal(reloadBody.settledBeforeDispose, 22)
-  // Work left pending across dispose is best-effort on the minimal SPI base
-  // (no env-cleanup preparation hook — napi-side follow-up): it may be
-  // cancelled or stay pending forever, but it must never be resolved with a
-  // value and must not prevent dispose + reload from completing.
-  assert.ok(
-    reloadBody.strandedState === 'pending' ||
-      reloadBody.strandedState === 'rejected',
-    `strandedState: ${reloadBody.strandedState}`,
-  )
-  assert.equal(reloadBody.freshExports, true)
-  assert.equal(reloadBody.result, 46)
-  assert.ok(
-    reloadBody.spawnCallsBeforeDispose >= 5,
-    `spawnCallsBeforeDispose: ${reloadBody.spawnCallsBeforeDispose}`,
-  )
-  assert.ok(
-    reloadBody.spawnCallsAfterReload >= 1,
-    `spawnCallsAfterReload: ${reloadBody.spawnCallsAfterReload}`,
-  )
   console.log('workerd single-thread async runtime OK')
 } finally {
   try {
