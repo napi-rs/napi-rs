@@ -343,14 +343,15 @@ export interface UserNapiConfig {
        */
       jspi?: boolean
       /**
-       * Emit standard `exnref` WebAssembly exception handling
+       * Opt into standardized `exnref` WebAssembly exception handling
        * (`-C llvm-args=-wasm-use-legacy-eh=false`, `-fwasm-exceptions`,
        * `-sWASM_LEGACY_EXCEPTIONS=0`, and
        * `-sBINARYEN_EXTRA_PASSES=--translate-to-exnref` to translate Rust's
-       * prebuilt legacy-EH `std` at link time). Set to `false` to keep legacy
-       * Wasm EH without a Binaryen translation pass.
+       * prebuilt legacy-EH `std` at link time). Defaults to `false` to match
+       * rustc's prebuilt `std` and Emscripten's default legacy Wasm EH without
+       * forcing a Binaryen translation pass on debug links.
        *
-       * @default true
+       * @default false
        */
       exnref?: boolean
       /**

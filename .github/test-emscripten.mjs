@@ -69,12 +69,17 @@ pub fn dispose() -> String {
 #[napi]
 pub fn catch_panic() -> String {
   let result = std::panic::catch_unwind(|| {
-    panic!("emscripten exnref unwind");
+    panic!("emscripten unwind");
   });
   match result {
     Ok(()) => "no-panic".to_string(),
     Err(_) => "caught-panic".to_string(),
   }
+}
+
+#[napi(catch_unwind)]
+pub fn napi_catch_unwind_panic() -> String {
+  panic!("napi-catch-unwind-boom");
 }
 
 #[napi]
@@ -306,6 +311,11 @@ async function runNodeDefaultTest(baseDir) {
   assert.equal(eager.add(20, 22), 42)
   assert.equal(eager.dispose(), 'addon-dispose')
   assert.equal(eager.catchPanic(), 'caught-panic')
+  assert.throws(
+    () => eager.napiCatchUnwindPanic(),
+    /napi-catch-unwind-boom/,
+    '#[napi(catch_unwind)] must convert Rust panic into JS Error without poisoning instance',
+  )
   assert.equal(
     eager.add(1, 2),
     3,
@@ -426,6 +436,7 @@ async function runWebWorkerTest(baseDir) {
       wasm: {
         emscripten: {
           environment: 'web,worker',
+          exnref: true,
         },
       },
     },

@@ -1378,10 +1378,14 @@ compile_error!(
 /// `tokio::net` I/O make progress on Node.js, browsers, and serverless
 /// runtimes without worker threads or JSPI.
 ///
-/// Each `Host` lives in an `Rc` at a fixed address; host callbacks and
-/// caller-stack ticks hold a strong `Rc<Host>` for the duration of the tick,
-/// so shutting down or restarting the runtime from inside a tick drops the
-/// old loop cleanly once the tick returns without tripping `RefCell` borrows.
+/// Each [`EmscriptenEventLoop`] wraps an `Rc<Host>` at a fixed address; host
+/// callbacks, caller-stack ticks, root futures, and `spawn_local` tasks hold a
+/// strong `Rc<Host>`, so:
+/// - multiplexed hosts (such as concurrent requests or per-instance contexts)
+///   can isolate work with [`EmscriptenEventLoop::new`] and
+///   [`EmscriptenEventLoop::enter`] without cross-request I/O leaks;
+/// - shutting down or dropping a loop from inside a tick detaches and shuts
+///   down cleanly once the tick returns without tripping `RefCell` borrows.
 #[cfg(all(
   feature = "tokio_rt",
   not(feature = "noop"),
@@ -1402,7 +1406,8 @@ mod emscripten_hosted_tokio {
   use std::sync::Arc;
   use std::time::{Duration, Instant};
 
-  use tokio::runtime::{Builder, Handle, LocalEventLoop};
+  use tokio::runtime::{Builder, Handle, Id, LocalEventLoop};
+  use tokio::task::JoinHandle;
 
   type Callback = extern "C" fn(*mut c_void);
   type EpollCallback = extern "C" fn(i32, *mut c_void);
@@ -1433,8 +1438,13 @@ mod emscripten_hosted_tokio {
   const DEADLINE_SLACK: Duration = Duration::from_micros(500);
 
   thread_local! {
-    static HOSTED_EVENT_LOOP: RefCell<Option<Rc<Host>>> = const { RefCell::new(None) };
-    static HOSTED_EVENT_LOOP_HANDLE: RefCell<Option<Handle>> = const { RefCell::new(None) };
+    /// This thread's lazily-created ambient hosted event loop.
+    static AMBIENT: RefCell<Option<EmscriptenEventLoop>> = const { RefCell::new(None) };
+    /// Stack of loops entered via [`EmscriptenEventLoop::enter`], innermost last.
+    static ENTERED: RefCell<Vec<EmscriptenEventLoop>> = const { RefCell::new(Vec::new()) };
+    /// Live loops indexed by Tokio runtime [`Id`] so [`EmscriptenEventLoop::current`]
+    /// resolves back to the calling task's own loop. Dead entries are pruned on insert.
+    static LOOPS: RefCell<Vec<(Id, Weak<Host>)>> = const { RefCell::new(Vec::new()) };
     /// Active ticks and `block_on` calls driving a runtime on this thread.
     /// `Runtime::enter()` does not increment this, so entering a context
     /// without driving a loop does not suppress ticks.
@@ -1461,6 +1471,16 @@ mod emscripten_hosted_tokio {
     fn drop(&mut self) {
       DRIVING.set(DRIVING.get() - 1);
       resume_deferred();
+    }
+  }
+
+  struct EnteredGuard;
+
+  impl Drop for EnteredGuard {
+    fn drop(&mut self) {
+      ENTERED.with(|entered| {
+        entered.borrow_mut().pop();
+      });
     }
   }
 
@@ -1520,6 +1540,8 @@ mod emscripten_hosted_tokio {
 
   struct Host {
     this: Weak<Host>,
+    id: Id,
+    handle: Handle,
     rt: RefCell<ManuallyDrop<LocalEventLoop>>,
     epfd: Option<RawFd>,
     listening: Cell<bool>,
@@ -1529,10 +1551,8 @@ mod emscripten_hosted_tokio {
   }
 
   impl Host {
-    fn attach() -> io::Result<(Rc<Self>, Handle)> {
+    fn attach(builder: &mut Builder) -> io::Result<Rc<Self>> {
       let hold = Arc::new(Hold::default());
-      let mut builder = Builder::new_current_thread();
-      builder.enable_all();
       let rt = builder
         .on_work_available({
           let hold = hold.clone();
@@ -1540,9 +1560,12 @@ mod emscripten_hosted_tokio {
         })
         .build_local_event_loop(Default::default())?;
       let handle = rt.handle().clone();
+      let id = handle.id();
       let epfd = rt.event_fd().map(|fd| fd.as_raw_fd());
       let host = Rc::new_cyclic(|this| Self {
         this: this.clone(),
+        id,
+        handle,
         rt: RefCell::new(ManuallyDrop::new(rt)),
         epfd,
         listening: Cell::new(false),
@@ -1554,10 +1577,28 @@ mod emscripten_hosted_tokio {
         host.hold.wake.store(Rc::as_ptr(&host).cast_mut(), Relaxed);
       }
       host.listen(true)?;
-      Ok((host, handle))
+      Ok(host)
+    }
+
+    fn spawn_local_inner<F>(&self, future: F) -> JoinHandle<F::Output>
+    where
+      F: Future + 'static,
+      F::Output: 'static,
+    {
+      match self.rt.try_borrow() {
+        Ok(rt) => rt.spawn_local(future),
+        Err(_) => tokio::task::spawn_local(future),
+      }
     }
 
     fn tick(&self) {
+      // Run the tick through an `extern "C"` nounwind trampoline so a foreign
+      // exception or uncontained unwind cannot escape a Tokio tick and leave
+      // `Driving` or the `RefCell` borrow stuck.
+      tick_nounwind(self as *const Self);
+    }
+
+    fn turn(&self) {
       let _driving = Driving::enter();
       if let Ok(mut rt) = self.rt.try_borrow_mut() {
         rt.tick(BATCH);
@@ -1674,6 +1715,11 @@ mod emscripten_hosted_tokio {
     }
   }
 
+  extern "C" fn tick_nounwind(host: *const Host) {
+    // SAFETY: called synchronously from `Host::tick(&self)`.
+    unsafe { &*host }.turn();
+  }
+
   extern "C" fn ready_cb(_epfd: i32, user_data: *mut c_void) {
     // SAFETY: registered by `Host::listen(true)`, removed in `Host::drop`.
     let host = unsafe { Host::from_callback(user_data) };
@@ -1694,52 +1740,131 @@ mod emscripten_hosted_tokio {
     host.host_tick();
   }
 
+  /// A single-threaded Tokio [`LocalEventLoop`] hosted on Emscripten's
+  /// JavaScript event loop, shared by its clones.
+  ///
+  /// Every `#[napi] async fn` root and every [`EmscriptenEventLoop::spawn_local`]
+  /// task holds a clone of its loop, so an isolated loop created with
+  /// [`EmscriptenEventLoop::new`] stays alive until its work settles and then
+  /// detaches cleanly. Multiplexed hosts (such as concurrent requests or
+  /// per-instance contexts sharing one isolate) can isolate each context by
+  /// calling exports inside [`EmscriptenEventLoop::enter`].
+  #[derive(Clone)]
+  pub struct EmscriptenEventLoop(Rc<Host>);
+
+  impl EmscriptenEventLoop {
+    /// Create a fresh isolated event loop with all enabled Tokio drivers.
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Self {
+      let mut builder = Builder::new_current_thread();
+      builder.enable_all();
+      Self::from_builder(&mut builder)
+        .expect("Create hosted Emscripten tokio LocalEventLoop failed")
+    }
+
+    /// Create an event loop from a custom `Builder::new_current_thread()`.
+    /// This installs `on_work_available` on the builder so Tokio wakes the host.
+    pub fn from_builder(builder: &mut Builder) -> io::Result<Self> {
+      let host = Host::attach(builder)?;
+      LOOPS.with(|loops| {
+        let mut loops = loops.borrow_mut();
+        loops.retain(|(_, weak)| weak.strong_count() > 0);
+        loops.push((host.id, Rc::downgrade(&host)));
+      });
+      Ok(Self(host))
+    }
+
+    /// Return this thread's ambient event loop, initializing it lazily.
+    pub fn ambient() -> Self {
+      AMBIENT.with(|slot| {
+        if let Some(loop_ref) = slot.borrow().as_ref() {
+          return loop_ref.clone();
+        }
+        let created = Self::new();
+        *slot.borrow_mut() = Some(created.clone());
+        created
+      })
+    }
+
+    /// Return the active event loop: the calling task's own loop if inside a
+    /// hosted task, else the innermost [`Self::enter`] scope, else [`Self::ambient`].
+    pub fn current() -> Self {
+      if let Ok(handle) = Handle::try_current() {
+        let id = handle.id();
+        let task_loop = LOOPS.with(|loops| {
+          loops
+            .borrow()
+            .iter()
+            .find(|(loop_id, _)| *loop_id == id)
+            .and_then(|(_, weak)| weak.upgrade())
+        });
+        if let Some(host) = task_loop {
+          return Self(host);
+        }
+      }
+      if let Some(entered) = ENTERED.with(|entered| entered.borrow().last().cloned()) {
+        return entered;
+      }
+      Self::ambient()
+    }
+
+    /// Run `f` with `self` as the current event loop so `#[napi] async fn`,
+    /// `napi::spawn`, and [`Self::current`] target `self`. Restores the
+    /// previous loop when `f` returns or unwinds.
+    pub fn enter<R>(&self, f: impl FnOnce() -> R) -> R {
+      ENTERED.with(|entered| {
+        entered.borrow_mut().push(self.clone());
+      });
+      let _guard = EnteredGuard;
+      f()
+    }
+
+    /// Spawn a `!Send` future on this event loop, holding a clone of the loop
+    /// alive until the future finishes (suitable for background / `waitUntil`
+    /// work on an isolated loop).
+    pub fn spawn_local<F>(&self, future: F) -> JoinHandle<F::Output>
+    where
+      F: Future + 'static,
+      F::Output: 'static,
+    {
+      let hold = self.clone();
+      let jh = self.0.spawn_local_inner(async move {
+        let out = future.await;
+        drop(hold);
+        out
+      });
+      self.tick_if_outside();
+      jh
+    }
+
+    /// Return a Tokio [`Handle`] to this event loop.
+    pub fn handle(&self) -> Handle {
+      self.0.handle.clone()
+    }
+
+    pub(super) fn tick_if_outside(&self) {
+      if Driving::any() {
+        return;
+      }
+      self.0.tick();
+    }
+  }
+
   pub(super) fn ensure_started() {
-    let needs_init = HOSTED_EVENT_LOOP_HANDLE.with(|slot| slot.borrow().is_none());
-    if !needs_init {
-      return;
-    }
-    let (host, handle) =
-      Host::attach().expect("Create hosted Emscripten tokio LocalEventLoop failed");
-    HOSTED_EVENT_LOOP.with(|slot| {
-      *slot.borrow_mut() = Some(host);
-    });
-    HOSTED_EVENT_LOOP_HANDLE.with(|slot| {
-      *slot.borrow_mut() = Some(handle);
-    });
+    let _ = EmscriptenEventLoop::ambient();
   }
 
-  pub(super) fn handle() -> Handle {
-    ensure_started();
-    HOSTED_EVENT_LOOP_HANDLE.with(|slot| {
-      slot
-        .borrow()
-        .as_ref()
-        .expect("Hosted Emscripten tokio LocalEventLoop handle missing")
-        .clone()
-    })
-  }
-
-  pub(super) fn tick_if_outside() {
-    if Driving::any() {
-      return;
-    }
-    let host = HOSTED_EVENT_LOOP.with(|slot| slot.borrow().clone());
-    if let Some(host) = host {
-      host.tick();
-    }
+  pub(super) fn current() -> EmscriptenEventLoop {
+    EmscriptenEventLoop::current()
   }
 
   pub(super) fn block_on<F: Future>(fut: F) -> F::Output {
     let _driving = Driving::enter();
-    handle().block_on(fut)
+    EmscriptenEventLoop::current().handle().block_on(fut)
   }
 
   pub(super) fn shutdown() {
-    HOSTED_EVENT_LOOP_HANDLE.with(|slot| {
-      slot.borrow_mut().take();
-    });
-    HOSTED_EVENT_LOOP.with(|slot| {
+    AMBIENT.with(|slot| {
       slot.borrow_mut().take();
     });
     // Release any runtime parked via `create_custom_tokio_runtime` without constructing `RT`.
@@ -1751,6 +1876,16 @@ mod emscripten_hosted_tokio {
     }
   }
 }
+
+#[cfg(all(
+  feature = "tokio_rt",
+  not(feature = "noop"),
+  target_os = "emscripten",
+  tokio_unstable,
+  napi_unstable_emscripten_tokio,
+  not(target_feature = "atomics")
+))]
+pub use emscripten_hosted_tokio::EmscriptenEventLoop;
 
 /// Whether `RT`'s construction has been observed (set at the top of its initializer, so a
 /// `true` here means dereferencing `RT` either finds the runtime or blocks on an in-flight
@@ -2214,9 +2349,9 @@ where
     napi_unstable_emscripten_tokio
   ))]
   {
-    let handle = emscripten_hosted_tokio::handle();
-    let jh = handle.spawn(fut);
-    emscripten_hosted_tokio::tick_if_outside();
+    let event_loop = emscripten_hosted_tokio::current();
+    let jh = event_loop.handle().spawn(fut);
+    event_loop.tick_if_outside();
     return jh;
   }
   #[cfg(not(all(
@@ -2297,9 +2432,9 @@ where
     napi_unstable_emscripten_tokio
   ))]
   {
-    let handle = emscripten_hosted_tokio::handle();
-    let jh = handle.spawn_blocking(func);
-    emscripten_hosted_tokio::tick_if_outside();
+    let event_loop = emscripten_hosted_tokio::current();
+    let jh = event_loop.handle().spawn_blocking(func);
+    event_loop.tick_if_outside();
     return jh;
   }
   #[cfg(not(all(
@@ -2337,7 +2472,7 @@ pub fn within_runtime_if_available<F: FnOnce() -> T, T>(f: F) -> T {
     napi_unstable_emscripten_tokio
   ))]
   {
-    let handle = emscripten_hosted_tokio::handle();
+    let handle = emscripten_hosted_tokio::current().handle();
     let rt_guard = handle.enter();
     let ret = f();
     drop(rt_guard);
@@ -3975,11 +4110,14 @@ fn execute_erased_future(
       if wasm_env_disposing() {
         refuse_tokio_helper_during_wasm_env_disposal("spawn");
       }
-      let handle = emscripten_hosted_tokio::handle();
+      let event_loop = emscripten_hosted_tokio::current();
+      let handle = event_loop.handle();
       let jh = handle.spawn(inner);
       deferred_for_panic.mark_returned();
-      handle.spawn(forward_join_panic(jh, deferred_for_panic));
-      emscripten_hosted_tokio::tick_if_outside();
+      // `spawn_local` holds a clone of the loop alive until the root settles
+      // and ticks once if outside a driven runtime, so an isolated
+      // `EmscriptenEventLoop::new().enter(|| ...)` stays alive for the Promise.
+      event_loop.spawn_local(forward_join_panic(jh, deferred_for_panic));
     }
 
     #[cfg(all(

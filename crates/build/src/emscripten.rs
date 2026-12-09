@@ -392,9 +392,11 @@ pub(crate) fn setup(stack_size: Option<u32>) {
   if env_flag_enabled("NAPI_EMSCRIPTEN_JSPI") {
     println!("cargo:rustc-cdylib-link-arg=-sJSPI=1");
   }
-  // Translate legacy EH instructions from Rust's prebuilt stdlib to standard
-  // `exnref` Wasm exception handling unless explicitly disabled.
-  if !env_flag_disabled("NAPI_EMSCRIPTEN_EXNREF") {
+  // Opt-in translation of legacy EH instructions (including Rust's prebuilt
+  // stdlib) to standard `exnref` Wasm exception handling. Off by default to
+  // match rustc's prebuilt stdlib and Emscripten's default without forcing a
+  // Binaryen pass on debug builds.
+  if env_flag_enabled("NAPI_EMSCRIPTEN_EXNREF") {
     println!("cargo:rustc-cdylib-link-arg=-sBINARYEN_EXTRA_PASSES=--translate-to-exnref");
   }
 

@@ -3453,7 +3453,7 @@ class Builder {
     this.setEnvIfNotExists('EMNAPI_LINK_DIR', emnapiLinkDir)
     this.setEnvIfNotExists('EMNAPI_PACKAGE_DIR', emnapiPkgDir)
 
-    const exnref = emscriptenConfig?.exnref ?? true
+    const exnref = emscriptenConfig?.exnref === true
     const tokioHostedEventLoop = emscriptenConfig?.tokioHostedEventLoop === true
     const requiredRustFlags: Array<{ check: string; flag: string }> = [
       { check: 'relocation-model=', flag: '-Crelocation-model=static' },
@@ -3572,11 +3572,11 @@ class Builder {
         emscriptenConfig.nodeHostEnv ? '1' : '0',
       )
     }
-    if (emscriptenConfig?.jspi !== undefined) {
-      this.setEnvIfNotExists(
-        'NAPI_EMSCRIPTEN_JSPI',
-        emscriptenConfig.jspi ? '1' : '0',
+    if (emscriptenConfig?.jspi === true) {
+      debug.warn(
+        'napi.wasm.emscripten.jspi is experimental: pair with `-Cpanic=abort` (unwinding across suspended JSPI activations is untested), and note that concurrent suspended activations require per-activation C stacks.',
       )
+      this.setEnvIfNotExists('NAPI_EMSCRIPTEN_JSPI', '1')
     }
     if (this.config.wasm?.initialMemory !== undefined) {
       this.setEnvIfNotExists(
