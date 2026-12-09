@@ -5,7 +5,58 @@ import {
   NAPI_BINDING_TARGET_STAMP_FN,
 } from './binding-target.js'
 
-const ASYNC_RUNTIME_BOOTSTRAP_IMPORT = `import { installAsyncRuntimeHosts as __installAsyncRuntimeHosts } from '@napi-rs/async-runtime'\n`
+const ASYNC_RUNTIME_BOOTSTRAP_IMPORT = `import { installCurrentThreadHosts as __installCurrentThreadHosts } from '@napi-rs/async-runtime'\n`
+
+// Deferred loaders create N instances per realm, so they use the per-instance
+// workerd hosts (no realm-global dedup), like the WASI deferred loader.
+const ASYNC_RUNTIME_DEFERRED_IMPORT = `import {
+  registerWorkerdCurrentThreadTaskHost as __registerWorkerdCurrentThreadTaskHost,
+  registerWorkerdTimerHost as __registerWorkerdTimerHost,
+} from '@napi-rs/async-runtime/workerd'
+`
+
+/**
+ * Module-scope names of the eager loaders. Each ident becomes an
+ * `export const`, so an addon export with one of these names would make the
+ * loader a SyntaxError.
+ */
+const EMSCRIPTEN_LOADER_RESERVED_IDENTS = [
+  NAPI_BINDING_TARGET_STAMP_FN,
+  '__EmnapiContext',
+  '__installCurrentThreadHosts',
+  '__createEmscriptenModule',
+  '__readFileSync',
+  '__EMSCRIPTEN_POLL_INTERVAL_MS',
+  '__scheduleTimer',
+  '__reportHostDisposalError',
+  '__drainEmscriptenWasmExports',
+  '__instantiateWasmSource',
+  '__loadEmscriptenModule',
+  '__wasmBytes',
+  '__wasmUrl',
+  '__emnapiContext',
+  '__disposed',
+  '__disposePromise',
+  '__currentThreadHostsDisposer',
+  '__disposeCurrentThreadHosts',
+  '__emscriptenModule',
+  '__napiExports',
+  '__napiModule',
+  '__napiDispose',
+]
+
+/** Reject addon exports that clash with the Emscripten loader's own names. */
+export function assertEmscriptenLoaderIdentsFree(idents: string[]): void {
+  assertBindingTargetIdentFree(idents)
+  const clash = idents.find((ident) =>
+    EMSCRIPTEN_LOADER_RESERVED_IDENTS.includes(ident),
+  )
+  if (clash !== undefined) {
+    throw new Error(
+      `\`${clash}\` is reserved by the generated Emscripten binding loader. Rename the napi export, e.g. #[napi(js_name = "...")].`,
+    )
+  }
+}
 
 function createEmscriptenCleanupHelper(): string {
   return `const __EMSCRIPTEN_POLL_INTERVAL_MS = 1
@@ -17,10 +68,24 @@ function __scheduleTimer(fn, delayMs) {
   return Promise.resolve().then(fn)
 }
 
-async function __drainEmscriptenWasmExports(wasmExports) {
-  if (!wasmExports) {
+function __reportHostDisposalError(error) {
+  try {
+    const consoleHost = globalThis.console
+    if (consoleHost && typeof consoleHost.error === 'function') {
+      consoleHost.error(error)
+    }
+  } catch {}
+}
+
+// Release builds minify wasm export names, but Emscripten still sets
+// \`Module._<name>\` for every exported symbol, so read that first.
+async function __drainEmscriptenWasmExports(emscriptenModule) {
+  if (!emscriptenModule) {
     return
   }
+  const hook = (name) =>
+    emscriptenModule['_' + name] ??
+    (emscriptenModule.wasmExports && emscriptenModule.wasmExports[name])
   const readCount = (fn) => {
     if (typeof fn !== 'function') {
       return 0
@@ -34,8 +99,8 @@ async function __drainEmscriptenWasmExports(wasmExports) {
       throw error
     }
   }
-  const pendingAsyncWork = wasmExports.napi_wasm_async_work_pending
-  const cancelAsyncWork = wasmExports.napi_wasm_cancel_pending_async_work
+  const pendingAsyncWork = hook('napi_wasm_async_work_pending')
+  const cancelAsyncWork = hook('napi_wasm_cancel_pending_async_work')
   const drainAsyncWork = async () => {
     if (readCount(pendingAsyncWork) > 0) {
       if (typeof cancelAsyncWork === 'function') {
@@ -49,10 +114,10 @@ async function __drainEmscriptenWasmExports(wasmExports) {
     }
   }
   await drainAsyncWork()
-  const prepareBegin = wasmExports.napi_prepare_wasm_env_cleanup_begin
-  const prepareFinish = wasmExports.napi_prepare_wasm_env_cleanup_finish
-  const prepareCleanup = wasmExports.napi_prepare_wasm_env_cleanup
-  const runtimeWorkPending = wasmExports.napi_wasm_runtime_work_pending
+  const prepareBegin = hook('napi_prepare_wasm_env_cleanup_begin')
+  const prepareFinish = hook('napi_prepare_wasm_env_cleanup_finish')
+  const prepareCleanup = hook('napi_prepare_wasm_env_cleanup')
+  const runtimeWorkPending = hook('napi_wasm_runtime_work_pending')
   if (typeof prepareBegin === 'function' && typeof prepareFinish === 'function') {
     try {
       const needsTurn = prepareBegin()
@@ -80,7 +145,7 @@ async function __drainEmscriptenWasmExports(wasmExports) {
       }
     }
   }
-  const pendingCleanup = wasmExports.napi_wasm_env_cleanup_pending
+  const pendingCleanup = hook('napi_wasm_env_cleanup_pending')
   // Re-drain async work as well as deferred cleanup in case a JS callback
   // running during the disposal yield queued additional work.
   while (readCount(pendingAsyncWork) > 0 || readCount(pendingCleanup) > 0) {
@@ -142,6 +207,7 @@ export function patchEmscriptenGlueJs(
   source: string,
   originalWasmFileName: string,
   targetWasmFileName: string,
+  warn: (message: string) => void = () => {},
 ): string {
   let patched = source
     .replace(
@@ -152,27 +218,36 @@ export function patchEmscriptenGlueJs(
       /var _scriptName\s*=\s*import\.meta\.url\b/,
       "var _scriptName = import.meta.url || ''",
     )
-    // Emscripten's NODEFS.staticInit() reads legacy `process.binding('constants')['fs']`,
-    // which throws in Node.js-compatible runtimes (e.g. workerd nodejs_compat)
-    // that expose `fs.constants` without `process.binding`.
-    .replace(
-      /process\.binding\((['"])constants\1\)\[\1fs\1\]/,
-      "(fs.constants || process.binding('constants')['fs'])",
-    )
-    // Emscripten's browser setImmediate fallback registers a capturing
-    // `addEventListener('message', ..., true)` + `postMessage('*', ...)` which
-    // only works on Window globals and throws in ServiceWorker/workerd
-    // runtimes when `setImmediate` is absent (e.g. without `nodejs_compat`).
-    // Scope the postMessage path to `globalThis.window` and fall back to
-    // `setTimeout(..., 0)` so `emscripten_set_immediate` works everywhere.
-    .replace(
-      /\}\s*else if\s*\(\s*globalThis\.addEventListener\s*\)\s*\{/,
-      '} else if (globalThis.window && globalThis.addEventListener) {',
-    )
-    .replace(
-      /setImmediateWrapped\.pending\s*=\s*new Map(?:\(\))?/,
-      'if (!emSetImmediate) { const __stPending = new Map(); let __stNextId = 1; emSetImmediate = (func) => { const id = __stNextId++; __stPending.set(id, setTimeout(() => { __stPending.delete(id); func(); }, 0)); return id; }; emClearImmediate = (id) => { const h = __stPending.get(id); if (h === undefined) return false; __stPending.delete(id); clearTimeout(h); return true; }; }\nsetImmediateWrapped.pending = new Map()',
-    )
+
+  // Emscripten's browser setImmediate fallback registers a capturing
+  // `addEventListener('message', ..., true)` + `postMessage('*', ...)` which
+  // only works on Window globals and throws in ServiceWorker/workerd
+  // runtimes when `setImmediate` is absent (e.g. without `nodejs_compat`).
+  // Scope the postMessage path to `globalThis.window` and fall back to
+  // `setTimeout(..., 0)` so `emscripten_set_immediate` works everywhere.
+  // The glue only has this code when `emscripten_set_immediate` is linked.
+  if (patched.includes('setImmediateWrapped')) {
+    const setImmediatePatches: Array<[RegExp, string]> = [
+      [
+        /\}\s*else if\s*\(\s*globalThis\.addEventListener\s*\)\s*\{/,
+        '} else if (globalThis.window && globalThis.addEventListener) {',
+      ],
+      [
+        /setImmediateWrapped\.pending\s*=\s*new Map(?:\(\))?/,
+        // `emClearImmediate` may be removed by JSDCE when unused, so guard it.
+        "if (!emSetImmediate) { const __stPending = new Map(); let __stNextId = 1; emSetImmediate = (func) => { const id = __stNextId++; __stPending.set(id, setTimeout(() => { __stPending.delete(id); func(); }, 0)); return id; }; if (typeof emClearImmediate !== 'undefined') { emClearImmediate = (id) => { const h = __stPending.get(id); if (h === undefined) return false; __stPending.delete(id); clearTimeout(h); return true; }; } }\nsetImmediateWrapped.pending = new Map()",
+      ],
+    ]
+    for (const [pattern, replacement] of setImmediatePatches) {
+      if (pattern.test(patched)) {
+        patched = patched.replace(pattern, replacement)
+      } else {
+        warn(
+          `Emscripten glue patch anchor ${pattern} not found; emscripten_set_immediate may fail in runtimes without setImmediate (e.g. workerd without nodejs_compat). The emcc output format may have changed.`,
+        )
+      }
+    }
+  }
 
   if (originalWasmFileName !== targetWasmFileName) {
     patched = patched
@@ -200,14 +275,31 @@ function createEmscriptenEagerBinding(options: {
     wasmSetup,
     instantiateExpr,
   } = options
-  assertBindingTargetIdentFree(idents)
+  assertEmscriptenLoaderIdentsFree(idents)
   const asyncRuntimeImport = asyncRuntime ? ASYNC_RUNTIME_BOOTSTRAP_IMPORT : ''
+  const asyncRuntimeState = asyncRuntime
+    ? `let __currentThreadHostsDisposer
+
+// Never throws: a host unregister failure must not skip Context.destroy().
+function __disposeCurrentThreadHosts() {
+  const dispose = __currentThreadHostsDisposer
+  if (dispose === undefined) {
+    return
+  }
+  __currentThreadHostsDisposer = undefined
+  try {
+    dispose()
+  } catch (error) {
+    __reportHostDisposalError(error)
+  }
+}
+`
+    : ''
   const installAsyncRuntime = asyncRuntime
-    ? `  __asyncRuntimeHandle = __installAsyncRuntimeHosts(__napiExports)\n`
+    ? `  __currentThreadHostsDisposer = __installCurrentThreadHosts(__napiExports)\n`
     : ''
-  const disposeAsyncRuntime = asyncRuntime
-    ? `  if (__asyncRuntimeHandle) {\n    __asyncRuntimeHandle.dispose()\n    __asyncRuntimeHandle = undefined\n  }\n`
-    : ''
+  const disposeAsyncRuntime = (indent: string) =>
+    asyncRuntime ? `${indent}__disposeCurrentThreadHosts()\n` : ''
   const namedExports = idents
     .map((ident) => `export const ${ident} = __napiExports.${ident}`)
     .join('\n')
@@ -225,7 +317,7 @@ ${wasmSetup}
 const __emnapiContext = new __EmnapiContext()
 let __disposed = false
 let __disposePromise
-${asyncRuntime ? 'let __asyncRuntimeHandle\n' : ''}let __emscriptenModule
+${asyncRuntimeState}let __emscriptenModule
 let __napiExports
 try {
   __emscriptenModule = await __loadEmscriptenModule(
@@ -237,7 +329,7 @@ try {
   })
 ${installAsyncRuntime}  ${NAPI_BINDING_TARGET_STAMP_FN}(__napiExports, '${platformArchABI}')
 } catch (error) {
-${disposeAsyncRuntime}  try {
+${disposeAsyncRuntime('  ')}  try {
     __emnapiContext.destroy()
   } catch {}
   throw error
@@ -254,9 +346,9 @@ export async function __napiDispose() {
   }
   __disposePromise = (async () => {
     try {
-      await __drainEmscriptenWasmExports(__emscriptenModule.wasmExports)
+      await __drainEmscriptenWasmExports(__emscriptenModule)
     } finally {
-${disposeAsyncRuntime}      __emnapiContext.destroy()
+${disposeAsyncRuntime('      ')}      __emnapiContext.destroy()
       __disposed = true
     }
   })()
@@ -277,8 +369,8 @@ export function createEmscriptenNodeBinding(
     idents,
     platformArchABI,
     asyncRuntime,
-    extraImports: "import { readFileSync } from 'node:fs'\n",
-    wasmSetup: `const __wasmBytes = readFileSync(new URL('./${wasmFileStem}.wasm', import.meta.url))`,
+    extraImports: "import { readFileSync as __readFileSync } from 'node:fs'\n",
+    wasmSetup: `const __wasmBytes = __readFileSync(new URL('./${wasmFileStem}.wasm', import.meta.url))`,
     instantiateExpr: `(imports) => WebAssembly.instantiate(__wasmBytes, imports)`,
   })
 }
@@ -296,19 +388,31 @@ export function createEmscriptenBrowserBinding(
     asyncRuntime,
     extraImports: '',
     wasmSetup: `const __wasmUrl = new URL('./${wasmFileStem}.wasm', import.meta.url)`,
-    instantiateExpr: `(imports) => {
-    const responsePromise = fetch(__wasmUrl)
-    return typeof WebAssembly.instantiateStreaming === 'function'
-      ? WebAssembly.instantiateStreaming(responsePromise, imports).catch(
-          async () =>
-            WebAssembly.instantiate(
-              await (await fetch(__wasmUrl)).arrayBuffer(),
-              imports,
-            ),
-        )
-      : responsePromise
-          .then((response) => response.arrayBuffer())
-          .then((bytes) => WebAssembly.instantiate(bytes, imports))
+    instantiateExpr: `async (imports) => {
+    const response = await fetch(__wasmUrl)
+    if (!response.ok) {
+      throw new Error(
+        'Failed to fetch Emscripten module ' +
+          __wasmUrl.href +
+          ': ' +
+          response.status +
+          ' ' +
+          (response.statusText || 'Unknown Status'),
+      )
+    }
+    if (typeof WebAssembly.instantiateStreaming !== 'function') {
+      return WebAssembly.instantiate(await response.arrayBuffer(), imports)
+    }
+    const fallback = response.clone()
+    try {
+      return await WebAssembly.instantiateStreaming(response, imports)
+    } catch (error) {
+      // Only a wrong Content-Type (TypeError) falls back to bytes.
+      if (!(error instanceof TypeError)) {
+        throw error
+      }
+      return WebAssembly.instantiate(await fallback.arrayBuffer(), imports)
+    }
   }`,
   })
 }
@@ -318,13 +422,48 @@ export function createEmscriptenDeferredBinding(
   platformArchABI = 'wasm32-emscripten',
   asyncRuntime = false,
 ): string {
-  const asyncRuntimeImport = asyncRuntime ? ASYNC_RUNTIME_BOOTSTRAP_IMPORT : ''
+  const asyncRuntimeImport = asyncRuntime ? ASYNC_RUNTIME_DEFERRED_IMPORT : ''
+  const instanceHostState = asyncRuntime
+    ? `  let disposeInstanceHosts
+  // Never throws, so Context.destroy() always runs.
+  const disposeHosts = () => {
+    const dispose = disposeInstanceHosts
+    if (dispose === undefined) {
+      return
+    }
+    disposeInstanceHosts = undefined
+    dispose()
+  }
+`
+    : ''
   const installAsyncRuntime = asyncRuntime
-    ? `    asyncRuntimeHandle = __installAsyncRuntimeHosts(exports)\n`
+    ? `    const disposeTaskHost = __registerWorkerdCurrentThreadTaskHost(exports)
+    try {
+      const disposeTimerHost = __registerWorkerdTimerHost(exports)
+      disposeInstanceHosts = () => {
+        try {
+          disposeTimerHost()
+        } catch (error) {
+          __reportHostDisposalError(error)
+        }
+        try {
+          disposeTaskHost()
+        } catch (error) {
+          __reportHostDisposalError(error)
+        }
+      }
+    } catch (error) {
+      try {
+        disposeTaskHost()
+      } catch (cleanupError) {
+        __reportHostDisposalError(cleanupError)
+      }
+      throw error
+    }
+`
     : ''
-  const disposeAsyncRuntime = asyncRuntime
-    ? `        if (asyncRuntimeHandle) {\n          asyncRuntimeHandle.dispose()\n          asyncRuntimeHandle = undefined\n        }\n`
-    : ''
+  const disposeAsyncRuntime = (indent: string) =>
+    asyncRuntime ? `${indent}disposeHosts()\n` : ''
 
   return `/* eslint-disable */
 /* prettier-ignore */
@@ -348,8 +487,7 @@ export async function createInstance(wasmSource, moduleOverrides) {
     )
   }
   const emnapiContext = new __EmnapiContext()
-  let asyncRuntimeHandle
-  let emscriptenModule
+${instanceHostState}  let emscriptenModule
   let disposed = false
   let disposePromise
 
@@ -373,9 +511,9 @@ ${installAsyncRuntime}    ${NAPI_BINDING_TARGET_STAMP_FN}(exports, '${platformAr
       }
       disposePromise = (async () => {
         try {
-          await __drainEmscriptenWasmExports(emscriptenModule.wasmExports)
+          await __drainEmscriptenWasmExports(emscriptenModule)
         } finally {
-${disposeAsyncRuntime}          emnapiContext.destroy()
+${disposeAsyncRuntime('          ')}          emnapiContext.destroy()
           disposed = true
         }
       })()
@@ -388,7 +526,7 @@ ${disposeAsyncRuntime}          emnapiContext.destroy()
       dispose: disposeInstance,
     }
   } catch (error) {
-${disposeAsyncRuntime}    try {
+${disposeAsyncRuntime('    ')}    try {
       emnapiContext.destroy()
     } catch {}
     throw error
@@ -460,7 +598,10 @@ export async function dispose() {
 `
 }
 
-export function appendEmscriptenLoaderDeclarations(typeDef: string): string {
+export function appendEmscriptenLoaderDeclarations(
+  typeDef: string,
+  selfSpecifier: string,
+): string {
   const declarations: string[] = []
   if (!/\bdeclare\s+(?:const|let|var)\s+__napiModule\b/.test(typeDef)) {
     declarations.push(
@@ -469,6 +610,13 @@ export function appendEmscriptenLoaderDeclarations(typeDef: string): string {
   }
   if (!/\bdeclare\s+function\s+__napiDispose\b/.test(typeDef)) {
     declarations.push('export declare function __napiDispose(): Promise<void>')
+  }
+  // The loader's default export is the addon exports object.
+  if (!/^\s*export\s+(?:default\b|\{[^}]*\bdefault\b)/m.test(typeDef)) {
+    declarations.push(
+      `declare const __napiDefault: Omit<typeof import('${selfSpecifier}'), '__napiModule' | '__napiDispose' | 'default'>`,
+      'export default __napiDefault',
+    )
   }
   if (declarations.length === 0) {
     return typeDef
@@ -517,17 +665,12 @@ export declare function dispose(): Promise<void>
 export function createEmscriptenBrowserEntry(
   packageName: string,
   platformArchABI: string,
-  idents: string[],
 ): string {
-  const namedExports = idents
-    .map((ident) => `export const ${ident} = __binding.${ident}`)
-    .join('\n')
+  const packageSpecifier = `${packageName}-${platformArchABI}`
   return `/* auto-generated by NAPI-RS */
 /* eslint-disable */
 
-import __binding from '${packageName}-${platformArchABI}'
-
-export const ${NAPI_BINDING_TARGET_EXPORT} = '${platformArchABI}'
-export default __binding
-${namedExports ? `${namedExports}\n` : ''}`
+export * from '${packageSpecifier}'
+export { default } from '${packageSpecifier}'
+`
 }

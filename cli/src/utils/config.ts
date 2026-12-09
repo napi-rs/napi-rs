@@ -318,7 +318,7 @@ export interface UserNapiConfig {
       nodeRawFs?: boolean
       /**
        * Enable `-sNODERAWSOCKETS=1` so POSIX sockets and `epoll` map directly
-       * onto `node:net` (requires Emscripten 6.0.12+). Defaults to `true` only
+       * onto `node:net` (requires Emscripten 6.0.8+). Defaults to `true` only
        * when `environment` is `'node'`, and `false` otherwise.
        *
        * @default true (when `environment` is `'node'`)
@@ -355,10 +355,10 @@ export interface UserNapiConfig {
        */
       exnref?: boolean
       /**
-       * Enable hosted Tokio `LocalEventLoop` integration
-       * (`--cfg=tokio_unstable --cfg=napi_unstable_emscripten_tokio`) for
-       * single-threaded Emscripten builds using a Tokio build with
-       * `Builder::build_local_event_loop` (tokio-rs/tokio#8479). Does not
+       * Experimental: enable hosted Tokio `LocalEventLoop` integration
+       * (`--cfg=tokio_unstable --cfg=napi_unstable_emscripten_tokio`). Needs a
+       * patched Tokio with `Builder::build_local_event_loop`
+       * (tokio-rs/tokio#8479, not merged yet) and Emscripten 6.0.12+. Does not
        * support `target_feature = "atomics"`.
        *
        * @default false

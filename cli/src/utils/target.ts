@@ -47,6 +47,14 @@ export const AVAILABLE_TARGETS = [
 
 export type TargetTriple = (typeof AVAILABLE_TARGETS)[number]
 
+/**
+ * Targets `napi new` offers. `wasm32-unknown-emscripten` is left out: it
+ * builds with `napi build`, but the project template has no CI job for it.
+ */
+export const NEW_PROJECT_TARGETS: TargetTriple[] = AVAILABLE_TARGETS.filter(
+  (target) => target !== 'wasm32-unknown-emscripten',
+)
+
 export const DEFAULT_TARGETS = [
   'x86_64-apple-darwin',
   'aarch64-apple-darwin',
