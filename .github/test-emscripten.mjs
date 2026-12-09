@@ -19,6 +19,7 @@
 
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import {
   mkdir,
   mkdtemp,
@@ -378,7 +379,17 @@ async function runNodeDefaultTest(baseDir) {
     WebAssembly.CompileError,
   )
 
-  // 3. Generated declarations
+  // 3. Generated declarations and environment-gated browser loaders
+  assert.equal(
+    existsSync(join(dir, 'smoke.emscripten-browser.js')),
+    false,
+    'node-only build must not emit smoke.emscripten-browser.js',
+  )
+  assert.equal(
+    existsSync(join(dir, 'browser.js')),
+    false,
+    'node-only build must not emit browser.js',
+  )
   const dts = await readFile(join(dir, 'smoke.emscripten.d.mts'), 'utf8')
   assert.match(dts, /export declare const __napiModule:/)
   assert.match(dts, /export declare function __napiDispose\(\): Promise<void>/)
@@ -422,6 +433,17 @@ async function runWebWorkerTest(baseDir) {
 
   console.log('Building web,worker Emscripten crate (--release --strip)...')
   buildEmscriptenCrate(dir)
+
+  assert.equal(
+    existsSync(join(dir, 'web_smoke.emscripten-browser.js')),
+    true,
+    'web,worker build must emit web_smoke.emscripten-browser.js',
+  )
+  assert.equal(
+    existsSync(join(dir, 'browser.js')),
+    true,
+    'web,worker build must emit browser.js',
+  )
 
   // Verify the pure web,worker build runs in workerd WITHOUT nodejs_compat
   // (confirming NODERAWFS/NODERAWSOCKETS/NODE_HOST_ENV defaulted off and the

@@ -1389,8 +1389,6 @@ jobs:
     needs: audit
     permissions:
       contents: read
-    env:
-      EMSDK_VERSION: '6.0.12'
     steps:
       - uses: actions/checkout@v7
       - name: Setup node
@@ -1404,21 +1402,10 @@ jobs:
         with:
           toolchain: stable
           targets: wasm32-unknown-emscripten
-      - name: Cache emsdk
-        id: cache-emsdk
-        uses: actions/cache@v6
+      - name: Setup emsdk
+        uses: emscripten-core/setup-emsdk@v16
         with:
-          path: ~/emsdk
-          key: emsdk-linux-x64-${{ env.EMSDK_VERSION }}
-      - name: Setup emsdk ${{ env.EMSDK_VERSION }}
-        shell: bash
-        run: |
-          if [ "${{ steps.cache-emsdk.outputs.cache-hit }}" != "true" ]; then
-            git clone --depth 1 https://github.com/emscripten-core/emsdk.git "$HOME/emsdk"
-            "$HOME/emsdk/emsdk" install "${EMSDK_VERSION}"
-          fi
-          "$HOME/emsdk/emsdk" activate "${EMSDK_VERSION}"
-          echo "EMSDK=$HOME/emsdk" >> "$GITHUB_ENV"
+          version: '7.0.4'
       - name: Install dependencies
         run: yarn install --immutable --mode=skip-build
       - name: Check napi on wasm32-unknown-emscripten

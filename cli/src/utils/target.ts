@@ -176,6 +176,23 @@ export function isEmscriptenTarget(
   return triple === 'wasm32-unknown-emscripten'
 }
 
+/**
+ * Whether an Emscripten `-sENVIRONMENT` list supports browser/worker execution
+ * (as opposed to the default Node-only `'node'` build, which enables
+ * `NODERAWFS`/`NODERAWSOCKETS`/`NODE_HOST_ENV` and strips browser glue).
+ */
+export function emscriptenEnvironmentSupportsBrowser(
+  environment?: string,
+): boolean {
+  const effective = environment?.trim() || 'node'
+  return effective
+    .split(',')
+    .map((entry) => entry.trim())
+    .some(
+      (entry) => entry === 'web' || entry === 'webview' || entry === 'worker',
+    )
+}
+
 export function isWasmTarget(target: Pick<Target, 'platform'>): boolean {
   return target.platform === 'wasi' || target.platform === 'emscripten'
 }

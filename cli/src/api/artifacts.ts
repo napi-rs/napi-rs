@@ -21,6 +21,7 @@ import {
   canonicalizeManagedPackagePath,
   commitFileSystemTransaction,
   debugFactory,
+  emscriptenEnvironmentSupportsBrowser,
   fileExists,
   isWasmTarget,
   managedPackagePathIsWithin,
@@ -81,11 +82,14 @@ async function collectArtifactsUnlocked(
   }
   const packageJsonPath = resolvedPaths.packageJsonPath
   const packageRoot = resolvedPaths.packageRoot
-  const { targets, binaryName, packageName, packageJson } =
+  const { targets, binaryName, packageName, packageJson, wasm } =
     await readNapiConfig(
       packageJsonPath,
       options.configPath ? resolvePath(options.configPath) : undefined,
     )
+  const emscriptenSupportsBrowser = emscriptenEnvironmentSupportsBrowser(
+    wasm?.emscripten?.environment,
+  )
   const npmDir = resolvedPaths.managedPaths[0]
   const outputDir = await realpath(resolvePath(options.outputDir))
   const buildOutputDir = options.buildOutputDir
@@ -203,7 +207,12 @@ async function collectArtifactsUnlocked(
     try {
       emscriptenSources.set(
         target.platformArchABI,
-        await findEmscriptenArtifactSource(candidates, binaryName, target),
+        await findEmscriptenArtifactSource(
+          candidates,
+          binaryName,
+          target,
+          emscriptenSupportsBrowser,
+        ),
       )
     } catch (error) {
       await removeTargetDestinations(
@@ -232,7 +241,11 @@ async function collectArtifactsUnlocked(
     addPendingWrite(pendingWrites, join(packageRoot, identity), source, content)
     if (target.platform === 'emscripten') {
       const emscriptenSource = emscriptenSources.get(target.platformArchABI)!
-      for (const fileName of allManagedEmscriptenFiles(binaryName, target)) {
+      for (const fileName of requiredEmscriptenFiles(
+        binaryName,
+        target,
+        emscriptenSupportsBrowser,
+      )) {
         const filePath = emscriptenSource.files.get(fileName)!
         const fileContent = await readFileAsync(filePath)
         addPendingWrite(
@@ -275,7 +288,7 @@ async function collectArtifactsUnlocked(
       )
       throw error
     }
-  } else if (emscriptenTargets.length > 0) {
+  } else if (emscriptenTargets.length > 0 && emscriptenSupportsBrowser) {
     const emscriptenBrowserTarget = emscriptenTargets[0]
     const browserSource = emscriptenSources
       .get(emscriptenBrowserTarget.platformArchABI)
@@ -466,8 +479,13 @@ async function findEmscriptenArtifactSource(
   candidateDirs: string[],
   binaryName: string,
   target: Target,
+  supportsBrowser: boolean,
 ): Promise<WasiArtifactSource> {
-  const requiredFiles = allManagedEmscriptenFiles(binaryName, target)
+  const requiredFiles = requiredEmscriptenFiles(
+    binaryName,
+    target,
+    supportsBrowser,
+  )
   const failures: string[] = []
   for (const dir of candidateDirs) {
     const files = new Map<string, string>()
@@ -480,9 +498,11 @@ async function findEmscriptenArtifactSource(
         missing.push(fileName)
       }
     }
-    const browserPath = join(dir, 'browser.js')
-    if (await fileExists(browserPath)) {
-      files.set('browser.js', browserPath)
+    if (supportsBrowser) {
+      const browserPath = join(dir, 'browser.js')
+      if (await fileExists(browserPath)) {
+        files.set('browser.js', browserPath)
+      }
     }
     if (missing.length === 0) {
       return { dir, files }
@@ -1444,19 +1464,27 @@ async function isOwnedEmscriptenRootFile(
   }
 }
 
-function allManagedEmscriptenFiles(
+function requiredEmscriptenFiles(
   binaryName: string,
   target: Pick<Target, 'platformArchABI'>,
+  supportsBrowser: boolean,
 ) {
   const loaderSuffix = wasiLoaderSuffix(target.platformArchABI)
   return [
     `${binaryName}.${target.platformArchABI}.mjs`,
     `${binaryName}.${loaderSuffix}.mjs`,
     `${binaryName}.${loaderSuffix}.d.mts`,
-    `${binaryName}.${loaderSuffix}-browser.js`,
+    ...(supportsBrowser ? [`${binaryName}.${loaderSuffix}-browser.js`] : []),
     `${binaryName}.${loaderSuffix}-deferred.js`,
     `${binaryName}.${loaderSuffix}-deferred.d.ts`,
   ]
+}
+
+function allManagedEmscriptenFiles(
+  binaryName: string,
+  target: Pick<Target, 'platformArchABI'>,
+) {
+  return requiredEmscriptenFiles(binaryName, target, true)
 }
 
 function allManagedWasiFiles(binaryName: string, target: Target) {

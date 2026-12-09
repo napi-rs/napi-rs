@@ -240,12 +240,15 @@ test('createNpmDirs generates wasm32-emscripten package manifest without @napi-r
     t.is(pkgJson.type, 'module')
     t.is(pkgJson.main, 'demo.emscripten.mjs')
     t.is(pkgJson.types, 'demo.emscripten.d.mts')
-    t.is(pkgJson.browser, 'demo.emscripten-browser.js')
+    // Default `environment: 'node'` strips browser glue and must not advertise
+    // a broken browser entry.
+    t.is(pkgJson.browser, undefined)
+    t.is(pkgJson.exports['.'].browser, undefined)
     t.deepEqual(pkgJson.cpu, ['wasm32'])
     t.true(pkgJson.files.includes('demo.wasm32-emscripten.wasm'))
     t.true(pkgJson.files.includes('demo.wasm32-emscripten.mjs'))
     t.true(pkgJson.files.includes('demo.emscripten.mjs'))
-    t.true(pkgJson.files.includes('demo.emscripten-browser.js'))
+    t.false(pkgJson.files.includes('demo.emscripten-browser.js'))
     t.true(pkgJson.files.includes('demo.emscripten-deferred.js'))
     t.is(pkgJson.exports['./workerd'].default, './demo.emscripten-deferred.js')
     t.is(
@@ -254,6 +257,38 @@ test('createNpmDirs generates wasm32-emscripten package manifest without @napi-r
     )
     t.truthy(pkgJson.dependencies['@emnapi/runtime'])
     t.is(pkgJson.dependencies['@napi-rs/wasm-runtime'], undefined)
+
+    // When `environment` includes `web` or `worker`, browser entrypoints are emitted.
+    await writeFile(
+      join(tmpDir, 'package.json'),
+      JSON.stringify(
+        {
+          name: '@test/emscripten-demo',
+          version: '1.0.0',
+          napi: {
+            binaryName: 'demo',
+            targets: ['wasm32-unknown-emscripten'],
+            wasm: {
+              emscripten: {
+                environment: 'web,worker',
+              },
+            },
+          },
+        },
+        null,
+        2,
+      ),
+    )
+    await createNpmDirs({ cwd: tmpDir })
+    const webPkgJson = JSON.parse(
+      await readFile(
+        join(tmpDir, 'npm', 'wasm32-emscripten', 'package.json'),
+        'utf8',
+      ),
+    )
+    t.is(webPkgJson.browser, 'demo.emscripten-browser.js')
+    t.is(webPkgJson.exports['.'].browser, './demo.emscripten-browser.js')
+    t.true(webPkgJson.files.includes('demo.emscripten-browser.js'))
   } finally {
     await rm(tmpDir, { recursive: true, force: true })
   }
@@ -442,6 +477,11 @@ test('collectArtifacts copies complete emscripten artifacts, stages browser.js, 
           napi: {
             binaryName: 'demo',
             targets: ['wasm32-unknown-emscripten'],
+            wasm: {
+              emscripten: {
+                environment: 'web,worker',
+              },
+            },
           },
         },
         null,

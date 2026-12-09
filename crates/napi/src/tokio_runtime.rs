@@ -1354,51 +1354,344 @@ fn create_runtime() -> Runtime {
   }
 }
 
-/// Hosted Tokio `LocalEventLoop` integration for single-threaded
-/// `wasm32-unknown-emscripten` builds compiled with
-/// `--cfg=tokio_unstable --cfg=napi_unstable_emscripten_tokio` (using a Tokio
-/// build providing `Builder::build_hosted_local_event_loop`).
-///
-/// The hosted event loop attaches directly to Emscripten's JavaScript host
-/// loop (`emscripten_set_timeout`, `emscripten_set_immediate`,
-/// `emscripten_epoll_listener_add`, and `emscripten_runtime_keepalive_{push,pop}`),
-/// so Tokio tasks, timers, and `tokio::net` I/O make progress naturally on
-/// Node.js, browsers, and Cloudflare Workers without worker threads.
-///
-/// The `Handle` is cached in a separate `RefCell` from the `LocalEventLoop`
-/// itself so reentrant spawns triggered while `tick()` holds a mutable borrow
-/// of the event loop can still obtain the handle without tripping `RefCell`
-/// borrow checks.
 #[cfg(all(
   feature = "tokio_rt",
   not(feature = "noop"),
   target_os = "emscripten",
   tokio_unstable,
-  napi_unstable_emscripten_tokio
+  napi_unstable_emscripten_tokio,
+  target_feature = "atomics"
+))]
+compile_error!(
+  "`napi_unstable_emscripten_tokio` requires single-threaded Emscripten without `target_feature = \"atomics\"`"
+);
+
+/// Hosted Tokio `LocalEventLoop` integration for single-threaded
+/// `wasm32-unknown-emscripten` builds compiled with
+/// `--cfg=tokio_unstable --cfg=napi_unstable_emscripten_tokio` (using a Tokio
+/// build providing `Builder::build_local_event_loop`, tokio-rs/tokio#8479).
+///
+/// The adapter attaches Tokio's host-driven `LocalEventLoop` directly to
+/// Emscripten's JavaScript host loop (`emscripten_epoll_listener_add`,
+/// `emscripten_set_timeout`, `emscripten_set_immediate`, and
+/// `emscripten_runtime_keepalive_{push,pop}`), so Tokio tasks, timers, and
+/// `tokio::net` I/O make progress on Node.js, browsers, and serverless
+/// runtimes without worker threads or JSPI.
+///
+/// Each `Host` lives in an `Rc` at a fixed address; host callbacks and
+/// caller-stack ticks hold a strong `Rc<Host>` for the duration of the tick,
+/// so shutting down or restarting the runtime from inside a tick drops the
+/// old loop cleanly once the tick returns without tripping `RefCell` borrows.
+#[cfg(all(
+  feature = "tokio_rt",
+  not(feature = "noop"),
+  target_os = "emscripten",
+  tokio_unstable,
+  napi_unstable_emscripten_tokio,
+  not(target_feature = "atomics")
 ))]
 mod emscripten_hosted_tokio {
   use std::cell::{Cell, RefCell};
+  use std::ffi::c_void;
+  use std::future::Future;
+  use std::io;
+  use std::mem::ManuallyDrop;
+  use std::os::fd::{AsRawFd, RawFd};
+  use std::rc::{Rc, Weak};
+  use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering::Relaxed};
+  use std::sync::Arc;
+  use std::time::{Duration, Instant};
 
-  /// Matches Tokio's default `event_interval` (and `wasm-bindgen-futures`) so
-  /// a top-level JS call synchronously polls ready work and arms the host
-  /// callbacks before returning to JavaScript.
-  const FIRST_TICK_MAX_TASKS: usize = 61;
+  use tokio::runtime::{Builder, Handle, LocalEventLoop};
 
-  thread_local! {
-    static HOSTED_EVENT_LOOP: RefCell<Option<tokio::runtime::LocalEventLoop>> =
-      const { RefCell::new(None) };
-    static HOSTED_EVENT_LOOP_HANDLE: RefCell<Option<tokio::runtime::Handle>> =
-      const { RefCell::new(None) };
-    static PENDING_SHUTDOWN: Cell<bool> = const { Cell::new(false) };
-    static PENDING_RESTART: Cell<bool> = const { Cell::new(false) };
+  type Callback = extern "C" fn(*mut c_void);
+  type EpollCallback = extern "C" fn(i32, *mut c_void);
+
+  extern "C" {
+    fn emscripten_set_timeout(cb: Callback, msecs: f64, user_data: *mut c_void) -> i32;
+    fn emscripten_clear_timeout(id: i32);
+    fn emscripten_set_immediate(cb: Callback, user_data: *mut c_void) -> i32;
+    fn emscripten_clear_immediate(id: i32);
+    fn emscripten_runtime_keepalive_push();
+    fn emscripten_runtime_keepalive_pop();
+    fn emscripten_epoll_listener_add(epfd: i32, cb: EpollCallback, user_data: *mut c_void) -> i32;
+    fn emscripten_epoll_listener_remove(
+      epfd: i32,
+      cb: EpollCallback,
+      user_data: *mut c_void,
+    ) -> i32;
   }
 
-  fn build_hosted_event_loop() -> tokio::runtime::LocalEventLoop {
-    let mut builder = tokio::runtime::Builder::new_current_thread();
-    builder.enable_all();
-    builder
-      .build_hosted_local_event_loop(Default::default())
-      .expect("Create hosted Emscripten tokio LocalEventLoop failed")
+  /// Tasks polled per tick: matches Tokio's default `event_interval`.
+  const BATCH: usize = 61;
+
+  /// JS `setTimeout` clamps delays above 32-bit signed milliseconds; cap here
+  /// and let the early wakeup re-arm the remainder.
+  const MAX_TIMEOUT_MS: f64 = i32::MAX as f64;
+
+  /// Avoid churning host timers when the wheel deadline has not meaningfully moved.
+  const DEADLINE_SLACK: Duration = Duration::from_micros(500);
+
+  thread_local! {
+    static HOSTED_EVENT_LOOP: RefCell<Option<Rc<Host>>> = const { RefCell::new(None) };
+    static HOSTED_EVENT_LOOP_HANDLE: RefCell<Option<Handle>> = const { RefCell::new(None) };
+    /// Active ticks and `block_on` calls driving a runtime on this thread.
+    /// `Runtime::enter()` does not increment this, so entering a context
+    /// without driving a loop does not suppress ticks.
+    static DRIVING: Cell<usize> = const { Cell::new(0) };
+    /// Loops whose host callback fired while another runtime was being driven
+    /// (for example a JSPI-suspended `block_on`).
+    static DEFERRED: RefCell<Vec<Weak<Host>>> = const { RefCell::new(Vec::new()) };
+  }
+
+  struct Driving;
+
+  impl Driving {
+    fn enter() -> Self {
+      DRIVING.set(DRIVING.get() + 1);
+      Self
+    }
+
+    fn any() -> bool {
+      DRIVING.get() > 0
+    }
+  }
+
+  impl Drop for Driving {
+    fn drop(&mut self) {
+      DRIVING.set(DRIVING.get() - 1);
+      resume_deferred();
+    }
+  }
+
+  fn resume_deferred() {
+    if Driving::any() || DEFERRED.with(|deferred| deferred.borrow().is_empty()) {
+      return;
+    }
+    for host in DEFERRED.take() {
+      if let Some(host) = host.upgrade() {
+        let _ = host.listen(true);
+        host.schedule();
+      }
+    }
+  }
+
+  #[derive(Default)]
+  struct Hold {
+    held: AtomicBool,
+    detached: AtomicBool,
+    wake: AtomicPtr<Host>,
+  }
+
+  impl Hold {
+    fn work_available(&self) {
+      if self.detached.load(Relaxed) {
+        return;
+      }
+      self.set(true);
+      let host = self.wake.load(Relaxed);
+      if !host.is_null() {
+        // SAFETY: `wake` is initialized in `Host::attach` to the `Host` inside
+        // its `Rc` and cleared in `Host::drop` via `detach()`. Single-threaded
+        // Emscripten ensures this runs on the loop's thread.
+        unsafe { &*host }.schedule();
+      }
+    }
+
+    fn detach(&self) {
+      self.detached.store(true, Relaxed);
+      self.wake.store(std::ptr::null_mut(), Relaxed);
+      self.set(false);
+    }
+
+    fn set(&self, alive: bool) {
+      if self.held.swap(alive, Relaxed) != alive {
+        // SAFETY: paired Emscripten runtime keepalive calls; released in `detach()`.
+        unsafe {
+          if alive {
+            emscripten_runtime_keepalive_push();
+          } else {
+            emscripten_runtime_keepalive_pop();
+          }
+        }
+      }
+    }
+  }
+
+  struct Host {
+    this: Weak<Host>,
+    rt: RefCell<ManuallyDrop<LocalEventLoop>>,
+    epfd: Option<RawFd>,
+    listening: Cell<bool>,
+    deadline: Cell<Option<(i32, Instant)>>,
+    immediate: Cell<Option<i32>>,
+    hold: Arc<Hold>,
+  }
+
+  impl Host {
+    fn attach() -> io::Result<(Rc<Self>, Handle)> {
+      let hold = Arc::new(Hold::default());
+      let mut builder = Builder::new_current_thread();
+      builder.enable_all();
+      let rt = builder
+        .on_work_available({
+          let hold = hold.clone();
+          move || hold.work_available()
+        })
+        .build_local_event_loop(Default::default())?;
+      let handle = rt.handle().clone();
+      let epfd = rt.event_fd().map(|fd| fd.as_raw_fd());
+      let host = Rc::new_cyclic(|this| Self {
+        this: this.clone(),
+        rt: RefCell::new(ManuallyDrop::new(rt)),
+        epfd,
+        listening: Cell::new(false),
+        deadline: Cell::new(None),
+        immediate: Cell::new(None),
+        hold,
+      });
+      if epfd.is_none() {
+        host.hold.wake.store(Rc::as_ptr(&host).cast_mut(), Relaxed);
+      }
+      host.listen(true)?;
+      Ok((host, handle))
+    }
+
+    fn tick(&self) {
+      let _driving = Driving::enter();
+      if let Ok(mut rt) = self.rt.try_borrow_mut() {
+        rt.tick(BATCH);
+        self.after_turn(&rt);
+      }
+    }
+
+    fn after_turn(&self, rt: &LocalEventLoop) {
+      match rt.next_sleep() {
+        Some(Duration::ZERO) => self.schedule(),
+        Some(sleep) => self.arm(sleep),
+        None => self.disarm(),
+      }
+      self.hold.set(rt.handle().metrics().num_alive_tasks() > 0);
+    }
+
+    fn arm(&self, sleep: Duration) {
+      let Some(at) = Instant::now().checked_add(sleep) else {
+        return self.disarm();
+      };
+      if let Some((_, armed)) = self.deadline.get() {
+        let moved = if at > armed { at - armed } else { armed - at };
+        if moved < DEADLINE_SLACK {
+          return;
+        }
+      }
+      self.disarm();
+      let ms = (sleep.as_secs_f64() * 1000.0).min(MAX_TIMEOUT_MS);
+      // SAFETY: `user_data` points to `self`; cleared in `Drop`.
+      let id = unsafe { emscripten_set_timeout(deadline_cb, ms, self.user_data()) };
+      self.deadline.set(Some((id, at)));
+    }
+
+    fn disarm(&self) {
+      if let Some((id, _)) = self.deadline.take() {
+        // SAFETY: pending timeout id created by `arm()`.
+        unsafe { emscripten_clear_timeout(id) };
+      }
+    }
+
+    fn listen(&self, on: bool) -> io::Result<()> {
+      let Some(epfd) = self.epfd else {
+        return Ok(());
+      };
+      if self.listening.get() == on {
+        return Ok(());
+      }
+      // SAFETY: `epfd` belongs to the live `LocalEventLoop`; removed in `Drop`
+      // before `LocalEventLoop` is shut down.
+      let rc = unsafe {
+        if on {
+          emscripten_epoll_listener_add(epfd, ready_cb, self.user_data())
+        } else {
+          emscripten_epoll_listener_remove(epfd, ready_cb, self.user_data())
+        }
+      };
+      if rc != 0 {
+        return Err(io::Error::from_raw_os_error(rc));
+      }
+      self.listening.set(on);
+      Ok(())
+    }
+
+    fn schedule(&self) {
+      if self.immediate.get().is_some() {
+        return;
+      }
+      // SAFETY: `user_data` points to `self`; cleared in `Drop`.
+      self.immediate.set(Some(unsafe {
+        emscripten_set_immediate(immediate_cb, self.user_data())
+      }));
+    }
+
+    fn user_data(&self) -> *mut c_void {
+      self as *const Self as *mut c_void
+    }
+
+    /// Recover a strong `Rc<Host>` for the duration of a host callback.
+    ///
+    /// # Safety
+    ///
+    /// `user_data` must have been registered by a live `Host` whose `Drop`
+    /// removes every callback before deallocation.
+    unsafe fn from_callback(user_data: *mut c_void) -> Rc<Self> {
+      let host = unsafe { &*(user_data as *const Self) };
+      host
+        .this
+        .upgrade()
+        .expect("registered Emscripten host callback outlived its LocalEventLoop")
+    }
+
+    fn host_tick(self: Rc<Self>) {
+      if Driving::any() {
+        let _ = self.listen(false);
+        DEFERRED.with(|deferred| deferred.borrow_mut().push(self.this.clone()));
+        return;
+      }
+      self.tick();
+    }
+  }
+
+  impl Drop for Host {
+    fn drop(&mut self) {
+      self.disarm();
+      if let Some(id) = self.immediate.take() {
+        // SAFETY: pending immediate id created by `schedule()`.
+        unsafe { emscripten_clear_immediate(id) };
+      }
+      let _ = self.listen(false);
+      self.hold.detach();
+      // SAFETY: taken once here in `Drop`.
+      let rt = unsafe { ManuallyDrop::take(self.rt.get_mut()) };
+      rt.shutdown_background();
+    }
+  }
+
+  extern "C" fn ready_cb(_epfd: i32, user_data: *mut c_void) {
+    // SAFETY: registered by `Host::listen(true)`, removed in `Host::drop`.
+    let host = unsafe { Host::from_callback(user_data) };
+    host.host_tick();
+  }
+
+  extern "C" fn deadline_cb(user_data: *mut c_void) {
+    // SAFETY: registered by `Host::arm()`, cleared in `Host::drop`.
+    let host = unsafe { Host::from_callback(user_data) };
+    host.deadline.set(None);
+    host.host_tick();
+  }
+
+  extern "C" fn immediate_cb(user_data: *mut c_void) {
+    // SAFETY: registered by `Host::schedule()`, cleared in `Host::drop`.
+    let host = unsafe { Host::from_callback(user_data) };
+    host.immediate.set(None);
+    host.host_tick();
   }
 
   pub(super) fn ensure_started() {
@@ -1406,27 +1699,17 @@ mod emscripten_hosted_tokio {
     if !needs_init {
       return;
     }
+    let (host, handle) =
+      Host::attach().expect("Create hosted Emscripten tokio LocalEventLoop failed");
     HOSTED_EVENT_LOOP.with(|slot| {
-      let Ok(mut guard) = slot.try_borrow_mut() else {
-        // Active `tick()` still holds the loop borrow (e.g. a task called
-        // `shutdown_async_runtime()` followed by `start_async_runtime()`).
-        // Keep `PENDING_SHUTDOWN` set and defer creating the replacement loop
-        // until `tick_if_outside()` releases and drops the old one.
-        PENDING_RESTART.with(|flag| flag.set(true));
-        return;
-      };
-      PENDING_SHUTDOWN.with(|flag| flag.set(false));
-      PENDING_RESTART.with(|flag| flag.set(false));
-      let el = build_hosted_event_loop();
-      let handle = el.handle().clone();
-      *guard = Some(el);
-      HOSTED_EVENT_LOOP_HANDLE.with(|handle_slot| {
-        *handle_slot.borrow_mut() = Some(handle);
-      });
+      *slot.borrow_mut() = Some(host);
+    });
+    HOSTED_EVENT_LOOP_HANDLE.with(|slot| {
+      *slot.borrow_mut() = Some(handle);
     });
   }
 
-  pub(super) fn handle() -> tokio::runtime::Handle {
+  pub(super) fn handle() -> Handle {
     ensure_started();
     HOSTED_EVENT_LOOP_HANDLE.with(|slot| {
       slot
@@ -1438,28 +1721,18 @@ mod emscripten_hosted_tokio {
   }
 
   pub(super) fn tick_if_outside() {
-    if tokio::runtime::Handle::try_current().is_ok() {
+    if Driving::any() {
       return;
     }
-    HOSTED_EVENT_LOOP.with(|slot| {
-      if let Ok(mut guard) = slot.try_borrow_mut() {
-        if let Some(el) = guard.as_mut() {
-          let _ = el.tick(FIRST_TICK_MAX_TASKS);
-        }
-      }
-    });
-    // Complete a shutdown (and optional restart) requested while `tick()` held
-    // the loop borrow above.
-    if PENDING_SHUTDOWN.with(|flag| flag.replace(false)) {
-      HOSTED_EVENT_LOOP.with(|slot| {
-        if let Ok(mut guard) = slot.try_borrow_mut() {
-          guard.take();
-        }
-      });
-      if PENDING_RESTART.with(|flag| flag.replace(false)) {
-        ensure_started();
-      }
+    let host = HOSTED_EVENT_LOOP.with(|slot| slot.borrow().clone());
+    if let Some(host) = host {
+      host.tick();
     }
+  }
+
+  pub(super) fn block_on<F: Future>(fut: F) -> F::Output {
+    let _driving = Driving::enter();
+    handle().block_on(fut)
   }
 
   pub(super) fn shutdown() {
@@ -1467,14 +1740,7 @@ mod emscripten_hosted_tokio {
       slot.borrow_mut().take();
     });
     HOSTED_EVENT_LOOP.with(|slot| {
-      PENDING_RESTART.with(|flag| flag.set(false));
-      if let Ok(mut guard) = slot.try_borrow_mut() {
-        PENDING_SHUTDOWN.with(|flag| flag.set(false));
-        guard.take();
-      } else {
-        // Active `tick()` holds the borrow; defer dropping the loop until it returns.
-        PENDING_SHUTDOWN.with(|flag| flag.set(true));
-      }
+      slot.borrow_mut().take();
     });
     // Release any runtime parked via `create_custom_tokio_runtime` without constructing `RT`.
     if let Some(user_rt) = super::USER_DEFINED_RT
@@ -1983,7 +2249,7 @@ pub fn block_on<F: Future>(fut: F) -> F::Output {
     napi_unstable_emscripten_tokio
   ))]
   {
-    return emscripten_hosted_tokio::handle().block_on(fut);
+    return emscripten_hosted_tokio::block_on(fut);
   }
   #[cfg(not(all(
     target_os = "emscripten",

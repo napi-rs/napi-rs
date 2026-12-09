@@ -335,6 +335,10 @@ export interface UserNapiConfig {
       /**
        * Enable `-sJSPI=1` (JavaScript Promise Integration).
        *
+       * Experimental: pair with `-Cpanic=abort` (unwinding across suspended
+       * JSPI activations is untested). Concurrent suspended activations also
+       * require an Emscripten build with per-activation C stacks.
+       *
        * @default false
        */
       jspi?: boolean
@@ -342,7 +346,9 @@ export interface UserNapiConfig {
        * Emit standard `exnref` WebAssembly exception handling
        * (`-C llvm-args=-wasm-use-legacy-eh=false`, `-fwasm-exceptions`,
        * `-sWASM_LEGACY_EXCEPTIONS=0`, and
-       * `-sBINARYEN_EXTRA_PASSES=--translate-to-exnref`).
+       * `-sBINARYEN_EXTRA_PASSES=--translate-to-exnref` to translate Rust's
+       * prebuilt legacy-EH `std` at link time). Set to `false` to keep legacy
+       * Wasm EH without a Binaryen translation pass.
        *
        * @default true
        */
@@ -350,7 +356,9 @@ export interface UserNapiConfig {
       /**
        * Enable hosted Tokio `LocalEventLoop` integration
        * (`--cfg=tokio_unstable --cfg=napi_unstable_emscripten_tokio`) for
-       * crates using a Tokio build with `Builder::build_hosted_local_event_loop`.
+       * single-threaded Emscripten builds using a Tokio build with
+       * `Builder::build_local_event_loop` (tokio-rs/tokio#8479). Does not
+       * support `target_feature = "atomics"`.
        *
        * @default false
        */

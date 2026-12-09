@@ -35,6 +35,7 @@ import {
   type Crate,
   debugFactory,
   DEFAULT_TYPE_DEF_HEADER,
+  emscriptenEnvironmentSupportsBrowser,
   fileExists,
   type FallbackBindingConfig,
   getSystemDefaultTarget,
@@ -4624,6 +4625,9 @@ export = binding
     const platformArchABI = this.target.platformArchABI
     const loaderSuffix = wasiLoaderSuffix(platformArchABI)
     const wasmFileStem = `${this.config.binaryName}.${platformArchABI}`
+    const supportsBrowser = emscriptenEnvironmentSupportsBrowser(
+      this.config.wasm?.emscripten?.environment,
+    )
 
     const nodeBindingPath = join(
       dir,
@@ -4656,16 +4660,18 @@ export = binding
       ),
       'utf8',
     )
-    await writeFileAtomic(
-      browserBindingPath,
-      createEmscriptenBrowserBinding(
-        wasmFileStem,
-        idents,
-        platformArchABI,
-        asyncRuntime,
-      ),
-      'utf8',
-    )
+    if (supportsBrowser) {
+      await writeFileAtomic(
+        browserBindingPath,
+        createEmscriptenBrowserBinding(
+          wasmFileStem,
+          idents,
+          platformArchABI,
+          asyncRuntime,
+        ),
+        'utf8',
+      )
+    }
     await writeFileAtomic(
       deferredBindingPath,
       createEmscriptenDeferredBinding(
@@ -4713,13 +4719,15 @@ export default binding
 
     const outputs: Output[] = [
       { kind: 'js', path: nodeBindingPath },
-      { kind: 'js', path: browserBindingPath },
+      ...(supportsBrowser
+        ? [{ kind: 'js' as const, path: browserBindingPath }]
+        : []),
       { kind: 'js', path: deferredBindingPath },
       { kind: 'dts', path: deferredTypeDefPath },
       { kind: 'dts', path: bindingTypeDefPath },
     ]
 
-    if (!wasiWroteBrowserEntry) {
+    if (supportsBrowser && !wasiWroteBrowserEntry) {
       const browserEntryPath = join(dir, 'browser.js')
       await writeFileAtomic(
         browserEntryPath,

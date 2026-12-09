@@ -25,6 +25,7 @@ import {
   commitFileSystemTransaction,
   createWasmModuleTypeDef,
   debugFactory,
+  emscriptenEnvironmentSupportsBrowser,
   MINIMUM_WASI_NODE_VERSION,
   parseTriple,
   readNapiConfig,
@@ -693,18 +694,24 @@ async function createNpmDirsUnlocked(
       const glueFileName = `${binaryName}.${target.platformArchABI}.mjs`
       const entry = `${binaryName}.${loaderSuffix}.mjs`
       const loaderTypeDef = `${binaryName}.${loaderSuffix}.d.mts`
+      const browserEntry = `${binaryName}.${loaderSuffix}-browser.js`
       const deferredEntry = `${binaryName}.${loaderSuffix}-deferred.js`
       const deferredTypeDef = `${binaryName}.${loaderSuffix}-deferred.d.ts`
+      const supportsBrowser = emscriptenEnvironmentSupportsBrowser(
+        wasm?.emscripten?.environment,
+      )
       wasmModuleTypeDef = `${binaryFileName}.d.ts`
       scopedPackageJson.main = entry
       scopedPackageJson.types = loaderTypeDef
-      scopedPackageJson.browser = `${binaryName}.${loaderSuffix}-browser.js`
+      if (supportsBrowser) {
+        scopedPackageJson.browser = browserEntry
+      }
       scopedPackageJson.type = 'module'
       scopedPackageJson.files?.push(
         glueFileName,
         entry,
         loaderTypeDef,
-        scopedPackageJson.browser,
+        ...(supportsBrowser ? [browserEntry] : []),
         deferredEntry,
         deferredTypeDef,
         wasmModuleTypeDef,
@@ -712,7 +719,7 @@ async function createNpmDirsUnlocked(
       scopedPackageJson.exports = {
         '.': {
           types: `./${loaderTypeDef}`,
-          browser: `./${scopedPackageJson.browser}`,
+          ...(supportsBrowser ? { browser: `./${browserEntry}` } : {}),
           default: `./${entry}`,
         },
         './workerd': {
