@@ -77,8 +77,14 @@ import {
 import {
   assertBindingTargetIdentFree,
   createCjsBinding,
+  createEmscriptenBrowserBinding,
+  createEmscriptenBrowserEntry,
+  createEmscriptenDeferredBinding,
+  createEmscriptenDeferredBindingTypeDef,
+  createEmscriptenNodeBinding,
   createEsmBinding,
   NAPI_BINDING_TARGET_EXPORT,
+  patchEmscriptenGlueJs,
 } from './templates/index.js'
 import {
   createWasiBinding,
@@ -966,7 +972,11 @@ export function createArtifactDestinationName(
   platform: boolean,
 ) {
   let destinationName = binaryName
-  if (platform || target.platform === 'wasi') {
+  if (
+    platform ||
+    target.platform === 'wasi' ||
+    target.platform === 'emscripten'
+  ) {
     destinationName += `.${target.platformArchABI}`
   }
   return `${destinationName}.${sourceName.endsWith('.wasm') ? 'wasm' : 'node'}`
@@ -2840,7 +2850,10 @@ class Builder {
    * those files between this probe and `writeWasiBinding`.
    */
   private async willEmitWasiLoader() {
-    if (this.target.platform === 'wasi') {
+    if (
+      this.target.platform === 'wasi' ||
+      this.target.platform === 'emscripten'
+    ) {
       return true
     }
     for (const wasiTarget of this.config.targets.filter(
@@ -3013,6 +3026,10 @@ class Builder {
 
     if (this.target.platform === 'wasi') {
       this.setWasiEnv()
+    }
+
+    if (this.target.platform === 'emscripten') {
+      this.setEmscriptenEnv()
     }
 
     if (this.target.platform === 'openharmony') {
@@ -3375,6 +3392,167 @@ class Builder {
     }
   }
 
+  private setEmscriptenEnv() {
+    const emscriptenConfig = this.config.wasm?.emscripten
+    const emsdk = process.env.EMSDK
+    const currentPath = this.envs.PATH ?? process.env.PATH ?? ''
+    const pathSep = process.platform === 'win32' ? ';' : ':'
+    if (emsdk) {
+      const emsdkBins = [
+        join(emsdk, 'upstream', 'emscripten'),
+        join(emsdk, 'upstream', 'bin'),
+      ].filter((dir) => existsSync(dir))
+      if (emsdkBins.length > 0) {
+        const existingEntries = new Set(currentPath.split(pathSep))
+        const missing = emsdkBins.filter((dir) => !existingEntries.has(dir))
+        if (missing.length > 0) {
+          this.envs.PATH = [...missing, currentPath]
+            .filter(Boolean)
+            .join(pathSep)
+        }
+      }
+    }
+
+    const effectivePath = this.envs.PATH ?? process.env.PATH ?? ''
+    try {
+      execFileSync(
+        process.platform === 'win32' ? 'emcc.bat' : 'emcc',
+        ['--version'],
+        {
+          env: { ...process.env, PATH: effectivePath },
+          stdio: 'ignore',
+        },
+      )
+    } catch {
+      throw new Error(
+        'emcc not found on PATH (and EMSDK is not configured). Install and activate the Emscripten SDK (https://emscripten.org/docs/getting_started/downloads.html) before building for wasm32-unknown-emscripten.',
+      )
+    }
+
+    const require = createRequire(import.meta.url)
+    const emnapiPkgDir = dirname(require.resolve('emnapi/package.json'))
+    const emnapiVersion = require('emnapi/package.json').version
+    const emnapiLinkDir = join(emnapiPkgDir, 'lib', 'wasm32-emscripten')
+    const emnapiArchive = join(emnapiLinkDir, 'libemnapi.a')
+    if (!existsSync(emnapiArchive)) {
+      throw new Error(
+        `emnapi@${emnapiVersion} is missing the wasm32-emscripten archive at ${emnapiArchive}. Upgrade emnapi to a version that ships Emscripten archives.`,
+      )
+    }
+    this.setEnvIfNotExists('EMNAPI_LINK_DIR', emnapiLinkDir)
+    this.setEnvIfNotExists('EMNAPI_PACKAGE_DIR', emnapiPkgDir)
+
+    const exnref = emscriptenConfig?.exnref ?? true
+    const tokioHostedEventLoop = emscriptenConfig?.tokioHostedEventLoop === true
+    const rustFlagsEnv = 'CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUSTFLAGS'
+    const existingRustFlags = (
+      this.envs[rustFlagsEnv] ??
+      process.env[rustFlagsEnv] ??
+      ''
+    ).trim()
+    const rustFlags: string[] = existingRustFlags ? [existingRustFlags] : []
+    if (!existingRustFlags.includes('relocation-model=')) {
+      rustFlags.push('-C relocation-model=static')
+    }
+    if (exnref && !existingRustFlags.includes('wasm-use-legacy-eh')) {
+      rustFlags.push('-C llvm-args=-wasm-use-legacy-eh=false')
+    }
+    if (tokioHostedEventLoop) {
+      if (!existingRustFlags.includes('tokio_unstable')) {
+        rustFlags.push('--cfg=tokio_unstable')
+      }
+      if (!existingRustFlags.includes('napi_unstable_emscripten_tokio')) {
+        rustFlags.push('--cfg=napi_unstable_emscripten_tokio')
+      }
+    }
+    this.envs[rustFlagsEnv] = rustFlags.join(' ')
+
+    if (exnref) {
+      const existingEmccCflags = (
+        this.envs.EMCC_CFLAGS ??
+        process.env.EMCC_CFLAGS ??
+        ''
+      ).trim()
+      const emccCflags: string[] = existingEmccCflags
+        ? [existingEmccCflags]
+        : []
+      if (!existingEmccCflags.includes('-fwasm-exceptions')) {
+        emccCflags.push('-fwasm-exceptions')
+      }
+      if (!existingEmccCflags.includes('WASM_LEGACY_EXCEPTIONS')) {
+        emccCflags.push('-sWASM_LEGACY_EXCEPTIONS=0')
+      }
+      this.envs.EMCC_CFLAGS = emccCflags.join(' ')
+    }
+
+    this.setEnvIfNotExists('NAPI_EMSCRIPTEN_EXNREF', exnref ? '1' : '0')
+    if (emscriptenConfig?.stackSizeBytes !== undefined) {
+      validateWasmStackSizeBytes(
+        emscriptenConfig.stackSizeBytes,
+        'napi.wasm.emscripten.stackSizeBytes',
+      )
+      this.setEnvIfNotExists(
+        'NAPI_EMSCRIPTEN_STACK_SIZE',
+        String(emscriptenConfig.stackSizeBytes),
+      )
+    }
+    if (emscriptenConfig?.environment) {
+      this.setEnvIfNotExists(
+        'NAPI_EMSCRIPTEN_ENVIRONMENT',
+        emscriptenConfig.environment,
+      )
+    }
+    if (emscriptenConfig?.nodeRawFs !== undefined) {
+      this.setEnvIfNotExists(
+        'NAPI_EMSCRIPTEN_NODERAWFS',
+        emscriptenConfig.nodeRawFs ? '1' : '0',
+      )
+    }
+    if (emscriptenConfig?.nodeRawSockets !== undefined) {
+      this.setEnvIfNotExists(
+        'NAPI_EMSCRIPTEN_NODERAWSOCKETS',
+        emscriptenConfig.nodeRawSockets ? '1' : '0',
+      )
+    }
+    if (emscriptenConfig?.nodeHostEnv !== undefined) {
+      this.setEnvIfNotExists(
+        'NAPI_EMSCRIPTEN_NODE_HOST_ENV',
+        emscriptenConfig.nodeHostEnv ? '1' : '0',
+      )
+    }
+    if (emscriptenConfig?.jspi !== undefined) {
+      this.setEnvIfNotExists(
+        'NAPI_EMSCRIPTEN_JSPI',
+        emscriptenConfig.jspi ? '1' : '0',
+      )
+    }
+    if (this.config.wasm?.initialMemory !== undefined) {
+      this.setEnvIfNotExists(
+        'NAPI_EMSCRIPTEN_INITIAL_MEMORY',
+        String(this.config.wasm.initialMemory * 65536),
+      )
+    }
+    if (this.config.wasm?.maximumMemory !== undefined) {
+      this.setEnvIfNotExists(
+        'NAPI_EMSCRIPTEN_MAXIMUM_MEMORY',
+        String(this.config.wasm.maximumMemory * 65536),
+      )
+    }
+
+    if (this.cdyLibName) {
+      const cdyLib = this.cdyLibName.replace(/-/g, '_')
+      const profile = this.getArtifactProfile()
+      const outJs = join(
+        this.targetDir,
+        this.cargoTriple,
+        profile,
+        'deps',
+        `${cdyLib}.mjs`,
+      )
+      this.setEnvIfNotExists('NAPI_EMSCRIPTEN_OUT_JS', outJs)
+    }
+  }
+
   private setOpenHarmonyEnv() {
     const { OHOS_SDK_PATH, OHOS_SDK_NATIVE } = process.env
     const ndkPath = OHOS_SDK_PATH ? `${OHOS_SDK_PATH}/native` : OHOS_SDK_NATIVE
@@ -3616,11 +3794,19 @@ class Builder {
           wasmBinaryName,
           idents,
         )
+        const emscriptenBindingsOutput = await this.writeEmscriptenBinding(
+          wasmBinaryName,
+          idents,
+          wasmBindingsOutput.length > 0,
+        )
         if (jsOutput) {
           this.outputs.push(jsOutput)
         }
         if (wasmBindingsOutput) {
           this.outputs.push(...wasmBindingsOutput)
+        }
+        if (emscriptenBindingsOutput) {
+          this.outputs.push(...emscriptenBindingsOutput)
         }
       }
 
@@ -3696,7 +3882,38 @@ class Builder {
     try {
       debug('Copy artifact to:')
       debug('  %i', dest)
-      if (isWasm) {
+      if (isWasm && this.target.platform === 'emscripten') {
+        await copyFileAtomic(src, dest)
+        artifactReplaced = true
+        const cdyLib = this.cdyLibName!.replace(/-/g, '_')
+        const glueCandidates = [
+          this.envs.NAPI_EMSCRIPTEN_OUT_JS,
+          join(
+            this.targetDir,
+            this.cargoTriple,
+            profile,
+            'deps',
+            `${cdyLib}.mjs`,
+          ),
+          join(this.targetDir, this.cargoTriple, profile, `${cdyLib}.mjs`),
+        ].filter((candidate): candidate is string => Boolean(candidate))
+        const glueSrc = glueCandidates.find((candidate) =>
+          existsSync(candidate),
+        )
+        if (!glueSrc) {
+          throw new Error(
+            `Emscripten JS glue module not found (checked: ${glueCandidates.join(', ')}). Ensure napi_build::setup() runs in build.rs.`,
+          )
+        }
+        const glueDest = dest.replace(/\.wasm$/, '.mjs')
+        const rawGlue = await readFileAsync(glueSrc, 'utf8')
+        const patchedGlue = patchEmscriptenGlueJs(rawGlue, srcName, destName)
+        await writeFileAtomic(glueDest, patchedGlue, 'utf8')
+        this.outputs.push({
+          kind: 'js',
+          path: glueDest,
+        })
+      } else if (isWasm) {
         const { ModuleConfig } = await import('@napi-rs/wasm-tools')
         let hasDebugArtifact = false
         debug('Generate debug wasm module')
@@ -3845,7 +4062,9 @@ class Builder {
           ? `lib${cdyLib}.dylib`
           : this.target.platform === 'win32'
             ? `${cdyLib}.dll`
-            : this.target.platform === 'wasi' || this.target.platform === 'wasm'
+            : this.target.platform === 'wasi' ||
+                this.target.platform === 'wasm' ||
+                this.target.platform === 'emscripten'
               ? `${cdyLib}.wasm`
               : `lib${cdyLib}.so`
 
@@ -3856,11 +4075,14 @@ class Builder {
         this.options.platform ?? false,
       )
 
+      const wasmTarget =
+        this.target.platform === 'emscripten' ? this.target : wasiTarget
+
       return [
         srcName,
         destName,
-        wasiTarget
-          ? `${this.config.binaryName}.${wasiTarget.platformArchABI}.wasm`
+        wasmTarget
+          ? `${this.config.binaryName}.${wasmTarget.platformArchABI}.wasm`
           : null,
       ]
     } else if (this.binName) {
@@ -4305,6 +4527,133 @@ export = binding
         { kind: 'dts', path: deferredTypeDefPath },
       )
     }
+    return outputs
+  }
+
+  private async writeEmscriptenBinding(
+    distFileName: string | undefined | null,
+    idents: string[],
+    wasiWroteBrowserEntry: boolean,
+  ): Promise<Output[]> {
+    if (!distFileName || this.target.platform !== 'emscripten') {
+      return []
+    }
+    const { dir } = parse(distFileName)
+    const asyncRuntime = this.config.wasm?.asyncRuntime === true
+    const hostContract = checkAsyncRuntimeHostContract({
+      idents,
+      asyncRuntime,
+      typeDefAvailable: this.enableTypeDef,
+      packageName: this.config.packageName,
+    })
+    if (hostContract.error) {
+      throw new Error(hostContract.error)
+    }
+    if (hostContract.warning) {
+      debug.warn(hostContract.warning)
+    }
+
+    assertBindingTargetIdentFree(idents)
+
+    const platformArchABI = this.target.platformArchABI
+    const loaderSuffix = wasiLoaderSuffix(platformArchABI)
+    const wasmFileStem = `${this.config.binaryName}.${platformArchABI}`
+
+    const nodeBindingPath = join(
+      dir,
+      `${this.config.binaryName}.${loaderSuffix}.mjs`,
+    )
+    const browserBindingPath = join(
+      dir,
+      `${this.config.binaryName}.${loaderSuffix}-browser.js`,
+    )
+    const deferredBindingPath = join(
+      dir,
+      `${this.config.binaryName}.${loaderSuffix}-deferred.js`,
+    )
+    const deferredTypeDefPath = join(
+      dir,
+      `${this.config.binaryName}.${loaderSuffix}-deferred.d.ts`,
+    )
+    const bindingTypeDefPath = join(
+      dir,
+      `${this.config.binaryName}.${loaderSuffix}.d.mts`,
+    )
+
+    await writeFileAtomic(
+      nodeBindingPath,
+      createEmscriptenNodeBinding(
+        wasmFileStem,
+        idents,
+        platformArchABI,
+        asyncRuntime,
+      ),
+      'utf8',
+    )
+    await writeFileAtomic(
+      browserBindingPath,
+      createEmscriptenBrowserBinding(
+        wasmFileStem,
+        idents,
+        platformArchABI,
+        asyncRuntime,
+      ),
+      'utf8',
+    )
+    await writeFileAtomic(
+      deferredBindingPath,
+      createEmscriptenDeferredBinding(
+        wasmFileStem,
+        platformArchABI,
+        asyncRuntime,
+      ),
+      'utf8',
+    )
+    await writeFileAtomic(
+      deferredTypeDefPath,
+      createEmscriptenDeferredBindingTypeDef(
+        `./${this.config.binaryName}.${loaderSuffix}.mjs`,
+        this.enableTypeDef,
+        platformArchABI,
+      ),
+      'utf8',
+    )
+
+    const sourceTypeDef = this.enableTypeDef
+      ? (this.typeDefContent ?? '')
+      : `${DEFAULT_TYPE_DEF_HEADER}
+declare const binding: Record<string, unknown>
+export default binding
+`
+    const bindingTypeDef = ensureBindingTargetDeclaration(
+      removeNodeStreamWebTypeImports(sourceTypeDef),
+      platformArchABI,
+      this.typeDefRenderedHeader,
+    )
+    await writeFileAtomic(bindingTypeDefPath, bindingTypeDef, 'utf8')
+
+    const outputs: Output[] = [
+      { kind: 'js', path: nodeBindingPath },
+      { kind: 'js', path: browserBindingPath },
+      { kind: 'js', path: deferredBindingPath },
+      { kind: 'dts', path: deferredTypeDefPath },
+      { kind: 'dts', path: bindingTypeDefPath },
+    ]
+
+    if (!wasiWroteBrowserEntry) {
+      const browserEntryPath = join(dir, 'browser.js')
+      await writeFileAtomic(
+        browserEntryPath,
+        createEmscriptenBrowserEntry(
+          this.config.packageName,
+          platformArchABI,
+          idents,
+        ),
+        'utf8',
+      )
+      outputs.push({ kind: 'js', path: browserEntryPath })
+    }
+
     return outputs
   }
 

@@ -22,6 +22,7 @@ import {
   commitFileSystemTransaction,
   debugFactory,
   fileExists,
+  isWasmTarget,
   managedPackagePathIsWithin,
   parseTriple,
   readFileAsync,
@@ -200,6 +201,33 @@ async function collectArtifactsUnlocked(
       content,
     )
     addPendingWrite(pendingWrites, join(packageRoot, identity), source, content)
+    if (target.platform === 'emscripten') {
+      const emscriptenFiles = allManagedEmscriptenFiles(binaryName, target)
+      const searchDirs = options.buildOutputDir
+        ? [buildOutputDir]
+        : [...new Set([dirname(source), cwd])]
+      for (const fileName of emscriptenFiles) {
+        for (const dir of searchDirs) {
+          const candidatePath = join(dir, fileName)
+          if (await fileExists(candidatePath)) {
+            const fileContent = await readFileAsync(candidatePath)
+            addPendingWrite(
+              pendingWrites,
+              join(npmDir, target.platformArchABI, fileName),
+              candidatePath,
+              fileContent,
+            )
+            addPendingWrite(
+              pendingWrites,
+              join(packageRoot, fileName),
+              candidatePath,
+              fileContent,
+            )
+            break
+          }
+        }
+      }
+    }
   }
 
   const browserTarget =
@@ -327,7 +355,11 @@ async function commitArtifactReconciliation(
 
 function artifactName(binaryName: string, target: Target) {
   const extension =
-    target.platform === 'wasi' || target.platform === 'wasm' ? 'wasm' : 'node'
+    target.platform === 'wasi' ||
+    target.platform === 'wasm' ||
+    target.platform === 'emscripten'
+      ? 'wasm'
+      : 'node'
   return `${binaryName}.${target.platformArchABI}.${extension}`
 }
 
@@ -508,7 +540,7 @@ async function addArtifactRootEntry({
   wasiSources: Map<string, WasiArtifactSource>
   requireArtifactSourceRootEntry: boolean
 }) {
-  const nativeTargets = targets.filter((target) => target.platform !== 'wasi')
+  const nativeTargets = targets.filter((target) => !isWasmTarget(target))
 
   // The WASI loader metadata records which file was generated as the package
   // root entry when the loaders were built (`--js` on `napi build`, e.g.
@@ -1183,6 +1215,12 @@ function targetDestinationPaths(
       paths.push(join(packageRoot, fileName))
     }
     paths.push(join(packageRoot, `${binaryName}.wasm`))
+  } else if (target.platform === 'emscripten') {
+    const emscriptenDir = join(npmDir, target.platformArchABI)
+    for (const fileName of allManagedEmscriptenFiles(binaryName, target)) {
+      paths.push(join(emscriptenDir, fileName))
+      paths.push(join(packageRoot, fileName))
+    }
   }
   return paths
 }
@@ -1217,6 +1255,12 @@ async function collectStaleManagedDestinations(
       managedWasiFiles.add(fileName)
     }
   }
+  const managedEmscriptenFiles = new Set(
+    allManagedEmscriptenFiles(
+      binaryName,
+      parseTriple('wasm32-unknown-emscripten'),
+    ),
+  )
 
   for (const target of targets) {
     const targetDir = join(npmDir, target.platformArchABI)
@@ -1230,7 +1274,9 @@ async function collectStaleManagedDestinations(
       if (
         entry.isFile() &&
         (managedBinaryFiles.has(entry.name) ||
-          (target.platform === 'wasi' && managedWasiFiles.has(entry.name))) &&
+          (target.platform === 'wasi' && managedWasiFiles.has(entry.name)) ||
+          (target.platform === 'emscripten' &&
+            managedEmscriptenFiles.has(entry.name))) &&
         !pendingWrites.has(path)
       ) {
         stalePaths.push(path)
@@ -1245,7 +1291,8 @@ async function collectStaleManagedDestinations(
       const path = join(packageRoot, entry.name)
       if (
         entry.isFile() &&
-        managedBinaryFiles.has(entry.name) &&
+        (managedBinaryFiles.has(entry.name) ||
+          managedEmscriptenFiles.has(entry.name)) &&
         !pendingWrites.has(path)
       ) {
         stalePaths.push(path)
@@ -1276,6 +1323,21 @@ async function collectStaleManagedDestinations(
     ...new Set(
       stalePaths.filter((path) => !protectedSourcePaths.has(resolve(path))),
     ),
+  ]
+}
+
+function allManagedEmscriptenFiles(
+  binaryName: string,
+  target: Pick<Target, 'platformArchABI'>,
+) {
+  const loaderSuffix = wasiLoaderSuffix(target.platformArchABI)
+  return [
+    `${binaryName}.${target.platformArchABI}.mjs`,
+    `${binaryName}.${loaderSuffix}.mjs`,
+    `${binaryName}.${loaderSuffix}.d.mts`,
+    `${binaryName}.${loaderSuffix}-browser.js`,
+    `${binaryName}.${loaderSuffix}-deferred.js`,
+    `${binaryName}.${loaderSuffix}-deferred.d.ts`,
   ]
 }
 

@@ -289,6 +289,75 @@ export interface UserNapiConfig {
     asyncRuntime?: boolean
 
     /**
+     * Emscripten (`wasm32-unknown-emscripten`) build configuration.
+     */
+    emscripten?: {
+      /**
+       * Target Emscripten execution environments passed to `-sENVIRONMENT=...`.
+       * Defaults to `'node'`, covering both Node.js and serverless runtimes
+       * with Node.js compatibility layers (such as Cloudflare Workers with
+       * `nodejs_compat`). Set `'web,worker'` for browser-only builds.
+       *
+       * @default 'node'
+       */
+      environment?: string
+      /**
+       * Linear-memory stack size (`-sSTACK_SIZE`) in bytes. Must be a positive
+       * 16-byte multiple below 4 GiB.
+       *
+       * @default 1048576 (1 MiB)
+       */
+      stackSizeBytes?: number
+      /**
+       * Enable `-sNODERAWFS=1` so Rust `std::fs` maps directly onto `node:fs`.
+       * Defaults to `true` when `environment` includes `node`, and `false`
+       * otherwise.
+       *
+       * @default true (when `environment` includes `node`)
+       */
+      nodeRawFs?: boolean
+      /**
+       * Enable `-sNODERAWSOCKETS=1` so POSIX sockets and `epoll` map directly
+       * onto `node:net` (requires Emscripten 6.0.12+). Defaults to `true` when
+       * `environment` includes `node`, and `false` otherwise.
+       *
+       * @default true (when `environment` includes `node`)
+       */
+      nodeRawSockets?: boolean
+      /**
+       * Enable `-sNODE_HOST_ENV=1` so host `process.env` is exposed as POSIX
+       * `environ` (`std::env`). Defaults to `true` when `environment` includes
+       * `node`, and `false` otherwise.
+       *
+       * @default true (when `environment` includes `node`)
+       */
+      nodeHostEnv?: boolean
+      /**
+       * Enable `-sJSPI=1` (JavaScript Promise Integration).
+       *
+       * @default false
+       */
+      jspi?: boolean
+      /**
+       * Emit standard `exnref` WebAssembly exception handling
+       * (`-C llvm-args=-wasm-use-legacy-eh=false`, `-fwasm-exceptions`,
+       * `-sWASM_LEGACY_EXCEPTIONS=0`, and
+       * `-sBINARYEN_EXTRA_PASSES=--translate-to-exnref`).
+       *
+       * @default true
+       */
+      exnref?: boolean
+      /**
+       * Enable hosted Tokio `LocalEventLoop` integration
+       * (`--cfg=tokio_unstable --cfg=napi_unstable_emscripten_tokio`) for
+       * crates using a Tokio build with `Builder::build_hosted_local_event_loop`.
+       *
+       * @default false
+       */
+      tokioHostedEventLoop?: boolean
+    }
+
+    /**
      * Browser wasm binding configuration
      */
     browser?: {

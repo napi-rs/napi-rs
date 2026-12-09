@@ -618,6 +618,7 @@ async function createNpmDirsUnlocked(
     )
   ).flat()
   const hasWasmTarget = targets.some((target) => target.arch === 'wasm32')
+  const hasWasiTarget = targets.some((target) => target.platform === 'wasi')
   const emnapiVersion: string | undefined = hasWasmTarget
     ? require('emnapi/package.json').version
     : undefined
@@ -626,7 +627,7 @@ async function createNpmDirsUnlocked(
     join(resolve(options.cwd), 'package.json'),
   ]
   const [wasmRuntimeResolution, asyncRuntimeResolution] = await Promise.all([
-    hasWasmTarget
+    hasWasiTarget
       ? resolveRuntimePackageVersion(
           WASM_RUNTIME_PACKAGE_NAME,
           projectAnchorPaths,
@@ -687,6 +688,59 @@ async function createNpmDirsUnlocked(
     }
     if (target.arch !== 'wasm32') {
       scopedPackageJson.os = [target.platform]
+    } else if (target.platform === 'emscripten') {
+      const loaderSuffix = wasiLoaderSuffix(target.platformArchABI)
+      const glueFileName = `${binaryName}.${target.platformArchABI}.mjs`
+      const entry = `${binaryName}.${loaderSuffix}.mjs`
+      const loaderTypeDef = `${binaryName}.${loaderSuffix}.d.mts`
+      const deferredEntry = `${binaryName}.${loaderSuffix}-deferred.js`
+      const deferredTypeDef = `${binaryName}.${loaderSuffix}-deferred.d.ts`
+      wasmModuleTypeDef = `${binaryFileName}.d.ts`
+      scopedPackageJson.main = entry
+      scopedPackageJson.types = loaderTypeDef
+      scopedPackageJson.browser = `${binaryName}.${loaderSuffix}-browser.js`
+      scopedPackageJson.type = 'module'
+      scopedPackageJson.files?.push(
+        glueFileName,
+        entry,
+        loaderTypeDef,
+        scopedPackageJson.browser,
+        deferredEntry,
+        deferredTypeDef,
+        wasmModuleTypeDef,
+      )
+      scopedPackageJson.exports = {
+        '.': {
+          types: `./${loaderTypeDef}`,
+          browser: `./${scopedPackageJson.browser}`,
+          default: `./${entry}`,
+        },
+        './workerd': {
+          types: `./${deferredTypeDef}`,
+          default: `./${deferredEntry}`,
+        },
+        './wasm': {
+          types: `./${wasmModuleTypeDef}`,
+          default: `./${binaryFileName}`,
+        },
+        './wasm.wasm': {
+          types: `./${wasmModuleTypeDef}`,
+          default: `./${binaryFileName}`,
+        },
+        './package.json': './package.json',
+      }
+      scopedPackageJson.engines = {
+        ...scopedPackageJson.engines,
+        node: scopedPackageJson.engines?.node
+          ? restrictWasiNodeEngine(scopedPackageJson.engines.node)
+          : MINIMUM_WASI_NODE_VERSION,
+      }
+      scopedPackageJson.dependencies = {
+        '@emnapi/runtime': emnapiVersion!,
+        ...(asyncRuntimeResolution
+          ? { '@napi-rs/async-runtime': `^${asyncRuntimeResolution.version}` }
+          : {}),
+      }
     } else {
       const loaderSuffix = wasiLoaderSuffix(target.platformArchABI)
       const entry = `${binaryName}.${loaderSuffix}.cjs`

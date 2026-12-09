@@ -272,7 +272,10 @@ export function resolveRootOptionalDependencies({
   }
   const declareWasi = wasm?.optionalDependency ?? true
   for (const target of targets) {
-    if (target.platform === 'wasi' && !declareWasi) {
+    if (
+      (target.platform === 'wasi' || target.platform === 'emscripten') &&
+      !declareWasi
+    ) {
       continue
     }
     optionalDependencies[`${packageName}-${target.platformArchABI}`] = version
@@ -2531,7 +2534,9 @@ function prepareReleasePackage(
 ): PreparedReleasePackage {
   const packageDir = plan.stagedPkgDir ?? plan.pkgDir
   const artifactExtension =
-    plan.target.platform === 'wasi' || plan.target.platform === 'wasm'
+    plan.target.platform === 'wasi' ||
+    plan.target.platform === 'wasm' ||
+    plan.target.platform === 'emscripten'
       ? 'wasm'
       : 'node'
   const filename = `${binaryName}.${plan.target.platformArchABI}.${artifactExtension}`
