@@ -1368,19 +1368,22 @@ compile_error!(
 
 /// Hosted Tokio `LocalEventLoop` integration for single-threaded
 /// `wasm32-unknown-emscripten` builds compiled with
-/// `--cfg=tokio_unstable --cfg=napi_unstable_emscripten_tokio` (using a Tokio
-/// build providing `Builder::build_local_event_loop`, tokio-rs/tokio#8479).
+/// `--cfg=tokio_unstable --cfg=napi_unstable_emscripten_tokio`.
+///
+/// Experimental: needs tokio-rs/tokio#8479 (a patched Tokio that provides
+/// `Builder::build_local_event_loop`). It is not covered by the main test run.
 ///
 /// The adapter attaches Tokio's host-driven `LocalEventLoop` directly to
 /// Emscripten's JavaScript host loop (`emscripten_epoll_listener_add`,
 /// `emscripten_set_timeout`, `emscripten_set_immediate`, and
 /// `emscripten_runtime_keepalive_{push,pop}`), so Tokio tasks, timers, and
 /// `tokio::net` I/O make progress on Node.js, browsers, and serverless
-/// runtimes without worker threads or JSPI.
+/// runtimes without worker threads or JSPI. Ticks only run from host
+/// callbacks, never on the caller's stack, so a spawned task never runs
+/// before `spawn` returns.
 ///
 /// Each [`EmscriptenEventLoop`] wraps an `Rc<Host>` at a fixed address; host
-/// callbacks, caller-stack ticks, root futures, and `spawn_local` tasks hold a
-/// strong `Rc<Host>`, so:
+/// callbacks, root futures, and spawned tasks hold a strong `Rc<Host>`, so:
 /// - multiplexed hosts (such as concurrent requests or per-instance contexts)
 ///   can isolate work with [`EmscriptenEventLoop::new`] and
 ///   [`EmscriptenEventLoop::enter`] without cross-request I/O leaks;
@@ -1444,12 +1447,12 @@ mod emscripten_hosted_tokio {
     /// Live loops indexed by Tokio runtime [`Id`] so [`EmscriptenEventLoop::current`]
     /// resolves back to the calling task's own loop. Dead entries are pruned on insert.
     static LOOPS: RefCell<Vec<(Id, Weak<Host>)>> = const { RefCell::new(Vec::new()) };
-    /// Active ticks and `block_on` calls driving a runtime on this thread.
-    /// `Runtime::enter()` does not increment this, so entering a context
-    /// without driving a loop does not suppress ticks.
+    /// Active ticks on this thread. `Runtime::enter()` does not increment
+    /// this, so entering a context without driving a loop does not suppress
+    /// ticks.
     static DRIVING: Cell<usize> = const { Cell::new(0) };
-    /// Loops whose host callback fired while another runtime was being driven
-    /// (for example a JSPI-suspended `block_on`).
+    /// Loops whose host callback fired while another tick was still active
+    /// (for example a tick suspended by JSPI).
     static DEFERRED: RefCell<Vec<Weak<Host>>> = const { RefCell::new(Vec::new()) };
   }
 
@@ -1781,12 +1784,21 @@ mod emscripten_hosted_tokio {
   /// A single-threaded Tokio [`LocalEventLoop`] hosted on Emscripten's
   /// JavaScript event loop, shared by its clones.
   ///
-  /// Every `#[napi] async fn` root and every [`EmscriptenEventLoop::spawn_local`]
-  /// task holds a clone of its loop, so an isolated loop created with
-  /// [`EmscriptenEventLoop::new`] stays alive until its work settles and then
-  /// detaches cleanly. Multiplexed hosts (such as concurrent requests or
-  /// per-instance contexts sharing one isolate) can isolate each context by
-  /// calling exports inside [`EmscriptenEventLoop::enter`].
+  /// Experimental: needs tokio-rs/tokio#8479. Not covered by the main test run.
+  ///
+  /// Every `#[napi] async fn` root and every task started with
+  /// [`EmscriptenEventLoop::spawn_local`], `napi::spawn`, or
+  /// `napi::spawn_blocking` holds a clone of its loop, so an isolated loop
+  /// created with [`EmscriptenEventLoop::new`] stays alive until its work
+  /// settles and then detaches cleanly. Multiplexed hosts (such as concurrent
+  /// requests or per-instance contexts sharing one isolate) can isolate each
+  /// context by calling exports inside [`EmscriptenEventLoop::enter`].
+  ///
+  /// Unlike native builds, a pending Tokio timer uses a normal host
+  /// `setTimeout`, so a background task that keeps sleeping (for example an
+  /// interval loop started with `napi::spawn`) keeps Node.js alive until it
+  /// ends or the runtime shuts down.
+  #[doc(hidden)]
   #[derive(Clone)]
   pub struct EmscriptenEventLoop(Rc<Host>);
 
@@ -1867,32 +1879,23 @@ mod emscripten_hosted_tokio {
 
     /// Spawn a `!Send` future on this event loop, holding a clone of the loop
     /// alive until the future finishes (suitable for background / `waitUntil`
-    /// work on an isolated loop).
+    /// work on an isolated loop). The future first runs on a later host tick.
     pub fn spawn_local<F>(&self, future: F) -> JoinHandle<F::Output>
     where
       F: Future + 'static,
       F::Output: 'static,
     {
       let hold = self.clone();
-      let jh = self.0.spawn_local_inner(async move {
+      self.0.spawn_local_inner(async move {
         let out = future.await;
         drop(hold);
         out
-      });
-      self.tick_if_outside();
-      jh
+      })
     }
 
     /// Return a Tokio [`Handle`] to this event loop.
     pub fn handle(&self) -> Handle {
       self.0.handle.clone()
-    }
-
-    pub(super) fn tick_if_outside(&self) {
-      if Driving::any() {
-        return;
-      }
-      self.0.tick();
     }
   }
 
@@ -1904,9 +1907,20 @@ mod emscripten_hosted_tokio {
     EmscriptenEventLoop::current()
   }
 
+  /// Tokio's `Handle::block_on` parks the thread and never drives this loop's
+  /// timers or I/O, so a pending future would hang (or trap without JSPI).
+  /// Only a future that is ready on its first poll is supported.
   pub(super) fn block_on<F: Future>(fut: F) -> F::Output {
-    let _driving = Driving::enter();
-    EmscriptenEventLoop::current().handle().block_on(fut)
+    let handle = EmscriptenEventLoop::current().handle();
+    let _enter = handle.enter();
+    let mut fut = std::pin::pin!(fut);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    match fut.as_mut().poll(&mut cx) {
+      std::task::Poll::Ready(out) => out,
+      std::task::Poll::Pending => panic!(
+        "napi::block_on is not supported with the hosted Tokio event loop on wasm32-unknown-emscripten: the future is not ready. Use a #[napi] async fn or napi::spawn instead."
+      ),
+    }
   }
 
   pub(super) fn shutdown() {
@@ -1942,6 +1956,7 @@ mod emscripten_hosted_tokio {
   napi_unstable_emscripten_tokio,
   not(target_feature = "atomics")
 ))]
+#[doc(hidden)]
 pub use emscripten_hosted_tokio::EmscriptenEventLoop;
 
 /// Whether `RT`'s construction has been observed (set at the top of its initializer, so a
@@ -2028,6 +2043,22 @@ pub fn create_custom_tokio_runtime(rt: Runtime) {
   // pin the image before storing it rather than at first use.
   #[cfg(not(target_family = "wasm"))]
   crate::bindgen_runtime::retain_current_module_for_unload_safety();
+
+  // The experimental hosted loop never uses `RT`, so a custom runtime has no
+  // effect there. It is only stored so shutdown can release it.
+  #[cfg(all(
+    target_os = "emscripten",
+    tokio_unstable,
+    napi_unstable_emscripten_tokio
+  ))]
+  {
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if !WARNED.swap(true, Ordering::Relaxed) {
+      eprintln!(
+        "napi: create_custom_tokio_runtime has no effect with the hosted Tokio event loop on wasm32-unknown-emscripten; use EmscriptenEventLoop::from_builder instead"
+      );
+    }
+  }
 
   USER_DEFINED_RT.get_or_init(move || RwLock::new(Some(rt)));
   IS_USER_DEFINED_RT.get_or_init(|| true);
@@ -2406,10 +2437,10 @@ where
     napi_unstable_emscripten_tokio
   ))]
   {
-    let event_loop = emscripten_hosted_tokio::current();
-    let jh = event_loop.handle().spawn(fut);
-    event_loop.tick_if_outside();
-    return jh;
+    // `spawn_local` keeps the loop alive until the task ends, so work spawned
+    // inside `EmscriptenEventLoop::enter` is not cancelled when the caller
+    // drops the loop.
+    emscripten_hosted_tokio::current().spawn_local(fut)
   }
   #[cfg(not(all(
     target_os = "emscripten",
@@ -2441,7 +2472,7 @@ pub fn block_on<F: Future>(fut: F) -> F::Output {
     napi_unstable_emscripten_tokio
   ))]
   {
-    return emscripten_hosted_tokio::block_on(fut);
+    emscripten_hosted_tokio::block_on(fut)
   }
   #[cfg(not(all(
     target_os = "emscripten",
@@ -2489,10 +2520,10 @@ where
     napi_unstable_emscripten_tokio
   ))]
   {
-    let event_loop = emscripten_hosted_tokio::current();
-    let jh = event_loop.handle().spawn_blocking(func);
-    event_loop.tick_if_outside();
-    return jh;
+    // Tokio's blocking pool needs threads, which single-threaded Emscripten
+    // does not have. Run the closure as a task instead: it blocks the loop
+    // while it runs, the same trade-off Tokio makes for its own fs work there.
+    emscripten_hosted_tokio::current().spawn_local(async move { func() })
   }
   #[cfg(not(all(
     target_os = "emscripten",
@@ -2533,7 +2564,7 @@ pub fn within_runtime_if_available<F: FnOnce() -> T, T>(f: F) -> T {
     let rt_guard = handle.enter();
     let ret = f();
     drop(rt_guard);
-    return ret;
+    ret
   }
   #[cfg(not(all(
     target_os = "emscripten",
@@ -4109,8 +4140,6 @@ fn execute_erased_future(
         if let Ok(reason) = err.try_into_panic() {
           if let Some(s) = reason.downcast_ref::<&str>() {
             deferred.reject(Error::new(crate::Status::GenericFailure, s));
-          } else if let Some(s) = reason.downcast_ref::<String>() {
-            deferred.reject(Error::new(crate::Status::GenericFailure, s.as_str()));
           } else {
             deferred.reject(Error::new(
               crate::Status::GenericFailure,
@@ -4171,9 +4200,9 @@ fn execute_erased_future(
       let handle = event_loop.handle();
       let jh = handle.spawn(inner);
       deferred_for_panic.mark_returned();
-      // `spawn_local` holds a clone of the loop alive until the root settles
-      // and ticks once if outside a driven runtime, so an isolated
-      // `EmscriptenEventLoop::new().enter(|| ...)` stays alive for the Promise.
+      // `spawn_local` keeps a clone of the loop alive until the root settles,
+      // so an isolated `EmscriptenEventLoop::new().enter(|| ...)` stays alive
+      // for the Promise. Both tasks run on a later host tick.
       event_loop.spawn_local(forward_join_panic(jh, deferred_for_panic));
     }
 
@@ -4196,7 +4225,7 @@ fn execute_erased_future(
       // before reaching here.
       drop(inner);
       #[cfg(target_os = "emscripten")]
-      let message = "Built-in Tokio async tasks on wasm32-unknown-emscripten require a hosted Tokio LocalEventLoop (--cfg=tokio_unstable --cfg=napi_unstable_emscripten_tokio), or enable async-runtime and register a custom AsyncRuntime backend.";
+      let message = "Built-in Tokio async tasks on wasm32-unknown-emscripten require the experimental hosted Tokio LocalEventLoop (needs a patched tokio with tokio-rs/tokio#8479, plus --cfg=tokio_unstable --cfg=napi_unstable_emscripten_tokio), or enable async-runtime and register a custom AsyncRuntime backend.";
       #[cfg(not(target_os = "emscripten"))]
       let message = "Built-in Tokio async tasks require a threaded WASI target. Use wasm32-wasip1-threads, or enable async-runtime and register a custom AsyncRuntime backend for wasm32-wasip1.";
       deferred_for_threadless.reject(Error::new(crate::Status::GenericFailure, message));

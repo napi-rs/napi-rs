@@ -859,36 +859,16 @@ unsafe extern "C" fn napi_register_wasm_v1(
   unsafe { napi_register_module_v1(env, exports) }
 }
 
-/// Report the Node-API version compiled into this addon.
+/// Report the Node-API module version to emnapi.
 ///
 /// `emnapi`'s Emscripten `emnapiInit()` calls `Module._node_api_module_get_api_version_v1()`
-/// unconditionally to determine the Node-API version for `Context::createEnv`.
+/// without a guard, so the export must exist. It returns 8, the version Node.js and
+/// `@emnapi/core` use when a module does not define this export, so Emscripten keeps the
+/// same Node-API behaviour as native and WASI builds.
 #[cfg(all(target_os = "emscripten", not(feature = "noop")))]
 #[no_mangle]
 extern "C" fn node_api_module_get_api_version_v1() -> i32 {
-  if cfg!(feature = "napi10") {
-    10
-  } else if cfg!(feature = "napi9") {
-    9
-  } else if cfg!(feature = "napi8") {
-    8
-  } else if cfg!(feature = "napi7") {
-    7
-  } else if cfg!(feature = "napi6") {
-    6
-  } else if cfg!(feature = "napi5") {
-    5
-  } else if cfg!(feature = "napi4") {
-    4
-  } else if cfg!(feature = "napi3") {
-    3
-  } else if cfg!(feature = "napi2") {
-    2
-  } else if cfg!(feature = "napi1") {
-    1
-  } else {
-    8
-  }
+  8
 }
 
 /// Shut this addon's async runtime down while the WebAssembly environment can still call into
