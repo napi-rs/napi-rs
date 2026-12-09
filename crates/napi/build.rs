@@ -4,6 +4,7 @@ extern crate napi_build as _;
 
 fn main() {
   println!("cargo::rustc-check-cfg=cfg(tokio_unstable)");
+  println!("cargo::rustc-check-cfg=cfg(napi_unstable_emscripten_tokio)");
   // The two WASI targets are indistinguishable at cfg level on current rustc:
   // `rustc --print cfg` emits IDENTICAL sets for wasm32-wasip1 and
   // wasm32-wasip1-threads (same `target_env = "p1"`, and `target_feature =

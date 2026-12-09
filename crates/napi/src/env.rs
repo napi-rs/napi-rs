@@ -1195,7 +1195,10 @@ impl Env {
       hook: Box::new(cleanup_fn),
     };
     let hook_ref = Box::leak(Box::new(hook));
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(any(
+      not(target_family = "wasm"),
+      all(target_os = "emscripten", not(feature = "noop"))
+    ))]
     {
       check_status!(unsafe {
         sys::napi_add_env_cleanup_hook(
@@ -1206,7 +1209,11 @@ impl Env {
       })?;
     }
 
-    #[cfg(all(target_family = "wasm", not(feature = "noop")))]
+    #[cfg(all(
+      target_family = "wasm",
+      not(target_os = "emscripten"),
+      not(feature = "noop")
+    ))]
     {
       check_status!(unsafe {
         crate::napi_add_env_cleanup_hook(
@@ -1224,21 +1231,26 @@ impl Env {
   where
     T: 'static,
   {
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(any(
+      not(target_family = "wasm"),
+      all(target_os = "emscripten", not(feature = "noop"))
+    ))]
     {
       check_status!(unsafe {
         sys::napi_remove_env_cleanup_hook(self.0, Some(cleanup_env::<T>), hook.0 as *mut _)
       })
     }
 
-    // Mirror `add_env_cleanup_hook`: on wasm the cleanup hooks resolve through
+    // Mirror `add_env_cleanup_hook`: on WASI the cleanup hooks resolve through
     // the `napi` wasm import module (`#[link(wasm_import_module = "napi")]` in
-    // `lib.rs`), which is also where the emnapi archives bind their own
-    // references. Going through `sys` here would emit an `env`-module import
-    // for the same symbol instead, so removal would target a different
-    // implementation than the one registration went through and the hook would
-    // still fire at env teardown.
-    #[cfg(all(target_family = "wasm", not(feature = "noop")))]
+    // `lib.rs`), which is also where the emnapi WASI archives bind their own
+    // references. On Emscripten all emnapi JS library symbols resolve through
+    // the default `env` module, so Emscripten goes through `sys::`.
+    #[cfg(all(
+      target_family = "wasm",
+      not(target_os = "emscripten"),
+      not(feature = "noop")
+    ))]
     {
       check_status!(unsafe {
         crate::napi_remove_env_cleanup_hook(self.0, Some(cleanup_env::<T>), hook.0 as *mut _)

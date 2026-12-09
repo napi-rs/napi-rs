@@ -859,6 +859,38 @@ unsafe extern "C" fn napi_register_wasm_v1(
   unsafe { napi_register_module_v1(env, exports) }
 }
 
+/// Report the Node-API version compiled into this addon.
+///
+/// `emnapi`'s Emscripten `emnapiInit()` calls `Module._node_api_module_get_api_version_v1()`
+/// unconditionally to determine the Node-API version for `Context::createEnv`.
+#[cfg(all(target_os = "emscripten", not(feature = "noop")))]
+#[no_mangle]
+extern "C" fn node_api_module_get_api_version_v1() -> i32 {
+  if cfg!(feature = "napi10") {
+    10
+  } else if cfg!(feature = "napi9") {
+    9
+  } else if cfg!(feature = "napi8") {
+    8
+  } else if cfg!(feature = "napi7") {
+    7
+  } else if cfg!(feature = "napi6") {
+    6
+  } else if cfg!(feature = "napi5") {
+    5
+  } else if cfg!(feature = "napi4") {
+    4
+  } else if cfg!(feature = "napi3") {
+    3
+  } else if cfg!(feature = "napi2") {
+    2
+  } else if cfg!(feature = "napi1") {
+    1
+  } else {
+    8
+  }
+}
+
 /// Shut this addon's async runtime down while the WebAssembly environment can still call into
 /// JavaScript.
 ///
@@ -1663,12 +1695,13 @@ pub unsafe extern "C" fn napi_register_module_v1(
         // collected.
         let cleanup_cookie =
           ENV_CLEANUP_HOOK_COOKIE.fetch_add(1, Ordering::Relaxed) as *mut std::ffi::c_void;
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(any(not(target_family = "wasm"), target_os = "emscripten"))]
         let status =
           unsafe { sys::napi_add_env_cleanup_hook(env, Some(thread_cleanup), cleanup_cookie) };
-        // `sys::` would import the symbol from the `env` wasm module; emnapi provides it
-        // under `napi` (see `crate::napi_add_env_cleanup_hook`).
-        #[cfg(target_family = "wasm")]
+        // On WASI, `sys::` would import the symbol from the `env` wasm module; emnapi
+        // provides it under `napi` (see `crate::napi_add_env_cleanup_hook`). On
+        // Emscripten all emnapi JS library symbols live in `env`.
+        #[cfg(all(target_family = "wasm", not(target_os = "emscripten")))]
         let status =
           unsafe { crate::napi_add_env_cleanup_hook(env, Some(thread_cleanup), cleanup_cookie) };
         check_status_or_throw!(env, status, "Failed to add env cleanup hook");

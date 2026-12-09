@@ -91,7 +91,12 @@
 //! ```
 //!
 
-#[cfg(all(target_family = "wasm", not(feature = "noop"), feature = "napi3"))]
+#[cfg(all(
+  target_family = "wasm",
+  not(target_os = "emscripten"),
+  not(feature = "noop"),
+  feature = "napi3"
+))]
 #[link(wasm_import_module = "napi")]
 extern "C" {
   fn napi_add_env_cleanup_hook(

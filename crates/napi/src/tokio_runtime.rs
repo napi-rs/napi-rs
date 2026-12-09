@@ -1301,6 +1301,14 @@ pub fn try_register_async_runtime<R: AsyncRuntime>(runtime: R) -> Result<()> {
 }
 
 #[cfg(all(feature = "tokio_rt", not(feature = "noop")))]
+#[cfg_attr(
+  all(
+    target_os = "emscripten",
+    tokio_unstable,
+    napi_unstable_emscripten_tokio
+  ),
+  allow(dead_code)
+)]
 fn create_runtime() -> Runtime {
   // `RT` is process-global and environment teardown joins its worker threads
   // only for a bounded time (see `shutdown_tokio_runtime`), so a worker that is
@@ -1323,7 +1331,7 @@ fn create_runtime() -> Runtime {
   }
 
   #[cfg(any(
-    all(target_family = "wasm", tokio_unstable),
+    all(target_family = "wasm", not(target_os = "emscripten"), tokio_unstable),
     not(target_family = "wasm")
   ))]
   {
@@ -1334,12 +1342,110 @@ fn create_runtime() -> Runtime {
     builder.on_before_task_poll(|_| crate::on_thread_handoff());
     builder.build().expect("Create tokio runtime failed")
   }
-  #[cfg(all(target_family = "wasm", not(tokio_unstable)))]
+  #[cfg(any(
+    all(target_family = "wasm", not(tokio_unstable)),
+    target_os = "emscripten"
+  ))]
   {
     tokio::runtime::Builder::new_current_thread()
       .enable_all()
       .build()
       .expect("Create tokio runtime failed")
+  }
+}
+
+/// Hosted Tokio `LocalEventLoop` integration for single-threaded
+/// `wasm32-unknown-emscripten` builds compiled with
+/// `--cfg=tokio_unstable --cfg=napi_unstable_emscripten_tokio` (using a Tokio
+/// build providing `Builder::build_hosted_local_event_loop`).
+///
+/// The hosted event loop attaches directly to Emscripten's JavaScript host
+/// loop (`emscripten_set_timeout`, `emscripten_set_immediate`,
+/// `emscripten_epoll_listener_add`, and `emscripten_runtime_keepalive_{push,pop}`),
+/// so Tokio tasks, timers, and `tokio::net` I/O make progress naturally on
+/// Node.js, browsers, and Cloudflare Workers without worker threads.
+///
+/// The `Handle` is cached in a separate `RefCell` from the `LocalEventLoop`
+/// itself so reentrant spawns triggered while `tick()` holds a mutable borrow
+/// of the event loop can still obtain the handle without tripping `RefCell`
+/// borrow checks.
+#[cfg(all(
+  feature = "tokio_rt",
+  not(feature = "noop"),
+  target_os = "emscripten",
+  tokio_unstable,
+  napi_unstable_emscripten_tokio
+))]
+mod emscripten_hosted_tokio {
+  use std::cell::RefCell;
+
+  /// Matches Tokio's default `event_interval` (and `wasm-bindgen-futures`) so
+  /// a top-level JS call synchronously polls ready work and arms the host
+  /// callbacks before returning to JavaScript.
+  const FIRST_TICK_MAX_TASKS: usize = 61;
+
+  thread_local! {
+    static HOSTED_EVENT_LOOP: RefCell<Option<tokio::runtime::LocalEventLoop>> =
+      const { RefCell::new(None) };
+    static HOSTED_EVENT_LOOP_HANDLE: RefCell<Option<tokio::runtime::Handle>> =
+      const { RefCell::new(None) };
+  }
+
+  fn build_hosted_event_loop() -> tokio::runtime::LocalEventLoop {
+    let mut builder = tokio::runtime::Builder::new_current_thread();
+    builder.enable_all();
+    builder
+      .build_hosted_local_event_loop(Default::default())
+      .expect("Create hosted Emscripten tokio LocalEventLoop failed")
+  }
+
+  pub(super) fn ensure_started() {
+    let needs_init = HOSTED_EVENT_LOOP_HANDLE.with(|slot| slot.borrow().is_none());
+    if needs_init {
+      let el = build_hosted_event_loop();
+      let handle = el.handle().clone();
+      HOSTED_EVENT_LOOP.with(|slot| {
+        *slot.borrow_mut() = Some(el);
+      });
+      HOSTED_EVENT_LOOP_HANDLE.with(|slot| {
+        *slot.borrow_mut() = Some(handle);
+      });
+    }
+  }
+
+  pub(super) fn handle() -> tokio::runtime::Handle {
+    ensure_started();
+    HOSTED_EVENT_LOOP_HANDLE.with(|slot| {
+      slot
+        .borrow()
+        .as_ref()
+        .expect("Hosted Emscripten tokio LocalEventLoop handle missing")
+        .clone()
+    })
+  }
+
+  pub(super) fn tick_if_outside() {
+    if tokio::runtime::Handle::try_current().is_ok() {
+      return;
+    }
+    HOSTED_EVENT_LOOP.with(|slot| {
+      if let Ok(mut guard) = slot.try_borrow_mut() {
+        if let Some(el) = guard.as_mut() {
+          let _ = el.tick(FIRST_TICK_MAX_TASKS);
+        }
+      }
+    });
+  }
+
+  pub(super) fn shutdown() {
+    HOSTED_EVENT_LOOP_HANDLE.with(|slot| {
+      slot.borrow_mut().take();
+    });
+    HOSTED_EVENT_LOOP.with(|slot| {
+      if let Ok(mut guard) = slot.try_borrow_mut() {
+        guard.take();
+      }
+    });
   }
 }
 
@@ -1352,6 +1458,14 @@ fn create_runtime() -> Runtime {
 static RT_CONSTRUCTED: AtomicBool = AtomicBool::new(false);
 
 #[cfg(all(feature = "tokio_rt", not(feature = "noop")))]
+#[cfg_attr(
+  all(
+    target_os = "emscripten",
+    tokio_unstable,
+    napi_unstable_emscripten_tokio
+  ),
+  allow(dead_code)
+)]
 static RT: LazyLock<RwLock<Option<Runtime>>> = LazyLock::new(|| {
   #[cfg(feature = "async-runtime")]
   RT_CONSTRUCTED.store(true, Ordering::SeqCst);
@@ -1364,6 +1478,14 @@ static RT: LazyLock<RwLock<Option<Runtime>>> = LazyLock::new(|| {
 /// module registration in a new `worker_threads` env deadlocks: [`block_on`] holds the read lock
 /// while its future waits for that env, and the write lock waits for [`block_on`].
 #[cfg(all(feature = "tokio_rt", not(feature = "noop")))]
+#[cfg_attr(
+  all(
+    target_os = "emscripten",
+    tokio_unstable,
+    napi_unstable_emscripten_tokio
+  ),
+  allow(dead_code)
+)]
 fn fill_empty_tokio_runtime() {
   if RT.read().map_or(true, |rt| rt.is_none()) {
     if let Ok(mut rt) = RT.write() {
@@ -1465,7 +1587,21 @@ pub fn start_async_runtime() {
     #[cfg(feature = "tokio_rt")]
     return;
   }
-  #[cfg(feature = "tokio_rt")]
+  #[cfg(all(
+    feature = "tokio_rt",
+    target_os = "emscripten",
+    tokio_unstable,
+    napi_unstable_emscripten_tokio
+  ))]
+  emscripten_hosted_tokio::ensure_started();
+  #[cfg(all(
+    feature = "tokio_rt",
+    not(all(
+      target_os = "emscripten",
+      tokio_unstable,
+      napi_unstable_emscripten_tokio
+    ))
+  ))]
   fill_empty_tokio_runtime();
 }
 
@@ -1525,7 +1661,21 @@ pub fn shutdown_async_runtime() {
     #[cfg(feature = "tokio_rt")]
     return;
   }
-  #[cfg(feature = "tokio_rt")]
+  #[cfg(all(
+    feature = "tokio_rt",
+    target_os = "emscripten",
+    tokio_unstable,
+    napi_unstable_emscripten_tokio
+  ))]
+  emscripten_hosted_tokio::shutdown();
+  #[cfg(all(
+    feature = "tokio_rt",
+    not(all(
+      target_os = "emscripten",
+      tokio_unstable,
+      napi_unstable_emscripten_tokio
+    ))
+  ))]
   if let Some(rt) = RT.write().ok().and_then(|mut rt| rt.take()) {
     shutdown_tokio_runtime(rt);
   }
@@ -1565,6 +1715,14 @@ const TOKIO_SHUTDOWN_JOIN_TIMEOUT: std::time::Duration = std::time::Duration::fr
 /// async code), so that case keeps the non-blocking `shutdown_background`. So does wasm, where
 /// the JavaScript thread must not block (see `napi_prepare_wasm_env_cleanup`).
 #[cfg(all(feature = "tokio_rt", not(feature = "noop")))]
+#[cfg_attr(
+  all(
+    target_os = "emscripten",
+    tokio_unstable,
+    napi_unstable_emscripten_tokio
+  ),
+  allow(dead_code)
+)]
 fn shutdown_tokio_runtime(rt: Runtime) {
   #[cfg(not(target_family = "wasm"))]
   if tokio::runtime::Handle::try_current().is_err() {
@@ -1587,6 +1745,13 @@ fn shutdown_tokio_runtime(rt: Runtime) {
 /// returned.
 #[cfg(all(feature = "async-runtime", not(feature = "noop")))]
 fn drain_tokio_peer_after_backend_shutdown() {
+  #[cfg(all(
+    feature = "tokio_rt",
+    target_os = "emscripten",
+    tokio_unstable,
+    napi_unstable_emscripten_tokio
+  ))]
+  emscripten_hosted_tokio::shutdown();
   // Gated on `RT_CONSTRUCTED` so this never forces a construction, preserving the "selecting a
   // custom backend never constructs Tokio" promise.
   #[cfg(feature = "tokio_rt")]
@@ -1635,7 +1800,21 @@ pub(crate) fn begin_shutdown_async_runtime() -> bool {
     // after the backend's teardown.
     return pending;
   }
-  #[cfg(feature = "tokio_rt")]
+  #[cfg(all(
+    feature = "tokio_rt",
+    target_os = "emscripten",
+    tokio_unstable,
+    napi_unstable_emscripten_tokio
+  ))]
+  emscripten_hosted_tokio::shutdown();
+  #[cfg(all(
+    feature = "tokio_rt",
+    not(all(
+      target_os = "emscripten",
+      tokio_unstable,
+      napi_unstable_emscripten_tokio
+    ))
+  ))]
   if let Some(rt) = RT.write().ok().and_then(|mut rt| rt.take()) {
     rt.shutdown_background();
   }
@@ -1726,6 +1905,22 @@ where
   if wasm_env_disposing() {
     refuse_tokio_helper_during_wasm_env_disposal("spawn");
   }
+  #[cfg(all(
+    target_os = "emscripten",
+    tokio_unstable,
+    napi_unstable_emscripten_tokio
+  ))]
+  {
+    let handle = emscripten_hosted_tokio::handle();
+    let jh = handle.spawn(fut);
+    emscripten_hosted_tokio::tick_if_outside();
+    return jh;
+  }
+  #[cfg(not(all(
+    target_os = "emscripten",
+    tokio_unstable,
+    napi_unstable_emscripten_tokio
+  )))]
   RT.read()
     .ok()
     .and_then(|rt| rt.as_ref().map(|rt| rt.spawn(fut)))
@@ -1745,6 +1940,19 @@ pub fn block_on<F: Future>(fut: F) -> F::Output {
   if wasm_env_disposing() {
     refuse_tokio_helper_during_wasm_env_disposal("block_on");
   }
+  #[cfg(all(
+    target_os = "emscripten",
+    tokio_unstable,
+    napi_unstable_emscripten_tokio
+  ))]
+  {
+    return emscripten_hosted_tokio::handle().block_on(fut);
+  }
+  #[cfg(not(all(
+    target_os = "emscripten",
+    tokio_unstable,
+    napi_unstable_emscripten_tokio
+  )))]
   RT.read()
     .ok()
     .and_then(|rt| rt.as_ref().map(|rt| rt.block_on(fut)))
@@ -1780,6 +1988,22 @@ where
     crate::on_thread_handoff();
     func()
   };
+  #[cfg(all(
+    target_os = "emscripten",
+    tokio_unstable,
+    napi_unstable_emscripten_tokio
+  ))]
+  {
+    let handle = emscripten_hosted_tokio::handle();
+    let jh = handle.spawn_blocking(func);
+    emscripten_hosted_tokio::tick_if_outside();
+    return jh;
+  }
+  #[cfg(not(all(
+    target_os = "emscripten",
+    tokio_unstable,
+    napi_unstable_emscripten_tokio
+  )))]
   RT.read()
     .ok()
     .and_then(|rt| rt.as_ref().map(|rt| rt.spawn_blocking(func)))
@@ -1804,6 +2028,23 @@ pub fn within_runtime_if_available<F: FnOnce() -> T, T>(f: F) -> T {
   if wasm_env_disposing() {
     return f();
   }
+  #[cfg(all(
+    target_os = "emscripten",
+    tokio_unstable,
+    napi_unstable_emscripten_tokio
+  ))]
+  {
+    let handle = emscripten_hosted_tokio::handle();
+    let rt_guard = handle.enter();
+    let ret = f();
+    drop(rt_guard);
+    return ret;
+  }
+  #[cfg(not(all(
+    target_os = "emscripten",
+    tokio_unstable,
+    napi_unstable_emscripten_tokio
+  )))]
   RT.read()
     .ok()
     .and_then(|rt| {
@@ -3279,12 +3520,28 @@ fn execute_erased_future(
   #[cfg(all(
     feature = "tokio_rt",
     any(
-      all(target_family = "wasm", tokio_unstable),
+      all(target_family = "wasm", not(target_os = "emscripten"), tokio_unstable),
+      all(
+        target_os = "emscripten",
+        tokio_unstable,
+        napi_unstable_emscripten_tokio
+      ),
       not(target_family = "wasm")
     )
   ))]
   let deferred_for_panic = deferred.clone();
-  #[cfg(all(feature = "tokio_rt", target_family = "wasm", not(tokio_unstable)))]
+  #[cfg(all(
+    feature = "tokio_rt",
+    target_family = "wasm",
+    not(any(
+      all(not(target_os = "emscripten"), tokio_unstable),
+      all(
+        target_os = "emscripten",
+        tokio_unstable,
+        napi_unstable_emscripten_tokio
+      )
+    ))
+  ))]
   let deferred_for_threadless = deferred.clone();
 
   // `fut` drops before `deferred` however the task ends (see `fut_then_settle`).
@@ -3338,7 +3595,39 @@ fn execute_erased_future(
   #[cfg(feature = "tokio_rt")]
   {
     #[cfg(any(
-      all(target_family = "wasm", tokio_unstable),
+      all(target_family = "wasm", not(target_os = "emscripten"), tokio_unstable),
+      all(
+        target_os = "emscripten",
+        tokio_unstable,
+        napi_unstable_emscripten_tokio
+      ),
+      not(target_family = "wasm")
+    ))]
+    async fn forward_join_panic<
+      Data: crate::bindgen_prelude::ToNapiValue,
+      Resolver: FnOnce(Env) -> Result<Data>,
+    >(
+      jh: tokio::task::JoinHandle<()>,
+      deferred: JsDeferred<Data, Resolver>,
+    ) {
+      if let Err(err) = jh.await {
+        if let Ok(reason) = err.try_into_panic() {
+          if let Some(s) = reason.downcast_ref::<&str>() {
+            deferred.reject(Error::new(crate::Status::GenericFailure, s));
+          } else if let Some(s) = reason.downcast_ref::<String>() {
+            deferred.reject(Error::new(crate::Status::GenericFailure, s.as_str()));
+          } else {
+            deferred.reject(Error::new(
+              crate::Status::GenericFailure,
+              "Panic in async function",
+            ));
+          }
+        }
+      }
+    }
+
+    #[cfg(any(
+      all(target_family = "wasm", not(target_os = "emscripten"), tokio_unstable),
       not(target_family = "wasm")
     ))]
     {
@@ -3370,39 +3659,49 @@ fn execute_erased_future(
       // deferred is dropped on this thread unmarked, and cleaned up without a rejection no one
       // could handle.
       deferred_for_panic.mark_returned();
-      rt.spawn(async move {
-        if let Err(err) = jh.await {
-          if let Ok(reason) = err.try_into_panic() {
-            if let Some(s) = reason.downcast_ref::<&str>() {
-              deferred_for_panic.reject(Error::new(crate::Status::GenericFailure, s));
-            } else {
-              deferred_for_panic.reject(Error::new(
-                crate::Status::GenericFailure,
-                "Panic in async function",
-              ));
-            }
-          }
-        }
-      });
+      rt.spawn(forward_join_panic(jh, deferred_for_panic));
       drop(guard);
     }
 
-    #[cfg(all(target_family = "wasm", not(tokio_unstable)))]
+    #[cfg(all(
+      target_os = "emscripten",
+      tokio_unstable,
+      napi_unstable_emscripten_tokio
+    ))]
     {
-      // Plain `wasm32-wasip1` has no threads and builds `panic = "abort"`, so the old
-      // `std::thread::spawn(|| block_on(inner))` fallback would trap: the unsupported thread
-      // spawn makes its internal `.expect` panic, which aborts to an `unreachable` wasm trap
-      // surfaced to JS as `RuntimeError: unreachable`, poisoning the whole instance. Instead
-      // drop the future without running it and reject the deferred with a friendly diagnostic,
-      // matching the old fat base's behavior. A registered custom `AsyncRuntime` backend
-      // (async-runtime builds) is selected above and returns before reaching here, and
-      // `wasm32-wasip1-threads` compiles with `tokio_unstable`, taking the spawn path instead —
-      // so this branch is only the genuinely threadless built-in Tokio case.
+      if wasm_env_disposing() {
+        refuse_tokio_helper_during_wasm_env_disposal("spawn");
+      }
+      let handle = emscripten_hosted_tokio::handle();
+      let jh = handle.spawn(inner);
+      deferred_for_panic.mark_returned();
+      handle.spawn(forward_join_panic(jh, deferred_for_panic));
+      emscripten_hosted_tokio::tick_if_outside();
+    }
+
+    #[cfg(all(
+      target_family = "wasm",
+      not(any(
+        all(not(target_os = "emscripten"), tokio_unstable),
+        all(
+          target_os = "emscripten",
+          tokio_unstable,
+          napi_unstable_emscripten_tokio
+        )
+      ))
+    ))]
+    {
+      // Plain single-threaded wasm targets have no background Tokio worker threads, so the old
+      // `std::thread::spawn(|| block_on(inner))` fallback would trap. Instead drop the future
+      // without running it and reject the deferred with a friendly diagnostic. A registered
+      // custom `AsyncRuntime` backend (`async-runtime` builds) is selected above and returns
+      // before reaching here.
       drop(inner);
-      deferred_for_threadless.reject(Error::new(
-        crate::Status::GenericFailure,
-        "Built-in Tokio async tasks require a threaded WASI target. Use wasm32-wasip1-threads, or enable async-runtime and register a custom AsyncRuntime backend for wasm32-wasip1.",
-      ));
+      #[cfg(target_os = "emscripten")]
+      let message = "Built-in Tokio async tasks on wasm32-unknown-emscripten require a hosted Tokio LocalEventLoop (--cfg=tokio_unstable --cfg=napi_unstable_emscripten_tokio), or enable async-runtime and register a custom AsyncRuntime backend.";
+      #[cfg(not(target_os = "emscripten"))]
+      let message = "Built-in Tokio async tasks require a threaded WASI target. Use wasm32-wasip1-threads, or enable async-runtime and register a custom AsyncRuntime backend for wasm32-wasip1.";
+      deferred_for_threadless.reject(Error::new(crate::Status::GenericFailure, message));
     }
 
     Ok((promise_value, finalize_slot))

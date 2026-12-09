@@ -216,14 +216,14 @@ pub(crate) fn begin(env: sys::napi_env) -> Option<RegistrationId> {
   let id = NEXT_REGISTRATION_ID.fetch_add(1, Ordering::Relaxed);
   #[cfg(feature = "napi3")]
   {
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(any(not(target_family = "wasm"), target_os = "emscripten"))]
     let status = unsafe {
       sys::napi_add_env_cleanup_hook(env, Some(env_registration_cleanup), id as *mut c_void)
     };
-    // `sys::` would import the symbol from the `env` wasm module; emnapi provides it
-    // under `napi` (see `crate::napi_add_env_cleanup_hook`). emnapi runs the hook
-    // from `Context.destroy()`.
-    #[cfg(target_family = "wasm")]
+    // On WASI, `sys::` would import the symbol from the `env` wasm module; emnapi
+    // provides it under `napi` (see `crate::napi_add_env_cleanup_hook`). On
+    // Emscripten all emnapi JS library symbols live in `env`.
+    #[cfg(all(target_family = "wasm", not(target_os = "emscripten")))]
     let status = unsafe {
       crate::napi_add_env_cleanup_hook(env, Some(env_registration_cleanup), id as *mut c_void)
     };
