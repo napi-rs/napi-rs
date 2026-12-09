@@ -142,6 +142,12 @@ The build emits:
 - `<binaryName>.emscripten-browser.js` and `browser.js` — browser ESM loaders (emitted only when `environment` includes `web`, `webview`, or `worker`, since the default `'node'` build strips browser glue)
 - `<binaryName>.emscripten-deferred.js` / `.d.ts` — deferred loader exporting `instantiate(wasmModule)`, `createInstance(wasmModule)`, and `dispose()` for Cloudflare Workers (`workerd`) and other hosts that provide pre-compiled `WebAssembly.Module` imports
 
+Dependencies that use `wasm-bindgen` or `js-sys` on every `wasm32` target do
+not work here. `wasm-bindgen` also targets Emscripten, so the module imports
+`__wbindgen_*` functions that no loader provides: emcc fails on the undefined
+symbols, or with `-sERROR_ON_UNDEFINED_SYMBOLS=0` the instantiation fails.
+Such a crate has to gate them on `not(target_os = "emscripten")`.
+
 ## Using in Cloudflare Workers (`workerd`)
 
 Import the pre-compiled `.wasm` module and pass it to the deferred loader's
@@ -202,6 +208,9 @@ does not know them (for example esbuild with `platform: 'browser'`) must mark
      and panics otherwise.
    - `napi::spawn_blocking` runs the closure as a task on the loop, and blocks
      the loop while it runs.
+   - `tokio::task::spawn_blocking` panics, because Tokio's blocking pool needs
+     a thread. Call `napi::spawn_blocking` instead, or spawn the closure as a
+     task (`tokio::spawn(async move { f() })`).
    - A sleeping background `napi::spawn` task keeps Node.js alive.
    - `create_custom_tokio_runtime` has no effect; use
      `EmscriptenEventLoop::from_builder`.
