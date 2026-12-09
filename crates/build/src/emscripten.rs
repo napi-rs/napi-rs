@@ -88,28 +88,29 @@ fn resolve_stack_size(option_bytes: Option<u32>) -> u32 {
   DEFAULT_STACK_SIZE
 }
 
-/// Derive the default Emscripten `.mjs` output path in Cargo's `deps/`
-/// directory from `OUT_DIR` and `CARGO_PKG_NAME` when `NAPI_EMSCRIPTEN_OUT_JS`
-/// is not explicitly provided by `@napi-rs/cli`.
+/// Pick the emcc `-o <name>.mjs` path. emcc writes `<name>.wasm` next to it.
 ///
-/// Cargo's `OUT_DIR` has the layout `<target>/<triple>/<profile>/build/<pkg>-<hash>/out`,
-/// so three parents up is `<target>/<triple>/<profile>`. Passing `-o <profile>/deps/<stem>.mjs`
-/// overrides Cargo's `-o <profile>/deps/<stem>.wasm` so `emcc` exits `STANDALONE_WASM` mode
-/// and writes both `<stem>.mjs` and `<stem>.wasm` in `deps/`, which Cargo then copies to
-/// `<profile>/<stem>.wasm`.
+/// `@napi-rs/cli` sets `NAPI_EMSCRIPTEN_OUT_JS` to a dir it owns and
+/// `NAPI_EMSCRIPTEN_OUT_JS_PACKAGE` to the crate it builds. Other crates that
+/// call `setup()` (for example a cdylib dependency) link into their own
+/// `OUT_DIR`, so they never overwrite the addon's output. Nothing is derived
+/// from Cargo's internal layout, which changed in Cargo 1.100.
+///
+/// Returns the path and whether it is the `OUT_DIR` fallback of a plain
+/// `cargo build` (no `NAPI_EMSCRIPTEN_OUT_JS` at all).
 fn resolve_out_js_path(
   env_out_js: Option<&str>,
-  out_dir: &Path,
+  env_out_js_package: Option<&str>,
   pkg_name: &str,
-) -> Option<PathBuf> {
+  out_dir: &Path,
+) -> (PathBuf, bool) {
   if let Some(path) = env_out_js {
-    if !path.is_empty() {
-      return Some(PathBuf::from(path));
+    if env_out_js_package.is_none_or(|pkg| pkg == pkg_name) {
+      return (PathBuf::from(path), false);
     }
   }
-  let profile_dir = out_dir.parent()?.parent()?.parent()?;
-  let crate_stem = pkg_name.replace('-', "_");
-  Some(profile_dir.join("deps").join(format!("{crate_stem}.mjs")))
+  let stem = pkg_name.replace('-', "_");
+  (out_dir.join(format!("{stem}.mjs")), env_out_js.is_none())
 }
 
 /// Parse a standard Unix `ar` archive (`libemnapi.a`) and return `(member_name, bytes)` pairs,
@@ -153,7 +154,7 @@ pub(crate) fn parse_ar_archive(data: &[u8]) -> Result<Vec<(String, Vec<u8>)>, St
       gnu_long_names = Some(body);
       continue;
     }
-    if raw_name == "/" || raw_name == "/SYM64/" || raw_name.starts_with("__.SYMDEF") {
+    if raw_name == "/" || raw_name == "/SYM64/" {
       continue;
     }
 
@@ -194,6 +195,10 @@ pub(crate) fn parse_ar_archive(data: &[u8]) -> Result<Vec<(String, Vec<u8>)>, St
     } else {
       raw_name.trim_end_matches('/').to_string()
     };
+    // BSD symbol table, short (`__.SYMDEF`) or long (`#1/20` + `__.SYMDEF SORTED`) form.
+    if name.starts_with("__.SYMDEF") {
+      continue;
+    }
 
     members.push((name, body.to_vec()));
   }
@@ -201,24 +206,29 @@ pub(crate) fn parse_ar_archive(data: &[u8]) -> Result<Vec<(String, Vec<u8>)>, St
   Ok(members)
 }
 
+const INIT_REGION_START: &str = "//#region src/emscripten/init.ts";
+const INIT_REGION_END: &str = "//#endregion src/emscripten/init.ts";
+
 /// Strip duplicate Emscripten `init.ts` helper declarations bundled into
 /// `emnapi`'s standalone `library_async_work.js` and
 /// `library_threadsafe_function.js` files so they can be linked alongside
 /// `library_napi.js` without duplicate-identifier errors in Emscripten's JS
 /// library compiler.
-pub(crate) fn sanitize_emnapi_js_library(source: &str) -> String {
-  let without_init = if let (Some(start), Some(end_marker)) = (
-    source.find("//#region src/emscripten/init.ts"),
-    source.find("//#endregion src/emscripten/init.ts"),
-  ) {
-    let after_end = source[end_marker..]
-      .find('\n')
-      .map(|idx| end_marker + idx + 1)
-      .unwrap_or(source.len());
-    format!("{}{}", &source[..start], &source[after_end..])
-  } else {
-    source.to_string()
+///
+/// This matches the exact bundler output of emnapi 2.0.0-beta.2 .. beta.6.
+/// It returns an error when that output changes, so the build fails here
+/// instead of with a confusing emcc error.
+pub(crate) fn sanitize_emnapi_js_library(source: &str) -> Result<String, String> {
+  let (Some(start), Some(end_marker)) =
+    (source.find(INIT_REGION_START), source.find(INIT_REGION_END))
+  else {
+    return Err(format!("missing `{INIT_REGION_START}` region"));
   };
+  let after_end = source[end_marker..]
+    .find('\n')
+    .map(|idx| end_marker + idx + 1)
+    .unwrap_or(source.len());
+  let without_init = format!("{}{}", &source[..start], &source[after_end..]);
 
   let mut out = String::with_capacity(without_init.len());
   for line in without_init.split_inclusive('\n') {
@@ -240,7 +250,26 @@ pub(crate) fn sanitize_emnapi_js_library(source: &str) -> String {
       out.push_str(line);
     }
   }
-  out
+
+  // Anything left from the bundler's renaming would clash with `library_napi.js`.
+  if out.contains("emnapiPluginCtx") {
+    return Err("unexpected `emnapiPluginCtx` reference".to_string());
+  }
+  if let Some(name) = find_renamed_identifier(&out) {
+    return Err(format!("unexpected bundler-renamed identifier `{name}`"));
+  }
+  Ok(out)
+}
+
+/// Find an identifier with a bundler rename suffix such as `foo$1`.
+fn find_renamed_identifier(source: &str) -> Option<&str> {
+  source
+    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+    .find(|word| {
+      word
+        .match_indices('$')
+        .any(|(i, _)| i > 0 && word[i + 1..].starts_with(|c: char| c.is_ascii_digit()))
+    })
 }
 
 fn prepare_emnapi_single_thread_objects(
@@ -281,7 +310,7 @@ fn prepare_sanitized_js_library(
 ) -> Result<PathBuf, String> {
   let raw = fs::read_to_string(src_path)
     .map_err(|e| format!("failed to read {}: {e}", src_path.display()))?;
-  let sanitized = sanitize_emnapi_js_library(&raw);
+  let sanitized = sanitize_emnapi_js_library(&raw)?;
   let js_dir = out_dir.join("emnapi-emscripten-js");
   fs::create_dir_all(&js_dir).map_err(|e| format!("failed to create {}: {e}", js_dir.display()))?;
   let dest = js_dir.join(file_name);
@@ -293,6 +322,29 @@ fn prepare_sanitized_js_library(
     fs::write(&dest, sanitized).map_err(|e| format!("failed to write {}: {e}", dest.display()))?;
   }
   Ok(dest)
+}
+
+const EMNAPI_REQUIREMENT: &str = "wasm32-unknown-emscripten needs emnapi >= 2.0.0-beta.2";
+
+const EMNAPI_JS_LIBRARIES: &[&str] = &[
+  "library_napi.js",
+  "library_async_work.js",
+  "library_threadsafe_function.js",
+];
+
+/// Read `version` from `<emnapi>/package.json`, for error messages only.
+fn read_emnapi_version(dist_dir: &Path) -> String {
+  let Some(package_json) = dist_dir
+    .parent()
+    .and_then(|dir| fs::read_to_string(dir.join("package.json")).ok())
+  else {
+    return "unknown version".to_string();
+  };
+  package_json
+    .split_once("\"version\"")
+    .and_then(|(_, rest)| rest.split('"').nth(1))
+    .unwrap_or("unknown version")
+    .to_string()
 }
 
 fn find_emnapi_dist_dir(emnapi_link_dir: &Path) -> Option<PathBuf> {
@@ -324,24 +376,35 @@ pub(crate) fn setup(stack_size: Option<u32>) {
   println!("cargo::rerun-if-env-changed=NAPI_EMSCRIPTEN_INITIAL_MEMORY");
   println!("cargo::rerun-if-env-changed=NAPI_EMSCRIPTEN_MAXIMUM_MEMORY");
   println!("cargo::rerun-if-env-changed=NAPI_EMSCRIPTEN_OUT_JS");
+  println!("cargo::rerun-if-env-changed=NAPI_EMSCRIPTEN_OUT_JS_PACKAGE");
 
   let resolved_stack_size = resolve_stack_size(stack_size);
   let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR is not set"));
   let pkg_name = env::var("CARGO_PKG_NAME").expect("CARGO_PKG_NAME is not set");
 
+  // Use `rustc-link-arg`, not `rustc-cdylib-link-arg`: Cargo passes the cdylib
+  // forms on to dependent crates, so a dependency that also calls `setup()`
+  // would add a second copy of every flag, object and `--js-library`.
+  //
   // Override rustc's default `-sSIDE_MODULE=2` for cdylib and Cargo's
   // `-o <crate>.wasm` (which would otherwise put emcc in STANDALONE_WASM mode
   // and omit the JS glue).
-  println!("cargo:rustc-cdylib-link-arg=-sSIDE_MODULE=0");
-  println!("cargo:rustc-cdylib-link-arg=-sSTANDALONE_WASM=0");
-  if let Some(out_js) = resolve_out_js_path(
+  println!("cargo:rustc-link-arg=-sSIDE_MODULE=0");
+  println!("cargo:rustc-link-arg=-sSTANDALONE_WASM=0");
+  let (out_js, is_fallback) = resolve_out_js_path(
     env_var_non_empty("NAPI_EMSCRIPTEN_OUT_JS").as_deref(),
-    &out_dir,
+    env_var_non_empty("NAPI_EMSCRIPTEN_OUT_JS_PACKAGE").as_deref(),
     &pkg_name,
-  ) {
-    println!("cargo:rustc-cdylib-link-arg=-o");
-    println!("cargo:rustc-cdylib-link-arg={}", out_js.display());
+    &out_dir,
+  );
+  if is_fallback {
+    println!(
+      "cargo::warning=wasm32-unknown-emscripten output is written to {} (and the .wasm next to it); use `napi build` to get the packaged addon",
+      out_js.display()
+    );
   }
+  println!("cargo:rustc-link-arg=-o");
+  println!("cargo:rustc-link-arg={}", out_js.display());
 
   let environment = env_var_non_empty("NAPI_EMSCRIPTEN_ENVIRONMENT")
     .unwrap_or_else(|| DEFAULT_ENVIRONMENT.to_string());
@@ -358,117 +421,120 @@ pub(crate) fn setup(stack_size: Option<u32>) {
   let node_raw_sockets = resolve_bool_flag("NAPI_EMSCRIPTEN_NODERAWSOCKETS", node_only);
   let node_host_env = resolve_bool_flag("NAPI_EMSCRIPTEN_NODE_HOST_ENV", node_only);
 
-  println!("cargo:rustc-cdylib-link-arg=-sMODULARIZE=1");
-  println!("cargo:rustc-cdylib-link-arg=-sEXPORT_ES6=1");
-  println!("cargo:rustc-cdylib-link-arg=-sENVIRONMENT={environment}");
+  println!("cargo:rustc-link-arg=-sMODULARIZE=1");
+  println!("cargo:rustc-link-arg=-sEXPORT_ES6=1");
+  println!("cargo:rustc-link-arg=-sENVIRONMENT={environment}");
   // Disable Emscripten runtime assertions: besides shrinking output, assertions
   // cause Emscripten's shell checks to misdetect runtimes that expose
   // `WorkerGlobalScope` (such as Cloudflare Workers / workerd).
-  println!("cargo:rustc-cdylib-link-arg=-sASSERTIONS=0");
-  println!("cargo:rustc-cdylib-link-arg=-sALLOW_MEMORY_GROWTH=1");
-  println!("cargo:rustc-cdylib-link-arg=-sALLOW_TABLE_GROWTH=1");
-  println!("cargo:rustc-cdylib-link-arg=-sSTACK_SIZE={resolved_stack_size}");
-  println!("cargo:rustc-cdylib-link-arg=-sEMIT_PRODUCERS_SECTION=1");
+  println!("cargo:rustc-link-arg=-sASSERTIONS=0");
+  println!("cargo:rustc-link-arg=-sALLOW_MEMORY_GROWTH=1");
+  println!("cargo:rustc-link-arg=-sALLOW_TABLE_GROWTH=1");
+  println!("cargo:rustc-link-arg=-sSTACK_SIZE={resolved_stack_size}");
+  println!("cargo:rustc-link-arg=-sEMIT_PRODUCERS_SECTION=1");
 
   if let Some(initial_memory) = env_var_non_empty("NAPI_EMSCRIPTEN_INITIAL_MEMORY") {
-    println!("cargo:rustc-cdylib-link-arg=-sINITIAL_MEMORY={initial_memory}");
+    println!("cargo:rustc-link-arg=-sINITIAL_MEMORY={initial_memory}");
   }
   if let Some(maximum_memory) = env_var_non_empty("NAPI_EMSCRIPTEN_MAXIMUM_MEMORY") {
-    println!("cargo:rustc-cdylib-link-arg=-sMAXIMUM_MEMORY={maximum_memory}");
+    println!("cargo:rustc-link-arg=-sMAXIMUM_MEMORY={maximum_memory}");
   }
   if node_raw_fs {
-    println!("cargo:rustc-cdylib-link-arg=-sNODERAWFS=1");
+    println!("cargo:rustc-link-arg=-sNODERAWFS=1");
   }
   if node_raw_sockets {
-    println!("cargo:rustc-cdylib-link-arg=-sNODERAWSOCKETS=1");
+    println!("cargo:rustc-link-arg=-sNODERAWSOCKETS=1");
   }
   if node_host_env {
-    println!("cargo:rustc-cdylib-link-arg=-sNODE_HOST_ENV=1");
+    println!("cargo:rustc-link-arg=-sNODE_HOST_ENV=1");
   } else if node_raw_fs {
     // Emscripten implicitly turns on `NODE_HOST_ENV` when `NODERAWFS=1`, so
     // pass `-sNODE_HOST_ENV=0` when the caller explicitly disabled it.
-    println!("cargo:rustc-cdylib-link-arg=-sNODE_HOST_ENV=0");
+    println!("cargo:rustc-link-arg=-sNODE_HOST_ENV=0");
   }
   if env_flag_enabled("NAPI_EMSCRIPTEN_JSPI") {
-    println!("cargo:rustc-cdylib-link-arg=-sJSPI=1");
+    println!("cargo:rustc-link-arg=-sJSPI=1");
   }
   // Opt-in translation of legacy EH instructions (including Rust's prebuilt
   // stdlib) to standard `exnref` Wasm exception handling. Off by default to
   // match rustc's prebuilt stdlib and Emscripten's default without forcing a
   // Binaryen pass on debug builds.
   if env_flag_enabled("NAPI_EMSCRIPTEN_EXNREF") {
-    println!("cargo:rustc-cdylib-link-arg=-sBINARYEN_EXTRA_PASSES=--translate-to-exnref");
+    println!("cargo:rustc-link-arg=-sBINARYEN_EXTRA_PASSES=--translate-to-exnref");
   }
 
   println!(
-    "cargo:rustc-cdylib-link-arg=-sEXPORTED_FUNCTIONS=[\"_napi_register_wasm_v1\",\"_node_api_module_get_api_version_v1\",\"_malloc\",\"_free\"]"
+    "cargo:rustc-link-arg=-sEXPORTED_RUNTIME_METHODS=[\"emnapiInit\",\"wasmExports\",\"wasmMemory\"]"
   );
-  println!(
-    "cargo:rustc-cdylib-link-arg=-sEXPORTED_RUNTIME_METHODS=[\"emnapiInit\",\"wasmExports\",\"wasmMemory\"]"
-  );
-  for symbol in OPTIONAL_EXPORTS {
-    println!("cargo:rustc-cdylib-link-arg=-Wl,--export-if-defined={symbol}");
+  // Keep rustc's own `-sEXPORTED_FUNCTIONS` list (it holds the addon's
+  // `#[no_mangle]` exports) and only add what the loader needs on top.
+  for symbol in ["malloc", "free"].iter().chain(OPTIONAL_EXPORTS) {
+    println!("cargo:rustc-link-arg=-Wl,--export-if-defined={symbol}");
   }
 
-  if let Some(emnapi_link_dir_raw) = env_var_non_empty("EMNAPI_LINK_DIR") {
-    let emnapi_link_dir = PathBuf::from(&emnapi_link_dir_raw);
-    let target_features = env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
-    let has_atomics = target_features
-      .split(',')
-      .any(|feature| feature.trim() == "atomics");
-
-    let mt_archive = emnapi_link_dir.join("libemnapi-mt.a");
-    let st_archive = emnapi_link_dir.join("libemnapi.a");
-
-    if has_atomics && mt_archive.is_file() {
-      println!("cargo::rerun-if-changed={}", mt_archive.display());
-      println!(
-        "cargo:rustc-link-search=native={}",
-        emnapi_link_dir.display()
+  let emnapi_link_dir = PathBuf::from(env_var_non_empty("EMNAPI_LINK_DIR").unwrap_or_else(|| {
+    panic!(
+      "EMNAPI_LINK_DIR must be set for wasm32-unknown-emscripten. `napi build` sets it; for a plain cargo build, set it to <emnapi>/lib/wasm32-emscripten ({EMNAPI_REQUIREMENT})"
+    )
+  }));
+  let dist_dir = find_emnapi_dist_dir(&emnapi_link_dir).unwrap_or_else(|| {
+    panic!(
+      "library_napi.js not found in {}/../../dist or $EMNAPI_PACKAGE_DIR/dist ({EMNAPI_REQUIREMENT})",
+      emnapi_link_dir.display()
+    )
+  });
+  let emnapi_version = read_emnapi_version(&dist_dir);
+  for lib_name in EMNAPI_JS_LIBRARIES {
+    if !dist_dir.join(lib_name).is_file() {
+      panic!(
+        "{lib_name} not found in {} (emnapi {emnapi_version}). This looks like emnapi 1.x; {EMNAPI_REQUIREMENT}",
+        dist_dir.display()
       );
-      println!("cargo:rustc-link-lib=static=emnapi-mt");
-      if let Some(dist_dir) = find_emnapi_dist_dir(&emnapi_link_dir) {
-        let napi_js = dist_dir.join("library_napi.js");
-        println!("cargo::rerun-if-changed={}", napi_js.display());
-        println!(
-          "cargo:rustc-cdylib-link-arg=--js-library={}",
-          napi_js.display()
-        );
-      }
-    } else if st_archive.is_file() {
-      println!("cargo::rerun-if-changed={}", st_archive.display());
-      let objs = prepare_emnapi_single_thread_objects(&st_archive, &out_dir)
-        .unwrap_or_else(|e| panic!("Failed to unpack {}: {e}", st_archive.display()));
-      for obj in objs {
-        println!("cargo:rustc-cdylib-link-arg={}", obj.display());
-      }
-      if let Some(dist_dir) = find_emnapi_dist_dir(&emnapi_link_dir) {
-        let napi_js = dist_dir.join("library_napi.js");
-        println!("cargo::rerun-if-changed={}", napi_js.display());
-        println!(
-          "cargo:rustc-cdylib-link-arg=--js-library={}",
-          napi_js.display()
-        );
-        for lib_name in ["library_async_work.js", "library_threadsafe_function.js"] {
-          let src = dist_dir.join(lib_name);
-          if src.is_file() {
-            println!("cargo::rerun-if-changed={}", src.display());
-            let sanitized = prepare_sanitized_js_library(&src, &out_dir, lib_name)
-              .unwrap_or_else(|e| panic!("Failed to prepare {lib_name}: {e}"));
-            println!(
-              "cargo:rustc-cdylib-link-arg=--js-library={}",
-              sanitized.display()
-            );
-          }
-        }
-      }
-    } else {
-      println!(
-        "cargo:rustc-link-search=native={}",
-        emnapi_link_dir.display()
-      );
-      println!("cargo:rustc-link-lib=static=emnapi");
     }
+  }
+
+  let target_features = env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
+  let has_atomics = target_features
+    .split(',')
+    .any(|feature| feature.trim() == "atomics");
+
+  let mt_archive = emnapi_link_dir.join("libemnapi-mt.a");
+  let st_archive = emnapi_link_dir.join("libemnapi.a");
+  let napi_js = dist_dir.join("library_napi.js");
+  println!("cargo::rerun-if-changed={}", napi_js.display());
+
+  if has_atomics && mt_archive.is_file() {
+    println!("cargo::rerun-if-changed={}", mt_archive.display());
+    println!(
+      "cargo:rustc-link-search=native={}",
+      emnapi_link_dir.display()
+    );
+    println!("cargo:rustc-link-lib=static=emnapi-mt");
+    println!("cargo:rustc-link-arg=--js-library={}", napi_js.display());
+  } else if st_archive.is_file() {
+    println!("cargo::rerun-if-changed={}", st_archive.display());
+    let objs = prepare_emnapi_single_thread_objects(&st_archive, &out_dir)
+      .unwrap_or_else(|e| panic!("Failed to unpack {}: {e}", st_archive.display()));
+    for obj in objs {
+      println!("cargo:rustc-link-arg={}", obj.display());
+    }
+    println!("cargo:rustc-link-arg=--js-library={}", napi_js.display());
+    for lib_name in ["library_async_work.js", "library_threadsafe_function.js"] {
+      let src = dist_dir.join(lib_name);
+      println!("cargo::rerun-if-changed={}", src.display());
+      let sanitized = prepare_sanitized_js_library(&src, &out_dir, lib_name).unwrap_or_else(|e| {
+        panic!(
+          "Failed to prepare {} from emnapi {emnapi_version}: {e}. napi-build was tested with emnapi 2.0.0-beta.2 to beta.6",
+          src.display()
+        )
+      });
+      println!("cargo:rustc-link-arg=--js-library={}", sanitized.display());
+    }
+  } else {
+    panic!(
+      "libemnapi.a not found in EMNAPI_LINK_DIR={} ({EMNAPI_REQUIREMENT})",
+      emnapi_link_dir.display()
+    );
   }
 }
 
@@ -542,7 +608,7 @@ mod tests {
       "    $emnapiAWST__deps: [\"$emnapiEnv$1\", \"$emnapiCtx\"],\n",
       "});\n",
     );
-    let cleaned = sanitize_emnapi_js_library(input);
+    let cleaned = sanitize_emnapi_js_library(input).unwrap();
     assert!(!cleaned.contains("emnapiModule"));
     assert!(!cleaned.contains("emnapiTSFN.init();"));
     assert!(!cleaned.contains("emnapiPluginCtx.emnapiTSFN"));
@@ -550,23 +616,76 @@ mod tests {
     assert!(!cleaned.contains("$emnapiEnv$1"));
     assert!(cleaned.contains("const envObject = emnapiEnv;"));
     assert!(cleaned.contains("$emnapiAWST__deps: [\"$emnapiCtx\"],"));
-    // Idempotent when already clean (e.g. future emnapi releases).
-    assert_eq!(sanitize_emnapi_js_library(&cleaned), cleaned);
   }
 
   #[test]
-  fn resolves_default_out_js_from_out_dir() {
-    let out_dir =
-      Path::new("/repo/target/wasm32-unknown-emscripten/release/build/my-addon-abc/out");
+  fn sanitizer_fails_on_unknown_emnapi_output() {
+    let err = sanitize_emnapi_js_library("var emnapiTSFN = {};\n").unwrap_err();
+    assert!(err.contains("src/emscripten/init.ts"), "{err}");
+
+    let renamed = concat!(
+      "//#region src/emscripten/init.ts\n",
+      "//#endregion src/emscripten/init.ts\n",
+      "const envObject = emnapiEnv$2;\n",
+    );
+    let err = sanitize_emnapi_js_library(renamed).unwrap_err();
+    assert!(err.contains("emnapiEnv$2"), "{err}");
+
+    let plugin = concat!(
+      "//#region src/emscripten/init.ts\n",
+      "//#endregion src/emscripten/init.ts\n",
+      "emnapiPluginCtx.other = 1;\n",
+    );
+    assert!(sanitize_emnapi_js_library(plugin).is_err());
+
+    // Template literals and `$` deps are not renames.
+    assert_eq!(find_renamed_identifier("`${a}` \"$emnapiCtx\" $1"), None);
+  }
+
+  #[test]
+  fn sanitizes_real_emnapi_dist_when_present() {
+    // Runs against the repo's installed emnapi, if any.
+    let dist = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../node_modules/emnapi/dist");
+    for lib_name in ["library_async_work.js", "library_threadsafe_function.js"] {
+      let Ok(source) = fs::read_to_string(dist.join(lib_name)) else {
+        return;
+      };
+      sanitize_emnapi_js_library(&source).unwrap_or_else(|e| panic!("{lib_name}: {e}"));
+    }
+  }
+
+  #[test]
+  fn skips_bsd_long_name_symbol_table() {
+    let mut symdef = b"__.SYMDEF SORTED\0\0\0\0".to_vec();
+    symdef.extend_from_slice(b"TABLE");
+    let archive = build_ar(&[("#1/20", &symdef), ("node_api.c.o/", b"OBJ1")]);
+    let members = parse_ar_archive(&archive).unwrap();
+    let names: Vec<&str> = members.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, vec!["node_api.c.o"]);
+  }
+
+  #[test]
+  fn resolves_out_js_path() {
+    let out_dir = Path::new("/t/wasm32-unknown-emscripten/release/build/my-addon/abc/out");
+    let cli_out = "/t/wasm32-unknown-emscripten/release/napi-emscripten/my_addon.mjs";
+    // Plain cargo build: OUT_DIR, with a warning.
     assert_eq!(
-      resolve_out_js_path(None, out_dir, "my-addon"),
-      Some(PathBuf::from(
-        "/repo/target/wasm32-unknown-emscripten/release/deps/my_addon.mjs"
-      ))
+      resolve_out_js_path(None, None, "my-addon", out_dir),
+      (out_dir.join("my_addon.mjs"), true)
+    );
+    // CLI build of this package.
+    assert_eq!(
+      resolve_out_js_path(Some(cli_out), Some("my-addon"), "my-addon", out_dir),
+      (PathBuf::from(cli_out), false)
     );
     assert_eq!(
-      resolve_out_js_path(Some("/custom/out.mjs"), out_dir, "my-addon"),
-      Some(PathBuf::from("/custom/out.mjs"))
+      resolve_out_js_path(Some(cli_out), None, "my-addon", out_dir),
+      (PathBuf::from(cli_out), false)
+    );
+    // CLI build of another package: a dependency links into its own OUT_DIR.
+    assert_eq!(
+      resolve_out_js_path(Some(cli_out), Some("my-addon"), "shared-dep", out_dir),
+      (out_dir.join("shared_dep.mjs"), false)
     );
   }
 
