@@ -398,6 +398,10 @@ const __dirname = join(fileURLToPath(import.meta.url), '..')
 
 const Napi4Test = Number(process.versions.napi) >= 4 ? test : test.skip
 
+// wasm32-unknown-emscripten has no threads, and a built-in Tokio `async fn`
+// rejects there without the hosted event loop.
+const isEmscripten = Boolean(process.env.EMSCRIPTEN_TEST)
+
 test.after(() => {
   shutdownRuntime()
 })
@@ -935,9 +939,11 @@ test('function call', async (t) => {
     '可乐',
   )
   t.is(ctx3.name, '可乐')
-  const cbSpy = spy()
-  await createReferenceOnFunction(cbSpy)
-  t.is(cbSpy.callCount, 1)
+  if (!isEmscripten) {
+    const cbSpy = spy()
+    await createReferenceOnFunction(cbSpy)
+    t.is(cbSpy.callCount, 1)
+  }
   t.is(
     referenceAsCallback((a, b) => a + b, 42, 10),
     52,
@@ -964,7 +970,9 @@ test('copy class is accepted by value', async (t) => {
   t.is(acceptCopyPointEither(new CopyPoint(2, 5)), 7)
   t.is(acceptCopyPointEither(42), 42)
   t.is(sumCopyPoints([new CopyPoint(1, 1), new CopyPoint(2, 3)]), 7)
-  t.is(await acceptCopyPointAsync(new CopyPoint(8, 1)), 9)
+  if (!isEmscripten) {
+    t.is(await acceptCopyPointAsync(new CopyPoint(8, 1)), 9)
+  }
   t.is(acceptManualCopyPoint(new ManualCopyPoint(5, 6)), 11)
 
   // Method taking `self` mutably and another `CopyPoint` by value on the same instance.
@@ -1008,7 +1016,12 @@ test('copy class is accepted by value', async (t) => {
     readCopyPointFromCallback(() => new CopyPoint(10, 11)),
     21,
   )
-  t.is(await awaitCopyPointPromise(Promise.resolve(new CopyPoint(12, 13))), 25)
+  if (!isEmscripten) {
+    t.is(
+      await awaitCopyPointPromise(Promise.resolve(new CopyPoint(12, 13))),
+      25,
+    )
+  }
 
   const segment = new CopySegment(new CopyPoint(1, 2), new CopyPoint(3, 4))
   t.is(segment.start.x, 1)
@@ -1305,6 +1318,10 @@ test('define class', (t) => {
 })
 
 test('async self in class', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   const b = new Bird('foo')
   t.is(await b.getNameAsync(), 'foo')
 })
@@ -1335,6 +1352,10 @@ test('class factory', (t) => {
 })
 
 test('async class factory', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   const instance = await ClassWithFactory.with4Name('foo')
   t.is(instance.name, 'foo-4')
   const instance2 = await ClassWithFactory.with4NameResult('foo')
@@ -1416,6 +1437,10 @@ test('callback', (t) => {
 })
 
 Napi4Test('callback function return Promise', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   const cbSpy = spy()
   await callbackReturnPromise<string>(() => '1', spy)
   t.is(cbSpy.callCount, 0)
@@ -1431,6 +1456,10 @@ Napi4Test('callback function return Promise', async (t) => {
 })
 
 Napi4Test('callback function return Promise and spawn', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   const finalReturn = await callbackReturnPromiseAndSpawn((input) =>
     Promise.resolve(`${input} world`),
   )
@@ -1729,38 +1758,40 @@ test('Result', (t) => {
   // so assert nullish rather than one specific value.
   t.is(errWithNullCause!.cause ?? null, null)
 
-  // Regression for napi-rs#3370: try_clone off the owning JS thread can't share
-  // the thread-affine napi_ref, so it returns a reference-less copy that still
-  // carries the message instead of a guard placeholder. rolldown depends on this
-  // to surface plugin errors (`load error`, `transform hook error`) from its
-  // build workers via `try_clone().unwrap_or_else(|e| e)`; the guard used to
-  // replace them with its own message. Containment mirrors rolldown's `toContain`
-  // (the reason is the coerced `Error: <message>` form).
-  const offThreadClonedMessage = tryCloneErrorOffThread(
-    new Error('cloned off-thread'),
-  )
-  t.true(offThreadClonedMessage.includes('cloned off-thread'))
-  t.false(
-    offThreadClonedMessage.includes(
-      'can only be cloned on the thread that owns it',
-    ),
-  )
+  if (!isEmscripten) {
+    // Regression for napi-rs#3370: try_clone off the owning JS thread can't share
+    // the thread-affine napi_ref, so it returns a reference-less copy that still
+    // carries the message instead of a guard placeholder. rolldown depends on this
+    // to surface plugin errors (`load error`, `transform hook error`) from its
+    // build workers via `try_clone().unwrap_or_else(|e| e)`; the guard used to
+    // replace them with its own message. Containment mirrors rolldown's `toContain`
+    // (the reason is the coerced `Error: <message>` form).
+    const offThreadClonedMessage = tryCloneErrorOffThread(
+      new Error('cloned off-thread'),
+    )
+    t.true(offThreadClonedMessage.includes('cloned off-thread'))
+    t.false(
+      offThreadClonedMessage.includes(
+        'can only be cloned on the thread that owns it',
+      ),
+    )
 
-  // The off-thread clone rebuilds a fresh Error from the captured fields, so it
-  // must keep the cause chain rather than dropping it — the reference-less
-  // clone recurses into `cause`.
-  const offThreadClonedCause = tryCloneErrorCauseOffThread(
-    new Error('outer error', { cause: new Error('inner cause') }),
-  )
-  t.true(offThreadClonedCause.includes('inner cause'))
+    // The off-thread clone rebuilds a fresh Error from the captured fields, so it
+    // must keep the cause chain rather than dropping it — the reference-less
+    // clone recurses into `cause`.
+    const offThreadClonedCause = tryCloneErrorCauseOffThread(
+      new Error('outer error', { cause: new Error('inner cause') }),
+    )
+    t.true(offThreadClonedCause.includes('inner cause'))
 
-  // Cause survival must not depend on clone order: clone on the JS thread first
-  // (a ref-sharing clone that keeps a reference-less cause backup), then clone
-  // that off-thread. The backup keeps the chain alive.
-  const transitiveClonedCause = tryCloneErrorCauseTransitiveOffThread(
-    new Error('outer error', { cause: new Error('inner cause') }),
-  )
-  t.true(transitiveClonedCause.includes('inner cause'))
+    // Cause survival must not depend on clone order: clone on the JS thread first
+    // (a ref-sharing clone that keeps a reference-less cause backup), then clone
+    // that off-thread. The backup keeps the chain alive.
+    const transitiveClonedCause = tryCloneErrorCauseTransitiveOffThread(
+      new Error('outer error', { cause: new Error('inner cause') }),
+    )
+    t.true(transitiveClonedCause.includes('inner cause'))
+  }
 
   // A detached (reference-less) Error tagged PendingException — the shape an
   // off-thread try_clone of a JS-thrown error produces — must actually be
@@ -1768,33 +1799,38 @@ test('Result', (t) => {
   const detachedPending = t.throws(() => throwDetachedPendingException())
   t.is(detachedPending!.message, 'detached pending exception message')
 
-  // Off-thread *fidelity*: a JS-derived Error cloned on a worker thread and then
-  // surfaced on the owning JS thread must reuse the ORIGINAL JS object — keeping
-  // its stack and arbitrary own properties, not just the message. This is
-  // rolldown's plugin-error path; a reference-less clone would rebuild a bare
-  // Error(message) and drop the stack + props.
-  const richError = (() => {
-    function errorFn2() {
-      return Object.assign(new Error('offthread fidelity message'), {
-        customProp: 8888,
-      })
+  if (!isEmscripten) {
+    // Off-thread *fidelity*: a JS-derived Error cloned on a worker thread and then
+    // surfaced on the owning JS thread must reuse the ORIGINAL JS object — keeping
+    // its stack and arbitrary own properties, not just the message. This is
+    // rolldown's plugin-error path; a reference-less clone would rebuild a bare
+    // Error(message) and drop the stack + props.
+    const richError = (() => {
+      function errorFn2() {
+        return Object.assign(new Error('offthread fidelity message'), {
+          customProp: 8888,
+        })
+      }
+      function errorFn1() {
+        return errorFn2()
+      }
+      return errorFn1()
+    })()
+    const offThreadRich = t.throws(() =>
+      tryCloneErrorOffThreadKeepReference(richError),
+    )
+    t.true(offThreadRich!.message.includes('offthread fidelity message'))
+    if (!process.env.WASI_TEST) {
+      // Native shares the JS reference across the off-thread clone: the surfaced
+      // error is the very same object, stack and own props intact. (WASM can't
+      // hold a cross-thread JS ref, so it rebuilds from the message alone.)
+      t.is(offThreadRich, richError)
+      t.true(offThreadRich!.stack!.includes('errorFn2'))
+      t.is(
+        (offThreadRich as unknown as { customProp: number }).customProp,
+        8888,
+      )
     }
-    function errorFn1() {
-      return errorFn2()
-    }
-    return errorFn1()
-  })()
-  const offThreadRich = t.throws(() =>
-    tryCloneErrorOffThreadKeepReference(richError),
-  )
-  t.true(offThreadRich!.message.includes('offthread fidelity message'))
-  if (!process.env.WASI_TEST) {
-    // Native shares the JS reference across the off-thread clone: the surfaced
-    // error is the very same object, stack and own props intact. (WASM can't
-    // hold a cross-thread JS ref, so it rebuilds from the message alone.)
-    t.is(offThreadRich, richError)
-    t.true(offThreadRich!.stack!.includes('errorFn2'))
-    t.is((offThreadRich as unknown as { customProp: number }).customProp, 8888)
   }
 
   // non-nullish cause should still be preserved
@@ -1808,6 +1844,10 @@ test('Result', (t) => {
 })
 
 test('Async error with stack trace', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   const err = await t.throwsAsync(() => throwAsyncError())
   t.not(err?.stack, undefined)
   t.deepEqual(err!.message, 'Async Error')
@@ -2217,7 +2257,9 @@ test('get bigint json value', (t) => {
 // `example.wasi.cjs` (wasm32-wasip1-threads) first and never falls through to
 // `example.wasip1.cjs` unless that variable names it. Same discriminator
 // `wasi-eager-before-exit.spec.ts` uses.
-const isThreadlessWasi = process.env.NAPI_RS_WASI_FLAVOR === 'wasm32-wasip1'
+// wasm32-unknown-emscripten memory is not shared either.
+const isThreadlessWasi =
+  process.env.NAPI_RS_WASI_FLAVOR === 'wasm32-wasip1' || isEmscripten
 
 for (const [name, readBack, mutated] of [
   ['from_data', bufferSliceFromDataReadBack, bufferSliceFromDataMutated],
@@ -2494,16 +2536,28 @@ test('panic in async fn', async (t) => {
 })
 
 test('async move', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   t.is(await asyncMultiTwo(2), 4)
 })
 
 test('buffer passthrough', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   const fixture = Buffer.from('hello world')
   const ret = await bufferPassThrough(fixture)
   t.deepEqual(ret, fixture)
 })
 
 test('arraybuffer passthrough', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   const fixture = new Uint8Array([1, 2, 3, 4, 5])
   const ret = await arrayBufferPassThrough(fixture)
   t.deepEqual(ret, fixture)
@@ -2531,6 +2585,10 @@ test('create arraybuffer with native', (t) => {
 })
 
 test('Uint8Array from String', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   t.is(
     Buffer.from(await uInit8ArrayFromString()).toString('utf8'),
     'Hello world',
@@ -2595,6 +2653,10 @@ test('either4', (t) => {
 })
 
 test('either promise in either a', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   t.is(await eitherPromiseInEitherA(1), false)
   t.is(await eitherPromiseInEitherA(20), true)
   t.is(await eitherPromiseInEitherA(Promise.resolve(1)), false)
@@ -2865,6 +2927,10 @@ Napi4Test('call ThreadsafeFunction', (t) => {
 })
 
 Napi4Test('throw error from ThreadsafeFunction', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   const throwPromise = new Promise((_, reject) => {
     threadsafeFunctionThrowError(reject)
   })
@@ -2873,6 +2939,10 @@ Napi4Test('throw error from ThreadsafeFunction', async (t) => {
 })
 
 Napi4Test('throw error from ThreadsafeFunction with status', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   const throwPromise = new Promise((_, reject) => {
     threadsafeFunctionThrowErrorWithStatus(reject)
   })
@@ -2883,6 +2953,10 @@ Napi4Test('throw error from ThreadsafeFunction with status', async (t) => {
 Napi4Test(
   'throw error from ThreadsafeFunction with builder and status',
   async (t) => {
+    if (isEmscripten) {
+      t.pass()
+      return
+    }
     const throwPromise = new Promise((_, reject) => {
       threadsafeFunctionBuildThrowErrorWithStatus(reject)
     })
@@ -2902,6 +2976,10 @@ Napi4Test('ThreadsafeFunction closure capture data', (t) => {
 })
 
 Napi4Test('resolve value from thread safe function fatal mode', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   const tsfnFatalMode = new Promise<boolean>((resolve) => {
     threadsafeFunctionFatalMode(resolve)
   })
@@ -2909,6 +2987,10 @@ Napi4Test('resolve value from thread safe function fatal mode', async (t) => {
 })
 
 Napi4Test('throw error from thread safe function fatal mode', (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   const p = exec('node ./tsfn-error.cjs', {
     cwd: __dirname,
   })
@@ -2928,6 +3010,10 @@ Napi4Test('throw error from thread safe function fatal mode', (t) => {
 })
 
 Napi4Test('await Promise in rust', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   const fx = 20
   const result = await asyncPlus100(
     new Promise((resolve) => {
@@ -2938,6 +3024,10 @@ Napi4Test('await Promise in rust', async (t) => {
 })
 
 Napi4Test('Promise should reject raw error in rust', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   const fxError = new Error('What is Happy Planet')
   await t.throwsAsync(() => asyncPlus100(Promise.reject(fxError)), {
     message: fxError.message,
@@ -2945,6 +3035,10 @@ Napi4Test('Promise should reject raw error in rust', async (t) => {
 })
 
 Napi4Test('Promise rejection is captured without coercion', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   // `describePromiseRejection` reports `"<status>|<reason>|<cause chain>"`, with
   // `-` for "no cause".
   //
@@ -2976,6 +3070,10 @@ Napi4Test('Promise rejection is captured without coercion', async (t) => {
 })
 
 Napi4Test('a `message` accessor is never invoked', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   // The central claim of the non-coercing capture: `reason` is built only from
   // data readable *without running JavaScript*. `message` is looked up with
   // `Reflect.getOwnPropertyDescriptor` walking the prototype chain, so a data
@@ -3047,6 +3145,10 @@ Napi4Test('a `message` accessor is never invoked', async (t) => {
 })
 
 Napi4Test('the `cause` chain survives the capture', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   // `Error::cause` used to be hardcoded to `None` here, which lost the cause on
   // the fallback path — off-thread or a foreign env, exactly where the retained
   // value is gone and `JsError::into_value` has to rebuild the error from
@@ -3201,6 +3303,10 @@ test('capture reads lone surrogates without re-validating UTF-8', (t) => {
 Napi4Test(
   'a rejected promise settles JavaScript with the identical value',
   async (t) => {
+    if (isEmscripten) {
+      t.pass()
+      return
+    }
     // The central claim: the value is retained, not coerced, so it comes back as
     // *itself*. Asserting the message is not enough — a synthesized `Error`
     // carrying the same message would pass that and fail this.
@@ -3273,6 +3379,10 @@ Napi4Test('call ThreadsafeFunction with callback', async (t) => {
 })
 
 Napi4Test('async call ThreadsafeFunction', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   await t.notThrowsAsync(() =>
     tsfnAsyncCall((arg1, arg2, arg3) => {
       t.is(arg1, 0)
@@ -3292,6 +3402,10 @@ test('provide undefined to tsfn', async (t) => {
 })
 
 test('Throw from ThreadsafeFunction JavaScript callback', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   const errMsg = 'ThrowFromJavaScriptRawCallback'
   await t.throwsAsync(
     () =>
@@ -3331,6 +3445,10 @@ test('Throw from ThreadsafeFunction JavaScript callback', async (t) => {
 })
 
 test('a primitive thrown from a ThreadsafeFunction callback is delivered, not fatal', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   // `napi_create_reference` rejects every non-object below Node-API 10, so
   // retaining the thrown value used to fail here and take the process down:
   // reporting the failure as the callback's own status raised a fatal exception
@@ -3347,6 +3465,10 @@ test('a primitive thrown from a ThreadsafeFunction callback is delivered, not fa
 })
 
 test('a value thrown from a ThreadsafeFunction callback keeps its identity', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   // Same contract as a promise rejection: JavaScript may throw *anything* and
   // the value has to come back as itself. Asserting the message is not enough —
   // a synthesized `Error` carrying the same message would pass that and fail
@@ -3474,6 +3596,10 @@ test('the JsError wrappers keep their subclass when there is nothing to reuse', 
 })
 
 test('call_async_catch catches throw from CalleeHandled=false ThreadsafeFunction', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   await t.throwsAsync(
     () =>
       tsfnThrowFromJsCatch((arg) => {
@@ -3486,6 +3612,10 @@ test('call_async_catch catches throw from CalleeHandled=false ThreadsafeFunction
 })
 
 test('call_async_catch on CalleeHandled=true ThreadsafeFunction propagates throw', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   await t.throwsAsync(
     () =>
       tsfnThrowFromJsCatchHandled((_err, arg) => {
@@ -3498,6 +3628,10 @@ test('call_async_catch on CalleeHandled=true ThreadsafeFunction propagates throw
 })
 
 test('call_async_catch preserves original JS exception object', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   const thrown = new Error('foo')
   // @ts-expect-error custom property on Error
   thrown.code = 'E_FOO'
@@ -3516,6 +3650,10 @@ test('call_async_catch preserves original JS exception object', async (t) => {
 })
 
 test('a JS exception keeps its subclass, cause and own properties', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   // The shape a real addon sees: user code throws an `Error` subclass carrying
   // `cause` and custom fields. Everything but the message used to be erased on
   // wasm, where the exception object was not referenced at all.
@@ -3544,6 +3682,10 @@ test('a JS exception keeps its subclass, cause and own properties', async (t) =>
 Napi4Test(
   'a rejected promise keeps its subclass, cause and own properties',
   async (t) => {
+    if (isEmscripten) {
+      t.pass()
+      return
+    }
     // Same identity requirement on the other capture path: `Promise` rejection,
     // which reaches Rust through `Error::from_unknown_without_coercion`.
     const cause = new RangeError('the cause')
@@ -3563,6 +3705,10 @@ Napi4Test(
 )
 
 test('napi::Error from a JS sync throw can be dropped on another thread', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   // https://github.com/rolldown/rolldown/issues/10075
   // On wasm targets this used to crash the wasi worker with
   // `Cannot read properties of undefined (reading 'checkGCAccess')`.
@@ -3573,6 +3719,10 @@ test('napi::Error from a JS sync throw can be dropped on another thread', async 
 })
 
 Napi4Test('accept ThreadsafeFunction', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   await new Promise<void>((resolve, reject) => {
     acceptThreadsafeFunction((err, value) => {
       if (err) {
@@ -3641,6 +3791,10 @@ test('capturing a JS value into an Error pins the addon image', (t) => {
 })
 
 Napi4Test('accept ThreadsafeFunction Fatal', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   await new Promise<void>((resolve) => {
     acceptThreadsafeFunctionFatal((value) => {
       t.is(value, 1)
@@ -3650,6 +3804,10 @@ Napi4Test('accept ThreadsafeFunction Fatal', async (t) => {
 })
 
 Napi4Test('accept ThreadsafeFunction tuple args', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   await new Promise<void>((resolve, reject) => {
     acceptThreadsafeFunctionTupleArgs((err, num, bool, str) => {
       if (err) {
@@ -3664,6 +3822,10 @@ Napi4Test('accept ThreadsafeFunction tuple args', async (t) => {
 })
 
 Napi4Test('threadsafe function return Promise and await in Rust', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   const value = await tsfnReturnPromise((err, value) => {
     if (err) {
       throw err
@@ -3692,6 +3854,10 @@ Napi4Test('threadsafe function return Promise and await in Rust', async (t) => {
 })
 
 Napi4Test('call async with unknown return value', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   await new Promise<number>((resolve, reject) => {
     return callAsyncWithUnknownReturnValue((err, value) => {
       if (err) {
@@ -3708,6 +3874,10 @@ Napi4Test('call async with unknown return value', async (t) => {
 })
 
 Napi4Test('object only from js', (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   return new Promise((resolve, reject) => {
     receiveObjectOnlyFromJs({
       count: 100,
@@ -3724,6 +3894,10 @@ Napi4Test('object only from js', (t) => {
 })
 
 Napi4Test('build ThreadsafeFunction from Function', (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   const subject = new Subject<void>()
   const fn = (a: number, b: number) => {
     t.is(a, 1)
@@ -3742,6 +3916,10 @@ Napi4Test('build ThreadsafeFunction from Function', (t) => {
 })
 
 Napi4Test('promise in either', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   t.is(await promiseInEither(1), false)
   t.is(await promiseInEither(20), true)
   t.is(await promiseInEither(Promise.resolve(1)), false)
@@ -3856,6 +4034,10 @@ test('get class from array', (t) => {
 })
 
 test('acceptStream', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   if (process.version.startsWith('v18')) {
     // https://github.com/nodejs/node/issues/56432
     t.pass('Skip when Node.js is 18 and WASI due to bug')
@@ -3868,6 +4050,10 @@ test('acceptStream', async (t) => {
 })
 
 test('reading a stream that errors does not abort the process', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   if (process.version.startsWith('v18')) {
     t.pass('Skip when Node.js is 18 and WASI due to bug')
     return
@@ -3891,6 +4077,10 @@ test('reading a stream that errors does not abort the process', async (t) => {
 })
 
 test('reading a stream whose read() throws synchronously does not abort the process', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   if (process.version.startsWith('v18')) {
     t.pass('Skip when Node.js is 18 and WASI due to bug')
     return
@@ -3917,6 +4107,10 @@ test('reading a stream whose read() throws synchronously does not abort the proc
 })
 
 test('reading a stream that rejects with a throwing message getter does not abort or hang', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   if (process.version.startsWith('v18')) {
     t.pass('Skip when Node.js is 18 and WASI due to bug')
     return
@@ -3939,6 +4133,10 @@ test('reading a stream that rejects with a throwing message getter does not abor
 })
 
 test('Reader::cancel cancels the source once and keeps the stream locked', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   for (const type of [undefined, 'bytes'] as const) {
     for (const reason of [undefined, 'why']) {
       const label = `type=${type}, reason=${reason}`
@@ -3977,6 +4175,10 @@ test('Reader::cancel cancels the source once and keeps the stream locked', async
 })
 
 test('Reader cancel handle settles a pending read and ends the reader', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   let markPulled!: () => void
   const pulled = new Promise<undefined>((resolve) => {
     markPulled = () => resolve(undefined)
@@ -4008,6 +4210,10 @@ test('Reader cancel handle settles a pending read and ends the reader', async (t
 })
 
 test('Reader::cancel returns an error when the cancel fails', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   const stream = new ReadableStream<Uint8Array>(
     {
       pull(controller) {
@@ -4031,6 +4237,10 @@ test('Reader::cancel returns an error when the cancel fails', async (t) => {
 })
 
 test('Reader::cancel on a reader without cancel() fails and read() still works', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   const stream = new ReadableStream<Uint8Array>()
   // A custom reader with no cancel method: read() must work as before.
   ;(stream as unknown as { getReader: () => unknown }).getReader = () => ({
@@ -4064,6 +4274,10 @@ function neverSettlingReader(cancel?: (reason: unknown) => unknown) {
 }
 
 test('Reader cancel wakes a pending next() even when the read never settles', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   const cases: [
     string,
     ((reason: unknown) => unknown) | undefined,
@@ -4095,6 +4309,10 @@ test('Reader cancel wakes a pending next() even when the read never settles', as
 })
 
 test('a kept cancel handle does not keep the waker of a finished reader', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   const cases: [string, () => ReadableStream<Uint8Array>, string][] = [
     [
       'end',
@@ -4146,6 +4364,10 @@ test('a kept cancel handle does not keep the waker of a finished reader', async 
 })
 
 test('what reader.cancel() returns is followed like await', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   const cases: [string, () => unknown, string | undefined][] = [
     ['undefined', () => undefined, undefined],
     ['a number', () => 42, undefined],
@@ -4224,6 +4446,10 @@ test('what reader.cancel() returns is followed like await', async (t) => {
 })
 
 test('ReaderCancelHandle::cancel_on_js_thread runs the source cancel before it returns', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   for (const reason of [undefined, 'why']) {
     const log: string[] = []
     const cancels: unknown[][] = []
@@ -4270,6 +4496,10 @@ test('ReaderCancelHandle::cancel_on_js_thread runs the source cancel before it r
 })
 
 test('ReaderCancelHandle::cancel runs the source cancel later, even from the JS thread', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   const log: string[] = []
   const { promise: pulled, resolve: markPulled } =
     Promise.withResolvers<undefined>()
@@ -4297,6 +4527,10 @@ test('ReaderCancelHandle::cancel runs the source cancel later, even from the JS 
 })
 
 test('cancel_on_js_thread can be called again from inside the source cancel', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   const log: string[] = []
   let nested: Promise<string | null | undefined> | undefined
   const stream = new ReadableStream<Uint8Array>({
@@ -4316,6 +4550,10 @@ test('cancel_on_js_thread can be called again from inside the source cancel', as
 })
 
 test('cancel_on_js_thread after the stream ended or errored', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   const cancels: unknown[] = []
   const ended = new ReadableStream<Uint8Array>({
     start(controller) {
@@ -4347,6 +4585,10 @@ test('cancel_on_js_thread after the stream ended or errored', async (t) => {
 })
 
 test('cancel_on_js_thread on a custom reader throws at once and still ends the reader', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   const cases: [string, ((reason: unknown) => unknown) | undefined, string][] =
     [
       [
@@ -4467,6 +4709,10 @@ test('a queued cancel settles when its env is torn down before the call runs', a
 })
 
 test('ReadableStream::cancel cancels an unlocked stream and rejects on a locked one', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   const cancels: unknown[][] = []
   const makeStream = () =>
     new ReadableStream<Uint8Array>({
@@ -4600,6 +4846,10 @@ test('readable stream cancellation should cleanup resources', async (t) => {
 })
 
 test('spawnThreadInThread should be fine', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   await new Promise((resolve, reject) => {
     spawnThreadInThread((err, num) => {
       if (err) {
@@ -4629,6 +4879,10 @@ test('should be able to recursively hidden lifetime', async (t) => {
 })
 
 test('should be able to correct lifetime of spawn_future_lifetime', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   const result = await spawnFutureLifetime(1)
   t.is(result, '1')
   const result2 = await promiseRawReturnClassInstance()

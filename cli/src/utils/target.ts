@@ -2,7 +2,12 @@ import { execFileSync, execSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
-export type Platform = NodeJS.Platform | 'wasm' | 'wasi' | 'openharmony'
+export type Platform =
+  | NodeJS.Platform
+  | 'wasm'
+  | 'wasi'
+  | 'emscripten'
+  | 'openharmony'
 
 export const UNIVERSAL_TARGETS = {
   'universal-apple-darwin': ['aarch64-apple-darwin', 'x86_64-apple-darwin'],
@@ -37,9 +42,18 @@ export const AVAILABLE_TARGETS = [
   's390x-unknown-linux-gnu',
   'wasm32-wasip1',
   'wasm32-wasip1-threads',
+  'wasm32-unknown-emscripten',
 ] as const
 
 export type TargetTriple = (typeof AVAILABLE_TARGETS)[number]
+
+/**
+ * Targets `napi new` offers. `wasm32-unknown-emscripten` is left out: it
+ * builds with `napi build`, but the project template has no CI job for it.
+ */
+export const NEW_PROJECT_TARGETS: TargetTriple[] = AVAILABLE_TARGETS.filter(
+  (target) => target !== 'wasm32-unknown-emscripten',
+)
 
 export const DEFAULT_TARGETS = [
   'x86_64-apple-darwin',
@@ -163,10 +177,36 @@ export function wasiTargetHasThreads(
   return getWasiTarget(target)?.flavor === 'threads'
 }
 
+export function isEmscriptenTarget(
+  target: string | Pick<Target, 'triple'>,
+): boolean {
+  const triple = typeof target === 'string' ? target : target.triple
+  return triple === 'wasm32-unknown-emscripten'
+}
+
+/**
+ * Whether an Emscripten `-sENVIRONMENT` list supports browser/worker execution
+ * (as opposed to the default Node-only `'node'` build, which enables
+ * `NODERAWFS`/`NODERAWSOCKETS`/`NODE_HOST_ENV` and strips browser glue).
+ */
+export function emscriptenEnvironmentSupportsBrowser(
+  environment?: string,
+): boolean {
+  const effective = environment?.trim() || 'node'
+  return effective
+    .split(',')
+    .map((entry) => entry.trim())
+    .some(
+      (entry) => entry === 'web' || entry === 'webview' || entry === 'worker',
+    )
+}
+
+export function isWasmTarget(target: Pick<Target, 'platform'>): boolean {
+  return target.platform === 'wasi' || target.platform === 'emscripten'
+}
+
 export function wasiIsOnlyTarget(targets: Pick<Target, 'platform'>[]) {
-  return (
-    targets.length > 0 && targets.every((target) => target.platform === 'wasi')
-  )
+  return targets.length > 0 && targets.every((target) => isWasmTarget(target))
 }
 
 /**
@@ -379,6 +419,15 @@ export function cargoTargetTriple(target: string): string {
  *   - `abi` = The ABI, for example `gnu`, `android`, `eabi`, etc.
  */
 export function parseTriple(rawTriple: string): Target {
+  if (rawTriple === 'wasm32-unknown-emscripten') {
+    return {
+      triple: 'wasm32-unknown-emscripten',
+      platformArchABI: 'wasm32-emscripten',
+      platform: 'emscripten',
+      arch: 'wasm32',
+      abi: 'emscripten',
+    }
+  }
   const wasiTarget = getWasiTarget(rawTriple)
   if (wasiTarget) {
     return {

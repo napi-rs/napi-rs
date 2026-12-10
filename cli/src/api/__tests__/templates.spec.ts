@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { Worker } from 'node:worker_threads'
 
 import ava, { type ExecutionContext } from 'ava'
@@ -24,6 +24,16 @@ import {
   createWasiBrowserWorkerBinding,
   WASI_WORKER_TEMPLATE,
 } from '../templates/wasi-worker-template.js'
+import {
+  appendEmscriptenLoaderDeclarations,
+  assertEmscriptenLoaderIdentsFree,
+  createEmscriptenBrowserBinding,
+  createEmscriptenBrowserEntry,
+  createEmscriptenDeferredBinding,
+  createEmscriptenDeferredBindingTypeDef,
+  createEmscriptenNodeBinding,
+  patchEmscriptenGlueJs,
+} from '../templates/load-emscripten-template.js'
 
 const test = ava
 
@@ -6948,4 +6958,242 @@ parentPort.postMessage({
     t.is(parsed.name, 'Error')
     t.is(parsed.message, 'fast-worker-b')
   }
+})
+
+// wasm32-unknown-emscripten loaders
+
+for (const asyncRuntime of [false, true]) {
+  const label = asyncRuntime ? 'with asyncRuntime hosts' : 'default'
+  test(`createEmscriptenNodeBinding ${label}`, (t) => {
+    const code = createEmscriptenNodeBinding(
+      'demo.wasm32-emscripten',
+      ['add', 'readFileSync'],
+      'wasm32-emscripten',
+      asyncRuntime,
+    )
+    assertValidJS(t, code, 'node')
+    t.snapshot(code)
+  })
+
+  test(`createEmscriptenBrowserBinding ${label}`, (t) => {
+    const code = createEmscriptenBrowserBinding(
+      'demo.wasm32-emscripten',
+      ['add'],
+      'wasm32-emscripten',
+      asyncRuntime,
+    )
+    assertValidJS(t, code, 'browser')
+    t.snapshot(code)
+  })
+
+  test(`createEmscriptenDeferredBinding ${label}`, (t) => {
+    const code = createEmscriptenDeferredBinding(
+      'demo.wasm32-emscripten',
+      'wasm32-emscripten',
+      asyncRuntime,
+    )
+    assertValidJS(t, code, 'deferred')
+    t.snapshot(code)
+  })
+}
+
+test('createEmscriptenDeferredBindingTypeDef', (t) => {
+  t.snapshot(
+    createEmscriptenDeferredBindingTypeDef(
+      './demo.emscripten.mjs',
+      true,
+      'wasm32-emscripten',
+    ),
+  )
+})
+
+test('createEmscriptenBrowserEntry re-exports the default too', (t) => {
+  t.snapshot(createEmscriptenBrowserEntry('@scope/demo', 'wasm32-emscripten'))
+})
+
+test('appendEmscriptenLoaderDeclarations adds the loader exports once', (t) => {
+  const typeDef = appendEmscriptenLoaderDeclarations(
+    'export declare function add(a: number, b: number): number\n',
+    './demo.emscripten.mjs',
+  )
+  t.snapshot(typeDef)
+  t.is(
+    appendEmscriptenLoaderDeclarations(typeDef, './demo.emscripten.mjs'),
+    typeDef,
+  )
+})
+
+test('emscripten loaders reject exports that clash with their own names', (t) => {
+  for (const ident of ['__napiModule', '__napiDispose', '__napiExports']) {
+    t.throws(() => assertEmscriptenLoaderIdentsFree([ident]), {
+      message: new RegExp(`\`${ident}\` is reserved`),
+    })
+    t.throws(() => createEmscriptenNodeBinding('demo', [ident]))
+  }
+  t.notThrows(() => assertEmscriptenLoaderIdentsFree(['add', 'readFileSync']))
+})
+
+test('patchEmscriptenGlueJs patches readable and minified glue', (t) => {
+  const readable = [
+    'const { createRequire } = await import("node:module");',
+    'var require = createRequire(import.meta.url);',
+    'var _scriptName = import.meta.url;',
+    'wasmBinaryFile = locateFile("my_crate.wasm");',
+    "var fallback = 'my_crate.wasm';",
+    'if (globalThis.setImmediate) {',
+    '  emSetImmediate = setImmediateWrapped;',
+    '} else if (globalThis.addEventListener) {',
+    "  addEventListener('message', __setImmediate_cb, true);",
+    '};',
+    'setImmediateWrapped.pending = new Map();',
+  ].join('\n')
+  const minified =
+    'var require=createRequire(import.meta.url);var _scriptName=import.meta.url;if(globalThis.setImmediate){emSetImmediate=setImmediateWrapped}else if(globalThis.addEventListener){addEventListener("message",__setImmediate_cb,true)}setImmediateWrapped.pending=new Map;locateFile("my_crate.wasm");'
+  for (const source of [readable, minified]) {
+    const warnings: string[] = []
+    const patched = patchEmscriptenGlueJs(
+      source,
+      'my_crate.wasm',
+      'my-addon.wasm32-emscripten.wasm',
+      (message) => warnings.push(message),
+    )
+    t.deepEqual(warnings, [])
+    t.false(patched.includes('my_crate.wasm'))
+    t.snapshot(patched)
+  }
+})
+
+test('patchEmscriptenGlueJs warns when a setImmediate anchor is missing', (t) => {
+  const warnings: string[] = []
+  const source = 'var setImmediateWrapped = () => {};'
+  t.is(
+    patchEmscriptenGlueJs(source, 'a.wasm', 'a.wasm', (message) =>
+      warnings.push(message),
+    ),
+    source,
+  )
+  t.is(warnings.length, 2)
+  // Glue without `emscripten_set_immediate` needs no patch and no warning.
+  t.is(
+    patchEmscriptenGlueJs('var x = 1', 'a.wasm', 'a.wasm', (message) =>
+      t.fail(message),
+    ),
+    'var x = 1',
+  )
+})
+
+// Runs the patched scheduler choice of the glue in a fresh realm with the
+// given globals, and reports which `emSetImmediate` it picked.
+async function pickEmscriptenSetImmediate(globals: Record<string, unknown>) {
+  const { runInNewContext } = await import('node:vm')
+  const glue = patchEmscriptenGlueJs(
+    [
+      'var setImmediateWrapped = (func) => setImmediate(func);',
+      'var emSetImmediate;',
+      'var emClearImmediate = () => false;',
+      'if (globalThis.setImmediate) {',
+      '  emSetImmediate = setImmediateWrapped;',
+      '} else if (globalThis.addEventListener) {',
+      "  addEventListener('message', () => {}, true);",
+      '};',
+      'setImmediateWrapped.pending = new Map();',
+      '({ wrapped: emSetImmediate === setImmediateWrapped, set: emSetImmediate, clear: emClearImmediate })',
+    ].join('\n'),
+    'a.wasm',
+    'a.wasm',
+  )
+  return runInNewContext(glue, { setTimeout, clearTimeout, ...globals }) as {
+    wrapped: boolean
+    set: (func: () => void) => number
+    clear: (id: number) => boolean
+  }
+}
+
+test('patched emscripten glue schedules immediates on a MessageChannel without setImmediate and in workerd', async (t) => {
+  const node = await pickEmscriptenSetImmediate({ setImmediate })
+  t.true(node.wrapped)
+
+  for (const globals of [
+    { MessageChannel },
+    {
+      MessageChannel,
+      setImmediate,
+      navigator: { userAgent: 'Cloudflare-Workers' },
+    },
+  ]) {
+    const picked = await pickEmscriptenSetImmediate(globals)
+    t.false(picked.wrapped)
+    const order: string[] = []
+    await new Promise<void>((resolve) => {
+      picked.set(() => order.push('a'))
+      const cleared = picked.set(() => order.push('cleared'))
+      picked.set(() => {
+        order.push('b')
+        resolve()
+      })
+      t.true(picked.clear(cleared))
+      t.false(picked.clear(cleared))
+    })
+    t.deepEqual(order, ['a', 'b'])
+  }
+
+  // Without a channel, it still works on timers.
+  const timers = await pickEmscriptenSetImmediate({})
+  t.false(timers.wrapped)
+  await new Promise<void>((resolve) => timers.set(resolve))
+})
+
+// No runtime lane reaches this: dispose() called while instantiate() reads the
+// caller's moduleOverrides must still destroy the context once.
+test('deferred emscripten instantiate cleans up if dispose() runs from a moduleOverrides getter', async (t) => {
+  const tmpDir = await mkdtemp(join(tmpdir(), 'napi-rs-emscripten-race-'))
+  t.teardown(() => rm(tmpDir, { recursive: true, force: true }))
+  await writeFile(
+    join(tmpDir, 'package.json'),
+    JSON.stringify({ type: 'module' }),
+  )
+  const emnapiStubDir = join(tmpDir, 'node_modules', '@emnapi', 'runtime')
+  await mkdir(emnapiStubDir, { recursive: true })
+  await writeFile(
+    join(emnapiStubDir, 'package.json'),
+    JSON.stringify({
+      name: '@emnapi/runtime',
+      type: 'module',
+      main: 'index.js',
+    }),
+  )
+  await writeFile(
+    join(emnapiStubDir, 'index.js'),
+    'export let destroyed = 0\nexport class Context {\n  destroy() {\n    destroyed += 1\n  }\n}\n',
+  )
+  await writeFile(
+    join(tmpDir, 'demo.wasm32-emscripten.mjs'),
+    'export default async function createModule() {\n  return { wasmExports: {}, emnapiInit() { return { ok: true } } }\n}\n',
+  )
+  const deferredPath = join(tmpDir, 'demo.emscripten-deferred.js')
+  await writeFile(
+    deferredPath,
+    createEmscriptenDeferredBinding(
+      'demo.wasm32-emscripten',
+      'wasm32-emscripten',
+    ),
+  )
+
+  const mod = await import(pathToFileURL(deferredPath).href)
+  const emnapiStub = await import(
+    pathToFileURL(join(emnapiStubDir, 'index.js')).href
+  )
+  let disposePromise: Promise<void> | undefined
+  const overrides = {
+    get trigger() {
+      disposePromise = mod.dispose()
+      return true
+    },
+  }
+  await t.throwsAsync(
+    () => mod.instantiate(new Uint8Array([0, 1, 2, 3]), overrides),
+    { message: /disposed during instantiation/ },
+  )
+  await disposePromise
+  t.is(emnapiStub.destroyed, 1)
 })

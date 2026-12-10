@@ -152,7 +152,7 @@ pub fn module_exports(_attr: TokenStream, input: TokenStream) -> TokenStream {
   };
 
   let register = quote! {
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(any(not(target_family = "wasm"), target_os = "emscripten"))]
     napi::ctor::declarative::ctor! {
       #[ctor(unsafe)]
       fn __napi_explicit_module_register() {

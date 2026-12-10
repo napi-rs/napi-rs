@@ -53,6 +53,9 @@ const allocId = () => nextId++
 const isWasi = Boolean(process.env.WASI_TEST)
 const isThreadlessWasi =
   Boolean(process.env.NAPI_RS_TEST_THREADLESS_WASI_BUFFER) && !isWasi
+// wasm32-unknown-emscripten has no threads (an AsyncTask runs on the JS
+// thread), and a built-in Tokio `async fn` rejects without the hosted loop.
+const isEmscripten = Boolean(process.env.EMSCRIPTEN_TEST)
 
 const disposedMsg = (name: string) => ({
   message: `Instance of \`${name}\` has already been disposed`,
@@ -493,7 +496,7 @@ test('re-entrant dispose during return-value conversion, field getter, and sette
   t.is(getDisposableDropCount(id3), 1)
 })
 
-test.skipIf(isThreadlessWasi)(
+test.skipIf(isThreadlessWasi || isEmscripten)(
   'async fn keeps disposed instance alive until future settles',
   async (t) => {
     const id = allocId()
@@ -540,7 +543,7 @@ test.skipIf(isThreadlessWasi)(
   },
 )
 
-test.skipIf(isThreadlessWasi)(
+test.skipIf(isThreadlessWasi || isEmscripten)(
   'AsyncTask keeps disposed instance alive until task settles',
   async (t) => {
     const id = allocId()

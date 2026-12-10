@@ -4,11 +4,13 @@
 //
 // Run `yarn workspace @examples/shared-async-runtime build:wasi` first (the
 // CI job does); this file only loads the generated artifacts.
+// With EMSCRIPTEN_TEST=true it checks the `build:emscripten` artifacts instead.
 
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import test from 'node:test'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import {
   CURRENT_THREAD_TASK_HOST_CONTRACT_VERSION,
@@ -42,7 +44,12 @@ const EXAMPLE_FUNCTION_EXPORTS = [
   'sleepThenAdd',
 ]
 
-const loaderPath = require.resolve('./shared_async_runtime.wasip1.cjs')
+const isEmscripten = Boolean(process.env.EMSCRIPTEN_TEST)
+const loaderPath = isEmscripten
+  ? fileURLToPath(
+      new URL('./shared_async_runtime.emscripten.mjs', import.meta.url),
+    )
+  : require.resolve('./shared_async_runtime.wasip1.cjs')
 const loaderSource = readFileSync(loaderPath, 'utf8')
 const declarations = readFileSync(
   new URL('./index.d.cts', import.meta.url),
@@ -53,23 +60,27 @@ test('generated loader is threadless and lists every export', () => {
   // Threadless flavor: no workers, no shared memory, no async work pool.
   assert.doesNotMatch(loaderSource, /node:worker_threads/)
   assert.doesNotMatch(loaderSource, /SharedArrayBuffer/)
-  assert.match(loaderSource, /asyncWorkPoolSize:\s*0/)
-
-  const metadata = JSON.parse(
-    loaderSource.slice(
-      loaderSource.indexOf('napi-rs-artifact-metadata:') +
-        'napi-rs-artifact-metadata:'.length,
-      loaderSource.indexOf('\n'),
-    ),
-  )
+  // The Emscripten loader has no metadata header; it names each export.
+  const metadata = isEmscripten
+    ? undefined
+    : JSON.parse(
+        loaderSource.slice(
+          loaderSource.indexOf('napi-rs-artifact-metadata:') +
+            'napi-rs-artifact-metadata:'.length,
+          loaderSource.indexOf('\n'),
+        ),
+      )
+  if (!isEmscripten) {
+    assert.match(loaderSource, /asyncWorkPoolSize:\s*0/)
+  }
+  const lists = isEmscripten
+    ? (name) => new RegExp(`^export const ${name} = `, 'm').test(loaderSource)
+    : (name) => metadata.exports.includes(name)
   for (const name of [
     ...ADAPTER_FUNCTION_EXPORTS,
     ...EXAMPLE_FUNCTION_EXPORTS,
   ]) {
-    assert.ok(
-      metadata.exports.includes(name),
-      `the loader metadata must list \`${name}\``,
-    )
+    assert.ok(lists(name), `the loader metadata must list \`${name}\``)
     assert.match(
       declarations,
       new RegExp(`^export declare function ${name}\\(`, 'm'),
@@ -78,7 +89,9 @@ test('generated loader is threadless and lists every export', () => {
   }
 })
 
-const binding = require('./shared_async_runtime.wasip1.cjs')
+const binding = isEmscripten
+  ? (await import(pathToFileURL(loaderPath).href)).default
+  : require(loaderPath)
 
 test('adapter exports surface through the loader', () => {
   for (const name of [
@@ -114,16 +127,27 @@ test('configureAsyncRuntime validates and reports before first use', () => {
 test('the generated loader bootstraps the CurrentThread hosts', () => {
   // `napi.wasm.asyncRuntime` is set in this example's `napi` config, so the
   // loader owns the registrations: the tests below never install a host.
-  assert.match(loaderSource, /require\('@napi-rs\/async-runtime'\)/)
   assert.match(
     loaderSource,
-    /__installCurrentThreadHosts\(\s*__napiModule\.exports,?\s*\)/,
+    isEmscripten
+      ? /from '@napi-rs\/async-runtime'/
+      : /require\('@napi-rs\/async-runtime'\)/,
+  )
+  assert.match(
+    loaderSource,
+    isEmscripten
+      ? /__installCurrentThreadHosts\(__napiExports\)/
+      : /__installCurrentThreadHosts\(\s*__napiModule\.exports,?\s*\)/,
   )
   assert.match(loaderSource, /function __disposeCurrentThreadHosts\(\) \{/)
   // Host teardown runs before the context is destroyed, while the environment
   // can still accept N-API calls.
   const destroyBody = loaderSource.slice(
-    loaderSource.indexOf('function __destroyEmnapiContext() {'),
+    loaderSource.indexOf(
+      isEmscripten
+        ? 'export async function __napiDispose() {'
+        : 'function __destroyEmnapiContext() {',
+    ),
   )
   assert.ok(
     destroyBody.indexOf('__disposeCurrentThreadHosts()') <
@@ -295,3 +319,36 @@ test('the loader-owned hosts stay live after a deduplicated disposer runs', asyn
   assert.equal(await binding.plus100(0), 100)
   assert.equal(await binding.plus100(1), 101)
 })
+
+// The deferred (`./workerd`) Emscripten loader registers its hosts per
+// instance, so disposing one instance cancels only its own work.
+test(
+  'the Emscripten deferred loader keeps instances apart',
+  { skip: !isEmscripten },
+  async () => {
+    const deferred =
+      await import('./shared_async_runtime.emscripten-deferred.js')
+    const wasm = await WebAssembly.compile(
+      readFileSync(
+        new URL(
+          './shared_async_runtime.wasm32-emscripten.wasm',
+          import.meta.url,
+        ),
+      ),
+    )
+    const [first, second] = await Promise.all([
+      deferred.createInstance(wasm),
+      deferred.createInstance(wasm),
+    ])
+    assert.notEqual(first.exports, second.exports)
+    const pending = first.exports.sleepThenAdd(1, 2, 5_000)
+    await first.dispose()
+    await assert.rejects(pending)
+    assert.equal(await second.exports.sleepThenAdd(1, 2, 10), 3)
+    await second.dispose()
+
+    const api = await deferred.instantiate(wasm)
+    assert.equal(await api.plus100(1), 101)
+    await deferred.dispose()
+  },
+)

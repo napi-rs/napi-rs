@@ -47,6 +47,7 @@ import {
   createWasmModuleTypeDef,
   copyFileAtomic,
   debugFactory,
+  emscriptenEnvironmentSupportsBrowser,
   MINIMUM_WASI_NODE_VERSION,
   mkdirAsync,
   restrictWasiNodeEngine,
@@ -272,7 +273,10 @@ export function resolveRootOptionalDependencies({
   }
   const declareWasi = wasm?.optionalDependency ?? true
   for (const target of targets) {
-    if (target.platform === 'wasi' && !declareWasi) {
+    if (
+      (target.platform === 'wasi' || target.platform === 'emscripten') &&
+      !declareWasi
+    ) {
       continue
     }
     optionalDependencies[`${packageName}-${target.platformArchABI}`] = version
@@ -345,6 +349,9 @@ export async function prePublish(userOptions: PrePublishOptions) {
             requireDirectBufferDependency:
               wasm?.browser?.buffer === true &&
               (wasm.browser.fs !== true || !wasiTargetHasThreads(target)),
+            emscriptenSupportsBrowser: emscriptenEnvironmentSupportsBrowser(
+              wasm?.emscripten?.environment,
+            ),
           }
           releasePackagePlans.push(
             preparedWorkspaceRoot
@@ -2404,6 +2411,8 @@ interface ReleasePackageValidationOptions {
   binaryName: string
   target: Target
   requireDirectBufferDependency: boolean
+  /** Emscripten only: whether `create-npm-dirs` wrote the browser entry. */
+  emscriptenSupportsBrowser?: boolean
 }
 
 interface ReleasePackageMaterializationPlan {
@@ -2531,7 +2540,9 @@ function prepareReleasePackage(
 ): PreparedReleasePackage {
   const packageDir = plan.stagedPkgDir ?? plan.pkgDir
   const artifactExtension =
-    plan.target.platform === 'wasi' || plan.target.platform === 'wasm'
+    plan.target.platform === 'wasi' ||
+    plan.target.platform === 'wasm' ||
+    plan.target.platform === 'emscripten'
       ? 'wasm'
       : 'node'
   const filename = `${binaryName}.${plan.target.platformArchABI}.${artifactExtension}`
@@ -2650,6 +2661,7 @@ export async function validateReleasePackageContents({
   binaryName,
   target,
   requireDirectBufferDependency,
+  emscriptenSupportsBrowser = false,
 }: ReleasePackageValidationOptions) {
   const packageJsonPath = join(pkgDir, 'package.json')
   if (!existsSync(packageJsonPath)) {
@@ -2696,14 +2708,25 @@ export async function validateReleasePackageContents({
       : new Set<string>()
   const packagedLoaderImportsBuffer = packagedRuntimeImports.has('buffer')
 
-  validateExpectedReleasePackageManifest(
-    packageJson,
-    packageFiles,
-    binaryName,
-    target,
-    requireDirectBufferDependency || packagedLoaderImportsBuffer,
-    packagedRuntimeImports,
-  )
+  if (target.platform === 'emscripten') {
+    validateEmscriptenReleasePackageManifest(
+      packageJson,
+      packageFiles,
+      binaryName,
+      target,
+      emscriptenSupportsBrowser,
+      packagedRuntimeImports,
+    )
+  } else {
+    validateExpectedReleasePackageManifest(
+      packageJson,
+      packageFiles,
+      binaryName,
+      target,
+      requireDirectBufferDependency || packagedLoaderImportsBuffer,
+      packagedRuntimeImports,
+    )
+  }
 
   for (const file of packageFiles) {
     const path = resolveReleasePackageContentPath(
@@ -2946,6 +2969,155 @@ function validateExpectedReleasePackageManifest(
     }
   }
 
+  const missingExpectedFiles = expectedFiles.filter(
+    (file) => !packageFiles.includes(file),
+  )
+  if (missingExpectedFiles.length > 0) {
+    throw new Error(
+      `Release package ${packageJson.name} does not publish required files: ${missingExpectedFiles.join(', ')}`,
+    )
+  }
+}
+
+/**
+ * Mirrors the manifest `create-npm-dirs` writes for `wasm32-emscripten`: ESM
+ * loaders, the Emscripten glue, and only `@emnapi/runtime` (plus
+ * `@napi-rs/async-runtime` when a loader imports it).
+ */
+function validateEmscriptenReleasePackageManifest(
+  packageJson: ReleasePackageManifest,
+  packageFiles: string[],
+  binaryName: string,
+  target: Target,
+  supportsBrowser: boolean,
+  packagedRuntimeImports: Set<string>,
+) {
+  const loaderSuffix = wasiLoaderSuffix(target.platformArchABI)
+  const artifact = `${binaryName}.${target.platformArchABI}.wasm`
+  const glue = `${binaryName}.${target.platformArchABI}.mjs`
+  const expectedMain = `${binaryName}.${loaderSuffix}.mjs`
+  const expectedTypes = `${binaryName}.${loaderSuffix}.d.mts`
+  const browserEntry = `${binaryName}.${loaderSuffix}-browser.js`
+  const deferredEntry = `${binaryName}.${loaderSuffix}-deferred.js`
+  const deferredTypeDef = `${binaryName}.${loaderSuffix}-deferred.d.ts`
+  const wasmTypeDef = `${artifact}.d.ts`
+  const expectedBrowser = supportsBrowser ? browserEntry : undefined
+
+  if (packageJson.main !== expectedMain) {
+    throw new Error(
+      `Release package ${packageJson.name} has stale main entry ${String(packageJson.main)}; expected ${expectedMain}`,
+    )
+  }
+  if (packageJson.types !== expectedTypes) {
+    throw new Error(
+      `Release package ${packageJson.name} has stale types entry ${String(packageJson.types)}; expected ${expectedTypes}`,
+    )
+  }
+  if (packageJson.browser !== expectedBrowser) {
+    throw new Error(
+      `Release package ${packageJson.name} has stale browser entry ${String(packageJson.browser)}; expected ${String(expectedBrowser)}`,
+    )
+  }
+  if (packageJson.type !== 'module') {
+    throw new Error(
+      `Release package ${packageJson.name} must declare type module for its Emscripten JavaScript loaders`,
+    )
+  }
+  if (
+    packageJson.cpu !== undefined &&
+    !isDeepStrictEqual(packageJson.cpu, ['wasm32'])
+  ) {
+    throw new Error(
+      `Release package ${packageJson.name} must declare cpu ["wasm32"] or omit cpu`,
+    )
+  }
+  if (packageJson.os !== undefined) {
+    throw new Error(
+      `Release package ${packageJson.name} must omit os so Emscripten can run on any host operating system`,
+    )
+  }
+
+  const exportsMap = asRecord(packageJson.exports)
+  const expectedExports = {
+    '.': {
+      types: `./${expectedTypes}`,
+      ...(expectedBrowser ? { browser: `./${expectedBrowser}` } : {}),
+      default: `./${expectedMain}`,
+    },
+    './workerd': {
+      types: `./${deferredTypeDef}`,
+      default: `./${deferredEntry}`,
+    },
+    './wasm': {
+      types: `./${wasmTypeDef}`,
+      default: `./${artifact}`,
+    },
+    './wasm.wasm': {
+      types: `./${wasmTypeDef}`,
+      default: `./${artifact}`,
+    },
+    './package.json': './package.json',
+  }
+  for (const [subpath, expectedExport] of Object.entries(expectedExports)) {
+    if (!isDeepStrictEqual(exportsMap?.[subpath], expectedExport)) {
+      throw new Error(
+        `Release package ${packageJson.name} has a stale or invalid ${subpath} export`,
+      )
+    }
+  }
+
+  const dependencies = asRecord(packageJson.dependencies) ?? {}
+  const emnapiVersion = require('emnapi/package.json').version
+  const runtimeVersion = requireStringDependency(
+    packageJson.name,
+    dependencies,
+    '@emnapi/runtime',
+  )
+  if (runtimeVersion !== emnapiVersion) {
+    throw new Error(
+      `Release package ${packageJson.name} must declare @emnapi/runtime ${emnapiVersion}; found ${runtimeVersion}`,
+    )
+  }
+  for (const dependency of [
+    '@napi-rs/wasm-runtime',
+    '@emnapi/core',
+    'buffer',
+  ]) {
+    if (dependencies[dependency] !== undefined) {
+      throw new Error(
+        `Release package ${packageJson.name} must omit ${dependency}; Emscripten loaders do not import it`,
+      )
+    }
+  }
+  if (packagedRuntimeImports.has('@napi-rs/async-runtime')) {
+    const asyncRuntimeVersion = requireStringDependency(
+      packageJson.name,
+      dependencies,
+      '@napi-rs/async-runtime',
+    )
+    try {
+      new Range(asyncRuntimeVersion)
+    } catch {
+      throw new Error(
+        `Release package ${packageJson.name} has invalid @napi-rs/async-runtime dependency ${asyncRuntimeVersion}`,
+      )
+    }
+  } else if (dependencies['@napi-rs/async-runtime'] !== undefined) {
+    throw new Error(
+      `Release package ${packageJson.name} must omit @napi-rs/async-runtime when its loaders do not import it`,
+    )
+  }
+
+  const expectedFiles = [
+    artifact,
+    glue,
+    expectedMain,
+    expectedTypes,
+    ...(expectedBrowser ? [expectedBrowser] : []),
+    deferredEntry,
+    deferredTypeDef,
+    wasmTypeDef,
+  ]
   const missingExpectedFiles = expectedFiles.filter(
     (file) => !packageFiles.includes(file),
   )

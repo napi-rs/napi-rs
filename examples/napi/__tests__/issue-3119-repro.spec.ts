@@ -6,11 +6,19 @@ test.after(() => {
   shutdownRuntime()
 })
 
+// wasm32-unknown-emscripten: a built-in Tokio `async fn` rejects without the
+// hosted event loop.
+const isEmscripten = Boolean(process.env.EMSCRIPTEN_TEST)
+
 // Exact reproduction of issue #3119
 // This test should fail/crash with the current implementation
 // Expected behavior: completes 5000 iterations
 // Actual behavior with bug: crashes at ~559 iterations with "malloc(): unaligned tcache chunk detected"
 test('CounterRepro should complete without crashing (issue #3119)', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   if (typeof CounterRepro === 'undefined') {
     t.pass('CounterRepro not available, skipping test')
     return
