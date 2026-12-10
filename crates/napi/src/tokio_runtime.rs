@@ -1899,10 +1899,6 @@ mod emscripten_hosted_tokio {
     }
   }
 
-  pub(super) fn ensure_started() {
-    let _ = EmscriptenEventLoop::ambient();
-  }
-
   pub(super) fn current() -> EmscriptenEventLoop {
     EmscriptenEventLoop::current()
   }
@@ -2113,13 +2109,10 @@ pub fn start_async_runtime() {
     #[cfg(feature = "tokio_rt")]
     return;
   }
-  #[cfg(all(
-    feature = "tokio_rt",
-    target_os = "emscripten",
-    tokio_unstable,
-    napi_unstable_emscripten_tokio
-  ))]
-  emscripten_hosted_tokio::ensure_started();
+  // On Emscripten the hosted event loop starts on first use instead
+  // (`EmscriptenEventLoop::current`): Tokio's `Builder` reads random bytes for
+  // its seed, and workerd forbids random values in a Worker's global scope, so
+  // starting it here would stop the module from loading at module scope.
   #[cfg(all(
     feature = "tokio_rt",
     not(all(
