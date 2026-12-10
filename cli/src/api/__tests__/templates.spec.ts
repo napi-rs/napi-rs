@@ -7082,6 +7082,67 @@ test('patchEmscriptenGlueJs warns when a setImmediate anchor is missing', (t) =>
   )
 })
 
+// Runs the patched scheduler choice of the glue in a fresh realm with the
+// given globals, and reports which `emSetImmediate` it picked.
+async function pickEmscriptenSetImmediate(globals: Record<string, unknown>) {
+  const { runInNewContext } = await import('node:vm')
+  const glue = patchEmscriptenGlueJs(
+    [
+      'var setImmediateWrapped = (func) => setImmediate(func);',
+      'var emSetImmediate;',
+      'var emClearImmediate = () => false;',
+      'if (globalThis.setImmediate) {',
+      '  emSetImmediate = setImmediateWrapped;',
+      '} else if (globalThis.addEventListener) {',
+      "  addEventListener('message', () => {}, true);",
+      '};',
+      'setImmediateWrapped.pending = new Map();',
+      '({ wrapped: emSetImmediate === setImmediateWrapped, set: emSetImmediate, clear: emClearImmediate })',
+    ].join('\n'),
+    'a.wasm',
+    'a.wasm',
+  )
+  return runInNewContext(glue, { setTimeout, clearTimeout, ...globals }) as {
+    wrapped: boolean
+    set: (func: () => void) => number
+    clear: (id: number) => boolean
+  }
+}
+
+test('patched emscripten glue schedules immediates on a MessageChannel without setImmediate and in workerd', async (t) => {
+  const node = await pickEmscriptenSetImmediate({ setImmediate })
+  t.true(node.wrapped)
+
+  for (const globals of [
+    { MessageChannel },
+    {
+      MessageChannel,
+      setImmediate,
+      navigator: { userAgent: 'Cloudflare-Workers' },
+    },
+  ]) {
+    const picked = await pickEmscriptenSetImmediate(globals)
+    t.false(picked.wrapped)
+    const order: string[] = []
+    await new Promise<void>((resolve) => {
+      picked.set(() => order.push('a'))
+      const cleared = picked.set(() => order.push('cleared'))
+      picked.set(() => {
+        order.push('b')
+        resolve()
+      })
+      t.true(picked.clear(cleared))
+      t.false(picked.clear(cleared))
+    })
+    t.deepEqual(order, ['a', 'b'])
+  }
+
+  // Without a channel, it still works on timers.
+  const timers = await pickEmscriptenSetImmediate({})
+  t.false(timers.wrapped)
+  await new Promise<void>((resolve) => timers.set(resolve))
+})
+
 // No runtime lane reaches this: dispose() called while instantiate() reads the
 // caller's moduleOverrides must still destroy the context once.
 test('deferred emscripten instantiate cleans up if dispose() runs from a moduleOverrides getter', async (t) => {

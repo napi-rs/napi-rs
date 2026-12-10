@@ -27,6 +27,7 @@ const EMSCRIPTEN_LOADER_RESERVED_IDENTS = [
   '__createEmscriptenModule',
   '__readFileSync',
   '__EMSCRIPTEN_POLL_INTERVAL_MS',
+  '__emnapiContextOptions',
   '__scheduleTimer',
   '__reportHostDisposalError',
   '__drainEmscriptenWasmExports',
@@ -45,6 +46,61 @@ const EMSCRIPTEN_LOADER_RESERVED_IDENTS = [
   '__napiDispose',
 ]
 
+// Replaces `emSetImmediate` when the glue found no `setImmediate` and no
+// window, and in workerd. One channel serves every call; each message runs the
+// oldest pending callback. The port listens only while a callback is pending,
+// so an idle channel does not keep a host such as Deno alive.
+const EMSCRIPTEN_SET_IMMEDIATE_FALLBACK = `if (!emSetImmediate || globalThis.navigator?.userAgent === 'Cloudflare-Workers') {
+  const __siPending = new Map()
+  let __siNextId = 1
+  if (typeof MessageChannel === 'function') {
+    const __siChannel = new MessageChannel()
+    const __siListen = (on) => {
+      __siChannel.port1.onmessage = on ? __siRun : null
+    }
+    const __siRun = () => {
+      for (const [id, func] of __siPending) {
+        __siPending.delete(id)
+        if (__siPending.size === 0) __siListen(false)
+        func()
+        return
+      }
+    }
+    emSetImmediate = (func) => {
+      const id = __siNextId++
+      if (__siPending.size === 0) __siListen(true)
+      __siPending.set(id, func)
+      __siChannel.port2.postMessage(0)
+      return id
+    }
+    if (typeof emClearImmediate !== 'undefined') {
+      emClearImmediate = (id) => {
+        if (!__siPending.delete(id)) return false
+        if (__siPending.size === 0) __siListen(false)
+        return true
+      }
+    }
+  } else {
+    emSetImmediate = (func) => {
+      const id = __siNextId++
+      __siPending.set(id, setTimeout(() => {
+        __siPending.delete(id)
+        func()
+      }, 0))
+      return id
+    }
+    if (typeof emClearImmediate !== 'undefined') {
+      emClearImmediate = (id) => {
+        const handle = __siPending.get(id)
+        if (handle === undefined) return false
+        __siPending.delete(id)
+        clearTimeout(handle)
+        return true
+      }
+    }
+  }
+}`
+
 /** Reject addon exports that clash with the Emscripten loader's own names. */
 export function assertEmscriptenLoaderIdentsFree(idents: string[]): void {
   assertBindingTargetIdentFree(idents)
@@ -60,6 +116,28 @@ export function assertEmscriptenLoaderIdentsFree(idents: string[]): void {
 
 function createEmscriptenCleanupHelper(): string {
   return `const __EMSCRIPTEN_POLL_INTERVAL_MS = 1
+
+// workerd's \`setImmediate\` (with \`nodejs_compat\`) is a timer of about 0.2 ms,
+// so emnapi's threadsafe-function and async-work turns use a MessageChannel there.
+function __emnapiContextOptions() {
+  if (
+    globalThis.navigator?.userAgent !== 'Cloudflare-Workers' ||
+    typeof globalThis.MessageChannel !== 'function'
+  ) {
+    return undefined
+  }
+  const queue = []
+  const channel = new globalThis.MessageChannel()
+  channel.port1.onmessage = () => queue.shift()?.()
+  return {
+    features: {
+      setImmediate(callback, ...args) {
+        queue.push(() => callback(...args))
+        channel.port2.postMessage(0)
+      },
+    },
+  }
+}
 
 function __scheduleTimer(fn, delayMs) {
   if (typeof globalThis.setTimeout === 'function') {
@@ -223,8 +301,12 @@ export function patchEmscriptenGlueJs(
   // `addEventListener('message', ..., true)` + `postMessage('*', ...)` which
   // only works on Window globals and throws in ServiceWorker/workerd
   // runtimes when `setImmediate` is absent (e.g. without `nodejs_compat`).
-  // Scope the postMessage path to `globalThis.window` and fall back to
-  // `setTimeout(..., 0)` so `emscripten_set_immediate` works everywhere.
+  // Scope the postMessage path to `globalThis.window` and fall back to a
+  // `MessageChannel` (or `setTimeout(..., 0)` without one), so
+  // `emscripten_set_immediate` works everywhere. Browsers clamp nested
+  // `setTimeout(..., 0)` calls to 4 ms, and workerd's `setImmediate` (with
+  // `nodejs_compat`) is a timer of about 0.2 ms, while a `MessageChannel`
+  // hop takes microseconds, so workerd uses the channel too.
   // The glue only has this code when `emscripten_set_immediate` is linked.
   if (patched.includes('setImmediateWrapped')) {
     const setImmediatePatches: Array<[RegExp, string]> = [
@@ -235,7 +317,8 @@ export function patchEmscriptenGlueJs(
       [
         /setImmediateWrapped\.pending\s*=\s*new Map(?:\(\))?/,
         // `emClearImmediate` may be removed by JSDCE when unused, so guard it.
-        "if (!emSetImmediate) { const __stPending = new Map(); let __stNextId = 1; emSetImmediate = (func) => { const id = __stNextId++; __stPending.set(id, setTimeout(() => { __stPending.delete(id); func(); }, 0)); return id; }; if (typeof emClearImmediate !== 'undefined') { emClearImmediate = (id) => { const h = __stPending.get(id); if (h === undefined) return false; __stPending.delete(id); clearTimeout(h); return true; }; } }\nsetImmediateWrapped.pending = new Map()",
+        EMSCRIPTEN_SET_IMMEDIATE_FALLBACK +
+          '\nsetImmediateWrapped.pending = new Map()',
       ],
     ]
     for (const [pattern, replacement] of setImmediatePatches) {
@@ -314,7 +397,7 @@ ${asyncRuntimeImport}import __createEmscriptenModule from './${wasmFileStem}.mjs
 ${BINDING_TARGET_STAMP_HELPER}
 ${createEmscriptenCleanupHelper()}
 ${wasmSetup}
-const __emnapiContext = new __EmnapiContext()
+const __emnapiContext = new __EmnapiContext(__emnapiContextOptions())
 let __disposed = false
 let __disposePromise
 ${asyncRuntimeState}let __emscriptenModule
@@ -486,7 +569,7 @@ export async function createInstance(wasmSource, moduleOverrides) {
       'createInstance(wasmSource) requires a WebAssembly.Module or BufferSource',
     )
   }
-  const emnapiContext = new __EmnapiContext()
+  const emnapiContext = new __EmnapiContext(__emnapiContextOptions())
 ${instanceHostState}  let emscriptenModule
   let disposed = false
   let disposePromise
