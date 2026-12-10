@@ -1,4 +1,5 @@
 import {
+  constants,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -10,10 +11,15 @@ import {
   chmod,
   copyFile,
   mkdir,
+  open,
   readFile,
   readdir,
+  realpath,
+  rename,
   rm,
   stat,
+  symlink,
+  unlink,
   writeFile,
 } from 'node:fs/promises'
 import { createRequire } from 'node:module'
@@ -5249,6 +5255,133 @@ posixOnly(
     // unrelated version strings in CI env vars.
     t.notRegex(buildCalls[0].env, /linux-gnu\.2\.27/)
     t.notRegex(buildCalls[0].env, /CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_2/)
+  },
+)
+
+posixOnly(
+  'a build through a symlinked cwd writes the real tree and reports the requested spelling',
+  async (t) => {
+    const { tmpDir } = t.context
+    const release = join(tmpDir, 'releases', 'a')
+    const current = join(tmpDir, 'current')
+    await mkdir(release, { recursive: true })
+    await symlink(release, current, 'dir')
+    t.context.projectDir = current
+    const shim = await setupRecordingCargoProject(
+      t,
+      'symlinked_artifact',
+      'symlinked-artifact',
+    )
+    const target = 'x86_64-unknown-linux-gnu'
+    const targetDir = join(tmpDir, 'cargo-target')
+    const artifactDir = join(targetDir, target, 'release')
+    await mkdir(artifactDir, { recursive: true })
+    await writeFile(
+      join(artifactDir, 'libsymlinked_artifact.so'),
+      'fake artifact',
+    )
+
+    let outputs
+    try {
+      outputs = await (await shim.run({ target, targetDir })).task
+    } finally {
+      shim.restoreEnv()
+    }
+
+    const artifactName = 'symlinked-artifact.linux-x64-gnu.node'
+    t.deepEqual(outputs, [
+      { kind: 'node', path: join(current, 'dist', artifactName) },
+    ])
+    t.is(
+      await readFile(join(release, 'dist', artifactName), 'utf8'),
+      'fake artifact',
+    )
+  },
+)
+
+posixOnly(
+  'a build keeps writing to the tree it locked when an ancestor symlink of cwd is retargeted mid-build',
+  async (t) => {
+    const { tmpDir } = t.context
+    const releaseA = join(tmpDir, 'releases', 'a')
+    const releaseB = join(tmpDir, 'releases', 'b')
+    const current = join(tmpDir, 'current')
+    await mkdir(releaseA, { recursive: true })
+    await mkdir(join(releaseB, 'dist'), { recursive: true })
+    await symlink(releaseA, current, 'dir')
+    // Build through the symlinked spelling, like a deploy that swaps
+    // `current` between release directories.
+    t.context.projectDir = current
+    const shim = await setupRecordingCargoProject(
+      t,
+      'retarget_artifact',
+      'retarget-artifact',
+    )
+    const target = 'x86_64-unknown-linux-gnu'
+    const targetDir = join(tmpDir, 'cargo-target')
+    const artifactDir = join(targetDir, target, 'release')
+    await mkdir(artifactDir, { recursive: true })
+    await writeFile(
+      join(artifactDir, 'libretarget_artifact.so'),
+      'fake artifact',
+    )
+
+    // Post-build reads an existing WASI loader under the reconciliation lock.
+    // A FIFO in its place parks the build there, after the lock is held and
+    // before anything is staged, so the symlink can be retargeted mid-build.
+    const lockedDist = join(await realpath(releaseA), 'dist')
+    await mkdir(lockedDist)
+    const fifoPath = join(lockedDist, 'retarget-artifact.wasi.cjs')
+    t.is(spawnSync('mkfifo', [fifoPath]).status, 0)
+
+    let buildError: unknown
+    try {
+      const build = (await shim.run({ target, targetDir })).task.catch(
+        (error: unknown) => {
+          buildError = error
+        },
+      )
+      const writer = await (async () => {
+        const deadline = Date.now() + 60_000
+        while (true) {
+          try {
+            // Succeeds only once the build has the FIFO open for reading.
+            return await open(
+              fifoPath,
+              constants.O_WRONLY | constants.O_NONBLOCK,
+            )
+          } catch (error) {
+            if (
+              (error as NodeJS.ErrnoException).code !== 'ENXIO' ||
+              Date.now() > deadline
+            ) {
+              throw error
+            }
+            await new Promise((resolveDelay) => setTimeout(resolveDelay, 10))
+          }
+        }
+      })()
+      await unlink(fifoPath)
+      await symlink(releaseB, `${current}.next`, 'dir')
+      await rename(`${current}.next`, current)
+      await writer.close()
+      await build
+    } finally {
+      shim.restoreEnv()
+    }
+
+    // The retarget is still reported when the lock is released…
+    t.is((buildError as NodeJS.ErrnoException | undefined)?.code, 'ESTALE')
+    // …but every write landed in the tree the lock covered.
+    t.is(
+      await readFile(
+        join(releaseA, 'dist', 'retarget-artifact.linux-x64-gnu.node'),
+        'utf8',
+      ),
+      'fake artifact',
+    )
+    t.deepEqual(await readdir(releaseB), ['dist'])
+    t.deepEqual(await readdir(join(releaseB, 'dist')), [])
   },
 )
 

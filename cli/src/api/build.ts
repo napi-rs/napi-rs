@@ -27,6 +27,7 @@ import * as colors from 'colorette'
 import type { BuildOptions as RawBuildOptions } from '../def/build.js'
 import {
   CLI_VERSION,
+  canonicalizeReconciliationPath,
   cargoTargetTriple,
   collectFeatureSelection,
   commitFileSystemTransaction,
@@ -2304,7 +2305,13 @@ class Builder {
    */
   private readonly cargoTriple: string
   private readonly crateDir: string
-  private readonly finalOutputDir: string
+  /** The output directory as requested, with any symlinks left in place. */
+  private readonly requestedOutputDir: string
+  /**
+   * The canonical output directory a post-build writes to, pinned once the
+   * post-build holds its reconciliation lock.
+   */
+  private finalOutputDir: string
   private outputDir: string
   private readonly reconciliationRoot: string
   private readonly targetDir: string
@@ -2347,10 +2354,11 @@ class Builder {
         ? requested
         : { ...parseTriple(this.cargoTriple), triple: requested.triple }
     this.crateDir = parse(crate.manifest_path).dir
-    this.finalOutputDir = resolve(
+    this.requestedOutputDir = resolve(
       this.options.cwd,
       options.outputDir ?? this.crateDir,
     )
+    this.finalOutputDir = this.requestedOutputDir
     this.outputDir = this.finalOutputDir
     this.reconciliationRoot = getPackageReconciliationRoot(
       this.options.cwd,
@@ -3578,7 +3586,16 @@ class Builder {
   }
 
   private async postBuildUnlocked() {
-    const finalOutputDir = this.outputDir
+    // Resolve symlinks once, under the lock, and stage, write, and commit
+    // through that canonical path. If an ancestor symlink of the output
+    // directory is retargeted mid-build, the build keeps writing to the tree it
+    // locked (and the release reports `ESTALE`) instead of following the
+    // symlink into a tree it holds no lock for.
+    const finalOutputDir = await canonicalizeReconciliationPath(
+      this.requestedOutputDir,
+    )
+    this.finalOutputDir = finalOutputDir
+    this.outputDir = finalOutputDir
     try {
       debug(`Try to create output directory:`)
       debug('  %i', finalOutputDir)
@@ -3654,9 +3671,15 @@ class Builder {
         .slice(outputStart)
         .map((output) => ({
           ...output,
-          path:
-            this.stagedOutputDestinations.get(output.path) ??
-            join(finalOutputDir, relative(stagingDir, output.path)),
+          // Report outputs in the requested spelling, as before pinning.
+          path: join(
+            this.requestedOutputDir,
+            relative(
+              finalOutputDir,
+              this.stagedOutputDestinations.get(output.path) ??
+                join(finalOutputDir, relative(stagingDir, output.path)),
+            ),
+          ),
         }))
       this.outputs.splice(
         outputStart,
