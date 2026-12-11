@@ -27,6 +27,7 @@ import * as colors from 'colorette'
 import type { BuildOptions as RawBuildOptions } from '../def/build.js'
 import {
   CLI_VERSION,
+  canonicalizeReconciliationPath,
   cargoTargetTriple,
   collectFeatureSelection,
   commitFileSystemTransaction,
@@ -409,6 +410,14 @@ function lexicalRelativeWithinWorkspace(
     return undefined
   }
   return relativePath === '' ? '.' : relativePath.split(sep).join('/')
+}
+
+function isOutsideRelativePath(relativePath: string) {
+  return (
+    isAbsolute(relativePath) ||
+    relativePath === '..' ||
+    relativePath.startsWith(`..${sep}`)
+  )
 }
 
 // The type-def cache folder name feeds `NAPI_TYPE_DEF_TMP_FOLDER`, which
@@ -2304,13 +2313,24 @@ class Builder {
    */
   private readonly cargoTriple: string
   private readonly crateDir: string
-  private readonly finalOutputDir: string
+  /** The output directory as requested, with any symlinks left in place. */
+  private readonly requestedOutputDir: string
+  /**
+   * The canonical output directory a post-build writes to, pinned once the
+   * post-build holds its reconciliation lock.
+   */
+  private finalOutputDir: string
   private outputDir: string
   private readonly reconciliationRoot: string
   private readonly targetDir: string
   private readonly napiDeriveDependentCrates: Crate[]
   private readonly enableTypeDef: boolean = false
   private readonly stagedOutputDestinations = new Map<string, string>()
+  /**
+   * Pinned destinations outside the output directory, mapped to the spelling
+   * they were requested in.
+   */
+  private readonly requestedOutputPaths = new Map<string, string>()
   private ephemeralTypeDefFolder: string | undefined
   private typeDefContent: string | undefined
   private typeDefWithTypeImports: string | undefined
@@ -2347,10 +2367,11 @@ class Builder {
         ? requested
         : { ...parseTriple(this.cargoTriple), triple: requested.triple }
     this.crateDir = parse(crate.manifest_path).dir
-    this.finalOutputDir = resolve(
+    this.requestedOutputDir = resolve(
       this.options.cwd,
       options.outputDir ?? this.crateDir,
     )
+    this.finalOutputDir = this.requestedOutputDir
     this.outputDir = this.finalOutputDir
     this.reconciliationRoot = getPackageReconciliationRoot(
       this.options.cwd,
@@ -2785,7 +2806,9 @@ class Builder {
       )
       if (this.options.platform && !this.options.noJsBinding) {
         stalePaths.add(
-          join(this.outputDir, this.options.jsBinding ?? 'index.js'),
+          await this.resolveFinalOutputPath(
+            this.options.jsBinding ?? 'index.js',
+          ),
         )
       }
     }
@@ -3578,7 +3601,16 @@ class Builder {
   }
 
   private async postBuildUnlocked() {
-    const finalOutputDir = this.outputDir
+    // Resolve symlinks once, under the lock, and stage, write, and commit
+    // through that canonical path. If an ancestor symlink of the output
+    // directory is retargeted mid-build, the build keeps writing to the tree it
+    // locked (and the release reports `ESTALE`) instead of following the
+    // symlink into a tree it holds no lock for.
+    const finalOutputDir = await canonicalizeReconciliationPath(
+      this.requestedOutputDir,
+    )
+    this.finalOutputDir = finalOutputDir
+    this.outputDir = finalOutputDir
     try {
       debug(`Try to create output directory:`)
       debug('  %i', finalOutputDir)
@@ -3649,14 +3681,23 @@ class Builder {
         ...removals,
       ])
       await commitFileSystemTransaction(transactionRoot, writes, removals)
+      // The lock does not cover every symlink on the way to the output
+      // directory. If one was retargeted mid-build, the requested spelling no
+      // longer leads to the tree that was written, so report the written paths.
+      const keepRequestedSpelling =
+        (await canonicalizeReconciliationPath(this.requestedOutputDir)) ===
+        finalOutputDir
 
       const committedOutputs = this.outputs
         .slice(outputStart)
         .map((output) => ({
           ...output,
-          path:
+          // Report outputs in the requested spelling, as before pinning.
+          path: this.toRequestedOutputPath(
             this.stagedOutputDestinations.get(output.path) ??
-            join(finalOutputDir, relative(stagingDir, output.path)),
+              join(finalOutputDir, relative(stagingDir, output.path)),
+            keepRequestedSpelling,
+          ),
         }))
       this.outputs.splice(
         outputStart,
@@ -3918,7 +3959,7 @@ class Builder {
 
     if (!this.options.noRootDts) {
       const typeDefRelativePath = this.options.dts ?? 'index.d.ts'
-      const finalDest = join(this.finalOutputDir, typeDefRelativePath)
+      const finalDest = await this.resolveFinalOutputPath(typeDefRelativePath)
       const dest = this.getStagedOutputPath(finalDest)
 
       try {
@@ -3943,6 +3984,41 @@ class Builder {
     }
 
     return exports
+  }
+
+  /**
+   * Resolve a user-given output path, such as `--dts`, against the requested
+   * output directory before pinning it. A path inside the output directory
+   * lands in the pinned tree; a path that leaves it is pinned on its own, so it
+   * keeps the destination it had before the output directory was pinned.
+   */
+  private async resolveFinalOutputPath(path: string) {
+    const requestedPath = join(this.requestedOutputDir, path)
+    const relativePath = relative(this.requestedOutputDir, requestedPath)
+    if (!isOutsideRelativePath(relativePath)) {
+      return join(this.finalOutputDir, relativePath)
+    }
+    const finalPath = await canonicalizeReconciliationPath(requestedPath)
+    this.requestedOutputPaths.set(finalPath, requestedPath)
+    return finalPath
+  }
+
+  /** Spell a pinned destination the way it was requested, as before pinning. */
+  private toRequestedOutputPath(
+    finalPath: string,
+    keepRequestedSpelling = true,
+  ) {
+    if (!keepRequestedSpelling) {
+      return finalPath
+    }
+    const requestedPath = this.requestedOutputPaths.get(finalPath)
+    if (requestedPath) {
+      return requestedPath
+    }
+    const relativePath = relative(this.finalOutputDir, finalPath)
+    return isOutsideRelativePath(relativePath)
+      ? finalPath
+      : join(this.requestedOutputDir, relativePath)
   }
 
   private getStagedOutputPath(finalPath: string) {
@@ -4003,11 +4079,19 @@ class Builder {
     // declaration, which lives in `generateTypeDef` above. `writeJsBinding`
     // runs for every cdylib build, including the ones that write no loader.
     const wasiFlavors = this.declaredWasiFlavors()
+    // A loader outside the output directory keeps its lexical destination.
+    const jsBindingPath = await this.resolveFinalOutputPath(
+      this.options.jsBinding ?? 'index.js',
+    )
     return writeJsBinding({
       platform: this.options.platform,
       noJsBinding: this.options.noJsBinding,
       idents,
-      jsBinding: this.options.jsBinding,
+      jsBinding: isOutsideRelativePath(
+        relative(this.finalOutputDir, jsBindingPath),
+      )
+        ? relative(this.outputDir, jsBindingPath)
+        : this.options.jsBinding,
       format: this.options.format,
       binaryName: this.config.binaryName,
       packageName: this.options.jsPackageName ?? this.config.packageName,
@@ -4204,8 +4288,7 @@ class Builder {
     )
     let bindingTypeDef = metadata.bindingTypeDef
     if (bindingTypeDef === undefined) {
-      const finalSourceTypeDefPath = join(
-        this.finalOutputDir,
+      const finalSourceTypeDefPath = await this.resolveFinalOutputPath(
         this.options.dts ?? 'index.d.ts',
       )
       const sourceTypeDef = this.enableTypeDef
