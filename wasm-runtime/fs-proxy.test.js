@@ -9,12 +9,24 @@ import { createFsProxy, createOnMessage } from './fs-proxy.js'
 
 const __filename = fileURLToPath(import.meta.url)
 
+// larger than the 10 KiB fast-path response buffer
+const LARGE_FILE_CONTENT = 'x'.repeat(64 * 1024)
+const LARGE_DIR_FILES = 200
+const largeDirFiles = Object.fromEntries(
+  Array.from({ length: LARGE_DIR_FILES }, (_, i) => [
+    `/large-dir/file_with_a_fairly_long_name_${String(i).padStart(4, '0')}.txt`,
+    '',
+  ]),
+)
+
 await test(`fs-proxy between main and worker (${isMainThread ? 'main' : 'worker'})`, async () => {
   const fs = isMainThread
     ? memfs.createFsFromVolume(
         memfs.Volume.fromJSON({
           '/test.txt': 'test',
           '/test.json': JSON.stringify({ a: 'b' }),
+          '/large.txt': LARGE_FILE_CONTENT,
+          ...largeDirFiles,
         }),
       )
     : createFsProxy(memfs)
@@ -27,6 +39,10 @@ await test(`fs-proxy between main and worker (${isMainThread ? 'main' : 'worker'
       throw function unsupported() {}
     }
     fs.__custom2__ = (x) => x
+    fs.__bigError__ = () => 'y'.repeat(64 * 1024)
+    fs.__bigThrow__ = () => {
+      throw new Error('z'.repeat(64 * 1024))
+    }
 
     const worker = new Worker(__filename)
 
@@ -41,6 +57,9 @@ await test(`fs-proxy between main and worker (${isMainThread ? 'main' : 'worker'
       })
       worker.on('error', (error) => {
         reject(error)
+      })
+      worker.on('exit', (code) => {
+        reject(new Error(`worker exited with code ${code} before passing`))
       })
     })
   } else {
@@ -74,6 +93,29 @@ await test(`fs-proxy between main and worker (${isMainThread ? 'main' : 'worker'
       assert.strictEqual(fs.__custom2__(value), value)
       assert.deepStrictEqual(fs.__custom2__({ value }), { value })
     })
+
+    // responses larger than the initial shared buffer
+    const largeBuffer = fs.readFileSync('/large.txt')
+    assert.ok(Buffer.isBuffer(largeBuffer))
+    assert.strictEqual(largeBuffer.length, LARGE_FILE_CONTENT.length)
+    assert.strictEqual(
+      fs.readFileSync('/large.txt', 'utf8'),
+      LARGE_FILE_CONTENT,
+    )
+    const entries = fs.readdirSync('/large-dir', { withFileTypes: true })
+    assert.strictEqual(entries.length, LARGE_DIR_FILES)
+    assert.ok(entries.every((entry) => entry.isFile()))
+    assert.strictEqual(fs.readdirSync('/large-dir').length, LARGE_DIR_FILES)
+    // large error payloads
+    const bigError = fs.__bigError__()
+    assert.throws(
+      () => fs.__bigThrow__(),
+      (err) => err instanceof Error && err.message.length === 64 * 1024,
+    )
+    assert.strictEqual(bigError.length, 64 * 1024)
+    // small calls still work after a large one
+    assert.strictEqual(fs.readFileSync('/test.txt', 'utf8'), 'test')
+
     postMessage('pass')
   }
 })
