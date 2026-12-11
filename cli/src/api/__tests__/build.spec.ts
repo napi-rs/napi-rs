@@ -5258,6 +5258,24 @@ posixOnly(
   },
 )
 
+/** Opens `fifoPath` for writing once another party has it open for reading. */
+async function openFifoOnceRead(fifoPath: string) {
+  const deadline = Date.now() + 60_000
+  while (true) {
+    try {
+      return await open(fifoPath, constants.O_WRONLY | constants.O_NONBLOCK)
+    } catch (error) {
+      if (
+        (error as NodeJS.ErrnoException).code !== 'ENXIO' ||
+        Date.now() > deadline
+      ) {
+        throw error
+      }
+      await new Promise((resolveDelay) => setTimeout(resolveDelay, 10))
+    }
+  }
+}
+
 posixOnly(
   'a build through a symlinked cwd writes the real tree and reports the requested spelling',
   async (t) => {
@@ -5296,6 +5314,86 @@ posixOnly(
       await readFile(join(release, 'dist', artifactName), 'utf8'),
       'fake artifact',
     )
+  },
+)
+
+posixOnly(
+  'a build through a symlinked cwd resolves a dts outside the output directory from the requested spelling',
+  async (t) => {
+    const { tmpDir } = t.context
+    const release = join(tmpDir, 'releases', 'a')
+    const current = join(tmpDir, 'current')
+    await mkdir(release, { recursive: true })
+    await symlink(release, current, 'dir')
+    t.context.projectDir = current
+    const shim = await setupRecordingCargoProject(
+      t,
+      'external_dts',
+      'external-dts',
+    )
+    // A local `napi-derive` stub with `type-def` enables declaration output.
+    const deriveStubDir = join(current, 'napi-derive-stub')
+    await mkdir(join(deriveStubDir, 'src'), { recursive: true })
+    await writeFile(
+      join(deriveStubDir, 'Cargo.toml'),
+      `[package]
+name = "napi-derive"
+version = "3.0.0"
+edition = "2021"
+
+[features]
+default = ["type-def"]
+type-def = []
+`,
+    )
+    await writeFile(join(deriveStubDir, 'src', 'lib.rs'), '')
+    const cargoTomlPath = join(current, 'Cargo.toml')
+    await writeFile(
+      cargoTomlPath,
+      `${await readFile(cargoTomlPath, 'utf8')}
+[dependencies]
+napi-derive = { path = "napi-derive-stub" }
+`,
+    )
+    // Emit one type so the declaration has content and is reported.
+    const cargoPath = join(current, 'bin', 'cargo')
+    await writeFile(
+      cargoPath,
+      (await readFile(cargoPath, 'utf8')).replace(
+        /\nexit 0\n$/,
+        `\nif [ -n "$NAPI_TYPE_DEF_TMP_FOLDER" ]; then
+  mkdir -p "$NAPI_TYPE_DEF_TMP_FOLDER"
+  printf '%s\\n' '{"kind":"fn","name":"sum","def":"function sum(a: number, b: number): number"}' > "$NAPI_TYPE_DEF_TMP_FOLDER/external_dts"
+fi
+exit 0
+`,
+      ),
+    )
+    const target = 'x86_64-unknown-linux-gnu'
+    const targetDir = join(tmpDir, 'cargo-target')
+    const artifactDir = join(targetDir, target, 'release')
+    await mkdir(artifactDir, { recursive: true })
+    await writeFile(join(artifactDir, 'libexternal_dts.so'), 'fake artifact')
+
+    let outputs
+    try {
+      outputs = await (
+        await shim.run({ target, targetDir, dts: '../../types/index.d.ts' })
+      ).task
+    } finally {
+      shim.restoreEnv()
+    }
+
+    // `current/dist/../../types` is `<tmp>/types`, as it was before the output
+    // directory was pinned to its canonical path.
+    const dtsPath = join(tmpDir, 'types', 'index.d.ts')
+    t.true(outputs.some((output) => output.path === dtsPath))
+    t.true(
+      (await readFile(dtsPath, 'utf8')).includes(
+        'export declare function sum(a: number, b: number): number',
+      ),
+    )
+    t.false(existsSync(join(tmpDir, 'releases', 'types')))
   },
 )
 
@@ -5341,26 +5439,7 @@ posixOnly(
           buildError = error
         },
       )
-      const writer = await (async () => {
-        const deadline = Date.now() + 60_000
-        while (true) {
-          try {
-            // Succeeds only once the build has the FIFO open for reading.
-            return await open(
-              fifoPath,
-              constants.O_WRONLY | constants.O_NONBLOCK,
-            )
-          } catch (error) {
-            if (
-              (error as NodeJS.ErrnoException).code !== 'ENXIO' ||
-              Date.now() > deadline
-            ) {
-              throw error
-            }
-            await new Promise((resolveDelay) => setTimeout(resolveDelay, 10))
-          }
-        }
-      })()
+      const writer = await openFifoOnceRead(fifoPath)
       await unlink(fifoPath)
       await symlink(releaseB, `${current}.next`, 'dir')
       await rename(`${current}.next`, current)
@@ -5382,6 +5461,62 @@ posixOnly(
     )
     t.deepEqual(await readdir(releaseB), ['dist'])
     t.deepEqual(await readdir(join(releaseB, 'dist')), [])
+  },
+)
+
+posixOnly(
+  'a build reports the paths it wrote when an unlocked symlink to its output directory is retargeted mid-build',
+  async (t) => {
+    const { tmpDir, projectDir } = t.context
+    const outA = join(tmpDir, 'outputs', 'a')
+    const outB = join(tmpDir, 'outputs', 'b')
+    await mkdir(outA, { recursive: true })
+    await mkdir(outB, { recursive: true })
+    const shim = await setupRecordingCargoProject(
+      t,
+      'retarget_output',
+      'retarget-output',
+    )
+    // `dist` leads out of the package root, so the reconciliation lock holds
+    // no identity for it.
+    const dist = join(projectDir, 'dist')
+    await symlink(outA, dist, 'dir')
+    const target = 'x86_64-unknown-linux-gnu'
+    const targetDir = join(tmpDir, 'cargo-target')
+    const artifactDir = join(targetDir, target, 'release')
+    await mkdir(artifactDir, { recursive: true })
+    await writeFile(join(artifactDir, 'libretarget_output.so'), 'fake artifact')
+
+    // Park the build on a FIFO it reads once the output directory is pinned.
+    const fifoPath = join(outA, 'retarget-output.wasi.cjs')
+    t.is(spawnSync('mkfifo', [fifoPath]).status, 0)
+
+    let outputs
+    try {
+      const build = (await shim.run({ target, targetDir })).task.then(
+        (result) => {
+          outputs = result
+        },
+      )
+      const writer = await openFifoOnceRead(fifoPath)
+      await unlink(fifoPath)
+      await symlink(outB, `${dist}.next`, 'dir')
+      await rename(`${dist}.next`, dist)
+      await writer.close()
+      await build
+    } finally {
+      shim.restoreEnv()
+    }
+
+    // `dist/…` now resolves into `b`, which holds nothing, so the build
+    // returns the paths it wrote in `a`.
+    const artifactPath = join(
+      await realpath(outA),
+      'retarget-output.linux-x64-gnu.node',
+    )
+    t.deepEqual(outputs, [{ kind: 'node', path: artifactPath }])
+    t.is(await readFile(artifactPath, 'utf8'), 'fake artifact')
+    t.deepEqual(await readdir(outB), [])
   },
 )
 
