@@ -5548,6 +5548,20 @@ try {
   }
 })
 
+test('binding loads a compressed build with a plain require (the stub self-loads)', (t) => {
+  // --compress no longer changes the binding: the built .node is a self-loading
+  // stub, so the generated loader requires it directly — no inlined JS decoder.
+  const code = createCjsBinding('test', '@scope/test', ['sum'])
+  t.false(
+    code.includes('__napiLoadCompressed'),
+    'no inlined JS decompressor — the stub decodes itself',
+  )
+  t.false(code.includes('brotliDecompressSync'))
+  t.true(
+    code.includes(`require('./test.darwin-arm64.node')`),
+    'loads the .node with a plain require',
+  )
+})
 test('stripSemverBuildMetadata ignores SemVer 2.0 build metadata', (t) => {
   t.is(stripSemverBuildMetadata('1.2.3-rc.1+commit.abc'), '1.2.3-rc.1')
   t.is(stripSemverBuildMetadata('1.2.3+20130313144700'), '1.2.3')
