@@ -328,4 +328,14 @@ export default defineConfig([
       },
     ],
   },
+  {
+    // `@tybys/wasm-util` 0.11.0 is ESM-only; the CommonJS runtime entry
+    // re-exports `WASI` from this bundle instead of requiring the package.
+    input: './wasm-util.js',
+    output: {
+      format: 'commonjs',
+      exports: 'named',
+      file: './dist/wasm-util.cjs',
+    },
+  },
 ])

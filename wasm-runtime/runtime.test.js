@@ -100,6 +100,18 @@ export const createOnMessage = () => 'on-message-${generation}'
 }
 `,
     ),
+    // `runtime.cjs` re-exports WASI from the build-time bundle of
+    // `@tybys/wasm-util` instead of requiring the package, so fake the
+    // bundled copy the same way the fake package covers the ESM entries.
+    writeFile(
+      join(fixtureDirectory, 'dist', 'wasm-util.cjs'),
+      `module.exports = {
+  WASI: class WASI {
+    static generation = '${generation}'
+  },
+}
+`,
+    ),
   ])
 
   const unavailablePluginExport =

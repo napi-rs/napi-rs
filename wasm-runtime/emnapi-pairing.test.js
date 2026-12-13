@@ -158,6 +158,10 @@ const writeRuntimePackage = async (nodeModules) => {
       'module.exports = { createFsProxy() {}, createOnMessage() {} }\n',
     ),
     writeFile(
+      join(runtimePackage, 'dist', 'wasm-util.cjs'),
+      'module.exports = { WASI: class WASI {} }\n',
+    ),
+    writeFile(
       join(nodeModules, '@tybys', 'wasm-util', 'index.js'),
       'module.exports = { WASI: class WASI {} }\n',
     ),
