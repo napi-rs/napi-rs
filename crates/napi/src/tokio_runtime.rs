@@ -1301,14 +1301,7 @@ pub fn try_register_async_runtime<R: AsyncRuntime>(runtime: R) -> Result<()> {
 }
 
 #[cfg(all(feature = "tokio_rt", not(feature = "noop")))]
-#[cfg_attr(
-  all(
-    target_os = "emscripten",
-    tokio_unstable,
-    napi_unstable_emscripten_tokio
-  ),
-  allow(dead_code)
-)]
+#[cfg_attr(napi_emscripten_hosted_tokio, allow(dead_code))]
 fn create_runtime() -> Runtime {
   // `RT` is process-global and environment teardown joins its worker threads
   // only for a bounded time (see `shutdown_tokio_runtime`), so a worker that is
@@ -1357,9 +1350,7 @@ fn create_runtime() -> Runtime {
 #[cfg(all(
   feature = "tokio_rt",
   not(feature = "noop"),
-  target_os = "emscripten",
-  tokio_unstable,
-  napi_unstable_emscripten_tokio,
+  napi_emscripten_hosted_tokio,
   target_feature = "atomics"
 ))]
 compile_error!(
@@ -1392,9 +1383,7 @@ compile_error!(
 #[cfg(all(
   feature = "tokio_rt",
   not(feature = "noop"),
-  target_os = "emscripten",
-  tokio_unstable,
-  napi_unstable_emscripten_tokio,
+  napi_emscripten_hosted_tokio,
   not(target_feature = "atomics")
 ))]
 mod emscripten_hosted_tokio {
@@ -1947,9 +1936,7 @@ mod emscripten_hosted_tokio {
 #[cfg(all(
   feature = "tokio_rt",
   not(feature = "noop"),
-  target_os = "emscripten",
-  tokio_unstable,
-  napi_unstable_emscripten_tokio,
+  napi_emscripten_hosted_tokio,
   not(target_feature = "atomics")
 ))]
 #[doc(hidden)]
@@ -1964,14 +1951,7 @@ pub use emscripten_hosted_tokio::EmscriptenEventLoop;
 static RT_CONSTRUCTED: AtomicBool = AtomicBool::new(false);
 
 #[cfg(all(feature = "tokio_rt", not(feature = "noop")))]
-#[cfg_attr(
-  all(
-    target_os = "emscripten",
-    tokio_unstable,
-    napi_unstable_emscripten_tokio
-  ),
-  allow(dead_code)
-)]
+#[cfg_attr(napi_emscripten_hosted_tokio, allow(dead_code))]
 static RT: LazyLock<RwLock<Option<Runtime>>> = LazyLock::new(|| {
   #[cfg(feature = "async-runtime")]
   RT_CONSTRUCTED.store(true, Ordering::SeqCst);
@@ -1984,14 +1964,7 @@ static RT: LazyLock<RwLock<Option<Runtime>>> = LazyLock::new(|| {
 /// module registration in a new `worker_threads` env deadlocks: [`block_on`] holds the read lock
 /// while its future waits for that env, and the write lock waits for [`block_on`].
 #[cfg(all(feature = "tokio_rt", not(feature = "noop")))]
-#[cfg_attr(
-  all(
-    target_os = "emscripten",
-    tokio_unstable,
-    napi_unstable_emscripten_tokio
-  ),
-  allow(dead_code)
-)]
+#[cfg_attr(napi_emscripten_hosted_tokio, allow(dead_code))]
 fn fill_empty_tokio_runtime() {
   if RT.read().map_or(true, |rt| rt.is_none()) {
     if let Ok(mut rt) = RT.write() {
@@ -2042,11 +2015,7 @@ pub fn create_custom_tokio_runtime(rt: Runtime) {
 
   // The experimental hosted loop never uses `RT`, so a custom runtime has no
   // effect there. It is only stored so shutdown can release it.
-  #[cfg(all(
-    target_os = "emscripten",
-    tokio_unstable,
-    napi_unstable_emscripten_tokio
-  ))]
+  #[cfg(napi_emscripten_hosted_tokio)]
   {
     static WARNED: AtomicBool = AtomicBool::new(false);
     if !WARNED.swap(true, Ordering::Relaxed) {
@@ -2113,14 +2082,7 @@ pub fn start_async_runtime() {
   // (`EmscriptenEventLoop::current`): Tokio's `Builder` reads random bytes for
   // its seed, and workerd forbids random values in a Worker's global scope, so
   // starting it here would stop the module from loading at module scope.
-  #[cfg(all(
-    feature = "tokio_rt",
-    not(all(
-      target_os = "emscripten",
-      tokio_unstable,
-      napi_unstable_emscripten_tokio
-    ))
-  ))]
+  #[cfg(all(feature = "tokio_rt", not(napi_emscripten_hosted_tokio)))]
   fill_empty_tokio_runtime();
 }
 
@@ -2180,21 +2142,9 @@ pub fn shutdown_async_runtime() {
     #[cfg(feature = "tokio_rt")]
     return;
   }
-  #[cfg(all(
-    feature = "tokio_rt",
-    target_os = "emscripten",
-    tokio_unstable,
-    napi_unstable_emscripten_tokio
-  ))]
+  #[cfg(all(feature = "tokio_rt", napi_emscripten_hosted_tokio))]
   emscripten_hosted_tokio::shutdown();
-  #[cfg(all(
-    feature = "tokio_rt",
-    not(all(
-      target_os = "emscripten",
-      tokio_unstable,
-      napi_unstable_emscripten_tokio
-    ))
-  ))]
+  #[cfg(all(feature = "tokio_rt", not(napi_emscripten_hosted_tokio)))]
   if let Some(rt) = RT.write().ok().and_then(|mut rt| rt.take()) {
     shutdown_tokio_runtime(rt);
   }
@@ -2234,14 +2184,7 @@ const TOKIO_SHUTDOWN_JOIN_TIMEOUT: std::time::Duration = std::time::Duration::fr
 /// async code), so that case keeps the non-blocking `shutdown_background`. So does wasm, where
 /// the JavaScript thread must not block (see `napi_prepare_wasm_env_cleanup`).
 #[cfg(all(feature = "tokio_rt", not(feature = "noop")))]
-#[cfg_attr(
-  all(
-    target_os = "emscripten",
-    tokio_unstable,
-    napi_unstable_emscripten_tokio
-  ),
-  allow(dead_code)
-)]
+#[cfg_attr(napi_emscripten_hosted_tokio, allow(dead_code))]
 fn shutdown_tokio_runtime(rt: Runtime) {
   #[cfg(not(target_family = "wasm"))]
   if tokio::runtime::Handle::try_current().is_err() {
@@ -2264,12 +2207,7 @@ fn shutdown_tokio_runtime(rt: Runtime) {
 /// returned.
 #[cfg(all(feature = "async-runtime", not(feature = "noop")))]
 fn drain_tokio_peer_after_backend_shutdown() {
-  #[cfg(all(
-    feature = "tokio_rt",
-    target_os = "emscripten",
-    tokio_unstable,
-    napi_unstable_emscripten_tokio
-  ))]
+  #[cfg(all(feature = "tokio_rt", napi_emscripten_hosted_tokio))]
   emscripten_hosted_tokio::shutdown();
   // Gated on `RT_CONSTRUCTED` so this never forces a construction, preserving the "selecting a
   // custom backend never constructs Tokio" promise.
@@ -2319,21 +2257,9 @@ pub(crate) fn begin_shutdown_async_runtime() -> bool {
     // after the backend's teardown.
     return pending;
   }
-  #[cfg(all(
-    feature = "tokio_rt",
-    target_os = "emscripten",
-    tokio_unstable,
-    napi_unstable_emscripten_tokio
-  ))]
+  #[cfg(all(feature = "tokio_rt", napi_emscripten_hosted_tokio))]
   emscripten_hosted_tokio::shutdown();
-  #[cfg(all(
-    feature = "tokio_rt",
-    not(all(
-      target_os = "emscripten",
-      tokio_unstable,
-      napi_unstable_emscripten_tokio
-    ))
-  ))]
+  #[cfg(all(feature = "tokio_rt", not(napi_emscripten_hosted_tokio)))]
   if let Some(rt) = RT.write().ok().and_then(|mut rt| rt.take()) {
     rt.shutdown_background();
   }
@@ -2424,22 +2350,14 @@ where
   if wasm_env_disposing() {
     refuse_tokio_helper_during_wasm_env_disposal("spawn");
   }
-  #[cfg(all(
-    target_os = "emscripten",
-    tokio_unstable,
-    napi_unstable_emscripten_tokio
-  ))]
+  #[cfg(napi_emscripten_hosted_tokio)]
   {
     // `spawn_local` keeps the loop alive until the task ends, so work spawned
     // inside `EmscriptenEventLoop::enter` is not cancelled when the caller
     // drops the loop.
     emscripten_hosted_tokio::current().spawn_local(fut)
   }
-  #[cfg(not(all(
-    target_os = "emscripten",
-    tokio_unstable,
-    napi_unstable_emscripten_tokio
-  )))]
+  #[cfg(not(napi_emscripten_hosted_tokio))]
   RT.read()
     .ok()
     .and_then(|rt| rt.as_ref().map(|rt| rt.spawn(fut)))
@@ -2459,19 +2377,11 @@ pub fn block_on<F: Future>(fut: F) -> F::Output {
   if wasm_env_disposing() {
     refuse_tokio_helper_during_wasm_env_disposal("block_on");
   }
-  #[cfg(all(
-    target_os = "emscripten",
-    tokio_unstable,
-    napi_unstable_emscripten_tokio
-  ))]
+  #[cfg(napi_emscripten_hosted_tokio)]
   {
     emscripten_hosted_tokio::block_on(fut)
   }
-  #[cfg(not(all(
-    target_os = "emscripten",
-    tokio_unstable,
-    napi_unstable_emscripten_tokio
-  )))]
+  #[cfg(not(napi_emscripten_hosted_tokio))]
   RT.read()
     .ok()
     .and_then(|rt| rt.as_ref().map(|rt| rt.block_on(fut)))
@@ -2507,22 +2417,14 @@ where
     crate::on_thread_handoff();
     func()
   };
-  #[cfg(all(
-    target_os = "emscripten",
-    tokio_unstable,
-    napi_unstable_emscripten_tokio
-  ))]
+  #[cfg(napi_emscripten_hosted_tokio)]
   {
     // Tokio's blocking pool needs threads, which single-threaded Emscripten
     // does not have. Run the closure as a task instead: it blocks the loop
     // while it runs, the same trade-off Tokio makes for its own fs work there.
     emscripten_hosted_tokio::current().spawn_local(async move { func() })
   }
-  #[cfg(not(all(
-    target_os = "emscripten",
-    tokio_unstable,
-    napi_unstable_emscripten_tokio
-  )))]
+  #[cfg(not(napi_emscripten_hosted_tokio))]
   RT.read()
     .ok()
     .and_then(|rt| rt.as_ref().map(|rt| rt.spawn_blocking(func)))
@@ -2547,11 +2449,7 @@ pub fn within_runtime_if_available<F: FnOnce() -> T, T>(f: F) -> T {
   if wasm_env_disposing() {
     return f();
   }
-  #[cfg(all(
-    target_os = "emscripten",
-    tokio_unstable,
-    napi_unstable_emscripten_tokio
-  ))]
+  #[cfg(napi_emscripten_hosted_tokio)]
   {
     let handle = emscripten_hosted_tokio::current().handle();
     let rt_guard = handle.enter();
@@ -2559,11 +2457,7 @@ pub fn within_runtime_if_available<F: FnOnce() -> T, T>(f: F) -> T {
     drop(rt_guard);
     ret
   }
-  #[cfg(not(all(
-    target_os = "emscripten",
-    tokio_unstable,
-    napi_unstable_emscripten_tokio
-  )))]
+  #[cfg(not(napi_emscripten_hosted_tokio))]
   RT.read()
     .ok()
     .and_then(|rt| {
@@ -4040,11 +3934,7 @@ fn execute_erased_future(
     feature = "tokio_rt",
     any(
       all(target_family = "wasm", not(target_os = "emscripten"), tokio_unstable),
-      all(
-        target_os = "emscripten",
-        tokio_unstable,
-        napi_unstable_emscripten_tokio
-      ),
+      napi_emscripten_hosted_tokio,
       not(target_family = "wasm")
     )
   ))]
@@ -4054,11 +3944,7 @@ fn execute_erased_future(
     target_family = "wasm",
     not(any(
       all(not(target_os = "emscripten"), tokio_unstable),
-      all(
-        target_os = "emscripten",
-        tokio_unstable,
-        napi_unstable_emscripten_tokio
-      )
+      napi_emscripten_hosted_tokio
     ))
   ))]
   let deferred_for_threadless = deferred.clone();
@@ -4115,11 +4001,7 @@ fn execute_erased_future(
   {
     #[cfg(any(
       all(target_family = "wasm", not(target_os = "emscripten"), tokio_unstable),
-      all(
-        target_os = "emscripten",
-        tokio_unstable,
-        napi_unstable_emscripten_tokio
-      ),
+      napi_emscripten_hosted_tokio,
       not(target_family = "wasm")
     ))]
     async fn forward_join_panic<
@@ -4180,11 +4062,7 @@ fn execute_erased_future(
       drop(guard);
     }
 
-    #[cfg(all(
-      target_os = "emscripten",
-      tokio_unstable,
-      napi_unstable_emscripten_tokio
-    ))]
+    #[cfg(napi_emscripten_hosted_tokio)]
     {
       if wasm_env_disposing() {
         refuse_tokio_helper_during_wasm_env_disposal("spawn");
@@ -4203,11 +4081,7 @@ fn execute_erased_future(
       target_family = "wasm",
       not(any(
         all(not(target_os = "emscripten"), tokio_unstable),
-        all(
-          target_os = "emscripten",
-          tokio_unstable,
-          napi_unstable_emscripten_tokio
-        )
+        napi_emscripten_hosted_tokio
       ))
     ))]
     {
