@@ -8,10 +8,11 @@ test.after(() => {
 
 // wasm32-unknown-emscripten: a built-in Tokio `async fn` rejects without the
 // hosted event loop.
-const isEmscripten = Boolean(process.env.EMSCRIPTEN_TEST)
+const noTokioAsync =
+  Boolean(process.env.EMSCRIPTEN_TEST) && !process.env.EMSCRIPTEN_HOSTED_TOKIO
 
 test('[[InstanceRef]] should be hidden from enumeration', async (t) => {
-  if (isEmscripten) {
+  if (noTokioAsync) {
     t.pass()
     return
   }
@@ -62,7 +63,7 @@ test('[[InstanceRef]] should be hidden from enumeration', async (t) => {
 })
 
 test('[[InstanceRef]] should be non-writable and non-configurable', async (t) => {
-  if (isEmscripten) {
+  if (noTokioAsync) {
     t.pass()
     return
   }

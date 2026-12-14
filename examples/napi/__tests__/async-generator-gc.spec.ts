@@ -7,7 +7,7 @@ import { DelayedCounter, shutdownRuntime } from '../index.cjs'
 const test =
   process.platform === 'darwin' &&
   process.arch === 'arm64' &&
-  !process.env.EMSCRIPTEN_TEST
+  !(process.env.EMSCRIPTEN_TEST && !process.env.EMSCRIPTEN_HOSTED_TOKIO)
     ? ava
     : ava.skip
 

@@ -28,7 +28,8 @@ function run(kind: string) {
 
 // wasm32-unknown-emscripten: a built-in Tokio `async fn` rejects without the
 // hosted event loop.
-const isEmscripten = Boolean(process.env.EMSCRIPTEN_TEST)
+const noTokioAsync =
+  Boolean(process.env.EMSCRIPTEN_TEST) && !process.env.EMSCRIPTEN_HOSTED_TOKIO
 
 const OWN_ERROR = {
   settled: 'rejected',
@@ -40,7 +41,7 @@ const OWN_ERROR = {
 
 // The code is an own data property: an assignment ran the setter, and the promise stayed pending.
 test('a throwing setter on Error.prototype.code does not stop a rejection', (t) => {
-  if (isEmscripten) {
+  if (noTokioAsync) {
     t.pass()
     return
   }
@@ -67,7 +68,7 @@ test('an accessor key on Object.prototype does not leave a rejection pending', (
 
 // No `Error` is built around a value thrown during conversion, so the pollution cannot replace it.
 test('a value thrown while an async fn result is converted survives a polluted Object.prototype', (t) => {
-  if (isEmscripten) {
+  if (noTokioAsync) {
     t.pass()
     return
   }

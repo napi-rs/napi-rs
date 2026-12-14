@@ -34,6 +34,7 @@ const concurrency =
 // wasm32-unknown-emscripten has no threads, and a built-in Tokio `async fn`
 // rejects there without the hosted event loop.
 const isEmscripten = Boolean(process.env.EMSCRIPTEN_TEST)
+const noTokioAsync = isEmscripten && !process.env.EMSCRIPTEN_HOSTED_TOKIO
 
 test.after(() => {
   if (process.platform !== 'win32') {
@@ -68,7 +69,7 @@ test('should be able to require in worker thread', async (t) => {
 })
 
 test('custom GC works on worker_threads', async (t) => {
-  if (isEmscripten) {
+  if (noTokioAsync) {
     t.pass()
     return
   }
@@ -119,7 +120,7 @@ test('custom GC works on worker_threads', async (t) => {
 // (A) off-thread cross-isolate drop. buffer sub-worker: env:process.env + IMMEDIATE terminate
 // (F2/F3 owner-teardown stress). arraybuffer sub-worker: execArgv:[] + setTimeout(100) then terminate.
 test('custom GC cross-isolate off-thread drop (napi-rs#3357)', async (t) => {
-  if (isEmscripten) {
+  if (noTokioAsync) {
     t.pass()
     return
   }

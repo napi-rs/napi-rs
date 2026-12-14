@@ -1462,10 +1462,11 @@ jobs:
         env:
           NAPI_EMSCRIPTEN_EXNREF: '1'
       # The experimental hosted Tokio event loop needs tokio-rs/tokio#8479,
-      # which is not merged yet. Patch it in only for this check, so nothing
-      # in Cargo.toml changes. Last, because the patch rewrites Cargo.lock.
-      # The earlier steps locked the newest Tokio from crates.io, which would
-      # make Cargo ignore the older patched version, so resolve again.
+      # which is not merged yet. Patch it in only for these two steps, so
+      # nothing in Cargo.toml changes. Last, because the patch rewrites
+      # Cargo.lock. The earlier steps locked the newest Tokio from crates.io,
+      # which would make Cargo ignore the older patched version, so resolve
+      # again.
       - name: Type-check the hosted Tokio event loop (tracks tokio-rs/tokio#8479)
         continue-on-error: false
         run: |
@@ -1477,6 +1478,28 @@ jobs:
             -- -D warnings
         env:
           RUSTFLAGS: '--cfg tokio_unstable --cfg napi_unstable_emscripten_tokio'
+      # Rebuild examples/napi on the hosted loop and run the suite again.
+      # EMSCRIPTEN_HOSTED_TOKIO runs the tests that need a built-in Tokio
+      # `async fn`; the ones that need threads stay skipped.
+      - name: Test the hosted Tokio event loop
+        run: |
+          yarn workspace @examples/napi build --target wasm32-unknown-emscripten --release -- \
+            --config 'patch.crates-io.tokio.git="https://github.com/tokio-rs/tokio"' \
+            --config 'patch.crates-io.tokio.rev="d1b77258004521e72e41206314908bb55f7b8f3d"'
+          yarn workspace @examples/napi test -s \
+            --node-arguments=--import=./emscripten-test-setup.mjs \
+            '__tests__/**/*.spec.{ts,cts,js,cjs,mjs}' \
+            '!__tests__/wasi-binding-target-conflict.spec.ts' \
+            '!__tests__/wasi-eager-before-exit.spec.ts' \
+            '!__tests__/wasi-env-cleanup-export.spec.ts' \
+            '!__tests__/wasi-heap-sync-exports.spec.ts' \
+            '!__tests__/wasi-worker-termination.spec.ts'
+        env:
+          RUSTFLAGS: '--cfg tokio_unstable --cfg napi_unstable_emscripten_tokio'
+          WASI_TEST: 'true'
+          EMSCRIPTEN_TEST: 'true'
+          EMSCRIPTEN_HOSTED_TOKIO: 'true'
+          NODE_OPTIONS: '--max-old-space-size=8192'
 
   test-latest-bun:
     runs-on: ubuntu-latest

@@ -1362,7 +1362,8 @@ compile_error!(
 /// `--cfg=tokio_unstable --cfg=napi_unstable_emscripten_tokio`.
 ///
 /// Experimental: needs tokio-rs/tokio#8479 (a patched Tokio that provides
-/// `Builder::build_local_event_loop`). It is not covered by the main test run.
+/// `Builder::build_local_event_loop`). CI patches it in to run the
+/// `examples/napi` suite on this loop.
 ///
 /// The adapter attaches Tokio's host-driven `LocalEventLoop` directly to
 /// Emscripten's JavaScript host loop (`emscripten_epoll_listener_add`,
@@ -1773,7 +1774,7 @@ mod emscripten_hosted_tokio {
   /// A single-threaded Tokio [`LocalEventLoop`] hosted on Emscripten's
   /// JavaScript event loop, shared by its clones.
   ///
-  /// Experimental: needs tokio-rs/tokio#8479. Not covered by the main test run.
+  /// Experimental: needs tokio-rs/tokio#8479.
   ///
   /// Every `#[napi] async fn` root and every task started with
   /// [`EmscriptenEventLoop::spawn_local`], `napi::spawn`, or

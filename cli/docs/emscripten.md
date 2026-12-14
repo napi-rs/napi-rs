@@ -22,8 +22,9 @@ Compared to `wasm32-wasip1`, the Emscripten target provides:
   `std::env`.
 - **Single-threaded host-loop Tokio integration (experimental)** — optional
   hosted Tokio `LocalEventLoop` support. It needs a patched Tokio
-  (tokio-rs/tokio#8479, not merged yet) and is not covered by the main test
-  run. See [Async execution](#async-execution-on-emscripten).
+  (tokio-rs/tokio#8479, not merged yet), which CI patches in to run the
+  `examples/napi` suite on it. See
+  [Async execution](#async-execution-on-emscripten).
 - **Zero duplicate binding layers** — existing NAPI-RS crates keep the exact
   same `#[napi]` Rust API for native `.node` addons and WebAssembly builds.
 
@@ -192,8 +193,8 @@ does not know them (for example esbuild with `platform: 'browser'`) must mark
    This is the supported way to run `#[napi] async fn` on this target.
 3. **Hosted Tokio `LocalEventLoop` (experimental)**: needs a patched Tokio
    with `Builder::build_local_event_loop` (tokio-rs/tokio#8479, not merged
-   yet) and Emscripten 6.0.12+. It is not covered by the main test run; CI only
-   type-checks it. Set `"tokioHostedEventLoop": true` (or pass
+   yet) and Emscripten 6.0.12+. CI patches that Tokio in and runs the
+   `examples/napi` suite on the hosted loop. Set `"tokioHostedEventLoop": true` (or pass
    `--cfg=tokio_unstable --cfg=napi_unstable_emscripten_tokio` in rustflags).
    `napi` then attaches Tokio's `LocalEventLoop` to Emscripten's timers,
    immediates, keepalive and epoll readiness listeners, and detaches on

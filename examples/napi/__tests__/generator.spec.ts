@@ -20,7 +20,8 @@ test.after(() => {
 
 // wasm32-unknown-emscripten: a built-in Tokio `async fn` rejects without the
 // hosted event loop.
-const isEmscripten = Boolean(process.env.EMSCRIPTEN_TEST)
+const noTokioAsync =
+  Boolean(process.env.EMSCRIPTEN_TEST) && !process.env.EMSCRIPTEN_HOSTED_TOKIO
 
 for (const [index, factory] of [
   () => new Fib(),
@@ -145,7 +146,7 @@ test('generator subclasses should preserve the prototype chain', (t) => {
 
 // AsyncGenerator tests
 test('async generator should work with for-await-of', async (t) => {
-  if (isEmscripten) {
+  if (noTokioAsync) {
     t.pass()
     return
   }
@@ -166,7 +167,7 @@ test('async generator should work with for-await-of', async (t) => {
 })
 
 test('async generator should support next()', async (t) => {
-  if (isEmscripten) {
+  if (noTokioAsync) {
     t.pass()
     return
   }
@@ -184,7 +185,7 @@ test('async generator should support next()', async (t) => {
 })
 
 test('async generator should support return()', async (t) => {
-  if (isEmscripten) {
+  if (noTokioAsync) {
     t.pass()
     return
   }
@@ -201,7 +202,7 @@ test('async generator should support return()', async (t) => {
 })
 
 test('async generator should support throw()', async (t) => {
-  if (isEmscripten) {
+  if (noTokioAsync) {
     t.pass()
     return
   }
@@ -219,7 +220,7 @@ test('async generator should support throw()', async (t) => {
 })
 
 test('async generator throw() rejects with the identical value', async (t) => {
-  if (isEmscripten) {
+  if (noTokioAsync) {
     t.pass()
     return
   }
@@ -260,7 +261,7 @@ test('async generator throw() rejects with the identical value', async (t) => {
 
 // Truly async generator tests - these use actual async delays
 test('DelayedCounter should yield values with real async delays', async (t) => {
-  if (isEmscripten) {
+  if (noTokioAsync) {
     t.pass()
     return
   }
@@ -288,7 +289,7 @@ test('DelayedCounter should yield values with real async delays', async (t) => {
 })
 
 test('DelayedCounter should complete and return done:true', async (t) => {
-  if (isEmscripten) {
+  if (noTokioAsync) {
     t.pass()
     return
   }
@@ -311,7 +312,7 @@ test('DelayedCounter should complete and return done:true', async (t) => {
 })
 
 test('AsyncDataSource should yield string items with async delays', async (t) => {
-  if (isEmscripten) {
+  if (noTokioAsync) {
     t.pass()
     return
   }
@@ -339,7 +340,7 @@ test('AsyncDataSource should yield string items with async delays', async (t) =>
 })
 
 test('AsyncDataSource factory pattern should work', async (t) => {
-  if (isEmscripten) {
+  if (noTokioAsync) {
     t.pass()
     return
   }
@@ -379,7 +380,7 @@ async function drainDelayedCounter(
 }
 
 test('async generators should run concurrently', async (t) => {
-  if (isEmscripten) {
+  if (noTokioAsync) {
     t.pass()
     return
   }
@@ -553,7 +554,7 @@ test('sync generator argument and yield conversion errors throw bounded JS error
 })
 
 test('async generator argument conversion errors throw bounded JS errors without advancing', async (t) => {
-  if (isEmscripten) {
+  if (noTokioAsync) {
     t.pass()
     return
   }

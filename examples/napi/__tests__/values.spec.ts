@@ -401,6 +401,7 @@ const Napi4Test = Number(process.versions.napi) >= 4 ? test : test.skip
 // wasm32-unknown-emscripten has no threads, and a built-in Tokio `async fn`
 // rejects there without the hosted event loop.
 const isEmscripten = Boolean(process.env.EMSCRIPTEN_TEST)
+const noTokioAsync = isEmscripten && !process.env.EMSCRIPTEN_HOSTED_TOKIO
 
 test.after(() => {
   shutdownRuntime()
@@ -939,7 +940,7 @@ test('function call', async (t) => {
     '可乐',
   )
   t.is(ctx3.name, '可乐')
-  if (!isEmscripten) {
+  if (!noTokioAsync) {
     const cbSpy = spy()
     await createReferenceOnFunction(cbSpy)
     t.is(cbSpy.callCount, 1)
@@ -970,7 +971,7 @@ test('copy class is accepted by value', async (t) => {
   t.is(acceptCopyPointEither(new CopyPoint(2, 5)), 7)
   t.is(acceptCopyPointEither(42), 42)
   t.is(sumCopyPoints([new CopyPoint(1, 1), new CopyPoint(2, 3)]), 7)
-  if (!isEmscripten) {
+  if (!noTokioAsync) {
     t.is(await acceptCopyPointAsync(new CopyPoint(8, 1)), 9)
   }
   t.is(acceptManualCopyPoint(new ManualCopyPoint(5, 6)), 11)
@@ -1016,7 +1017,7 @@ test('copy class is accepted by value', async (t) => {
     readCopyPointFromCallback(() => new CopyPoint(10, 11)),
     21,
   )
-  if (!isEmscripten) {
+  if (!noTokioAsync) {
     t.is(
       await awaitCopyPointPromise(Promise.resolve(new CopyPoint(12, 13))),
       25,
@@ -1318,7 +1319,7 @@ test('define class', (t) => {
 })
 
 test('async self in class', async (t) => {
-  if (isEmscripten) {
+  if (noTokioAsync) {
     t.pass()
     return
   }
@@ -1352,7 +1353,7 @@ test('class factory', (t) => {
 })
 
 test('async class factory', async (t) => {
-  if (isEmscripten) {
+  if (noTokioAsync) {
     t.pass()
     return
   }
@@ -1437,7 +1438,7 @@ test('callback', (t) => {
 })
 
 Napi4Test('callback function return Promise', async (t) => {
-  if (isEmscripten) {
+  if (noTokioAsync) {
     t.pass()
     return
   }
@@ -1456,7 +1457,7 @@ Napi4Test('callback function return Promise', async (t) => {
 })
 
 Napi4Test('callback function return Promise and spawn', async (t) => {
-  if (isEmscripten) {
+  if (noTokioAsync) {
     t.pass()
     return
   }
@@ -1844,7 +1845,7 @@ test('Result', (t) => {
 })
 
 test('Async error with stack trace', async (t) => {
-  if (isEmscripten) {
+  if (noTokioAsync) {
     t.pass()
     return
   }
@@ -2536,7 +2537,7 @@ test('panic in async fn', async (t) => {
 })
 
 test('async move', async (t) => {
-  if (isEmscripten) {
+  if (noTokioAsync) {
     t.pass()
     return
   }
@@ -2544,7 +2545,7 @@ test('async move', async (t) => {
 })
 
 test('buffer passthrough', async (t) => {
-  if (isEmscripten) {
+  if (noTokioAsync) {
     t.pass()
     return
   }
@@ -2554,7 +2555,7 @@ test('buffer passthrough', async (t) => {
 })
 
 test('arraybuffer passthrough', async (t) => {
-  if (isEmscripten) {
+  if (noTokioAsync) {
     t.pass()
     return
   }
@@ -2585,7 +2586,7 @@ test('create arraybuffer with native', (t) => {
 })
 
 test('Uint8Array from String', async (t) => {
-  if (isEmscripten) {
+  if (noTokioAsync) {
     t.pass()
     return
   }
@@ -2653,7 +2654,7 @@ test('either4', (t) => {
 })
 
 test('either promise in either a', async (t) => {
-  if (isEmscripten) {
+  if (noTokioAsync) {
     t.pass()
     return
   }
@@ -3010,7 +3011,7 @@ Napi4Test('throw error from thread safe function fatal mode', (t) => {
 })
 
 Napi4Test('await Promise in rust', async (t) => {
-  if (isEmscripten) {
+  if (noTokioAsync) {
     t.pass()
     return
   }
@@ -3024,7 +3025,7 @@ Napi4Test('await Promise in rust', async (t) => {
 })
 
 Napi4Test('Promise should reject raw error in rust', async (t) => {
-  if (isEmscripten) {
+  if (noTokioAsync) {
     t.pass()
     return
   }
@@ -3035,7 +3036,7 @@ Napi4Test('Promise should reject raw error in rust', async (t) => {
 })
 
 Napi4Test('Promise rejection is captured without coercion', async (t) => {
-  if (isEmscripten) {
+  if (noTokioAsync) {
     t.pass()
     return
   }
@@ -3070,7 +3071,7 @@ Napi4Test('Promise rejection is captured without coercion', async (t) => {
 })
 
 Napi4Test('a `message` accessor is never invoked', async (t) => {
-  if (isEmscripten) {
+  if (noTokioAsync) {
     t.pass()
     return
   }
@@ -3145,7 +3146,7 @@ Napi4Test('a `message` accessor is never invoked', async (t) => {
 })
 
 Napi4Test('the `cause` chain survives the capture', async (t) => {
-  if (isEmscripten) {
+  if (noTokioAsync) {
     t.pass()
     return
   }
@@ -3303,7 +3304,7 @@ test('capture reads lone surrogates without re-validating UTF-8', (t) => {
 Napi4Test(
   'a rejected promise settles JavaScript with the identical value',
   async (t) => {
-    if (isEmscripten) {
+    if (noTokioAsync) {
       t.pass()
       return
     }
@@ -3379,7 +3380,7 @@ Napi4Test('call ThreadsafeFunction with callback', async (t) => {
 })
 
 Napi4Test('async call ThreadsafeFunction', async (t) => {
-  if (isEmscripten) {
+  if (noTokioAsync) {
     t.pass()
     return
   }
@@ -3445,7 +3446,7 @@ test('Throw from ThreadsafeFunction JavaScript callback', async (t) => {
 })
 
 test('a primitive thrown from a ThreadsafeFunction callback is delivered, not fatal', async (t) => {
-  if (isEmscripten) {
+  if (noTokioAsync) {
     t.pass()
     return
   }
@@ -3465,7 +3466,7 @@ test('a primitive thrown from a ThreadsafeFunction callback is delivered, not fa
 })
 
 test('a value thrown from a ThreadsafeFunction callback keeps its identity', async (t) => {
-  if (isEmscripten) {
+  if (noTokioAsync) {
     t.pass()
     return
   }
@@ -3596,7 +3597,7 @@ test('the JsError wrappers keep their subclass when there is nothing to reuse', 
 })
 
 test('call_async_catch catches throw from CalleeHandled=false ThreadsafeFunction', async (t) => {
-  if (isEmscripten) {
+  if (noTokioAsync) {
     t.pass()
     return
   }
@@ -3612,7 +3613,7 @@ test('call_async_catch catches throw from CalleeHandled=false ThreadsafeFunction
 })
 
 test('call_async_catch on CalleeHandled=true ThreadsafeFunction propagates throw', async (t) => {
-  if (isEmscripten) {
+  if (noTokioAsync) {
     t.pass()
     return
   }
@@ -3628,7 +3629,7 @@ test('call_async_catch on CalleeHandled=true ThreadsafeFunction propagates throw
 })
 
 test('call_async_catch preserves original JS exception object', async (t) => {
-  if (isEmscripten) {
+  if (noTokioAsync) {
     t.pass()
     return
   }
@@ -3650,7 +3651,7 @@ test('call_async_catch preserves original JS exception object', async (t) => {
 })
 
 test('a JS exception keeps its subclass, cause and own properties', async (t) => {
-  if (isEmscripten) {
+  if (noTokioAsync) {
     t.pass()
     return
   }
@@ -3682,7 +3683,7 @@ test('a JS exception keeps its subclass, cause and own properties', async (t) =>
 Napi4Test(
   'a rejected promise keeps its subclass, cause and own properties',
   async (t) => {
-    if (isEmscripten) {
+    if (noTokioAsync) {
       t.pass()
       return
     }
@@ -3822,7 +3823,7 @@ Napi4Test('accept ThreadsafeFunction tuple args', async (t) => {
 })
 
 Napi4Test('threadsafe function return Promise and await in Rust', async (t) => {
-  if (isEmscripten) {
+  if (noTokioAsync) {
     t.pass()
     return
   }
@@ -3854,7 +3855,7 @@ Napi4Test('threadsafe function return Promise and await in Rust', async (t) => {
 })
 
 Napi4Test('call async with unknown return value', async (t) => {
-  if (isEmscripten) {
+  if (noTokioAsync) {
     t.pass()
     return
   }
@@ -3916,7 +3917,7 @@ Napi4Test('build ThreadsafeFunction from Function', (t) => {
 })
 
 Napi4Test('promise in either', async (t) => {
-  if (isEmscripten) {
+  if (noTokioAsync) {
     t.pass()
     return
   }
@@ -4034,7 +4035,7 @@ test('get class from array', (t) => {
 })
 
 test('acceptStream', async (t) => {
-  if (isEmscripten) {
+  if (noTokioAsync) {
     t.pass()
     return
   }
@@ -4050,7 +4051,7 @@ test('acceptStream', async (t) => {
 })
 
 test('reading a stream that errors does not abort the process', async (t) => {
-  if (isEmscripten) {
+  if (noTokioAsync) {
     t.pass()
     return
   }
@@ -4077,7 +4078,7 @@ test('reading a stream that errors does not abort the process', async (t) => {
 })
 
 test('reading a stream whose read() throws synchronously does not abort the process', async (t) => {
-  if (isEmscripten) {
+  if (noTokioAsync) {
     t.pass()
     return
   }
@@ -4107,7 +4108,7 @@ test('reading a stream whose read() throws synchronously does not abort the proc
 })
 
 test('reading a stream that rejects with a throwing message getter does not abort or hang', async (t) => {
-  if (isEmscripten) {
+  if (noTokioAsync) {
     t.pass()
     return
   }
@@ -4133,7 +4134,7 @@ test('reading a stream that rejects with a throwing message getter does not abor
 })
 
 test('Reader::cancel cancels the source once and keeps the stream locked', async (t) => {
-  if (isEmscripten) {
+  if (noTokioAsync) {
     t.pass()
     return
   }
@@ -4175,7 +4176,7 @@ test('Reader::cancel cancels the source once and keeps the stream locked', async
 })
 
 test('Reader cancel handle settles a pending read and ends the reader', async (t) => {
-  if (isEmscripten) {
+  if (noTokioAsync) {
     t.pass()
     return
   }
@@ -4210,7 +4211,7 @@ test('Reader cancel handle settles a pending read and ends the reader', async (t
 })
 
 test('Reader::cancel returns an error when the cancel fails', async (t) => {
-  if (isEmscripten) {
+  if (noTokioAsync) {
     t.pass()
     return
   }
@@ -4237,7 +4238,7 @@ test('Reader::cancel returns an error when the cancel fails', async (t) => {
 })
 
 test('Reader::cancel on a reader without cancel() fails and read() still works', async (t) => {
-  if (isEmscripten) {
+  if (noTokioAsync) {
     t.pass()
     return
   }
@@ -4274,7 +4275,7 @@ function neverSettlingReader(cancel?: (reason: unknown) => unknown) {
 }
 
 test('Reader cancel wakes a pending next() even when the read never settles', async (t) => {
-  if (isEmscripten) {
+  if (noTokioAsync) {
     t.pass()
     return
   }
@@ -4309,7 +4310,7 @@ test('Reader cancel wakes a pending next() even when the read never settles', as
 })
 
 test('a kept cancel handle does not keep the waker of a finished reader', async (t) => {
-  if (isEmscripten) {
+  if (noTokioAsync) {
     t.pass()
     return
   }
@@ -4364,7 +4365,7 @@ test('a kept cancel handle does not keep the waker of a finished reader', async 
 })
 
 test('what reader.cancel() returns is followed like await', async (t) => {
-  if (isEmscripten) {
+  if (noTokioAsync) {
     t.pass()
     return
   }
@@ -4446,7 +4447,7 @@ test('what reader.cancel() returns is followed like await', async (t) => {
 })
 
 test('ReaderCancelHandle::cancel_on_js_thread runs the source cancel before it returns', async (t) => {
-  if (isEmscripten) {
+  if (noTokioAsync) {
     t.pass()
     return
   }
@@ -4496,7 +4497,7 @@ test('ReaderCancelHandle::cancel_on_js_thread runs the source cancel before it r
 })
 
 test('ReaderCancelHandle::cancel runs the source cancel later, even from the JS thread', async (t) => {
-  if (isEmscripten) {
+  if (noTokioAsync) {
     t.pass()
     return
   }
@@ -4527,7 +4528,7 @@ test('ReaderCancelHandle::cancel runs the source cancel later, even from the JS 
 })
 
 test('cancel_on_js_thread can be called again from inside the source cancel', async (t) => {
-  if (isEmscripten) {
+  if (noTokioAsync) {
     t.pass()
     return
   }
@@ -4550,7 +4551,7 @@ test('cancel_on_js_thread can be called again from inside the source cancel', as
 })
 
 test('cancel_on_js_thread after the stream ended or errored', async (t) => {
-  if (isEmscripten) {
+  if (noTokioAsync) {
     t.pass()
     return
   }
@@ -4585,7 +4586,7 @@ test('cancel_on_js_thread after the stream ended or errored', async (t) => {
 })
 
 test('cancel_on_js_thread on a custom reader throws at once and still ends the reader', async (t) => {
-  if (isEmscripten) {
+  if (noTokioAsync) {
     t.pass()
     return
   }
@@ -4709,7 +4710,7 @@ test('a queued cancel settles when its env is torn down before the call runs', a
 })
 
 test('ReadableStream::cancel cancels an unlocked stream and rejects on a locked one', async (t) => {
-  if (isEmscripten) {
+  if (noTokioAsync) {
     t.pass()
     return
   }
@@ -4879,7 +4880,7 @@ test('should be able to recursively hidden lifetime', async (t) => {
 })
 
 test('should be able to correct lifetime of spawn_future_lifetime', async (t) => {
-  if (isEmscripten) {
+  if (noTokioAsync) {
     t.pass()
     return
   }
