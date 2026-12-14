@@ -25,7 +25,10 @@ const {
   emnapiTSFNPlugin,
 } = require('./dist/emnapi-plugins.cjs')
 const ownRuntime = require('@emnapi/runtime')
-const { WASI } = require('@tybys/wasm-util')
+// `@tybys/wasm-util` 0.11.0 dropped its CommonJS build, so this entry uses
+// the copy bundled from it at build time (see `wasm-util.js`). The ESM
+// entries re-export the dependency directly.
+const { WASI } = require('./dist/wasm-util.cjs')
 
 const { createFsProxy, createOnMessage } = require('./dist/fs-proxy.cjs')
 
