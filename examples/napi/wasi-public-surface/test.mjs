@@ -272,11 +272,17 @@ async function runBrowserTest(consumerDir) {
   }
 }
 
-async function dispatchWorkerd(modules, consumerDir, pathname) {
+async function dispatchWorkerd(manifest, pathname) {
   const mf = new Miniflare({
-    compatibilityDate: '2026-06-01',
-    modulesRoot: consumerDir,
-    modules,
+    workers: [
+      {
+        config: {
+          name: 'main',
+          compatibilityDate: '2026-06-01',
+          manifest,
+        },
+      },
+    ],
   })
 
   try {
@@ -342,18 +348,24 @@ async function runWorkerdTests(
     'bundle must resolve the transitive flavor workerd loader',
   )
 
-  const modules = [
-    {
-      type: 'ESModule',
-      path: bundlePath,
+  // Miniflare 5 takes a module manifest; each module is keyed by its path
+  // relative to `modulesRoot` and must carry its contents.
+  const moduleName = (path) => relative(consumerDir, path).split(sep).join('/')
+  const manifest = {
+    mainModule: moduleName(bundlePath),
+    modulesRoot: consumerDir,
+    modules: {
+      [moduleName(bundlePath)]: {
+        type: 'esm',
+        contents: await readFile(bundlePath, 'utf8'),
+      },
+      [moduleName(compiledWasmPath)]: {
+        type: 'wasm',
+        contents: await readFile(publicWasmPath),
+      },
     },
-    {
-      type: 'CompiledWasm',
-      path: compiledWasmPath,
-      contents: await readFile(publicWasmPath),
-    },
-  ]
-  const lifecycle = await dispatchWorkerd(modules, consumerDir, '/lifecycle')
+  }
+  const lifecycle = await dispatchWorkerd(manifest, '/lifecycle')
   assert.equal(lifecycle.add, 42)
   assert.equal(lifecycle.output, 'Hello world')
   assert.equal(lifecycle.outputIsBuffer, true)
@@ -368,7 +380,7 @@ async function runWorkerdTests(
   assert.equal(lifecycle.hasGlobalBuffer, false)
   assert.equal(lifecycle.hasNodeProcess, false)
 
-  const growth = await dispatchWorkerd(modules, consumerDir, '/growth')
+  const growth = await dispatchWorkerd(manifest, '/growth')
   const initialMemoryBytes = initialPages * pageBytes
   assert.ok(
     growth.beforeBytes >= initialMemoryBytes &&
