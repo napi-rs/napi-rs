@@ -428,6 +428,16 @@ impl NativeBorrowStorage {
     })
   }
 
+  /// Record the exact source for lazy rooting if an async sink claims a lease.
+  fn record_sync(&mut self, guard: NativeBorrowGuard, env: sys::napi_env, value: sys::napi_value) {
+    if !value.is_null() {
+      self
+        .borrowed_values
+        .push(NativeBorrowedValue { env, value });
+    }
+    self.guards.push(guard);
+  }
+
   /// Upgrades the recorded borrowed values into `napi_ref` roots.
   ///
   /// Runs at lease-claim time — inside the same callback frame, on the JavaScript owner
@@ -1286,8 +1296,7 @@ pub unsafe fn register_native_borrow_with_value<T>(
   // On napi8 native the generated code checks the type tag, and this only
   // rejects the sentinel of a disposed `#[napi(disposable)]` instance.
   super::check_class_identity::<T>(value.cast(), super::class_identity::short_type_name::<T>)?;
-  let scope = current_native_borrow_scope()?;
-  unsafe { register_native_borrow_with_value_in_scope(scope, env, napi_val, value, mutable) }
+  unsafe { register_native_borrow_with_value_in_scope(env, napi_val, value, mutable) }
 }
 
 /// Registers a native borrow when a generated scope is active, while keeping legacy callbacks
@@ -1310,17 +1319,34 @@ pub(crate) unsafe fn register_legacy_native_borrow_with_value<T>(
   if current_native_borrow_scope_entry().is_none() {
     return Ok(());
   }
-  let scope = current_native_borrow_scope()?;
-  unsafe { register_native_borrow_with_value_in_scope(scope, env, napi_val, value, mutable) }
+  unsafe { register_native_borrow_with_value_in_scope(env, napi_val, value, mutable) }
 }
 
 unsafe fn register_native_borrow_with_value_in_scope<T>(
-  scope: SharedStorage,
   env: sys::napi_env,
   napi_val: sys::napi_value,
   value: *mut T,
   mutable: bool,
 ) -> Result<()> {
+  // Collecting synchronous scopes usually own their storage exclusively.
+  // The global borrow map still arbitrates every alias. Only the per-scope
+  // Arc clone and mutex lock can be skipped. Never call Node-API while
+  // borrowing the TLS stack, even when an async scope is uniquely owned.
+  let shared = NATIVE_BORROW_SCOPES.with(|scopes| {
+    let mut scopes = scopes.borrow_mut();
+    let Some(ScopeEntry::Collecting(slot)) = scopes.last_mut() else {
+      return Err(missing_native_borrow_scope_error());
+    };
+    let scope = slot.get_or_insert_with(new_storage);
+    if let Some(storage) = unique_storage(scope).filter(|storage| !storage.root_values) {
+      let guard = NativeBorrowGuard::acquire_with_env(env, value, native_borrow_kind(mutable))?;
+      storage.record_sync(guard, env, napi_val);
+      Ok(None)
+    } else {
+      Ok(Some(scope.clone()))
+    }
+  })?;
+  let Some(scope) = shared else { return Ok(()) };
   let guard = NativeBorrowGuard::acquire_with_env(env, value, native_borrow_kind(mutable))?;
   let mut storage = lock_storage(&scope);
   if storage.root_values {
@@ -1342,16 +1368,10 @@ unsafe fn register_native_borrow_with_value_in_scope<T>(
     }
     storage.capture_custom_gc(env);
     storage.roots.push(NativeBorrowRoot { env, reference });
-  } else if !napi_val.is_null() {
-    // Synchronous scopes only record the source value: the pair costs two stores and no
-    // napi call, and is upgraded into a real `napi_ref` root only if an async sink claims
-    // a lease on the deferred scope during return-value conversion.
-    storage.borrowed_values.push(NativeBorrowedValue {
-      env,
-      value: napi_val,
-    });
+    storage.guards.push(guard);
+  } else {
+    storage.record_sync(guard, env, napi_val);
   }
-  storage.guards.push(guard);
   Ok(())
 }
 
@@ -2267,6 +2287,40 @@ mod tests {
 
   /// A recorded source value; synchronous scopes never dereference it.
   const FAKE_NAPI_VALUE: sys::napi_value = 0x1000usize as sys::napi_value;
+
+  #[test]
+  fn sync_borrows_record_only_successful_registrations() {
+    let env = 0x2000usize as sys::napi_env;
+    let other = 0x3000usize as sys::napi_value;
+    let mut value = 1u32;
+    let scope = unsafe { NativeBorrowScope::new() };
+    // No lease is claimed, so the fake handles are only recorded.
+    let mut register = |source, mutable| unsafe {
+      register_native_borrow_with_value_in_scope(env, source, &mut value, mutable)
+    };
+
+    register(FAKE_NAPI_VALUE, false).unwrap();
+    assert!(register(other, true).is_err());
+
+    // Holding a second Arc switches registration to the locked path.
+    let shared = scope.collecting_storage();
+    register(other, false).unwrap();
+    assert!(register(FAKE_NAPI_VALUE, true).is_err());
+
+    let guard = defer_native_borrow_scope(scope, env);
+    {
+      let storage = lock_storage(&shared);
+      assert_eq!(storage.guards.len(), 2);
+      assert!(storage.roots.is_empty());
+      let sources = &storage.borrowed_values;
+      assert_eq!(sources.len(), 2);
+      assert_eq!((sources[0].env, sources[0].value), (env, FAKE_NAPI_VALUE));
+      assert_eq!((sources[1].env, sources[1].value), (env, other));
+    }
+    assert!(acquire_native_borrow(&mut value, true).is_err());
+    drop(guard);
+    assert!(acquire_native_borrow(&mut value, true).is_ok());
+  }
 
   #[test]
   fn storage_grown_by_a_large_batch_is_not_pooled() {
