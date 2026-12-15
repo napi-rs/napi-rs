@@ -128,13 +128,17 @@ fn new_storage() -> SharedStorage {
     .unwrap_or_default()
 }
 
-fn recycle_storage(mut storage: SharedStorage) {
-  let Some(inner) = Arc::get_mut(&mut storage) else {
+/// The pooled storage usually belongs only to this frame. Check uniqueness
+/// once for both close and recycle. A concurrent lease owns another Arc and
+/// must still synchronize with close through the mutex.
+fn close_and_recycle(mut storage: SharedStorage, env: Option<sys::napi_env>) {
+  let Some(inner) = unique_storage(&mut storage) else {
+    close_scope(&storage, env);
     return;
   };
-  let inner = inner
-    .get_mut()
-    .unwrap_or_else(std::sync::PoisonError::into_inner);
+  if let Some(work) = inner.close() {
+    finish_release_work(work, env.map_or(ReleaseMode::Abandon, ReleaseMode::LiveEnv));
+  }
   if !inner.guards.is_empty()
     || !inner.dispose_pins.is_empty()
     || !inner.roots.is_empty()
@@ -220,6 +224,14 @@ struct NativeBorrowRoot {
 struct NativeBorrowedValue {
   env: sys::napi_env,
   value: sys::napi_value,
+}
+
+fn unique_storage(storage: &mut SharedStorage) -> Option<&mut NativeBorrowStorage> {
+  Some(
+    Arc::get_mut(storage)?
+      .get_mut()
+      .unwrap_or_else(std::sync::PoisonError::into_inner),
+  )
 }
 
 fn lock_storage(storage: &Mutex<NativeBorrowStorage>) -> MutexGuard<'_, NativeBorrowStorage> {
@@ -368,6 +380,15 @@ fn release_roots_direct(
 }
 
 impl NativeBorrowStorage {
+  /// The last outstanding lease owns release if the scope closes first.
+  fn close(&mut self) -> Option<TakenReleaseWork> {
+    self.closed = true;
+    if self.open_leases != 0 {
+      return None;
+    }
+    self.take_release_work()
+  }
+
   /// Drains all guards, dispose pins, and roots while preserving `Vec` capacities
   /// for storage pooling. Every `NATIVE_BORROWS` shard lock is dropped before
   /// returning, and the caller MUST drop the `storage` lock before calling
@@ -488,18 +509,9 @@ impl NativeBorrowStorage {
 /// the env a settle path runs against (live, on the owner thread); `None` marks a drop
 /// on an unknown thread, which delegates or leaks the roots instead of calling napi.
 fn close_scope(storage: &Mutex<NativeBorrowStorage>, settle_env: Option<sys::napi_env>) {
-  let work = {
-    let mut storage = lock_storage(storage);
-    storage.closed = true;
-    if storage.open_leases != 0 {
-      // Outstanding leases own the release: the last one out performs it.
-      return;
-    }
-    let Some(work) = storage.take_release_work() else {
-      return;
-    };
-    work
-  };
+  // Drop the lock before a finalizer can re-enter.
+  let work = lock_storage(storage).close();
+  let Some(work) = work else { return };
   let mode = match settle_env {
     Some(env) => ReleaseMode::LiveEnv(env),
     None => ReleaseMode::Abandon,
@@ -513,19 +525,9 @@ fn close_scope(storage: &Mutex<NativeBorrowStorage>, settle_env: Option<sys::nap
 /// unref+delete directly instead of leaking on pre-napi4 builds, which have no
 /// custom-GC delegate to offload the release to.
 fn close_scope_in_frame(storage: &Mutex<NativeBorrowStorage>) {
-  let work = {
-    let mut storage = lock_storage(storage);
-    storage.closed = true;
-    if storage.open_leases != 0 {
-      // Defensive: a collecting scope should never hold a lease — claims happen only on
-      // deferred (finished) scopes.
-      return;
-    }
-    let Some(work) = storage.take_release_work() else {
-      return;
-    };
-    work
-  };
+  // Drop the lock before a finalizer can re-enter.
+  let work = lock_storage(storage).close();
+  let Some(work) = work else { return };
   finish_release_work(work, ReleaseMode::InFrame);
 }
 
@@ -811,11 +813,9 @@ impl NativeBorrowScope {
   #[doc(hidden)]
   pub fn release(mut self, env: sys::napi_env) {
     self.finish();
-    if let Some(storage) = &self.storage {
-      close_scope(storage, Some(env));
+    if let Some(storage) = self.storage.take() {
+      close_scope(&storage, Some(env));
     }
-    // The drop below runs `close_scope` again; it is idempotent (`closed` is already
-    // set and the storage is already drained).
   }
 }
 
@@ -841,11 +841,10 @@ impl FinishedNativeBorrowScope {
   /// With outstanding leases this only closes the scope; the last lease release
   /// performs the actual cleanup.
   #[doc(hidden)]
-  pub fn release(self, env: sys::napi_env) {
-    if let Some(storage) = &self.storage {
-      close_scope(storage, Some(env));
+  pub fn release(mut self, env: sys::napi_env) {
+    if let Some(storage) = self.storage.take() {
+      close_and_recycle(storage, Some(env));
     }
-    // The drop below closes again; `closed` is already set, so it is a no-op.
   }
 
   /// Drops the scope without an owner-thread release: the alias guards are released
@@ -859,17 +858,15 @@ impl FinishedNativeBorrowScope {
   /// runtime worker thread. Unref-ing roots requires the owner env on its own thread,
   /// so off-thread the only options are the custom-GC delegate or a leak.
   pub(crate) fn abandon(self) {
-    if let Some(storage) = &self.storage {
-      close_scope(storage, None);
-    }
+    // Drop closes and recycles exactly once, without a live env.
+    drop(self);
   }
 }
 
 impl Drop for FinishedNativeBorrowScope {
   fn drop(&mut self) {
     if let Some(storage) = self.storage.take() {
-      close_scope(&storage, None);
-      recycle_storage(storage);
+      close_and_recycle(storage, None);
     }
   }
 }
@@ -2301,6 +2298,23 @@ mod tests {
       scope.finish();
       drop(defer_native_borrow_scope(scope, ptr::null_mut()));
       assert_eq!(pooled_storages().len(), 1);
+    });
+  }
+
+  #[test]
+  fn explicit_release_recycles_finished_storage_once() {
+    on_fresh_thread(|| {
+      let mut value = 1u32;
+      let scope = unsafe { NativeBorrowScope::new() };
+      register_native_borrow(&mut value, false).unwrap();
+      let finished = scope.finish_sendable();
+      let storage = Arc::as_ptr(finished.storage.as_ref().unwrap());
+
+      finished.release(ptr::null_mut());
+
+      assert!(acquire_native_borrow(&mut value, true).is_ok());
+      assert_eq!(pooled_storages().len(), 1);
+      assert_eq!(Arc::as_ptr(&new_storage()), storage);
     });
   }
 
