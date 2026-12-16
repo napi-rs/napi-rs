@@ -177,13 +177,6 @@ export function wasiTargetHasThreads(
   return getWasiTarget(target)?.flavor === 'threads'
 }
 
-export function isEmscriptenTarget(
-  target: string | Pick<Target, 'triple'>,
-): boolean {
-  const triple = typeof target === 'string' ? target : target.triple
-  return triple === 'wasm32-unknown-emscripten'
-}
-
 /**
  * Whether an Emscripten `-sENVIRONMENT` list supports browser/worker execution
  * (as opposed to the default Node-only `'node'` build, which enables

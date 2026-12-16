@@ -3628,7 +3628,6 @@ class Builder {
       }
     }
 
-    const require = createRequire(import.meta.url)
     const emnapiPkgDir = dirname(require.resolve('emnapi/package.json'))
     const emnapiVersion: string = require('emnapi/package.json').version
     // emnapi 1.x's library_napi.js does not load in current emcc.

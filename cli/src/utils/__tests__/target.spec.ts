@@ -14,7 +14,6 @@ import {
   wasiSdkMajorVersion,
   AVAILABLE_TARGETS,
   NEW_PROJECT_TARGETS,
-  isEmscriptenTarget,
   isWasmTarget,
   wasiIsOnlyTarget,
   wasiLoaderSuffix,
@@ -304,9 +303,6 @@ posixOnly('returns null when the compiler cannot be run', (t) => {
 
 test('wasm32-unknown-emscripten is a wasm target with its own loader suffix', (t) => {
   const target = parseTriple('wasm32-unknown-emscripten')
-  t.true(isEmscriptenTarget(target))
-  t.true(isEmscriptenTarget('wasm32-unknown-emscripten'))
-  t.false(isEmscriptenTarget('wasm32-wasip1'))
   t.true(isWasmTarget(target))
   t.is(wasiLoaderSuffix(target.platformArchABI), 'emscripten')
   t.true(wasiIsOnlyTarget([target]))
