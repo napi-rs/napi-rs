@@ -33,7 +33,6 @@ const EMSCRIPTEN_LOADER_RESERVED_IDENTS = [
   '__drainEmscriptenWasmExports',
   '__instantiateWasmSource',
   '__loadEmscriptenModule',
-  '__wasmBytes',
   '__wasmUrl',
   '__emnapiContext',
   '__disposed',
@@ -46,11 +45,14 @@ const EMSCRIPTEN_LOADER_RESERVED_IDENTS = [
   '__napiDispose',
 ]
 
-// Replaces `emSetImmediate` when the glue found no `setImmediate` and no
-// window, and in workerd. One channel serves every call; each message runs the
-// oldest pending callback. The port listens only while a callback is pending,
-// so an idle channel does not keep a host such as Deno alive.
-const EMSCRIPTEN_SET_IMMEDIATE_FALLBACK = `if (!emSetImmediate || globalThis.navigator?.userAgent === 'Cloudflare-Workers') {
+// Replaces `emSetImmediate` when the host has no `setImmediate`, and in
+// workerd. One channel serves every call; each message runs the oldest pending
+// callback. The port listens only while a callback is pending, so an idle
+// channel does not keep a host such as Deno alive. The glue declares
+// `emClearImmediate` only when something clears an immediate, so declare it
+// here too; a repeated `var` changes nothing.
+const EMSCRIPTEN_SET_IMMEDIATE_FALLBACK = `var emClearImmediate
+if (!emSetImmediate || globalThis.navigator?.userAgent === 'Cloudflare-Workers') {
   const __siPending = new Map()
   let __siNextId = 1
   if (typeof MessageChannel === 'function') {
@@ -73,12 +75,10 @@ const EMSCRIPTEN_SET_IMMEDIATE_FALLBACK = `if (!emSetImmediate || globalThis.nav
       __siChannel.port2.postMessage(0)
       return id
     }
-    if (typeof emClearImmediate !== 'undefined') {
-      emClearImmediate = (id) => {
-        if (!__siPending.delete(id)) return false
-        if (__siPending.size === 0) __siListen(false)
-        return true
-      }
+    emClearImmediate = (id) => {
+      if (!__siPending.delete(id)) return false
+      if (__siPending.size === 0) __siListen(false)
+      return true
     }
   } else {
     emSetImmediate = (func) => {
@@ -89,14 +89,12 @@ const EMSCRIPTEN_SET_IMMEDIATE_FALLBACK = `if (!emSetImmediate || globalThis.nav
       }, 0))
       return id
     }
-    if (typeof emClearImmediate !== 'undefined') {
-      emClearImmediate = (id) => {
-        const handle = __siPending.get(id)
-        if (handle === undefined) return false
-        __siPending.delete(id)
-        clearTimeout(handle)
-        return true
-      }
+    emClearImmediate = (id) => {
+      const handle = __siPending.get(id)
+      if (handle === undefined) return false
+      __siPending.delete(id)
+      clearTimeout(handle)
+      return true
     }
   }
 }`
@@ -117,21 +115,30 @@ export function assertEmscriptenLoaderIdentsFree(idents: string[]): void {
 // Helpers shared by the eager and deferred loaders.
 const EMSCRIPTEN_LOADER_HELPERS = `const __EMSCRIPTEN_POLL_INTERVAL_MS = 1
 
-// workerd's \`setImmediate\` (with \`nodejs_compat\`) is a timer of about 0.2 ms,
-// so emnapi's threadsafe-function and async-work turns use a MessageChannel there.
+// emnapi runs threadsafe-function and async-work turns through \`setImmediate\`.
+// workerd's (with \`nodejs_compat\`) is a timer of about 0.2 ms, and without one
+// emnapi opens a new MessageChannel per call, so both use one channel per
+// instance, like the glue's immediates. The port listens only while a callback
+// is pending, so an idle channel does not keep a host such as Deno alive.
 function __emnapiContextOptions() {
   if (
-    globalThis.navigator?.userAgent !== 'Cloudflare-Workers' ||
+    (typeof globalThis.setImmediate === 'function' &&
+      globalThis.navigator?.userAgent !== 'Cloudflare-Workers') ||
     typeof globalThis.MessageChannel !== 'function'
   ) {
     return undefined
   }
   const queue = []
   const channel = new globalThis.MessageChannel()
-  channel.port1.onmessage = () => queue.shift()?.()
+  const run = () => {
+    const callback = queue.shift()
+    if (queue.length === 0) channel.port1.onmessage = null
+    callback?.()
+  }
   return {
     features: {
       setImmediate(callback, ...args) {
+        if (queue.length === 0) channel.port1.onmessage = run
         queue.push(() => callback(...args))
         channel.port2.postMessage(0)
       },
@@ -165,11 +172,16 @@ async function __drainEmscriptenWasmExports(emscriptenModule) {
     return
   }
   // A trapped instance never runs again, so it has nothing left to drain.
+  let trapped = false
   const call = (name) => {
+    if (trapped) {
+      return 0
+    }
     try {
       return hook(name)()
     } catch (error) {
       if (error instanceof globalThis.WebAssembly.RuntimeError) {
+        trapped = true
         return 0
       }
       throw error
@@ -264,11 +276,10 @@ export function patchEmscriptenGlueJs(
       "var _scriptName = import.meta.url || ''",
     )
 
-  // Emscripten's browser setImmediate fallback registers a capturing
-  // `addEventListener('message', ..., true)` + `postMessage('*', ...)` which
-  // only works on Window globals and throws in ServiceWorker/workerd
-  // runtimes when `setImmediate` is absent (e.g. without `nodejs_compat`).
-  // Scope the postMessage path to `globalThis.window` and fall back to a
+  // Without `setImmediate`, Emscripten's glue posts `message` events to a
+  // capturing listener on the global. That throws outside a window (workerd
+  // without `nodejs_compat`), and in a page the listener is never removed, so
+  // it keeps every disposed instance alive. Turn that branch off and use a
   // `MessageChannel` (or `setTimeout(..., 0)` without one), so
   // `emscripten_set_immediate` works everywhere. Browsers clamp nested
   // `setTimeout(..., 0)` calls to 4 ms, and workerd's `setImmediate` (with
@@ -279,11 +290,10 @@ export function patchEmscriptenGlueJs(
     const setImmediatePatches: Array<[RegExp, string]> = [
       [
         /\}\s*else if\s*\(\s*globalThis\.addEventListener\s*\)\s*\{/,
-        '} else if (globalThis.window && globalThis.addEventListener) {',
+        '} else if (false) {',
       ],
       [
         /setImmediateWrapped\.pending\s*=\s*new Map(?:\(\))?/,
-        // `emClearImmediate` may be removed by JSDCE when unused, so guard it.
         EMSCRIPTEN_SET_IMMEDIATE_FALLBACK +
           '\nsetImmediateWrapped.pending = new Map()',
       ],
@@ -363,8 +373,7 @@ ${asyncRuntimeImport}import __createEmscriptenModule from './${wasmFileStem}.mjs
 
 ${BINDING_TARGET_STAMP_HELPER}
 ${EMSCRIPTEN_LOADER_HELPERS}
-${wasmSetup}
-const __emnapiContext = new __EmnapiContext(__emnapiContextOptions())
+${wasmSetup}const __emnapiContext = new __EmnapiContext(__emnapiContextOptions())
 let __disposed = false
 let __disposePromise
 ${asyncRuntimeState}let __emscriptenModule
@@ -420,8 +429,13 @@ export function createEmscriptenNodeBinding(
     platformArchABI,
     asyncRuntime,
     extraImports: "import { readFileSync as __readFileSync } from 'node:fs'\n",
-    wasmSetup: `const __wasmBytes = __readFileSync(new URL('./${wasmFileStem}.wasm', import.meta.url))`,
-    instantiateExpr: `(imports) => WebAssembly.instantiate(__wasmBytes, imports)`,
+    wasmSetup: '',
+    // Read inside, so the bytes are not kept after instantiation.
+    instantiateExpr: `(imports) =>
+      WebAssembly.instantiate(
+        __readFileSync(new URL('./${wasmFileStem}.wasm', import.meta.url)),
+        imports,
+      )`,
   })
 }
 
@@ -437,7 +451,7 @@ export function createEmscriptenBrowserBinding(
     platformArchABI,
     asyncRuntime,
     extraImports: '',
-    wasmSetup: `const __wasmUrl = new URL('./${wasmFileStem}.wasm', import.meta.url)`,
+    wasmSetup: `const __wasmUrl = new URL('./${wasmFileStem}.wasm', import.meta.url)\n`,
     instantiateExpr: `async (imports) => {
     const response = await fetch(__wasmUrl)
     if (!response.ok) {
@@ -450,19 +464,16 @@ export function createEmscriptenBrowserBinding(
           (response.statusText || 'Unknown Status'),
       )
     }
-    if (typeof WebAssembly.instantiateStreaming !== 'function') {
-      return WebAssembly.instantiate(await response.arrayBuffer(), imports)
+    // Streaming needs this exact Content-Type. Checking it here, instead of
+    // keeping a clone of the response for a retry, does not buffer the body twice.
+    if (
+      typeof WebAssembly.instantiateStreaming === 'function' &&
+      response.headers.get('Content-Type')?.trim().toLowerCase() ===
+        'application/wasm'
+    ) {
+      return WebAssembly.instantiateStreaming(response, imports)
     }
-    const fallback = response.clone()
-    try {
-      return await WebAssembly.instantiateStreaming(response, imports)
-    } catch (error) {
-      // Only a wrong Content-Type (TypeError) falls back to bytes.
-      if (!(error instanceof TypeError)) {
-        throw error
-      }
-      return WebAssembly.instantiate(await fallback.arrayBuffer(), imports)
-    }
+    return WebAssembly.instantiate(await response.arrayBuffer(), imports)
   }`,
   })
 }
@@ -585,6 +596,7 @@ ${disposeAsyncRuntime('    ')}    try {
 
 let __singletonInstance
 let __singletonPromise
+let __singletonDisposal
 
 /**
  * Instantiate (or return the active singleton) Emscripten N-API binding from a
@@ -629,21 +641,29 @@ export function instantiate(wasmSource, moduleOverrides) {
 /**
  * Dispose the active singleton instance created by \`instantiate()\`.
  * Subsequent calls to \`instantiate()\` will create a fresh instance.
+ * A call while a disposal runs waits for it.
  */
 export async function dispose() {
   const pending = __singletonPromise
   const instance = __singletonInstance
   __singletonInstance = undefined
   __singletonPromise = undefined
-  if (instance) {
-    await instance.dispose()
-    return
+  if (instance || pending) {
+    const disposal = instance
+      ? instance.dispose()
+      : pending.then(
+          () => {},
+          () => {},
+        )
+    const settle = () => {
+      if (__singletonDisposal === disposal) {
+        __singletonDisposal = undefined
+      }
+    }
+    disposal.then(settle, settle)
+    __singletonDisposal = disposal
   }
-  if (pending) {
-    try {
-      await pending
-    } catch {}
-  }
+  await __singletonDisposal
 }
 `
 }

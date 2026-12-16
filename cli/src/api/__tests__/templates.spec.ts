@@ -7083,16 +7083,22 @@ test('patchEmscriptenGlueJs warns when a setImmediate anchor is missing', (t) =>
 })
 
 // Runs the patched scheduler choice of the glue in a fresh realm with the
-// given globals, and reports which `emSetImmediate` it picked.
-async function pickEmscriptenSetImmediate(globals: Record<string, unknown>) {
+// given globals, and reports which `emSetImmediate` it picked. Like the real
+// glue, it declares `emClearImmediate` and sets it only on the `setImmediate`
+// path, or leaves it out when nothing clears an immediate.
+async function pickEmscriptenSetImmediate(
+  globals: Record<string, unknown>,
+  declaresClear = true,
+) {
   const { runInNewContext } = await import('node:vm')
   const glue = patchEmscriptenGlueJs(
     [
       'var setImmediateWrapped = (func) => setImmediate(func);',
       'var emSetImmediate;',
-      'var emClearImmediate = () => false;',
+      ...(declaresClear ? ['var emClearImmediate;'] : []),
       'if (globalThis.setImmediate) {',
       '  emSetImmediate = setImmediateWrapped;',
+      '  emClearImmediate = () => false;',
       '} else if (globalThis.addEventListener) {',
       "  addEventListener('message', () => {}, true);",
       '};',
@@ -7113,15 +7119,30 @@ test('patched emscripten glue schedules immediates on a MessageChannel without s
   const node = await pickEmscriptenSetImmediate({ setImmediate })
   t.true(node.wrapped)
 
-  for (const globals of [
-    { MessageChannel },
-    {
-      MessageChannel,
-      setImmediate,
-      navigator: { userAgent: 'Cloudflare-Workers' },
-    },
-  ]) {
-    const picked = await pickEmscriptenSetImmediate(globals)
+  // A page never gets the glue's own `message` listener: it is never removed,
+  // so it would keep every disposed instance alive.
+  const pageListeners: unknown[] = []
+  for (const [globals, declaresClear] of [
+    [{ MessageChannel }, true],
+    [{ MessageChannel }, false],
+    [
+      {
+        MessageChannel,
+        window: {},
+        addEventListener: (...args: unknown[]) => pageListeners.push(args),
+      },
+      true,
+    ],
+    [
+      {
+        MessageChannel,
+        setImmediate,
+        navigator: { userAgent: 'Cloudflare-Workers' },
+      },
+      true,
+    ],
+  ] as const) {
+    const picked = await pickEmscriptenSetImmediate(globals, declaresClear)
     t.false(picked.wrapped)
     const order: string[] = []
     await new Promise<void>((resolve) => {
@@ -7136,11 +7157,13 @@ test('patched emscripten glue schedules immediates on a MessageChannel without s
     })
     t.deepEqual(order, ['a', 'b'])
   }
+  t.deepEqual(pageListeners, [])
 
   // Without a channel, it still works on timers.
   const timers = await pickEmscriptenSetImmediate({})
   t.false(timers.wrapped)
   await new Promise<void>((resolve) => timers.set(resolve))
+  t.true(timers.clear(timers.set(() => t.fail())))
 })
 
 /**
@@ -7245,5 +7268,70 @@ export default async function createModule() {
   ])
   clearTimeout(timer)
   t.is(result, 'disposed')
+  t.is(emnapiStub.destroyed, 1)
+})
+
+// After a trap the instance's state can be inconsistent, so the drain must not
+// enter it again, even though each call it makes would fail safely.
+test('deferred emscripten dispose stops calling into the instance after a trap', async (t) => {
+  const calls: string[] = []
+  ;(globalThis as any).__napiDemoCalls = calls
+  t.teardown(() => delete (globalThis as any).__napiDemoCalls)
+  const { mod, emnapiStub } = await importDeferredEmscriptenLoader(
+    t,
+    `const hook = (name, value) => () => (globalThis.__napiDemoCalls.push(name), value)
+export default async function createModule() {
+  return {
+    _napi_prepare_wasm_env_cleanup_begin() {
+      globalThis.__napiDemoCalls.push('begin')
+      throw new WebAssembly.RuntimeError('unreachable')
+    },
+    _napi_prepare_wasm_env_cleanup_finish: hook('finish', 0),
+    _napi_wasm_env_cleanup_pending: hook('env', 0),
+    _napi_wasm_async_work_pending: hook('async', 0),
+    _napi_wasm_cancel_pending_async_work: hook('cancel', 0),
+    _napi_wasm_runtime_work_pending: hook('runtime', 0),
+    emnapiInit() { return {} },
+  }
+}
+`,
+  )
+  const instance = await mod.createInstance(new Uint8Array([0, 1, 2, 3]))
+  await instance.dispose()
+  t.deepEqual(calls, ['async', 'begin'])
+  t.is(emnapiStub.destroyed, 1)
+})
+
+test('deferred emscripten dispose() called during a disposal waits for it', async (t) => {
+  const state = { pending: 1 }
+  ;(globalThis as any).__napiDemoState = state
+  t.teardown(() => delete (globalThis as any).__napiDemoState)
+  const { mod, emnapiStub } = await importDeferredEmscriptenLoader(
+    t,
+    `const hook = (value) => () => value
+export default async function createModule() {
+  return {
+    _napi_prepare_wasm_env_cleanup_begin: hook(1),
+    _napi_prepare_wasm_env_cleanup_finish: hook(0),
+    _napi_wasm_env_cleanup_pending: hook(0),
+    _napi_wasm_async_work_pending: hook(0),
+    _napi_wasm_cancel_pending_async_work: hook(0),
+    _napi_wasm_runtime_work_pending: () => globalThis.__napiDemoState.pending,
+    emnapiInit() { return {} },
+  }
+}
+`,
+  )
+  await mod.instantiate(new Uint8Array([0, 1, 2, 3]))
+  const settled: string[] = []
+  const first = mod.dispose().then(() => settled.push('first'))
+  const second = mod.dispose().then(() => settled.push('second'))
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  t.deepEqual(settled, [])
+  state.pending = 0
+  await Promise.all([first, second])
+  t.is(emnapiStub.destroyed, 1)
+  // Nothing is left to dispose afterwards.
+  await mod.dispose()
   t.is(emnapiStub.destroyed, 1)
 })
