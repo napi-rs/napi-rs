@@ -1675,13 +1675,7 @@ pub unsafe extern "C" fn napi_register_module_v1(
         // collected.
         let cleanup_cookie =
           ENV_CLEANUP_HOOK_COOKIE.fetch_add(1, Ordering::Relaxed) as *mut std::ffi::c_void;
-        #[cfg(any(not(target_family = "wasm"), target_os = "emscripten"))]
-        let status =
-          unsafe { sys::napi_add_env_cleanup_hook(env, Some(thread_cleanup), cleanup_cookie) };
-        // On WASI, `sys::` would import the symbol from the `env` wasm module; emnapi
-        // provides it under `napi` (see `crate::napi_add_env_cleanup_hook`). On
-        // Emscripten all emnapi JS library symbols live in `env`.
-        #[cfg(all(target_family = "wasm", not(target_os = "emscripten")))]
+        // Not `sys::`: see `crate::napi_add_env_cleanup_hook`.
         let status =
           unsafe { crate::napi_add_env_cleanup_hook(env, Some(thread_cleanup), cleanup_cookie) };
         check_status_or_throw!(env, status, "Failed to add env cleanup hook");

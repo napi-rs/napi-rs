@@ -1347,16 +1347,6 @@ fn create_runtime() -> Runtime {
   }
 }
 
-#[cfg(all(
-  feature = "tokio_rt",
-  not(feature = "noop"),
-  napi_emscripten_hosted_tokio,
-  target_feature = "atomics"
-))]
-compile_error!(
-  "`napi_unstable_emscripten_tokio` requires single-threaded Emscripten without `target_feature = \"atomics\"`"
-);
-
 /// Hosted Tokio `LocalEventLoop` integration for single-threaded
 /// `wasm32-unknown-emscripten` builds compiled with
 /// `--cfg=tokio_unstable --cfg=napi_unstable_emscripten_tokio`.
@@ -1384,8 +1374,7 @@ compile_error!(
 #[cfg(all(
   feature = "tokio_rt",
   not(feature = "noop"),
-  napi_emscripten_hosted_tokio,
-  not(target_feature = "atomics")
+  napi_emscripten_hosted_tokio
 ))]
 mod emscripten_hosted_tokio {
   use std::cell::{Cell, RefCell};
@@ -1937,8 +1926,7 @@ mod emscripten_hosted_tokio {
 #[cfg(all(
   feature = "tokio_rt",
   not(feature = "noop"),
-  napi_emscripten_hosted_tokio,
-  not(target_feature = "atomics")
+  napi_emscripten_hosted_tokio
 ))]
 #[doc(hidden)]
 pub use emscripten_hosted_tokio::EmscriptenEventLoop;

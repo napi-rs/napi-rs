@@ -91,6 +91,18 @@
 //! ```
 //!
 
+// The env cleanup hooks, as `crate::napi_add_env_cleanup_hook` and
+// `crate::napi_remove_env_cleanup_hook`. emnapi's WASI build provides them under
+// the `napi` wasm import module, where `sys::` would import them from `env` and
+// so reach a different implementation. Native and Emscripten builds (Emscripten
+// links every emnapi symbol into `env`) use `sys::`.
+#[cfg(all(
+  feature = "napi3",
+  any(not(target_family = "wasm"), target_os = "emscripten")
+))]
+#[allow(unused_imports)]
+use sys::{napi_add_env_cleanup_hook, napi_remove_env_cleanup_hook};
+
 #[cfg(all(
   target_family = "wasm",
   not(target_os = "emscripten"),
