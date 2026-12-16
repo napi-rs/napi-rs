@@ -187,7 +187,7 @@ async function __drainEmscriptenWasmExports(emscriptenModule) {
   }
   await drainAsyncWork()
   if (call('napi_prepare_wasm_env_cleanup_begin')) {
-    while (call('napi_wasm_runtime_work_pending') !== 0) {
+    while (call('napi_wasm_runtime_work_pending') > 0) {
       await sleep(0)
     }
   }

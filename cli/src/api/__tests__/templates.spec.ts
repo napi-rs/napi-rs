@@ -7143,10 +7143,15 @@ test('patched emscripten glue schedules immediates on a MessageChannel without s
   await new Promise<void>((resolve) => timers.set(resolve))
 })
 
-// No runtime lane reaches this: dispose() called while instantiate() reads the
-// caller's moduleOverrides must still destroy the context once.
-test('deferred emscripten instantiate cleans up if dispose() runs from a moduleOverrides getter', async (t) => {
-  const tmpDir = await mkdtemp(join(tmpdir(), 'napi-rs-emscripten-race-'))
+/**
+ * Import a deferred Emscripten loader whose glue is `glueSource`, with a
+ * stub `@emnapi/runtime` that counts `Context.destroy()` calls.
+ */
+async function importDeferredEmscriptenLoader(
+  t: ExecutionContext,
+  glueSource: string,
+) {
+  const tmpDir = await mkdtemp(join(tmpdir(), 'napi-rs-emscripten-deferred-'))
   t.teardown(() => rm(tmpDir, { recursive: true, force: true }))
   await writeFile(
     join(tmpDir, 'package.json'),
@@ -7166,10 +7171,7 @@ test('deferred emscripten instantiate cleans up if dispose() runs from a moduleO
     join(emnapiStubDir, 'index.js'),
     'export let destroyed = 0\nexport class Context {\n  destroy() {\n    destroyed += 1\n  }\n}\n',
   )
-  await writeFile(
-    join(tmpDir, 'demo.wasm32-emscripten.mjs'),
-    'export default async function createModule() {\n  return { wasmExports: {}, emnapiInit() { return { ok: true } } }\n}\n',
-  )
+  await writeFile(join(tmpDir, 'demo.wasm32-emscripten.mjs'), glueSource)
   const deferredPath = join(tmpDir, 'demo.emscripten-deferred.js')
   await writeFile(
     deferredPath,
@@ -7178,10 +7180,20 @@ test('deferred emscripten instantiate cleans up if dispose() runs from a moduleO
       'wasm32-emscripten',
     ),
   )
+  return {
+    mod: await import(pathToFileURL(deferredPath).href),
+    emnapiStub: await import(
+      pathToFileURL(join(emnapiStubDir, 'index.js')).href
+    ),
+  }
+}
 
-  const mod = await import(pathToFileURL(deferredPath).href)
-  const emnapiStub = await import(
-    pathToFileURL(join(emnapiStubDir, 'index.js')).href
+// No runtime lane reaches this: dispose() called while instantiate() reads the
+// caller's moduleOverrides must still destroy the context once.
+test('deferred emscripten instantiate cleans up if dispose() runs from a moduleOverrides getter', async (t) => {
+  const { mod, emnapiStub } = await importDeferredEmscriptenLoader(
+    t,
+    'export default async function createModule() {\n  return { wasmExports: {}, emnapiInit() { return { ok: true } } }\n}\n',
   )
   let disposePromise: Promise<void> | undefined
   const overrides = {
@@ -7195,5 +7207,43 @@ test('deferred emscripten instantiate cleans up if dispose() runs from a moduleO
     { message: /disposed during instantiation/ },
   )
   await disposePromise
+  t.is(emnapiStub.destroyed, 1)
+})
+
+// A host can guard the wasm exports so that, after a trap, every call returns
+// `undefined` instead of entering the broken instance (as `@rolldown/workerd`
+// does). A trap while dispose() waits for runtime work must still end the wait.
+test('deferred emscripten dispose finishes when the instance traps while it waits', async (t) => {
+  const { mod, emnapiStub } = await importDeferredEmscriptenLoader(
+    t,
+    `let trapped = false
+const hook = (value) => () => (trapped ? undefined : value)
+export default async function createModule() {
+  return {
+    _napi_prepare_wasm_env_cleanup_begin: hook(1),
+    _napi_prepare_wasm_env_cleanup_finish: hook(0),
+    _napi_wasm_env_cleanup_pending: hook(0),
+    _napi_wasm_async_work_pending: hook(0),
+    _napi_wasm_cancel_pending_async_work: hook(0),
+    _napi_wasm_runtime_work_pending() {
+      if (trapped) return undefined
+      trapped = true
+      return 1
+    },
+    emnapiInit() { return {} },
+  }
+}
+`,
+  )
+  const instance = await mod.createInstance(new Uint8Array([0, 1, 2, 3]))
+  let timer: NodeJS.Timeout | undefined
+  const result = await Promise.race([
+    instance.dispose().then(() => 'disposed'),
+    new Promise((resolve) => {
+      timer = setTimeout(resolve, 1000, 'still waiting')
+    }),
+  ])
+  clearTimeout(timer)
+  t.is(result, 'disposed')
   t.is(emnapiStub.destroyed, 1)
 })
