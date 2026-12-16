@@ -1953,7 +1953,7 @@ static RT: LazyLock<RwLock<Option<Runtime>>> = LazyLock::new(|| {
 /// module registration in a new `worker_threads` env deadlocks: [`block_on`] holds the read lock
 /// while its future waits for that env, and the write lock waits for [`block_on`].
 #[cfg(all(feature = "tokio_rt", not(feature = "noop")))]
-#[cfg_attr(napi_emscripten_hosted_tokio, allow(dead_code))]
+#[cfg_attr(target_os = "emscripten", allow(dead_code))]
 fn fill_empty_tokio_runtime() {
   if RT.read().map_or(true, |rt| rt.is_none()) {
     if let Ok(mut rt) = RT.write() {
@@ -2045,7 +2045,9 @@ pub fn start_async_runtime() {
   // loader's back — neither the custom backend (through `activate`) nor the built-in Tokio
   // runtime the teardown drained. See [`WASM_ENV_DISPOSING`]. Module registration releases the
   // latch before calling this, so a new environment still starts normally.
+  // On Emscripten without `async-runtime` nothing follows it.
   #[cfg(all(target_family = "wasm", not(feature = "noop")))]
+  #[allow(clippy::needless_return)]
   if wasm_env_disposing() {
     return;
   }
@@ -2067,11 +2069,12 @@ pub fn start_async_runtime() {
     #[cfg(feature = "tokio_rt")]
     return;
   }
-  // On Emscripten the hosted event loop starts on first use instead
-  // (`EmscriptenEventLoop::current`): Tokio's `Builder` reads random bytes for
-  // its seed, and workerd forbids random values in a Worker's global scope, so
-  // starting it here would stop the module from loading at module scope.
-  #[cfg(all(feature = "tokio_rt", not(napi_emscripten_hosted_tokio)))]
+  // On Emscripten, Tokio starts on first use instead (`RT`, or
+  // `EmscriptenEventLoop::current` for the hosted loop): its `Builder` reads
+  // random bytes for its seed, and workerd forbids random values in a Worker's
+  // global scope, so starting it here would stop the module from loading at
+  // module scope.
+  #[cfg(all(feature = "tokio_rt", not(target_os = "emscripten")))]
   fill_empty_tokio_runtime();
 }
 
