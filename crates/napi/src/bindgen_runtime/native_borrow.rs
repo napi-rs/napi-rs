@@ -128,13 +128,17 @@ fn new_storage() -> SharedStorage {
     .unwrap_or_default()
 }
 
-fn recycle_storage(mut storage: SharedStorage) {
-  let Some(inner) = Arc::get_mut(&mut storage) else {
+/// The pooled storage usually belongs only to this frame. Check uniqueness
+/// once for both close and recycle. A concurrent lease owns another Arc and
+/// must still synchronize with close through the mutex.
+fn close_and_recycle(mut storage: SharedStorage, env: Option<sys::napi_env>) {
+  let Some(inner) = unique_storage(&mut storage) else {
+    close_scope(&storage, env);
     return;
   };
-  let inner = inner
-    .get_mut()
-    .unwrap_or_else(std::sync::PoisonError::into_inner);
+  if let Some(work) = inner.close() {
+    finish_release_work(work, env.map_or(ReleaseMode::Abandon, ReleaseMode::LiveEnv));
+  }
   if !inner.guards.is_empty()
     || !inner.dispose_pins.is_empty()
     || !inner.roots.is_empty()
@@ -220,6 +224,14 @@ struct NativeBorrowRoot {
 struct NativeBorrowedValue {
   env: sys::napi_env,
   value: sys::napi_value,
+}
+
+fn unique_storage(storage: &mut SharedStorage) -> Option<&mut NativeBorrowStorage> {
+  Some(
+    Arc::get_mut(storage)?
+      .get_mut()
+      .unwrap_or_else(std::sync::PoisonError::into_inner),
+  )
 }
 
 fn lock_storage(storage: &Mutex<NativeBorrowStorage>) -> MutexGuard<'_, NativeBorrowStorage> {
@@ -368,6 +380,15 @@ fn release_roots_direct(
 }
 
 impl NativeBorrowStorage {
+  /// The last outstanding lease owns release if the scope closes first.
+  fn close(&mut self) -> Option<TakenReleaseWork> {
+    self.closed = true;
+    if self.open_leases != 0 {
+      return None;
+    }
+    self.take_release_work()
+  }
+
   /// Drains all guards, dispose pins, and roots while preserving `Vec` capacities
   /// for storage pooling. Every `NATIVE_BORROWS` shard lock is dropped before
   /// returning, and the caller MUST drop the `storage` lock before calling
@@ -405,6 +426,16 @@ impl NativeBorrowStorage {
       #[cfg(all(feature = "napi4", not(feature = "noop")))]
       custom_gc: self.custom_gc.clone(),
     })
+  }
+
+  /// Record the exact source for lazy rooting if an async sink claims a lease.
+  fn record_sync(&mut self, guard: NativeBorrowGuard, env: sys::napi_env, value: sys::napi_value) {
+    if !value.is_null() {
+      self
+        .borrowed_values
+        .push(NativeBorrowedValue { env, value });
+    }
+    self.guards.push(guard);
   }
 
   /// Upgrades the recorded borrowed values into `napi_ref` roots.
@@ -488,18 +519,9 @@ impl NativeBorrowStorage {
 /// the env a settle path runs against (live, on the owner thread); `None` marks a drop
 /// on an unknown thread, which delegates or leaks the roots instead of calling napi.
 fn close_scope(storage: &Mutex<NativeBorrowStorage>, settle_env: Option<sys::napi_env>) {
-  let work = {
-    let mut storage = lock_storage(storage);
-    storage.closed = true;
-    if storage.open_leases != 0 {
-      // Outstanding leases own the release: the last one out performs it.
-      return;
-    }
-    let Some(work) = storage.take_release_work() else {
-      return;
-    };
-    work
-  };
+  // Drop the lock before a finalizer can re-enter.
+  let work = lock_storage(storage).close();
+  let Some(work) = work else { return };
   let mode = match settle_env {
     Some(env) => ReleaseMode::LiveEnv(env),
     None => ReleaseMode::Abandon,
@@ -513,19 +535,9 @@ fn close_scope(storage: &Mutex<NativeBorrowStorage>, settle_env: Option<sys::nap
 /// unref+delete directly instead of leaking on pre-napi4 builds, which have no
 /// custom-GC delegate to offload the release to.
 fn close_scope_in_frame(storage: &Mutex<NativeBorrowStorage>) {
-  let work = {
-    let mut storage = lock_storage(storage);
-    storage.closed = true;
-    if storage.open_leases != 0 {
-      // Defensive: a collecting scope should never hold a lease — claims happen only on
-      // deferred (finished) scopes.
-      return;
-    }
-    let Some(work) = storage.take_release_work() else {
-      return;
-    };
-    work
-  };
+  // Drop the lock before a finalizer can re-enter.
+  let work = lock_storage(storage).close();
+  let Some(work) = work else { return };
   finish_release_work(work, ReleaseMode::InFrame);
 }
 
@@ -811,11 +823,9 @@ impl NativeBorrowScope {
   #[doc(hidden)]
   pub fn release(mut self, env: sys::napi_env) {
     self.finish();
-    if let Some(storage) = &self.storage {
-      close_scope(storage, Some(env));
+    if let Some(storage) = self.storage.take() {
+      close_scope(&storage, Some(env));
     }
-    // The drop below runs `close_scope` again; it is idempotent (`closed` is already
-    // set and the storage is already drained).
   }
 }
 
@@ -841,11 +851,10 @@ impl FinishedNativeBorrowScope {
   /// With outstanding leases this only closes the scope; the last lease release
   /// performs the actual cleanup.
   #[doc(hidden)]
-  pub fn release(self, env: sys::napi_env) {
-    if let Some(storage) = &self.storage {
-      close_scope(storage, Some(env));
+  pub fn release(mut self, env: sys::napi_env) {
+    if let Some(storage) = self.storage.take() {
+      close_and_recycle(storage, Some(env));
     }
-    // The drop below closes again; `closed` is already set, so it is a no-op.
   }
 
   /// Drops the scope without an owner-thread release: the alias guards are released
@@ -859,17 +868,15 @@ impl FinishedNativeBorrowScope {
   /// runtime worker thread. Unref-ing roots requires the owner env on its own thread,
   /// so off-thread the only options are the custom-GC delegate or a leak.
   pub(crate) fn abandon(self) {
-    if let Some(storage) = &self.storage {
-      close_scope(storage, None);
-    }
+    // Drop closes and recycles exactly once, without a live env.
+    drop(self);
   }
 }
 
 impl Drop for FinishedNativeBorrowScope {
   fn drop(&mut self) {
     if let Some(storage) = self.storage.take() {
-      close_scope(&storage, None);
-      recycle_storage(storage);
+      close_and_recycle(storage, None);
     }
   }
 }
@@ -1289,8 +1296,7 @@ pub unsafe fn register_native_borrow_with_value<T>(
   // On napi8 native the generated code checks the type tag, and this only
   // rejects the sentinel of a disposed `#[napi(disposable)]` instance.
   super::check_class_identity::<T>(value.cast(), super::class_identity::short_type_name::<T>)?;
-  let scope = current_native_borrow_scope()?;
-  unsafe { register_native_borrow_with_value_in_scope(scope, env, napi_val, value, mutable) }
+  unsafe { register_native_borrow_with_value_in_scope(env, napi_val, value, mutable) }
 }
 
 /// Registers a native borrow when a generated scope is active, while keeping legacy callbacks
@@ -1313,17 +1319,34 @@ pub(crate) unsafe fn register_legacy_native_borrow_with_value<T>(
   if current_native_borrow_scope_entry().is_none() {
     return Ok(());
   }
-  let scope = current_native_borrow_scope()?;
-  unsafe { register_native_borrow_with_value_in_scope(scope, env, napi_val, value, mutable) }
+  unsafe { register_native_borrow_with_value_in_scope(env, napi_val, value, mutable) }
 }
 
 unsafe fn register_native_borrow_with_value_in_scope<T>(
-  scope: SharedStorage,
   env: sys::napi_env,
   napi_val: sys::napi_value,
   value: *mut T,
   mutable: bool,
 ) -> Result<()> {
+  // Collecting synchronous scopes usually own their storage exclusively.
+  // The global borrow map still arbitrates every alias. Only the per-scope
+  // Arc clone and mutex lock can be skipped. Never call Node-API while
+  // borrowing the TLS stack, even when an async scope is uniquely owned.
+  let shared = NATIVE_BORROW_SCOPES.with(|scopes| {
+    let mut scopes = scopes.borrow_mut();
+    let Some(ScopeEntry::Collecting(slot)) = scopes.last_mut() else {
+      return Err(missing_native_borrow_scope_error());
+    };
+    let scope = slot.get_or_insert_with(new_storage);
+    if let Some(storage) = unique_storage(scope).filter(|storage| !storage.root_values) {
+      let guard = NativeBorrowGuard::acquire_with_env(env, value, native_borrow_kind(mutable))?;
+      storage.record_sync(guard, env, napi_val);
+      Ok(None)
+    } else {
+      Ok(Some(scope.clone()))
+    }
+  })?;
+  let Some(scope) = shared else { return Ok(()) };
   let guard = NativeBorrowGuard::acquire_with_env(env, value, native_borrow_kind(mutable))?;
   let mut storage = lock_storage(&scope);
   if storage.root_values {
@@ -1345,16 +1368,10 @@ unsafe fn register_native_borrow_with_value_in_scope<T>(
     }
     storage.capture_custom_gc(env);
     storage.roots.push(NativeBorrowRoot { env, reference });
-  } else if !napi_val.is_null() {
-    // Synchronous scopes only record the source value: the pair costs two stores and no
-    // napi call, and is upgraded into a real `napi_ref` root only if an async sink claims
-    // a lease on the deferred scope during return-value conversion.
-    storage.borrowed_values.push(NativeBorrowedValue {
-      env,
-      value: napi_val,
-    });
+    storage.guards.push(guard);
+  } else {
+    storage.record_sync(guard, env, napi_val);
   }
-  storage.guards.push(guard);
   Ok(())
 }
 
@@ -2272,6 +2289,40 @@ mod tests {
   const FAKE_NAPI_VALUE: sys::napi_value = 0x1000usize as sys::napi_value;
 
   #[test]
+  fn sync_borrows_record_only_successful_registrations() {
+    let env = 0x2000usize as sys::napi_env;
+    let other = 0x3000usize as sys::napi_value;
+    let mut value = 1u32;
+    let scope = unsafe { NativeBorrowScope::new() };
+    // No lease is claimed, so the fake handles are only recorded.
+    let mut register = |source, mutable| unsafe {
+      register_native_borrow_with_value_in_scope(env, source, &mut value, mutable)
+    };
+
+    register(FAKE_NAPI_VALUE, false).unwrap();
+    assert!(register(other, true).is_err());
+
+    // Holding a second Arc switches registration to the locked path.
+    let shared = scope.collecting_storage();
+    register(other, false).unwrap();
+    assert!(register(FAKE_NAPI_VALUE, true).is_err());
+
+    let guard = defer_native_borrow_scope(scope, env);
+    {
+      let storage = lock_storage(&shared);
+      assert_eq!(storage.guards.len(), 2);
+      assert!(storage.roots.is_empty());
+      let sources = &storage.borrowed_values;
+      assert_eq!(sources.len(), 2);
+      assert_eq!((sources[0].env, sources[0].value), (env, FAKE_NAPI_VALUE));
+      assert_eq!((sources[1].env, sources[1].value), (env, other));
+    }
+    assert!(acquire_native_borrow(&mut value, true).is_err());
+    drop(guard);
+    assert!(acquire_native_borrow(&mut value, true).is_ok());
+  }
+
+  #[test]
   fn storage_grown_by_a_large_batch_is_not_pooled() {
     on_fresh_thread(|| {
       let mut values = vec![0u32; NATIVE_BORROW_STORAGE_POOL_MAX_CAPACITY * 16];
@@ -2301,6 +2352,23 @@ mod tests {
       scope.finish();
       drop(defer_native_borrow_scope(scope, ptr::null_mut()));
       assert_eq!(pooled_storages().len(), 1);
+    });
+  }
+
+  #[test]
+  fn explicit_release_recycles_finished_storage_once() {
+    on_fresh_thread(|| {
+      let mut value = 1u32;
+      let scope = unsafe { NativeBorrowScope::new() };
+      register_native_borrow(&mut value, false).unwrap();
+      let finished = scope.finish_sendable();
+      let storage = Arc::as_ptr(finished.storage.as_ref().unwrap());
+
+      finished.release(ptr::null_mut());
+
+      assert!(acquire_native_borrow(&mut value, true).is_ok());
+      assert_eq!(pooled_storages().len(), 1);
+      assert_eq!(Arc::as_ptr(&new_storage()), storage);
     });
   }
 

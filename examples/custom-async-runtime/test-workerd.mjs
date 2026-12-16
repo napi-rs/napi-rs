@@ -411,20 +411,32 @@ try {
     'bundle must resolve the transitive flavor workerd loader',
   )
 
+  // Miniflare 5 takes a `workers` array; each module is keyed by its path
+  // relative to `modulesRoot` and must carry its contents.
+  const moduleName = (path) => relative(consumerDir, path).split(sep).join('/')
   for (const compatibilityFlags of compatibilityFlagSets) {
     mf = new Miniflare({
-      compatibilityDate: '2026-06-01',
-      compatibilityFlags,
-      modulesRoot: consumerDir,
-      modules: [
+      workers: [
         {
-          type: 'ESModule',
-          path: bundlePath,
-        },
-        {
-          type: 'CompiledWasm',
-          path: compiledWasmPath,
-          contents: await readFile(publicWasmPath),
+          config: {
+            name: 'main',
+            compatibilityDate: '2026-06-01',
+            compatibilityFlags,
+            manifest: {
+              mainModule: moduleName(bundlePath),
+              modulesRoot: consumerDir,
+              modules: {
+                [moduleName(bundlePath)]: {
+                  type: 'esm',
+                  contents: await readFile(bundlePath, 'utf8'),
+                },
+                [moduleName(compiledWasmPath)]: {
+                  type: 'wasm',
+                  contents: await readFile(publicWasmPath),
+                },
+              },
+            },
+          },
         },
       ],
     })
