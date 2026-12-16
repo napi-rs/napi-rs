@@ -23,7 +23,6 @@ const SINGLE_THREAD_STUB_MEMBERS: &[&str] = &["async_work.c.o", "threadsafe_func
 
 /// Optional wasm exports that `napi-rs` defines depending on enabled features.
 const OPTIONAL_EXPORTS: &[&str] = &[
-  "napi_prepare_wasm_env_cleanup",
   "napi_prepare_wasm_env_cleanup_begin",
   "napi_prepare_wasm_env_cleanup_finish",
   "napi_wasm_env_cleanup_pending",
@@ -39,18 +38,14 @@ fn env_var_non_empty(name: &str) -> Option<String> {
     .filter(|v| !v.is_empty())
 }
 
-fn env_flag_enabled(name: &str) -> bool {
-  matches!(
-    env_var_non_empty(name).as_deref(),
-    Some("1") | Some("true") | Some("TRUE") | Some("yes") | Some("YES")
-  )
-}
-
-fn env_flag_disabled(name: &str) -> bool {
-  matches!(
-    env_var_non_empty(name).as_deref(),
-    Some("0") | Some("false") | Some("FALSE") | Some("no") | Some("NO")
-  )
+/// A boolean env var: `1`, `true` or `yes` turn it on, `0`, `false` or `no`
+/// turn it off (any case). Anything else leaves it unset.
+fn env_flag(name: &str) -> Option<bool> {
+  match env_var_non_empty(name)?.to_ascii_lowercase().as_str() {
+    "1" | "true" | "yes" => Some(true),
+    "0" | "false" | "no" => Some(false),
+    _ => None,
+  }
 }
 
 fn environment_is_node_only(environment: &str) -> bool {
@@ -59,16 +54,6 @@ fn environment_is_node_only(environment: &str) -> bool {
     .map(str::trim)
     .filter(|entry| !entry.is_empty());
   matches!(entries.next(), Some("node")) && entries.next().is_none()
-}
-
-fn resolve_bool_flag(name: &str, default_value: bool) -> bool {
-  if env_flag_enabled(name) {
-    true
-  } else if env_flag_disabled(name) {
-    false
-  } else {
-    default_value
-  }
 }
 
 fn resolve_stack_size(option_bytes: Option<u32>) -> u32 {
@@ -272,6 +257,15 @@ fn find_renamed_identifier(source: &str) -> Option<&str> {
     })
 }
 
+/// Write `bytes` to `path` unless it already holds them, so an unchanged input
+/// does not make the next incremental build link again.
+fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<(), String> {
+  if fs::read(path).is_ok_and(|existing| existing == bytes) {
+    return Ok(());
+  }
+  fs::write(path, bytes).map_err(|e| format!("failed to write {}: {e}", path.display()))
+}
+
 fn prepare_emnapi_single_thread_objects(
   archive_path: &Path,
   out_dir: &Path,
@@ -289,15 +283,7 @@ fn prepare_emnapi_single_thread_objects(
       continue;
     }
     let obj_path = objs_dir.join(&name);
-    // Avoid rewriting unchanged object files so incremental rebuilds stay cached.
-    let needs_write = match fs::read(&obj_path) {
-      Ok(existing) => existing != bytes,
-      Err(_) => true,
-    };
-    if needs_write {
-      fs::write(&obj_path, &bytes)
-        .map_err(|e| format!("failed to write {}: {e}", obj_path.display()))?;
-    }
+    write_if_changed(&obj_path, &bytes)?;
     emitted.push(obj_path);
   }
   Ok(emitted)
@@ -314,13 +300,7 @@ fn prepare_sanitized_js_library(
   let js_dir = out_dir.join("emnapi-emscripten-js");
   fs::create_dir_all(&js_dir).map_err(|e| format!("failed to create {}: {e}", js_dir.display()))?;
   let dest = js_dir.join(file_name);
-  let needs_write = match fs::read_to_string(&dest) {
-    Ok(existing) => existing != sanitized,
-    Err(_) => true,
-  };
-  if needs_write {
-    fs::write(&dest, sanitized).map_err(|e| format!("failed to write {}: {e}", dest.display()))?;
-  }
+  write_if_changed(&dest, sanitized.as_bytes())?;
   Ok(dest)
 }
 
@@ -368,25 +348,35 @@ fn find_emnapi_dist_dir(emnapi_link_dir: &Path) -> Option<PathBuf> {
   None
 }
 
-pub(crate) fn setup(stack_size: Option<u32>) {
-  println!("cargo::rerun-if-env-changed=EMNAPI_LINK_DIR");
-  println!("cargo::rerun-if-env-changed=EMNAPI_PACKAGE_DIR");
-  println!("cargo::rerun-if-env-changed=NAPI_EMSCRIPTEN_STACK_SIZE");
-  println!("cargo::rerun-if-env-changed=NAPI_EMSCRIPTEN_ENVIRONMENT");
-  println!("cargo::rerun-if-env-changed=NAPI_EMSCRIPTEN_NODERAWFS");
-  println!("cargo::rerun-if-env-changed=NAPI_EMSCRIPTEN_NODERAWSOCKETS");
-  println!("cargo::rerun-if-env-changed=NAPI_EMSCRIPTEN_NODE_HOST_ENV");
-  println!("cargo::rerun-if-env-changed=NAPI_EMSCRIPTEN_JSPI");
-  println!("cargo::rerun-if-env-changed=NAPI_EMSCRIPTEN_EXNREF");
-  println!("cargo::rerun-if-env-changed=NAPI_EMSCRIPTEN_INITIAL_MEMORY");
-  println!("cargo::rerun-if-env-changed=NAPI_EMSCRIPTEN_MAXIMUM_MEMORY");
-  println!("cargo::rerun-if-env-changed=NAPI_EMSCRIPTEN_OUT_JS");
-  println!("cargo::rerun-if-env-changed=NAPI_EMSCRIPTEN_OUT_JS_PACKAGE");
+/// The env vars `setup()` reads; `@napi-rs/cli` sets them from the NAPI-RS config.
+const ENV_VARS: &[&str] = &[
+  "EMNAPI_LINK_DIR",
+  "EMNAPI_PACKAGE_DIR",
+  "NAPI_EMSCRIPTEN_STACK_SIZE",
+  "NAPI_EMSCRIPTEN_ENVIRONMENT",
+  "NAPI_EMSCRIPTEN_NODERAWFS",
+  "NAPI_EMSCRIPTEN_NODERAWSOCKETS",
+  "NAPI_EMSCRIPTEN_NODE_HOST_ENV",
+  "NAPI_EMSCRIPTEN_JSPI",
+  "NAPI_EMSCRIPTEN_EXNREF",
+  "NAPI_EMSCRIPTEN_INITIAL_MEMORY",
+  "NAPI_EMSCRIPTEN_MAXIMUM_MEMORY",
+  "NAPI_EMSCRIPTEN_OUT_JS",
+  "NAPI_EMSCRIPTEN_OUT_JS_PACKAGE",
+];
 
-  let resolved_stack_size = resolve_stack_size(stack_size);
+pub(crate) fn setup(stack_size: Option<u32>) {
+  for name in ENV_VARS {
+    println!("cargo::rerun-if-env-changed={name}");
+  }
   let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR is not set"));
   let pkg_name = env::var("CARGO_PKG_NAME").expect("CARGO_PKG_NAME is not set");
+  emit_link_args(resolve_stack_size(stack_size), &out_dir, &pkg_name);
+  link_emnapi(&out_dir);
+}
 
+/// The emcc flags of the addon: output, environment, memory and exports.
+fn emit_link_args(stack_size: u32, out_dir: &Path, pkg_name: &str) {
   // Use `rustc-link-arg`, not `rustc-cdylib-link-arg`: Cargo passes the cdylib
   // forms on to dependent crates, so a dependency that also calls `setup()`
   // would add a second copy of every flag, object and `--js-library`.
@@ -399,8 +389,8 @@ pub(crate) fn setup(stack_size: Option<u32>) {
   let (out_js, is_fallback) = resolve_out_js_path(
     env_var_non_empty("NAPI_EMSCRIPTEN_OUT_JS").as_deref(),
     env_var_non_empty("NAPI_EMSCRIPTEN_OUT_JS_PACKAGE").as_deref(),
-    &pkg_name,
-    &out_dir,
+    pkg_name,
+    out_dir,
   );
   if is_fallback {
     println!(
@@ -422,9 +412,9 @@ pub(crate) fn setup(stack_size: Option<u32>) {
   // off by default because `NODERAWFS` asserts `ENVIRONMENT_IS_NODE` at init.
   // Each flag can still be set explicitly via `NAPI_EMSCRIPTEN_*=1|0` or
   // `napi.wasm.emscripten.*`.
-  let node_raw_fs = resolve_bool_flag("NAPI_EMSCRIPTEN_NODERAWFS", node_only);
-  let node_raw_sockets = resolve_bool_flag("NAPI_EMSCRIPTEN_NODERAWSOCKETS", node_only);
-  let node_host_env = resolve_bool_flag("NAPI_EMSCRIPTEN_NODE_HOST_ENV", node_only);
+  let node_raw_fs = env_flag("NAPI_EMSCRIPTEN_NODERAWFS").unwrap_or(node_only);
+  let node_raw_sockets = env_flag("NAPI_EMSCRIPTEN_NODERAWSOCKETS").unwrap_or(node_only);
+  let node_host_env = env_flag("NAPI_EMSCRIPTEN_NODE_HOST_ENV").unwrap_or(node_only);
 
   println!("cargo:rustc-link-arg=-sMODULARIZE=1");
   println!("cargo:rustc-link-arg=-sEXPORT_ES6=1");
@@ -435,7 +425,7 @@ pub(crate) fn setup(stack_size: Option<u32>) {
   println!("cargo:rustc-link-arg=-sASSERTIONS=0");
   println!("cargo:rustc-link-arg=-sALLOW_MEMORY_GROWTH=1");
   println!("cargo:rustc-link-arg=-sALLOW_TABLE_GROWTH=1");
-  println!("cargo:rustc-link-arg=-sSTACK_SIZE={resolved_stack_size}");
+  println!("cargo:rustc-link-arg=-sSTACK_SIZE={stack_size}");
   println!("cargo:rustc-link-arg=-sEMIT_PRODUCERS_SECTION=1");
 
   if let Some(initial_memory) = env_var_non_empty("NAPI_EMSCRIPTEN_INITIAL_MEMORY") {
@@ -457,14 +447,14 @@ pub(crate) fn setup(stack_size: Option<u32>) {
     // pass `-sNODE_HOST_ENV=0` when the caller explicitly disabled it.
     println!("cargo:rustc-link-arg=-sNODE_HOST_ENV=0");
   }
-  if env_flag_enabled("NAPI_EMSCRIPTEN_JSPI") {
+  if env_flag("NAPI_EMSCRIPTEN_JSPI") == Some(true) {
     println!("cargo:rustc-link-arg=-sJSPI=1");
   }
   // Opt-in translation of legacy EH instructions (including Rust's prebuilt
   // stdlib) to standard `exnref` Wasm exception handling. Off by default to
   // match rustc's prebuilt stdlib and Emscripten's default without forcing a
   // Binaryen pass on debug builds.
-  if env_flag_enabled("NAPI_EMSCRIPTEN_EXNREF") {
+  if env_flag("NAPI_EMSCRIPTEN_EXNREF") == Some(true) {
     println!("cargo:rustc-link-arg=-sBINARYEN_EXTRA_PASSES=--translate-to-exnref");
   }
 
@@ -476,7 +466,12 @@ pub(crate) fn setup(stack_size: Option<u32>) {
   for symbol in ["malloc", "free"].iter().chain(OPTIONAL_EXPORTS) {
     println!("cargo:rustc-link-arg=-Wl,--export-if-defined={symbol}");
   }
+}
 
+/// Link emnapi: its C archive and its Emscripten JS libraries. Single-threaded
+/// builds swap the archive's stub async work and threadsafe functions for the
+/// JS implementations.
+fn link_emnapi(out_dir: &Path) {
   let Some(emnapi_link_dir) = env_var_non_empty("EMNAPI_LINK_DIR").map(PathBuf::from) else {
     // `cargo check`, clippy and rust-analyzer never link, so they work without emnapi. A link
     // fails in emcc with this message instead.
@@ -527,7 +522,7 @@ pub(crate) fn setup(stack_size: Option<u32>) {
     println!("cargo:rustc-link-arg=--js-library={}", napi_js.display());
   } else if st_archive.is_file() {
     println!("cargo::rerun-if-changed={}", st_archive.display());
-    let objs = prepare_emnapi_single_thread_objects(&st_archive, &out_dir)
+    let objs = prepare_emnapi_single_thread_objects(&st_archive, out_dir)
       .unwrap_or_else(|e| panic!("Failed to unpack {}: {e}", st_archive.display()));
     for obj in objs {
       println!("cargo:rustc-link-arg={}", obj.display());
@@ -536,7 +531,7 @@ pub(crate) fn setup(stack_size: Option<u32>) {
     for lib_name in ["library_async_work.js", "library_threadsafe_function.js"] {
       let src = dist_dir.join(lib_name);
       println!("cargo::rerun-if-changed={}", src.display());
-      let sanitized = prepare_sanitized_js_library(&src, &out_dir, lib_name).unwrap_or_else(|e| {
+      let sanitized = prepare_sanitized_js_library(&src, out_dir, lib_name).unwrap_or_else(|e| {
         panic!(
           "Failed to prepare {} from emnapi {emnapi_version}: {e}. napi-build was tested with emnapi 2.0.0-beta.2 to beta.6",
           src.display()
