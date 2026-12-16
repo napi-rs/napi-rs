@@ -205,6 +205,11 @@ export function isWasmTarget(target: Pick<Target, 'platform'>): boolean {
   return target.platform === 'wasi' || target.platform === 'emscripten'
 }
 
+/** Whether the target's addon is a `.wasm` file instead of a `.node` one. */
+export function isWasmArtifact(target: Pick<Target, 'platform'>): boolean {
+  return isWasmTarget(target) || target.platform === 'wasm'
+}
+
 export function wasiIsOnlyTarget(targets: Pick<Target, 'platform'>[]) {
   return targets.length > 0 && targets.every((target) => isWasmTarget(target))
 }

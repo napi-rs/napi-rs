@@ -23,6 +23,7 @@ import {
   debugFactory,
   emscriptenEnvironmentSupportsBrowser,
   fileExists,
+  isWasmArtifact,
   isWasmTarget,
   managedPackagePathIsWithin,
   parseTriple,
@@ -401,12 +402,7 @@ async function commitArtifactReconciliation(
 }
 
 function artifactName(binaryName: string, target: Target) {
-  const extension =
-    target.platform === 'wasi' ||
-    target.platform === 'wasm' ||
-    target.platform === 'emscripten'
-      ? 'wasm'
-      : 'node'
+  const extension = isWasmArtifact(target) ? 'wasm' : 'node'
   return `${binaryName}.${target.platformArchABI}.${extension}`
 }
 

@@ -114,8 +114,8 @@ export function assertEmscriptenLoaderIdentsFree(idents: string[]): void {
   }
 }
 
-function createEmscriptenCleanupHelper(): string {
-  return `const __EMSCRIPTEN_POLL_INTERVAL_MS = 1
+// Helpers shared by the eager and deferred loaders.
+const EMSCRIPTEN_LOADER_HELPERS = `const __EMSCRIPTEN_POLL_INTERVAL_MS = 1
 
 // workerd's \`setImmediate\` (with \`nodejs_compat\`) is a timer of about 0.2 ms,
 // so emnapi's threadsafe-function and async-work turns use a MessageChannel there.
@@ -158,18 +158,16 @@ function __reportHostDisposalError(error) {
 // Release builds minify wasm export names, but Emscripten still sets
 // \`Module._<name>\` for every exported symbol, so read that first.
 async function __drainEmscriptenWasmExports(emscriptenModule) {
-  if (!emscriptenModule) {
+  const hook = (name) =>
+    emscriptenModule?.['_' + name] ?? emscriptenModule?.wasmExports?.[name]
+  // A \`noop\` build exports none of these hooks.
+  if (typeof hook('napi_prepare_wasm_env_cleanup_begin') !== 'function') {
     return
   }
-  const hook = (name) =>
-    emscriptenModule['_' + name] ??
-    (emscriptenModule.wasmExports && emscriptenModule.wasmExports[name])
-  const readCount = (fn) => {
-    if (typeof fn !== 'function') {
-      return 0
-    }
+  // A trapped instance never runs again, so it has nothing left to drain.
+  const call = (name) => {
     try {
-      return fn()
+      return hook(name)()
     } catch (error) {
       if (error instanceof globalThis.WebAssembly.RuntimeError) {
         return 0
@@ -177,61 +175,31 @@ async function __drainEmscriptenWasmExports(emscriptenModule) {
       throw error
     }
   }
-  const pendingAsyncWork = hook('napi_wasm_async_work_pending')
-  const cancelAsyncWork = hook('napi_wasm_cancel_pending_async_work')
+  const sleep = (delayMs) =>
+    new Promise((resolve) => __scheduleTimer(resolve, delayMs))
   const drainAsyncWork = async () => {
-    if (readCount(pendingAsyncWork) > 0) {
-      if (typeof cancelAsyncWork === 'function') {
-        try {
-          cancelAsyncWork()
-        } catch {}
-      }
-      while (readCount(pendingAsyncWork) > 0) {
-        await new Promise((resolve) => __scheduleTimer(resolve, __EMSCRIPTEN_POLL_INTERVAL_MS))
+    if (call('napi_wasm_async_work_pending') > 0) {
+      call('napi_wasm_cancel_pending_async_work')
+      while (call('napi_wasm_async_work_pending') > 0) {
+        await sleep(__EMSCRIPTEN_POLL_INTERVAL_MS)
       }
     }
   }
   await drainAsyncWork()
-  const prepareBegin = hook('napi_prepare_wasm_env_cleanup_begin')
-  const prepareFinish = hook('napi_prepare_wasm_env_cleanup_finish')
-  const prepareCleanup = hook('napi_prepare_wasm_env_cleanup')
-  const runtimeWorkPending = hook('napi_wasm_runtime_work_pending')
-  if (typeof prepareBegin === 'function' && typeof prepareFinish === 'function') {
-    try {
-      const needsTurn = prepareBegin()
-      if (needsTurn) {
-        if (typeof runtimeWorkPending === 'function') {
-          while (readCount(runtimeWorkPending) !== 0) {
-            await new Promise((resolve) => __scheduleTimer(resolve, 0))
-          }
-        } else {
-          await new Promise((resolve) => __scheduleTimer(resolve, 0))
-        }
-      }
-      prepareFinish()
-    } catch (error) {
-      if (!(error instanceof globalThis.WebAssembly.RuntimeError)) {
-        throw error
-      }
-    }
-  } else if (typeof prepareCleanup === 'function') {
-    try {
-      prepareCleanup()
-    } catch (error) {
-      if (!(error instanceof globalThis.WebAssembly.RuntimeError)) {
-        throw error
-      }
+  if (call('napi_prepare_wasm_env_cleanup_begin')) {
+    while (call('napi_wasm_runtime_work_pending') !== 0) {
+      await sleep(0)
     }
   }
-  const pendingCleanup = hook('napi_wasm_env_cleanup_pending')
-  // Re-drain async work as well as deferred cleanup in case a JS callback
-  // running during the disposal yield queued additional work.
-  while (readCount(pendingAsyncWork) > 0 || readCount(pendingCleanup) > 0) {
-    if (readCount(pendingAsyncWork) > 0) {
-      await drainAsyncWork()
-    }
-    if (readCount(pendingCleanup) > 0) {
-      await new Promise((resolve) => __scheduleTimer(resolve, __EMSCRIPTEN_POLL_INTERVAL_MS))
+  call('napi_prepare_wasm_env_cleanup_finish')
+  // A JS callback that ran during the waits above can queue more work.
+  while (
+    call('napi_wasm_async_work_pending') > 0 ||
+    call('napi_wasm_env_cleanup_pending') > 0
+  ) {
+    await drainAsyncWork()
+    if (call('napi_wasm_env_cleanup_pending') > 0) {
+      await sleep(__EMSCRIPTEN_POLL_INTERVAL_MS)
     }
   }
 }
@@ -274,7 +242,6 @@ async function __loadEmscriptenModule(
   return Promise.race([factory(overrides), wasmFailed])
 }
 `
-}
 
 /**
  * Patch the generated Emscripten ES6 glue module so it works cleanly across
@@ -395,7 +362,7 @@ ${extraImports}import { Context as __EmnapiContext } from '@emnapi/runtime'
 ${asyncRuntimeImport}import __createEmscriptenModule from './${wasmFileStem}.mjs'
 
 ${BINDING_TARGET_STAMP_HELPER}
-${createEmscriptenCleanupHelper()}
+${EMSCRIPTEN_LOADER_HELPERS}
 ${wasmSetup}
 const __emnapiContext = new __EmnapiContext(__emnapiContextOptions())
 let __disposed = false
@@ -556,7 +523,7 @@ import { Context as __EmnapiContext } from '@emnapi/runtime'
 ${asyncRuntimeImport}import __createEmscriptenModule from './${wasmFileStem}.mjs'
 
 ${BINDING_TARGET_STAMP_HELPER}
-${createEmscriptenCleanupHelper()}
+${EMSCRIPTEN_LOADER_HELPERS}
 export const ${NAPI_BINDING_TARGET_EXPORT} = '${platformArchABI}'
 
 /**

@@ -43,6 +43,7 @@ import {
   getNapiDeriveDependentCrates,
   getPackageReconciliationRoot,
   getTargetLinker,
+  isWasmArtifact,
   mkdirAsync,
   type NapiConfig,
   normalizeFallbackBinding,
@@ -328,6 +329,24 @@ const CARGO_TARGET_SELECTION_FLAGS = new Set([
   '--benches',
   '--all-targets',
 ])
+
+/** A flag to add unless the flags already contain `check`. */
+interface RequiredFlag {
+  check: string
+  flag: string
+}
+
+/** `existing` plus each required flag it does not contain yet. */
+function withMissingFlags(
+  existing: string,
+  required: RequiredFlag[],
+  separator = ' ',
+): string {
+  const missing = required
+    .filter(({ check }) => !existing.includes(check))
+    .map(({ flag }) => flag)
+  return [existing, ...missing].filter(Boolean).join(separator)
+}
 
 /** Whether extra cargo args already pick which targets of the package build. */
 export function hasCargoTargetSelection(cargoOptions?: string[]): boolean {
@@ -3629,15 +3648,16 @@ class Builder {
     this.setEnvIfNotExists('EMNAPI_PACKAGE_DIR', emnapiPkgDir)
 
     const { exnref } = settings
-    const tokioHostedEventLoop = emscriptenConfig?.tokioHostedEventLoop === true
-    const requiredRustFlags: Array<{ check: string; flag: string }> = []
+    const readEnv = (name: string) =>
+      (this.envs[name] ?? process.env[name] ?? '').trim()
+    const requiredRustFlags: RequiredFlag[] = []
     if (exnref) {
       requiredRustFlags.push({
         check: 'wasm-use-legacy-eh',
         flag: '-Cllvm-args=-wasm-use-legacy-eh=false',
       })
     }
-    if (tokioHostedEventLoop) {
+    if (emscriptenConfig?.tokioHostedEventLoop === true) {
       requiredRustFlags.push(
         { check: 'tokio_unstable', flag: '--cfg=tokio_unstable' },
         {
@@ -3646,74 +3666,37 @@ class Builder {
         },
       )
     }
-
-    // Cargo gives `CARGO_ENCODED_RUSTFLAGS` precedence over `RUSTFLAGS`, which
-    // in turn overrides `CARGO_TARGET_<TRIPLE>_RUSTFLAGS`. Merge our required
-    // flags into whichever source is active (e.g. `RUSTFLAGS` when `--strip`
-    // or a user env var set it) so they are never shadowed.
-    const encodedRustFlags =
-      this.envs.CARGO_ENCODED_RUSTFLAGS ??
-      process.env.CARGO_ENCODED_RUSTFLAGS ??
-      ''
-    const globalRustFlags = (
-      this.envs.RUSTFLAGS ??
-      process.env.RUSTFLAGS ??
-      ''
-    ).trim()
-    const targetRustFlagsEnv =
-      'CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUSTFLAGS'
-    if (encodedRustFlags.length > 0) {
-      const parts = encodedRustFlags.split('\x1f')
-      for (const { check, flag } of requiredRustFlags) {
-        if (!encodedRustFlags.includes(check)) {
-          parts.push(flag)
-        }
-      }
-      this.envs.CARGO_ENCODED_RUSTFLAGS = parts.join('\x1f')
-    } else if (globalRustFlags.length > 0) {
-      const parts = [globalRustFlags]
-      for (const { check, flag } of requiredRustFlags) {
-        if (!globalRustFlags.includes(check)) {
-          parts.push(flag)
-        }
-      }
-      this.envs.RUSTFLAGS = parts.join(' ')
-    } else if (requiredRustFlags.length > 0) {
-      const existingTargetFlags = (
-        this.envs[targetRustFlagsEnv] ??
-        process.env[targetRustFlagsEnv] ??
-        ''
-      ).trim()
-      const parts = existingTargetFlags ? [existingTargetFlags] : []
-      for (const { check, flag } of requiredRustFlags) {
-        if (!existingTargetFlags.includes(check)) {
-          parts.push(flag)
-        }
-      }
-      if (!existingTargetFlags) {
+    if (requiredRustFlags.length > 0) {
+      // Cargo reads only the first of these that is set, so the flags go there
+      // (e.g. `RUSTFLAGS` when `--strip` or the user set it).
+      const sources = [
+        { name: 'CARGO_ENCODED_RUSTFLAGS', separator: '\x1f' },
+        { name: 'RUSTFLAGS', separator: ' ' },
+        {
+          name: 'CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUSTFLAGS',
+          separator: ' ',
+        },
+      ]
+      const source =
+        sources.find(({ name }) => readEnv(name)) ?? sources[sources.length - 1]
+      const existing = readEnv(source.name)
+      if (!existing) {
         debug.warn(
-          `Setting ${targetRustFlagsEnv} for exnref / tokioHostedEventLoop; Cargo then ignores \`[build] rustflags\` for this target.`,
+          `Setting ${source.name} for exnref / tokioHostedEventLoop; Cargo then ignores \`[build] rustflags\` for this target.`,
         )
       }
-      this.envs[targetRustFlagsEnv] = parts.join(' ')
+      this.envs[source.name] = withMissingFlags(
+        existing,
+        requiredRustFlags,
+        source.separator,
+      )
     }
 
     if (exnref) {
-      const existingEmccCflags = (
-        this.envs.EMCC_CFLAGS ??
-        process.env.EMCC_CFLAGS ??
-        ''
-      ).trim()
-      const emccCflags: string[] = existingEmccCflags
-        ? [existingEmccCflags]
-        : []
-      if (!existingEmccCflags.includes('-fwasm-exceptions')) {
-        emccCflags.push('-fwasm-exceptions')
-      }
-      if (!existingEmccCflags.includes('WASM_LEGACY_EXCEPTIONS')) {
-        emccCflags.push('-sWASM_LEGACY_EXCEPTIONS=0')
-      }
-      this.envs.EMCC_CFLAGS = emccCflags.join(' ')
+      this.envs.EMCC_CFLAGS = withMissingFlags(readEnv('EMCC_CFLAGS'), [
+        { check: '-fwasm-exceptions', flag: '-fwasm-exceptions' },
+        { check: 'WASM_LEGACY_EXCEPTIONS', flag: '-sWASM_LEGACY_EXCEPTIONS=0' },
+      ])
     }
 
     this.envs.NAPI_EMSCRIPTEN_EXNREF = exnref ? '1' : '0'
@@ -3728,23 +3711,15 @@ class Builder {
       )
     }
     this.envs.NAPI_EMSCRIPTEN_ENVIRONMENT = settings.environment
-    if (emscriptenConfig?.nodeRawFs !== undefined) {
-      this.setEnvIfNotExists(
-        'NAPI_EMSCRIPTEN_NODERAWFS',
-        emscriptenConfig.nodeRawFs ? '1' : '0',
-      )
-    }
-    if (emscriptenConfig?.nodeRawSockets !== undefined) {
-      this.setEnvIfNotExists(
-        'NAPI_EMSCRIPTEN_NODERAWSOCKETS',
-        emscriptenConfig.nodeRawSockets ? '1' : '0',
-      )
-    }
-    if (emscriptenConfig?.nodeHostEnv !== undefined) {
-      this.setEnvIfNotExists(
-        'NAPI_EMSCRIPTEN_NODE_HOST_ENV',
-        emscriptenConfig.nodeHostEnv ? '1' : '0',
-      )
+    for (const [option, env] of [
+      ['nodeRawFs', 'NAPI_EMSCRIPTEN_NODERAWFS'],
+      ['nodeRawSockets', 'NAPI_EMSCRIPTEN_NODERAWSOCKETS'],
+      ['nodeHostEnv', 'NAPI_EMSCRIPTEN_NODE_HOST_ENV'],
+    ] as const) {
+      const value = emscriptenConfig?.[option]
+      if (value !== undefined) {
+        this.setEnvIfNotExists(env, value ? '1' : '0')
+      }
     }
     if (settings.jspi) {
       debug.warn(
@@ -4308,9 +4283,7 @@ class Builder {
           ? `lib${cdyLib}.dylib`
           : this.target.platform === 'win32'
             ? `${cdyLib}.dll`
-            : this.target.platform === 'wasi' ||
-                this.target.platform === 'wasm' ||
-                this.target.platform === 'emscripten'
+            : isWasmArtifact(this.target)
               ? `${cdyLib}.wasm`
               : `lib${cdyLib}.so`
 

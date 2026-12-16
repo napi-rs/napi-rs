@@ -48,6 +48,7 @@ import {
   copyFileAtomic,
   debugFactory,
   emscriptenEnvironmentSupportsBrowser,
+  isWasmArtifact,
   MINIMUM_WASI_NODE_VERSION,
   mkdirAsync,
   restrictWasiNodeEngine,
@@ -2539,12 +2540,7 @@ function prepareReleasePackage(
   binaryName: string,
 ): PreparedReleasePackage {
   const packageDir = plan.stagedPkgDir ?? plan.pkgDir
-  const artifactExtension =
-    plan.target.platform === 'wasi' ||
-    plan.target.platform === 'wasm' ||
-    plan.target.platform === 'emscripten'
-      ? 'wasm'
-      : 'node'
+  const artifactExtension = isWasmArtifact(plan.target) ? 'wasm' : 'node'
   const filename = `${binaryName}.${plan.target.platformArchABI}.${artifactExtension}`
   return {
     artifactPath: join(packageDir, filename),
