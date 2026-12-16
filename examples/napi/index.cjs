@@ -100,9 +100,11 @@ function requireNative() {
       }
       try {
         const binding = require('@examples/napi-android-arm64')
-        const bindingPackageVersion = require('@examples/napi-android-arm64/package.json').version
-        if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+        if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+          const bindingPackageVersion = require('@examples/napi-android-arm64/package.json').version
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0') {
+            throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          }
         }
         return binding
       } catch (e) {
@@ -116,9 +118,11 @@ function requireNative() {
       }
       try {
         const binding = require('@examples/napi-android-arm-eabi')
-        const bindingPackageVersion = require('@examples/napi-android-arm-eabi/package.json').version
-        if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+        if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+          const bindingPackageVersion = require('@examples/napi-android-arm-eabi/package.json').version
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0') {
+            throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          }
         }
         return binding
       } catch (e) {
@@ -137,9 +141,11 @@ function requireNative() {
         }
         try {
           const binding = require('@examples/napi-win32-x64-gnu')
-          const bindingPackageVersion = require('@examples/napi-win32-x64-gnu/package.json').version
-          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-            throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+            const bindingPackageVersion = require('@examples/napi-win32-x64-gnu/package.json').version
+            if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0') {
+              throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+            }
           }
           return binding
         } catch (e) {
@@ -153,9 +159,11 @@ function requireNative() {
         }
         try {
           const binding = require('@examples/napi-win32-x64-msvc')
-          const bindingPackageVersion = require('@examples/napi-win32-x64-msvc/package.json').version
-          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-            throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+            const bindingPackageVersion = require('@examples/napi-win32-x64-msvc/package.json').version
+            if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0') {
+              throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+            }
           }
           return binding
         } catch (e) {
@@ -170,9 +178,11 @@ function requireNative() {
       }
       try {
         const binding = require('@examples/napi-win32-ia32-msvc')
-        const bindingPackageVersion = require('@examples/napi-win32-ia32-msvc/package.json').version
-        if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+        if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+          const bindingPackageVersion = require('@examples/napi-win32-ia32-msvc/package.json').version
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0') {
+            throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          }
         }
         return binding
       } catch (e) {
@@ -186,9 +196,11 @@ function requireNative() {
       }
       try {
         const binding = require('@examples/napi-win32-arm64-msvc')
-        const bindingPackageVersion = require('@examples/napi-win32-arm64-msvc/package.json').version
-        if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+        if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+          const bindingPackageVersion = require('@examples/napi-win32-arm64-msvc/package.json').version
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0') {
+            throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          }
         }
         return binding
       } catch (e) {
@@ -205,9 +217,11 @@ function requireNative() {
     }
     try {
       const binding = require('@examples/napi-darwin-universal')
-      const bindingPackageVersion = require('@examples/napi-darwin-universal/package.json').version
-      if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-        throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+      if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+        const bindingPackageVersion = require('@examples/napi-darwin-universal/package.json').version
+        if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0') {
+          throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+        }
       }
       return binding
     } catch (e) {
@@ -221,9 +235,11 @@ function requireNative() {
       }
       try {
         const binding = require('@examples/napi-darwin-x64')
-        const bindingPackageVersion = require('@examples/napi-darwin-x64/package.json').version
-        if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+        if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+          const bindingPackageVersion = require('@examples/napi-darwin-x64/package.json').version
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0') {
+            throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          }
         }
         return binding
       } catch (e) {
@@ -237,9 +253,11 @@ function requireNative() {
       }
       try {
         const binding = require('@examples/napi-darwin-arm64')
-        const bindingPackageVersion = require('@examples/napi-darwin-arm64/package.json').version
-        if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+        if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+          const bindingPackageVersion = require('@examples/napi-darwin-arm64/package.json').version
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0') {
+            throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          }
         }
         return binding
       } catch (e) {
@@ -257,9 +275,11 @@ function requireNative() {
       }
       try {
         const binding = require('@examples/napi-freebsd-x64')
-        const bindingPackageVersion = require('@examples/napi-freebsd-x64/package.json').version
-        if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+        if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+          const bindingPackageVersion = require('@examples/napi-freebsd-x64/package.json').version
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0') {
+            throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          }
         }
         return binding
       } catch (e) {
@@ -273,9 +293,11 @@ function requireNative() {
       }
       try {
         const binding = require('@examples/napi-freebsd-arm64')
-        const bindingPackageVersion = require('@examples/napi-freebsd-arm64/package.json').version
-        if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+        if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+          const bindingPackageVersion = require('@examples/napi-freebsd-arm64/package.json').version
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0') {
+            throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          }
         }
         return binding
       } catch (e) {
@@ -289,9 +311,11 @@ function requireNative() {
       }
       try {
         const binding = require('@examples/napi-freebsd-ppc64')
-        const bindingPackageVersion = require('@examples/napi-freebsd-ppc64/package.json').version
-        if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+        if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+          const bindingPackageVersion = require('@examples/napi-freebsd-ppc64/package.json').version
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0') {
+            throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          }
         }
         return binding
       } catch (e) {
@@ -310,9 +334,11 @@ function requireNative() {
         }
         try {
           const binding = require('@examples/napi-linux-x64-musl')
-          const bindingPackageVersion = require('@examples/napi-linux-x64-musl/package.json').version
-          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-            throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+            const bindingPackageVersion = require('@examples/napi-linux-x64-musl/package.json').version
+            if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0') {
+              throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+            }
           }
           return binding
         } catch (e) {
@@ -326,9 +352,11 @@ function requireNative() {
         }
         try {
           const binding = require('@examples/napi-linux-x64-gnu')
-          const bindingPackageVersion = require('@examples/napi-linux-x64-gnu/package.json').version
-          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-            throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+            const bindingPackageVersion = require('@examples/napi-linux-x64-gnu/package.json').version
+            if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0') {
+              throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+            }
           }
           return binding
         } catch (e) {
@@ -344,9 +372,11 @@ function requireNative() {
         }
         try {
           const binding = require('@examples/napi-linux-arm64-musl')
-          const bindingPackageVersion = require('@examples/napi-linux-arm64-musl/package.json').version
-          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-            throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+            const bindingPackageVersion = require('@examples/napi-linux-arm64-musl/package.json').version
+            if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0') {
+              throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+            }
           }
           return binding
         } catch (e) {
@@ -360,9 +390,11 @@ function requireNative() {
         }
         try {
           const binding = require('@examples/napi-linux-arm64-gnu')
-          const bindingPackageVersion = require('@examples/napi-linux-arm64-gnu/package.json').version
-          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-            throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+            const bindingPackageVersion = require('@examples/napi-linux-arm64-gnu/package.json').version
+            if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0') {
+              throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+            }
           }
           return binding
         } catch (e) {
@@ -378,9 +410,11 @@ function requireNative() {
         }
         try {
           const binding = require('@examples/napi-linux-arm-musleabihf')
-          const bindingPackageVersion = require('@examples/napi-linux-arm-musleabihf/package.json').version
-          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-            throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+            const bindingPackageVersion = require('@examples/napi-linux-arm-musleabihf/package.json').version
+            if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0') {
+              throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+            }
           }
           return binding
         } catch (e) {
@@ -394,9 +428,11 @@ function requireNative() {
         }
         try {
           const binding = require('@examples/napi-linux-arm-gnueabihf')
-          const bindingPackageVersion = require('@examples/napi-linux-arm-gnueabihf/package.json').version
-          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-            throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+            const bindingPackageVersion = require('@examples/napi-linux-arm-gnueabihf/package.json').version
+            if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0') {
+              throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+            }
           }
           return binding
         } catch (e) {
@@ -412,9 +448,11 @@ function requireNative() {
         }
         try {
           const binding = require('@examples/napi-linux-loong64-musl')
-          const bindingPackageVersion = require('@examples/napi-linux-loong64-musl/package.json').version
-          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-            throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+            const bindingPackageVersion = require('@examples/napi-linux-loong64-musl/package.json').version
+            if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0') {
+              throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+            }
           }
           return binding
         } catch (e) {
@@ -428,9 +466,11 @@ function requireNative() {
         }
         try {
           const binding = require('@examples/napi-linux-loong64-gnu')
-          const bindingPackageVersion = require('@examples/napi-linux-loong64-gnu/package.json').version
-          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-            throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+            const bindingPackageVersion = require('@examples/napi-linux-loong64-gnu/package.json').version
+            if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0') {
+              throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+            }
           }
           return binding
         } catch (e) {
@@ -446,9 +486,11 @@ function requireNative() {
         }
         try {
           const binding = require('@examples/napi-linux-riscv64-musl')
-          const bindingPackageVersion = require('@examples/napi-linux-riscv64-musl/package.json').version
-          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-            throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+            const bindingPackageVersion = require('@examples/napi-linux-riscv64-musl/package.json').version
+            if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0') {
+              throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+            }
           }
           return binding
         } catch (e) {
@@ -462,9 +504,11 @@ function requireNative() {
         }
         try {
           const binding = require('@examples/napi-linux-riscv64-gnu')
-          const bindingPackageVersion = require('@examples/napi-linux-riscv64-gnu/package.json').version
-          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-            throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+            const bindingPackageVersion = require('@examples/napi-linux-riscv64-gnu/package.json').version
+            if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0') {
+              throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+            }
           }
           return binding
         } catch (e) {
@@ -479,9 +523,11 @@ function requireNative() {
       }
       try {
         const binding = require('@examples/napi-linux-ppc64-gnu')
-        const bindingPackageVersion = require('@examples/napi-linux-ppc64-gnu/package.json').version
-        if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+        if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+          const bindingPackageVersion = require('@examples/napi-linux-ppc64-gnu/package.json').version
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0') {
+            throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          }
         }
         return binding
       } catch (e) {
@@ -495,9 +541,11 @@ function requireNative() {
       }
       try {
         const binding = require('@examples/napi-linux-s390x-gnu')
-        const bindingPackageVersion = require('@examples/napi-linux-s390x-gnu/package.json').version
-        if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+        if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+          const bindingPackageVersion = require('@examples/napi-linux-s390x-gnu/package.json').version
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0') {
+            throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          }
         }
         return binding
       } catch (e) {
@@ -515,9 +563,11 @@ function requireNative() {
       }
       try {
         const binding = require('@examples/napi-openharmony-arm64')
-        const bindingPackageVersion = require('@examples/napi-openharmony-arm64/package.json').version
-        if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+        if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+          const bindingPackageVersion = require('@examples/napi-openharmony-arm64/package.json').version
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0') {
+            throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          }
         }
         return binding
       } catch (e) {
@@ -531,9 +581,11 @@ function requireNative() {
       }
       try {
         const binding = require('@examples/napi-openharmony-x64')
-        const bindingPackageVersion = require('@examples/napi-openharmony-x64/package.json').version
-        if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+        if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+          const bindingPackageVersion = require('@examples/napi-openharmony-x64/package.json').version
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0') {
+            throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          }
         }
         return binding
       } catch (e) {
@@ -547,9 +599,11 @@ function requireNative() {
       }
       try {
         const binding = require('@examples/napi-openharmony-arm')
-        const bindingPackageVersion = require('@examples/napi-openharmony-arm/package.json').version
-        if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+        if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+          const bindingPackageVersion = require('@examples/napi-openharmony-arm/package.json').version
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.0.0') {
+            throw new Error(`Native binding package version mismatch, expected 0.0.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          }
         }
         return binding
       } catch (e) {
