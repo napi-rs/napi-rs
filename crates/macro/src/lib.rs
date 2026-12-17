@@ -151,22 +151,39 @@ pub fn module_exports(_attr: TokenStream, input: TokenStream) -> TokenStream {
     panic!("Arguments length of #[module_exports] function must be 1 or 2");
   };
 
+  let register_fn = quote! {
+    unsafe fn register(raw_env: napi::sys::napi_env, raw_exports: napi::sys::napi_value) -> napi::Result<()> {
+      use napi::{Env, JsObject, NapiValue};
+
+      let env = Env::from_raw(raw_env);
+      let exports = JsObject::from_raw_unchecked(raw_env, raw_exports);
+
+      #call_expr
+    }
+  };
+  let emscripten_register_name = format_ident!(
+    "__napi_register__module_exports_{}_{}",
+    env::var("CARGO_CRATE_NAME").unwrap_or_default(),
+    fn_name
+  );
   let register = quote! {
-    #[cfg(any(not(target_family = "wasm"), target_os = "emscripten"))]
+    #[cfg(not(target_family = "wasm"))]
     napi::ctor::declarative::ctor! {
       #[ctor(unsafe)]
       fn __napi_explicit_module_register() {
-        unsafe fn register(raw_env: napi::sys::napi_env, raw_exports: napi::sys::napi_value) -> napi::Result<()> {
-          use napi::{Env, JsObject, NapiValue};
-
-          let env = Env::from_raw(raw_env);
-          let exports = JsObject::from_raw_unchecked(raw_env, raw_exports);
-
-          #call_expr
-        }
+        #register_fn
 
         napi::bindgen_prelude::register_module_exports(register)
       }
+    }
+
+    // Exported and called by the loader, like the register functions of `#[napi]` items.
+    #[cfg(target_os = "emscripten")]
+    #[no_mangle]
+    extern "C" fn #emscripten_register_name() {
+      #register_fn
+
+      napi::bindgen_prelude::register_module_exports(register)
     }
   };
 

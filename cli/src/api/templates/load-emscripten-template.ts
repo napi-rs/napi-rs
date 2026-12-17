@@ -240,7 +240,16 @@ async function __loadEmscriptenModule(
       return {}
     }
   }
-  return Promise.race([factory(overrides), wasmFailed])
+  const module = await Promise.race([factory(overrides), wasmFailed])
+  // As on WASI, every \`#[napi]\` item exports a register function, called here.
+  // An export keeps its crate in the link. A static constructor does not: the
+  // link drops a crate that nothing calls, constructors included.
+  for (const name of Object.keys(module)) {
+    if (name.startsWith('___napi_register__')) {
+      module[name]()
+    }
+  }
+  return module
 }
 `
 

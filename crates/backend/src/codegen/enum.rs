@@ -285,10 +285,7 @@ impl NapiEnum {
 
         Ok(obj_ptr)
       }
-      #[cfg(all(
-        not(test),
-        any(not(target_family = "wasm"), target_os = "emscripten")
-      ))]
+      #[cfg(all(not(test), not(target_family = "wasm")))]
       napi::ctor::declarative::ctor! {
         #[allow(non_snake_case)]
         #[allow(clippy::all)]
@@ -299,7 +296,7 @@ impl NapiEnum {
       }
       #[allow(non_snake_case)]
       #[allow(clippy::all)]
-      #[cfg(all(not(test), target_family = "wasm", not(target_os = "emscripten")))]
+      #[cfg(all(not(test), target_family = "wasm"))]
       #[no_mangle]
       extern "C" fn #register_name() {
         napi::bindgen_prelude::register_module_export(#js_mod_ident, #js_name_lit, #callback_name);

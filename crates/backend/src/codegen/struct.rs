@@ -1281,10 +1281,7 @@ impl NapiStruct {
     };
     let js_mod_ident = js_mod_to_token_stream(self.js_mod.as_ref());
     quote! {
-      #[cfg(all(
-        not(test),
-        any(not(target_family = "wasm"), target_os = "emscripten")
-      ))]
+      #[cfg(all(not(test), not(target_family = "wasm")))]
       napi::ctor::declarative::ctor! {
         #[allow(non_snake_case)]
         #[allow(clippy::all)]
@@ -1297,7 +1294,7 @@ impl NapiStruct {
 
       #[allow(non_snake_case)]
       #[allow(clippy::all)]
-      #[cfg(all(not(test), target_family = "wasm", not(target_os = "emscripten")))]
+      #[cfg(all(not(test), target_family = "wasm"))]
       #[no_mangle]
       extern "C" fn #struct_register_name() {
         #register_disposable
@@ -1964,10 +1961,7 @@ impl NapiImpl {
         #(#accessor_descriptors)*
         #(#methods)*
 
-        #[cfg(all(
-          not(test),
-          any(not(target_family = "wasm"), target_os = "emscripten")
-        ))]
+        #[cfg(all(not(test), not(target_family = "wasm")))]
         napi::ctor::declarative::ctor! {
           #[ctor(unsafe)]
           fn #register_name() {
@@ -1975,7 +1969,7 @@ impl NapiImpl {
           }
         }
 
-        #[cfg(all(not(test), target_family = "wasm", not(target_os = "emscripten")))]
+        #[cfg(all(not(test), target_family = "wasm"))]
         #[no_mangle]
         extern "C" fn #register_name() {
           napi::__private::register_class(std::any::TypeId::of::<#name>(), #js_mod_ident, #js_name, vec![#(#props_wasm),*], false);

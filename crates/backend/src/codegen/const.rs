@@ -37,10 +37,7 @@ impl NapiConst {
       unsafe fn #cb_name(env: napi::sys::napi_env) -> napi::Result<napi::sys::napi_value> {
         <#type_name as napi::bindgen_prelude::ToNapiValue>::to_napi_value(env, #name_ident)
       }
-      #[cfg(all(
-        not(test),
-        any(not(target_family = "wasm"), target_os = "emscripten")
-      ))]
+      #[cfg(all(not(test), not(target_family = "wasm")))]
       napi::ctor::declarative::ctor! {
         #[allow(non_snake_case)]
         #[allow(clippy::all)]
@@ -52,7 +49,7 @@ impl NapiConst {
 
       #[allow(non_snake_case)]
       #[allow(clippy::all)]
-      #[cfg(all(not(test), target_family = "wasm", not(target_os = "emscripten")))]
+      #[cfg(all(not(test), target_family = "wasm"))]
       #[no_mangle]
       unsafe extern "C" fn #register_name() {
         napi::bindgen_prelude::register_module_export(#js_mod_ident, #js_name_lit, #cb_name);

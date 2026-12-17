@@ -1438,6 +1438,12 @@ jobs:
           WASI_TEST: 'true'
           EMSCRIPTEN_TEST: 'true'
           NODE_OPTIONS: '--max-old-space-size=8192'
+      # A dev build has no LTO, so the linker loads a dependency only for a
+      # symbol it needs. This crate only re-exports napi-shared.
+      - name: Test napi items of a crate that is only re-exported
+        run: |
+          node cli/cli.mjs build --cwd examples/emscripten-reexport --target wasm32-unknown-emscripten --platform
+          node examples/emscripten-reexport/test.mjs
       - name: Test asyncRuntime hosts and the deferred loader
         run: |
           yarn workspace @examples/shared-async-runtime build:emscripten
