@@ -186,6 +186,29 @@ test.serial(
   },
 )
 
+// The addon listens with `addEventListener`, so an `onabort` handler set by the caller is kept
+// and still runs.
+test.serial(
+  'an AsyncTask keeps the onabort handler set by the caller',
+  async (t) => {
+    const controller = new AbortController()
+    let calls = 0
+    const onabort = () => {
+      calls += 1
+    }
+    controller.signal.onabort = onabort
+    const task = asyncTaskAbortProbeAfter(controller.signal, () =>
+      controller.abort(),
+    )
+    t.is(controller.signal.onabort, onabort)
+    t.is(calls, 1)
+    await t.throwsAsync(settledWithin(task), {
+      name: 'AbortError',
+      message: 'AbortError',
+    })
+  },
+)
+
 test.serial.skipIf(Boolean(process.env.WASI_TEST))(
   'an already aborted AsyncTask rejects without waiting for a busy pool',
   async (t) => {

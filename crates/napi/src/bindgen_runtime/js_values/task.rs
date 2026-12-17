@@ -9,7 +9,9 @@ use std::{cell::Cell, panic::UnwindSafe};
 
 use crate::{
   async_work,
-  bindgen_prelude::{FromNapiValue, JsObjectValue, ToNapiValue, TypeName, Unknown},
+  bindgen_prelude::{
+    FnArgs, FromNapiValue, Function, JsObjectValue, ToNapiValue, TypeName, Unknown,
+  },
   check_status, sys, Env, Error, JsError, JsValue, ScopedTask, Status, Value, ValueType,
 };
 
@@ -54,6 +56,9 @@ impl<T: for<'task> ScopedTask<'task>> AsyncTask<T> {
 }
 
 type AbortCallback = Rc<RefCell<Vec<Box<dyn Fn()>>>>;
+/// Arguments of `signal.addEventListener('abort', listener, options)`.
+type AddEventListenerArgs<'env> =
+  FnArgs<(&'env str, Function<'env, (), Unknown<'env>>, Object<'env>)>;
 
 /// <https://developer.mozilla.org/zh-CN/docs/Web/API/AbortController>
 pub struct AbortSignal {
@@ -110,7 +115,7 @@ fn is_registered_stack(ptr: *const AbortSignalStack) -> bool {
 
 impl FromNapiValue for AbortSignal {
   unsafe fn from_napi_value(env: sys::napi_env, napi_val: sys::napi_value) -> crate::Result<Self> {
-    let mut signal = Object(
+    let signal = Object(
       Value {
         env,
         value: napi_val,
@@ -172,6 +177,21 @@ impl FromNapiValue for AbortSignal {
       }
       check_status!(wrap_status, "Wrap AbortSignal failed")?;
       register_stack(stack_ptr);
+      // Listen with `addEventListener` rather than assigning `onabort`, so an `onabort` handler
+      // set by the caller keeps working. One listener serves every entry pushed onto the stack
+      // later, and `once` removes it after the signal fires.
+      let mut options = Object::new(&js_env)?;
+      options.set_named_property("once", true)?;
+      let add_event_listener: Function<AddEventListenerArgs, Unknown> =
+        signal.get_named_property("addEventListener")?;
+      add_event_listener.apply(
+        signal,
+        FnArgs::from((
+          "abort",
+          js_env.create_function::<(), Unknown>("onabort", on_abort)?,
+          options,
+        )),
+      )?;
     }
     // An already-aborted signal never fires `abort` again, so mark the task cancelled immediately.
     if signal
@@ -181,11 +201,6 @@ impl FromNapiValue for AbortSignal {
       aborted.set(true);
       task_status.set(2);
     }
-    signal.set_named_property(
-      "onabort",
-      js_env.create_function::<(), Unknown>("onabort", on_abort)?,
-    )?;
-
     Ok(AbortSignal {
       raw_work: async_work_inner,
       status: task_status,
@@ -231,7 +246,7 @@ fn on_abort_impl(
       sys::napi_unwrap(env, this, &mut async_task),
       "Unwrap async_task from AbortSignal failed"
     )?;
-    // `onabort` is an ordinary extractable function value: it can be stolen
+    // The listener is an ordinary function value: it can be extracted
     // and called with an arbitrary receiver. Only receivers whose payload this
     // addon binary registered are genuine AbortSignal stacks.
     if !is_registered_stack(async_task.cast()) {
