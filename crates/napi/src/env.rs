@@ -1415,8 +1415,7 @@ impl Env {
   /// JavaScript Date objects are described in [Section 20.3](https://tc39.github.io/ecma262/#sec-date-objects) of the ECMAScript Language Specification.
   #[cfg(feature = "napi5")]
   pub fn create_date(&self, time: f64) -> Result<JsDate<'_>> {
-    let mut js_value = ptr::null_mut();
-    check_status!(unsafe { sys::napi_create_date(self.0, time, &mut js_value) })?;
+    let js_value = unsafe { crate::bindgen_runtime::create_js_date(self.0, time) }?;
     Ok(JsDate::from_raw(self.0, js_value))
   }
 
