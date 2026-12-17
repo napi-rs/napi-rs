@@ -15,9 +15,8 @@ import {
   AVAILABLE_TARGETS,
   NEW_PROJECT_TARGETS,
   isWasmTarget,
-  wasiIsOnlyTarget,
+  onlyWasmTargets,
   wasiLoaderSuffix,
-  wasiPackageCpu,
 } from '../target.js'
 
 async function withWasiSdkDir(
@@ -305,12 +304,7 @@ test('wasm32-unknown-emscripten is a wasm target with its own loader suffix', (t
   const target = parseTriple('wasm32-unknown-emscripten')
   t.true(isWasmTarget(target))
   t.is(wasiLoaderSuffix(target.platformArchABI), 'emscripten')
-  t.true(wasiIsOnlyTarget([target]))
-  t.is(wasiPackageCpu([target]), undefined)
-  t.deepEqual(
-    wasiPackageCpu([target, parseTriple('x86_64-unknown-linux-gnu')]),
-    ['wasm32'],
-  )
+  t.true(onlyWasmTargets([target]))
 })
 
 test('napi new offers every target except wasm32-unknown-emscripten', (t) => {

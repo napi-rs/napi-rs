@@ -58,6 +58,13 @@ test('declares the WASI package alongside native targets', (t) => {
   })
 })
 
+test('never declares the Emscripten package', (t) => {
+  t.deepEqual(
+    resolve([...NATIVE_TARGETS, parseTriple('wasm32-unknown-emscripten')]),
+    NATIVE_ENTRIES,
+  )
+})
+
 test('wasm.optionalDependency=false omits the WASI package', (t) => {
   t.deepEqual(
     resolve([...NATIVE_TARGETS, WASI_TARGET], {
@@ -839,37 +846,61 @@ for (const supportsBrowser of [false, true]) {
   })
 }
 
-test('rejects a wasm32-emscripten package that declares @napi-rs/wasm-runtime', async (t) => {
-  const rootDir = mkdtempSync(join(tmpdir(), 'napi-emscripten-release-spec-'))
-  t.teardown(() => rm(rootDir, { recursive: true, force: true }))
-  await writeFile(
-    join(rootDir, 'package.json'),
-    JSON.stringify({
-      name: PACKAGE_NAME,
-      version: VERSION,
-      napi: { binaryName: BINARY_NAME, targets: ['wasm32-unknown-emscripten'] },
-    }),
-  )
-  await createNpmDirs({ cwd: rootDir })
-  const pkgDir = join(rootDir, 'npm', 'wasm32-emscripten')
-  const manifestPath = join(pkgDir, 'package.json')
-  const manifest = JSON.parse(await readFile(manifestPath, 'utf8'))
-  for (const file of manifest.files) {
-    await writeFile(join(pkgDir, file), '// stub\n')
-  }
-  manifest.dependencies['@napi-rs/wasm-runtime'] = '^1.0.0'
-  await writeFile(manifestPath, JSON.stringify(manifest))
+const EMSCRIPTEN_MANIFEST_MISTAKES: Array<
+  [string, (manifest: Record<string, any>) => void, RegExp]
+> = [
+  [
+    'declares @napi-rs/wasm-runtime',
+    (manifest) => {
+      manifest.dependencies['@napi-rs/wasm-runtime'] = '^1.0.0'
+    },
+    /must omit @napi-rs\/wasm-runtime/,
+  ],
+  [
+    'declares cpu',
+    (manifest) => {
+      manifest.cpu = ['wasm32']
+    },
+    /must omit cpu/,
+  ],
+]
 
-  await t.throwsAsync(
-    () =>
-      validateReleasePackageContents({
-        pkgDir,
-        rootDir,
-        packageName: PACKAGE_NAME,
-        binaryName: BINARY_NAME,
-        target: parseTriple('wasm32-unknown-emscripten'),
-        requireDirectBufferDependency: false,
+for (const [mistake, mutate, message] of EMSCRIPTEN_MANIFEST_MISTAKES) {
+  test(`rejects a wasm32-emscripten package that ${mistake}`, async (t) => {
+    const rootDir = mkdtempSync(join(tmpdir(), 'napi-emscripten-release-spec-'))
+    t.teardown(() => rm(rootDir, { recursive: true, force: true }))
+    await writeFile(
+      join(rootDir, 'package.json'),
+      JSON.stringify({
+        name: PACKAGE_NAME,
+        version: VERSION,
+        napi: {
+          binaryName: BINARY_NAME,
+          targets: ['wasm32-unknown-emscripten'],
+        },
       }),
-    { message: /must omit @napi-rs\/wasm-runtime/ },
-  )
-})
+    )
+    await createNpmDirs({ cwd: rootDir })
+    const pkgDir = join(rootDir, 'npm', 'wasm32-emscripten')
+    const manifestPath = join(pkgDir, 'package.json')
+    const manifest = JSON.parse(await readFile(manifestPath, 'utf8'))
+    for (const file of manifest.files) {
+      await writeFile(join(pkgDir, file), '// stub\n')
+    }
+    mutate(manifest)
+    await writeFile(manifestPath, JSON.stringify(manifest))
+
+    await t.throwsAsync(
+      () =>
+        validateReleasePackageContents({
+          pkgDir,
+          rootDir,
+          packageName: PACKAGE_NAME,
+          binaryName: BINARY_NAME,
+          target: parseTriple('wasm32-unknown-emscripten'),
+          requireDirectBufferDependency: false,
+        }),
+      { message },
+    )
+  })
+}

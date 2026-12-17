@@ -1179,7 +1179,7 @@ test('should write an ESM wasm32-emscripten package without @napi-rs/wasm-runtim
   // The default `node` environment has no browser glue, so no browser entry.
   t.is(manifest.browser, undefined)
   t.is(manifest.exports['.'].browser, undefined)
-  t.deepEqual(manifest.cpu, ['wasm32'])
+  t.false('cpu' in manifest)
   for (const file of [
     'demo.wasm32-emscripten.wasm',
     'demo.wasm32-emscripten.mjs',

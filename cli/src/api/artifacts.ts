@@ -22,6 +22,7 @@ import {
   commitFileSystemTransaction,
   debugFactory,
   emscriptenEnvironmentSupportsBrowser,
+  emscriptenPackageLayout,
   fileExists,
   isWasmArtifact,
   isWasmTarget,
@@ -1379,8 +1380,8 @@ async function collectStaleManagedDestinations(
   }
 
   if (await fileExists(packageRoot)) {
-    const emscriptenGlueName = `${binaryName}.wasm32-emscripten.mjs`
-    const emscriptenWasmName = `${binaryName}.wasm32-emscripten.wasm`
+    const { glue: emscriptenGlueName, wasm: emscriptenWasmName } =
+      emscriptenPackageLayout(binaryName, 'wasm32-emscripten', true)
     const hasManagedEmscriptenPresence =
       targets.some((target) => target.platform === 'emscripten') ||
       (await fileExists(join(packageRoot, emscriptenWasmName))) ||
@@ -1465,15 +1466,11 @@ function requiredEmscriptenFiles(
   target: Pick<Target, 'platformArchABI'>,
   supportsBrowser: boolean,
 ) {
-  const loaderSuffix = wasiLoaderSuffix(target.platformArchABI)
-  return [
-    `${binaryName}.${target.platformArchABI}.mjs`,
-    `${binaryName}.${loaderSuffix}.mjs`,
-    `${binaryName}.${loaderSuffix}.d.mts`,
-    ...(supportsBrowser ? [`${binaryName}.${loaderSuffix}-browser.js`] : []),
-    `${binaryName}.${loaderSuffix}-deferred.js`,
-    `${binaryName}.${loaderSuffix}-deferred.d.ts`,
-  ]
+  return emscriptenPackageLayout(
+    binaryName,
+    target.platformArchABI,
+    supportsBrowser,
+  ).loaderFiles
 }
 
 function allManagedEmscriptenFiles(

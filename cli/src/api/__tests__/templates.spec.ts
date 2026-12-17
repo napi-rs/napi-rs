@@ -7278,6 +7278,31 @@ export default async function createModule() {
   t.is(emnapiStub.destroyed, 1)
 })
 
+// A count that never reaches zero must not hold dispose() forever.
+test('deferred emscripten dispose gives up on cleanup that never finishes', async (t) => {
+  const { mod, emnapiStub } = await importDeferredEmscriptenLoader(
+    t,
+    `const hook = (value) => () => value
+export default async function createModule() {
+  return {
+    _napi_prepare_wasm_env_cleanup_begin: hook(0),
+    _napi_prepare_wasm_env_cleanup_finish: hook(0),
+    _napi_wasm_env_cleanup_pending: hook(1),
+    _napi_wasm_async_work_pending: hook(0),
+    _napi_wasm_cancel_pending_async_work: hook(0),
+    _napi_wasm_runtime_work_pending: hook(0),
+    emnapiInit() { return {} },
+  }
+}
+`,
+  )
+  const instance = await mod.createInstance(new Uint8Array([0, 1, 2, 3]))
+  await t.throwsAsync(() => instance.dispose(), {
+    message: /still pending after 128 turns/,
+  })
+  t.is(emnapiStub.destroyed, 1)
+})
+
 // After a trap the instance's state can be inconsistent, so the drain must not
 // enter it again, even though each call it makes would fail safely.
 test('deferred emscripten dispose stops calling into the instance after a trap', async (t) => {

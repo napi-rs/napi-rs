@@ -5,7 +5,8 @@ mod emscripten;
 mod wasi;
 mod windows;
 
-/// The build-script lines that give the calling crate `cfg(napi_wasi_threads)`.
+/// The build-script lines for the napi cfgs the calling crate can test, and the
+/// one that gives it `cfg(napi_wasi_threads)`.
 ///
 /// The `rustc-check-cfg` line is unconditional, so the cfg is a *known* cfg on
 /// every target and `#[cfg(napi_wasi_threads)]` never trips the
@@ -22,8 +23,10 @@ mod windows;
 /// `napi_wasi_no_heap_sync` is only declared, never set: an addon turns it on
 /// with `--cfg napi_wasi_no_heap_sync` in its target rustflags to opt out of the
 /// allocator wrap (see `wasi.rs`), and the declaration lets its own code test
-/// the cfg without tripping `unexpected_cfgs`.
-fn wasi_threads_cfg_lines(target: &str) -> Vec<&'static str> {
+/// the cfg without tripping `unexpected_cfgs`. `napi_unstable_emscripten_tokio`
+/// is declared the same way: it turns on the hosted Tokio event loop on
+/// Emscripten.
+fn napi_cfg_lines(target: &str) -> Vec<&'static str> {
   let mut lines = vec![
     "cargo::rustc-check-cfg=cfg(napi_wasi_threads)",
     "cargo::rustc-check-cfg=cfg(napi_wasi_no_heap_sync)",
@@ -139,7 +142,7 @@ pub fn setup_with(options: SetupOptions) {
       .unwrap_or_else(|error| panic!("{error}"));
   }
 
-  for line in wasi_threads_cfg_lines(&env::var("TARGET").unwrap_or_default()) {
+  for line in napi_cfg_lines(&env::var("TARGET").unwrap_or_default()) {
     println!("{line}");
   }
 
@@ -204,7 +207,7 @@ mod tests {
   #[test]
   fn emits_the_cfg_for_the_threaded_wasi_target() {
     assert_eq!(
-      wasi_threads_cfg_lines("wasm32-wasip1-threads"),
+      napi_cfg_lines("wasm32-wasip1-threads"),
       vec![
         "cargo::rustc-check-cfg=cfg(napi_wasi_threads)",
         "cargo::rustc-check-cfg=cfg(napi_wasi_no_heap_sync)",
@@ -217,7 +220,7 @@ mod tests {
   #[test]
   fn keeps_the_cfg_off_the_threadless_wasi_target() {
     assert_eq!(
-      wasi_threads_cfg_lines("wasm32-wasip1"),
+      napi_cfg_lines("wasm32-wasip1"),
       vec![
         "cargo::rustc-check-cfg=cfg(napi_wasi_threads)",
         "cargo::rustc-check-cfg=cfg(napi_wasi_no_heap_sync)",
@@ -229,7 +232,7 @@ mod tests {
   #[test]
   fn still_declares_the_cfg_on_a_native_target() {
     assert_eq!(
-      wasi_threads_cfg_lines("x86_64-unknown-linux-gnu"),
+      napi_cfg_lines("x86_64-unknown-linux-gnu"),
       vec![
         "cargo::rustc-check-cfg=cfg(napi_wasi_threads)",
         "cargo::rustc-check-cfg=cfg(napi_wasi_no_heap_sync)",

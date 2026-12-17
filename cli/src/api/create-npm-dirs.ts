@@ -26,6 +26,7 @@ import {
   createWasmModuleTypeDef,
   debugFactory,
   emscriptenEnvironmentSupportsBrowser,
+  emscriptenPackageLayout,
   MINIMUM_WASI_NODE_VERSION,
   parseTriple,
   readNapiConfig,
@@ -659,12 +660,16 @@ async function createNpmDirsUnlocked(
     const scopedPackageJson: CommonPackageJsonFields = {
       name: `${packageName}-${target.platformArchABI}`,
       version: packageJson.version,
+      // The Emscripten package is imported by name, never as a fallback, and
+      // npm refuses to install a direct dependency built for another `cpu`.
       cpu:
-        target.arch === 'wasm32'
-          ? wasiPackageCpu(targets, wasm)
-          : target.arch !== 'universal'
-            ? [target.arch]
-            : undefined,
+        target.platform === 'emscripten'
+          ? undefined
+          : target.arch === 'wasm32'
+            ? wasiPackageCpu(targets, wasm)
+            : target.arch !== 'universal'
+              ? [target.arch]
+              : undefined,
       main: binaryFileName,
       files: [binaryFileName],
       ...pick(
@@ -690,52 +695,20 @@ async function createNpmDirsUnlocked(
     if (target.arch !== 'wasm32') {
       scopedPackageJson.os = [target.platform]
     } else if (target.platform === 'emscripten') {
-      const loaderSuffix = wasiLoaderSuffix(target.platformArchABI)
-      const glueFileName = `${binaryName}.${target.platformArchABI}.mjs`
-      const entry = `${binaryName}.${loaderSuffix}.mjs`
-      const loaderTypeDef = `${binaryName}.${loaderSuffix}.d.mts`
-      const browserEntry = `${binaryName}.${loaderSuffix}-browser.js`
-      const deferredEntry = `${binaryName}.${loaderSuffix}-deferred.js`
-      const deferredTypeDef = `${binaryName}.${loaderSuffix}-deferred.d.ts`
-      const supportsBrowser = emscriptenEnvironmentSupportsBrowser(
-        wasm?.emscripten?.environment,
+      const layout = emscriptenPackageLayout(
+        binaryName,
+        target.platformArchABI,
+        emscriptenEnvironmentSupportsBrowser(wasm?.emscripten?.environment),
       )
-      wasmModuleTypeDef = `${binaryFileName}.d.ts`
-      scopedPackageJson.main = entry
-      scopedPackageJson.types = loaderTypeDef
-      if (supportsBrowser) {
-        scopedPackageJson.browser = browserEntry
+      wasmModuleTypeDef = layout.wasmTypeDef
+      scopedPackageJson.main = layout.loader
+      scopedPackageJson.types = layout.loaderTypeDef
+      if (layout.browser) {
+        scopedPackageJson.browser = layout.browser
       }
       scopedPackageJson.type = 'module'
-      scopedPackageJson.files?.push(
-        glueFileName,
-        entry,
-        loaderTypeDef,
-        ...(supportsBrowser ? [browserEntry] : []),
-        deferredEntry,
-        deferredTypeDef,
-        wasmModuleTypeDef,
-      )
-      scopedPackageJson.exports = {
-        '.': {
-          types: `./${loaderTypeDef}`,
-          ...(supportsBrowser ? { browser: `./${browserEntry}` } : {}),
-          default: `./${entry}`,
-        },
-        './workerd': {
-          types: `./${deferredTypeDef}`,
-          default: `./${deferredEntry}`,
-        },
-        './wasm': {
-          types: `./${wasmModuleTypeDef}`,
-          default: `./${binaryFileName}`,
-        },
-        './wasm.wasm': {
-          types: `./${wasmModuleTypeDef}`,
-          default: `./${binaryFileName}`,
-        },
-        './package.json': './package.json',
-      }
+      scopedPackageJson.files = layout.packageFiles
+      scopedPackageJson.exports = layout.exports
       scopedPackageJson.engines = {
         ...scopedPackageJson.engines,
         node: scopedPackageJson.engines?.node

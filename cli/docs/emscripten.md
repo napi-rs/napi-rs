@@ -65,9 +65,13 @@ Add it to `napi.targets` by hand.
 - The linear memory is not shared, so a `Buffer` made from Rust data is a copy.
 - The loaders are ESM only (top-level `await`). The root `index.js` /
   `index.cjs` does not fall back to the Emscripten package; import
-  `<package>-wasm32-emscripten` directly.
+  `<package>-wasm32-emscripten` directly. So the root package does not list it
+  in `optionalDependencies`, and it has no `cpu` field.
 - The loaders do not polyfill `Buffer`. Where there is no global `Buffer`
   (workerd without `nodejs_compat`, browsers), set one before the addon loads.
+- The link writes the `.mjs` and `.wasm` where `napi build` reads them, not
+  where Cargo looks for the addon's output, so every build links the addon
+  again, even with no change.
 
 ## Configuration
 

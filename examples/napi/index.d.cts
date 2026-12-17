@@ -1315,8 +1315,9 @@ export declare function callFunctionWithArgAndCtx(ctx: Animal, cb: (arg: string)
 
 /**
  * Calls `callback` inside `EmscriptenEventLoop::enter` on a new loop, so the
- * `async fn`s it calls run on that loop. Needs the hosted Tokio event loop on
- * wasm32-unknown-emscripten.
+ * `async fn`s it calls run on that loop. `async_runtime` enters the current
+ * loop's context first, and the inner `enter` must still win. Needs the hosted
+ * Tokio event loop on wasm32-unknown-emscripten.
  */
 export declare function callInNewEventLoop<T>(callback: () => T): T
 

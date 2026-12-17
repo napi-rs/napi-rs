@@ -1,9 +1,6 @@
 #[cfg(all(
   not(feature = "noop"),
-  any(
-    all(feature = "async-runtime", feature = "tokio_rt"),
-    target_family = "wasm"
-  )
+  any(feature = "tokio_rt", target_family = "wasm")
 ))]
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(not(feature = "noop"))]
@@ -1357,11 +1354,10 @@ fn create_runtime() -> Runtime {
 ///
 /// The adapter attaches Tokio's host-driven `LocalEventLoop` directly to
 /// Emscripten's JavaScript host loop (`emscripten_epoll_listener_add`,
-/// `emscripten_set_timeout`, `emscripten_set_immediate`, and
-/// `emscripten_runtime_keepalive_{push,pop}`), so Tokio tasks, timers, and
-/// `tokio::net` I/O make progress on Node.js, browsers, and serverless
-/// runtimes without worker threads or JSPI. Ticks only run from host
-/// callbacks, never on the caller's stack, so a spawned task never runs
+/// `emscripten_set_timeout`, and `emscripten_set_immediate`), so Tokio
+/// tasks, timers, and `tokio::net` I/O make progress on Node.js, browsers,
+/// and serverless runtimes without worker threads or JSPI. Ticks only run from
+/// host callbacks, never on the caller's stack, so a spawned task never runs
 /// before `spawn` returns.
 ///
 /// Each [`EmscriptenEventLoop`] wraps an `Rc<Host>` at a fixed address; host
@@ -1383,7 +1379,7 @@ mod emscripten_hosted_tokio {
   use std::io;
   use std::os::fd::{AsRawFd, RawFd};
   use std::rc::{Rc, Weak};
-  use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering::Relaxed};
+  use std::sync::atomic::{AtomicPtr, Ordering::Relaxed};
   use std::sync::Arc;
   use std::time::{Duration, Instant};
 
@@ -1398,8 +1394,6 @@ mod emscripten_hosted_tokio {
     fn emscripten_clear_timeout(id: i32);
     fn emscripten_set_immediate(cb: Callback, user_data: *mut c_void) -> i32;
     fn emscripten_clear_immediate(id: i32);
-    fn emscripten_runtime_keepalive_push();
-    fn emscripten_runtime_keepalive_pop();
     fn emscripten_epoll_listener_add(epfd: i32, cb: EpollCallback, user_data: *mut c_void) -> i32;
     fn emscripten_epoll_listener_remove(
       epfd: i32,
@@ -1479,44 +1473,20 @@ mod emscripten_hosted_tokio {
     }
   }
 
+  /// The `Host` that Tokio's `on_work_available` schedules a tick on, or null
+  /// once it shuts down. Set only when there is no I/O driver: with one, Tokio
+  /// makes the epoll descriptor readable instead.
   #[derive(Default)]
-  struct Hold {
-    held: AtomicBool,
-    detached: AtomicBool,
-    wake: AtomicPtr<Host>,
-  }
+  struct Wake(AtomicPtr<Host>);
 
-  impl Hold {
+  impl Wake {
     fn work_available(&self) {
-      if self.detached.load(Relaxed) {
-        return;
-      }
-      self.set(true);
-      let host = self.wake.load(Relaxed);
+      let host = self.0.load(Relaxed);
       if !host.is_null() {
-        // SAFETY: `wake` is initialized in `Host::attach` to the `Host` inside
-        // its `Rc` and cleared in `Host::drop` via `detach()`. Single-threaded
-        // Emscripten ensures this runs on the loop's thread.
+        // SAFETY: set in `Host::attach` to the `Host` inside its `Rc` and cleared
+        // in `Host::shutdown`, which its `Drop` runs. Single-threaded Emscripten
+        // ensures this runs on the loop's thread.
         unsafe { &*host }.schedule();
-      }
-    }
-
-    fn detach(&self) {
-      self.detached.store(true, Relaxed);
-      self.wake.store(std::ptr::null_mut(), Relaxed);
-      self.set(false);
-    }
-
-    fn set(&self, alive: bool) {
-      if self.held.swap(alive, Relaxed) != alive {
-        // SAFETY: paired Emscripten runtime keepalive calls; released in `detach()`.
-        unsafe {
-          if alive {
-            emscripten_runtime_keepalive_push();
-          } else {
-            emscripten_runtime_keepalive_pop();
-          }
-        }
       }
     }
   }
@@ -1531,16 +1501,16 @@ mod emscripten_hosted_tokio {
     closed: Cell<bool>,
     deadline: Cell<Option<(i32, Instant)>>,
     immediate: Cell<Option<i32>>,
-    hold: Arc<Hold>,
+    wake: Arc<Wake>,
   }
 
   impl Host {
     fn attach(builder: &mut Builder) -> io::Result<Rc<Self>> {
-      let hold = Arc::new(Hold::default());
+      let wake = Arc::new(Wake::default());
       let rt = builder
         .on_work_available({
-          let hold = hold.clone();
-          move || hold.work_available()
+          let wake = wake.clone();
+          move || wake.work_available()
         })
         .build_local_event_loop(Default::default())?;
       let handle = rt.handle().clone();
@@ -1556,10 +1526,10 @@ mod emscripten_hosted_tokio {
         closed: Cell::new(false),
         deadline: Cell::new(None),
         immediate: Cell::new(None),
-        hold,
+        wake,
       });
       if epfd.is_none() {
-        host.hold.wake.store(Rc::as_ptr(&host).cast_mut(), Relaxed);
+        host.wake.0.store(Rc::as_ptr(&host).cast_mut(), Relaxed);
       }
       host.listen(true)?;
       Ok(host)
@@ -1621,7 +1591,7 @@ mod emscripten_hosted_tokio {
         unsafe { emscripten_clear_immediate(id) };
       }
       let _ = self.listen(false);
-      self.hold.detach();
+      self.wake.0.store(std::ptr::null_mut(), Relaxed);
       // If `turn()` currently holds `self.rt`, it observes `self.closed` as
       // soon as `rt.tick(BATCH)` returns and runs `shutdown_background()` then.
       if let Ok(mut slot) = self.rt.try_borrow_mut() {
@@ -1638,7 +1608,6 @@ mod emscripten_hosted_tokio {
         Some(sleep) => self.arm(sleep),
         None => self.disarm(),
       }
-      self.hold.set(rt.handle().metrics().num_alive_tasks() > 0);
     }
 
     fn arm(&self, sleep: Duration) {
@@ -1652,7 +1621,7 @@ mod emscripten_hosted_tokio {
         }
       }
       self.disarm();
-      let ms = (sleep.as_secs_f64() * 1000.0).min(MAX_TIMEOUT_MS);
+      let ms = (sleep.as_secs_f64() * 1000.0).ceil().min(MAX_TIMEOUT_MS);
       // SAFETY: `user_data` points to `self`; cleared in `Drop`.
       let id = unsafe { emscripten_set_timeout(deadline_cb, ms, self.user_data()) };
       self.deadline.set(Some((id, at)));
@@ -1792,7 +1761,8 @@ mod emscripten_hosted_tokio {
     }
 
     /// Create an event loop from a custom `Builder::new_current_thread()`.
-    /// This installs `on_work_available` on the builder so Tokio wakes the host.
+    /// This installs `on_work_available` on the builder so Tokio wakes the host,
+    /// so do not call `build()` or `build_local()` on it afterwards: Tokio panics there.
     pub fn from_builder(builder: &mut Builder) -> io::Result<Self> {
       let host = Host::attach(builder)?;
       LOOPS.with(|loops| {
@@ -1815,9 +1785,22 @@ mod emscripten_hosted_tokio {
       })
     }
 
-    /// Return the active event loop: the calling task's own loop if inside a
-    /// hosted task, else the innermost [`Self::enter`] scope, else [`Self::ambient`].
+    /// Return the active event loop: the innermost [`Self::enter`] scope, else
+    /// the loop whose context is entered (the calling task's own loop inside a
+    /// hosted task), else [`Self::ambient`].
     pub fn current() -> Self {
+      // Ticks run only from host callbacks, never inside `enter`, so a scope on
+      // this stack was entered inside the active context and wins over it.
+      if let Some(entered) = ENTERED.with(|entered| {
+        entered
+          .borrow()
+          .iter()
+          .rev()
+          .find(|loop_ref| !loop_ref.0.closed.get())
+          .cloned()
+      }) {
+        return entered;
+      }
       if let Ok(handle) = Handle::try_current() {
         let id = handle.id();
         let task_loop = LOOPS.with(|loops| {
@@ -1831,16 +1814,6 @@ mod emscripten_hosted_tokio {
         if let Some(host) = task_loop {
           return Self(host);
         }
-      }
-      if let Some(entered) = ENTERED.with(|entered| {
-        entered
-          .borrow()
-          .iter()
-          .rev()
-          .find(|loop_ref| !loop_ref.0.closed.get())
-          .cloned()
-      }) {
-        return entered;
       }
       Self::ambient()
     }
@@ -1933,16 +1906,15 @@ pub use emscripten_hosted_tokio::EmscriptenEventLoop;
 
 /// Whether `RT`'s construction has been observed (set at the top of its initializer, so a
 /// `true` here means dereferencing `RT` either finds the runtime or blocks on an in-flight
-/// construction — it can never trigger a fresh one). Lets the combined-build shutdown path
-/// drain a lazily-created runtime without forcing `RT`'s construction. (`LazyLock::get` would
+/// construction — it can never trigger a fresh one). Lets the shutdown paths drain a
+/// lazily-created runtime without forcing `RT`'s construction. (`LazyLock::get` would
 /// express this directly, but it is stable only since Rust 1.89 and MSRV is 1.88.)
-#[cfg(all(feature = "async-runtime", feature = "tokio_rt", not(feature = "noop")))]
+#[cfg(all(feature = "tokio_rt", not(feature = "noop")))]
 static RT_CONSTRUCTED: AtomicBool = AtomicBool::new(false);
 
 #[cfg(all(feature = "tokio_rt", not(feature = "noop")))]
 #[cfg_attr(napi_emscripten_hosted_tokio, allow(dead_code))]
 static RT: LazyLock<RwLock<Option<Runtime>>> = LazyLock::new(|| {
-  #[cfg(feature = "async-runtime")]
   RT_CONSTRUCTED.store(true, Ordering::SeqCst);
   RwLock::new(Some(create_runtime()))
 });
@@ -1953,7 +1925,6 @@ static RT: LazyLock<RwLock<Option<Runtime>>> = LazyLock::new(|| {
 /// module registration in a new `worker_threads` env deadlocks: [`block_on`] holds the read lock
 /// while its future waits for that env, and the write lock waits for [`block_on`].
 #[cfg(all(feature = "tokio_rt", not(feature = "noop")))]
-#[cfg_attr(target_os = "emscripten", allow(dead_code))]
 fn fill_empty_tokio_runtime() {
   if RT.read().map_or(true, |rt| rt.is_none()) {
     if let Ok(mut rt) = RT.write() {
@@ -1964,13 +1935,14 @@ fn fill_empty_tokio_runtime() {
   }
 }
 
-/// Refill the built-in Tokio runtime's slot after a combined-build drain: when a custom
-/// backend owns the runtime lifecycle, `shutdown_async_runtime` takes a lazily-created
-/// runtime out of `RT`, and every Tokio compatibility helper (`spawn`, `block_on`,
-/// `spawn_blocking`, `within_runtime_if_available`) panics on the empty slot until it is
-/// refilled. Gated on `RT_CONSTRUCTED` so this never forces a first `LazyLock` construction,
-/// preserving the "selecting a custom backend never constructs Tokio" promise.
-#[cfg(all(feature = "async-runtime", feature = "tokio_rt", not(feature = "noop")))]
+/// Refill the built-in Tokio runtime's slot after a drain: when a custom backend owns the
+/// runtime lifecycle, or on Emscripten where Tokio starts on first use, `shutdown_async_runtime`
+/// takes a lazily-created runtime out of `RT`, and every Tokio compatibility helper (`spawn`,
+/// `block_on`, `spawn_blocking`, `within_runtime_if_available`) panics on the empty slot until
+/// it is refilled. Gated on `RT_CONSTRUCTED` so this never forces a first `LazyLock`
+/// construction, preserving the "selecting a custom backend never constructs Tokio" promise.
+#[cfg(all(feature = "tokio_rt", not(feature = "noop")))]
+#[cfg_attr(not(feature = "async-runtime"), allow(dead_code))]
 fn refill_drained_tokio_runtime() {
   if RT_CONSTRUCTED.load(Ordering::SeqCst) {
     fill_empty_tokio_runtime();
@@ -2073,9 +2045,16 @@ pub fn start_async_runtime() {
   // `EmscriptenEventLoop::current` for the hosted loop): its `Builder` reads
   // random bytes for its seed, and workerd forbids random values in a Worker's
   // global scope, so starting it here would stop the module from loading at
-  // module scope.
+  // module scope. A runtime that a shutdown drained is still refilled here, as
+  // on the other targets.
   #[cfg(all(feature = "tokio_rt", not(target_os = "emscripten")))]
   fill_empty_tokio_runtime();
+  #[cfg(all(
+    feature = "tokio_rt",
+    target_os = "emscripten",
+    not(napi_emscripten_hosted_tokio)
+  ))]
+  refill_drained_tokio_runtime();
 }
 
 #[cfg(not(feature = "noop"))]

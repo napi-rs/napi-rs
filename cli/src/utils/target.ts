@@ -203,7 +203,7 @@ export function isWasmArtifact(target: Pick<Target, 'platform'>): boolean {
   return isWasmTarget(target) || target.platform === 'wasm'
 }
 
-export function wasiIsOnlyTarget(targets: Pick<Target, 'platform'>[]) {
+export function onlyWasmTargets(targets: Pick<Target, 'platform'>[]) {
   return targets.length > 0 && targets.every((target) => isWasmTarget(target))
 }
 
@@ -224,7 +224,7 @@ export function wasiPackageCpu(
   targets: Pick<Target, 'platform'>[],
   wasm?: { cpu?: boolean },
 ): string[] | undefined {
-  return wasiIsOnlyTarget(targets) || wasm?.cpu === false
+  return onlyWasmTargets(targets) || wasm?.cpu === false
     ? undefined
     : ['wasm32']
 }
@@ -503,6 +503,69 @@ export function getTargetLinker(target: string): string | undefined {
  */
 export function wasiLoaderSuffix(platformArchABI: string): string {
   return platformArchABI.replace(/^wasm32-/, '')
+}
+
+/**
+ * The files of a `wasm32-unknown-emscripten` package and its `exports`.
+ * `build`, `artifacts`, `create-npm-dirs` and `pre-publish` all take the
+ * names from here. The browser loader exists only when `supportsBrowser`.
+ */
+export function emscriptenPackageLayout(
+  binaryName: string,
+  platformArchABI: string,
+  supportsBrowser: boolean,
+) {
+  const stem = `${binaryName}.${platformArchABI}`
+  const loaderStem = `${binaryName}.${wasiLoaderSuffix(platformArchABI)}`
+  const wasm = `${stem}.wasm`
+  const wasmTypeDef = `${wasm}.d.ts`
+  const glue = `${stem}.mjs`
+  const loader = `${loaderStem}.mjs`
+  const loaderTypeDef = `${loaderStem}.d.mts`
+  const browser = supportsBrowser ? `${loaderStem}-browser.js` : undefined
+  const deferred = `${loaderStem}-deferred.js`
+  const deferredTypeDef = `${loaderStem}-deferred.d.ts`
+  /** What `napi build` writes next to the `.wasm`. */
+  const loaderFiles = [
+    glue,
+    loader,
+    loaderTypeDef,
+    ...(browser ? [browser] : []),
+    deferred,
+    deferredTypeDef,
+  ]
+  return {
+    wasm,
+    wasmTypeDef,
+    glue,
+    loader,
+    loaderTypeDef,
+    browser,
+    deferred,
+    deferredTypeDef,
+    loaderFiles,
+    packageFiles: [wasm, ...loaderFiles, wasmTypeDef],
+    exports: {
+      '.': {
+        types: `./${loaderTypeDef}`,
+        ...(browser ? { browser: `./${browser}` } : {}),
+        default: `./${loader}`,
+      },
+      './workerd': {
+        types: `./${deferredTypeDef}`,
+        default: `./${deferred}`,
+      },
+      './wasm': {
+        types: `./${wasmTypeDef}`,
+        default: `./${wasm}`,
+      },
+      './wasm.wasm': {
+        types: `./${wasmTypeDef}`,
+        default: `./${wasm}`,
+      },
+      './package.json': './package.json',
+    },
+  }
 }
 
 export function targetToEnvVar(target: string): string {

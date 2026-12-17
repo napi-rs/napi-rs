@@ -56,9 +56,11 @@ impl AsyncThrowClass {
 }
 
 /// Calls `callback` inside `EmscriptenEventLoop::enter` on a new loop, so the
-/// `async fn`s it calls run on that loop. Needs the hosted Tokio event loop on
-/// wasm32-unknown-emscripten.
+/// `async fn`s it calls run on that loop. `async_runtime` enters the current
+/// loop's context first, and the inner `enter` must still win. Needs the hosted
+/// Tokio event loop on wasm32-unknown-emscripten.
 #[napi(
+  async_runtime,
   ts_generic_types = "T",
   ts_args_type = "callback: () => T",
   ts_return_type = "T"

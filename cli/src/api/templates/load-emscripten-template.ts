@@ -28,10 +28,8 @@ const EMSCRIPTEN_LOADER_RESERVED_IDENTS = [
   '__readFileSync',
   '__EMSCRIPTEN_POLL_INTERVAL_MS',
   '__emnapiContextOptions',
-  '__scheduleTimer',
   '__reportHostDisposalError',
   '__drainEmscriptenWasmExports',
-  '__instantiateWasmSource',
   '__loadEmscriptenModule',
   '__wasmUrl',
   '__emnapiContext',
@@ -146,13 +144,6 @@ function __emnapiContextOptions() {
   }
 }
 
-function __scheduleTimer(fn, delayMs) {
-  if (typeof globalThis.setTimeout === 'function') {
-    return globalThis.setTimeout(fn, delayMs)
-  }
-  return Promise.resolve().then(fn)
-}
-
 function __reportHostDisposalError(error) {
   try {
     const consoleHost = globalThis.console
@@ -188,7 +179,7 @@ async function __drainEmscriptenWasmExports(emscriptenModule) {
     }
   }
   const sleep = (delayMs) =>
-    new Promise((resolve) => __scheduleTimer(resolve, delayMs))
+    new Promise((resolve) => globalThis.setTimeout(resolve, delayMs))
   const drainAsyncWork = async () => {
     if (call('napi_wasm_async_work_pending') > 0) {
       call('napi_wasm_cancel_pending_async_work')
@@ -204,26 +195,24 @@ async function __drainEmscriptenWasmExports(emscriptenModule) {
     }
   }
   call('napi_prepare_wasm_env_cleanup_finish')
-  // A JS callback that ran during the waits above can queue more work.
-  while (
+  // A JS callback that ran during the waits above can queue more work. A count
+  // that never reaches zero fails the disposal instead of holding it forever.
+  for (
+    let turn = 0;
     call('napi_wasm_async_work_pending') > 0 ||
-    call('napi_wasm_env_cleanup_pending') > 0
+    call('napi_wasm_env_cleanup_pending') > 0;
+    turn++
   ) {
+    if (turn === 128) {
+      throw new Error(
+        'Work was still pending after 128 turns when the addon was disposed',
+      )
+    }
     await drainAsyncWork()
     if (call('napi_wasm_env_cleanup_pending') > 0) {
       await sleep(__EMSCRIPTEN_POLL_INTERVAL_MS)
     }
   }
-}
-
-function __instantiateWasmSource(wasmSource, imports) {
-  if (wasmSource instanceof WebAssembly.Module) {
-    return WebAssembly.instantiate(wasmSource, imports).then((instance) => ({
-      instance,
-      module: wasmSource,
-    }))
-  }
-  return WebAssembly.instantiate(wasmSource, imports)
 }
 
 async function __loadEmscriptenModule(
@@ -535,6 +524,16 @@ ${asyncRuntimeImport}import __createEmscriptenModule from './${wasmFileStem}.mjs
 
 ${BINDING_TARGET_STAMP_HELPER}
 ${EMSCRIPTEN_LOADER_HELPERS}
+function __instantiateWasmSource(wasmSource, imports) {
+  if (wasmSource instanceof WebAssembly.Module) {
+    return WebAssembly.instantiate(wasmSource, imports).then((instance) => ({
+      instance,
+      module: wasmSource,
+    }))
+  }
+  return WebAssembly.instantiate(wasmSource, imports)
+}
+
 export const ${NAPI_BINDING_TARGET_EXPORT} = '${platformArchABI}'
 
 /**

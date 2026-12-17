@@ -48,13 +48,14 @@ import {
   copyFileAtomic,
   debugFactory,
   emscriptenEnvironmentSupportsBrowser,
+  emscriptenPackageLayout,
   isWasmArtifact,
   MINIMUM_WASI_NODE_VERSION,
   mkdirAsync,
   restrictWasiNodeEngine,
   resolvePackageReconciliationPaths,
   RootPublishers,
-  wasiIsOnlyTarget,
+  onlyWasmTargets,
   wasiLoaderSuffix,
   wasiPackageCpu,
   wasiTargetHasThreads,
@@ -247,7 +248,8 @@ async function copyOwnedTemporaryPath(source: string, destination: string) {
  * `wasiPackageCpu`), so package managers skip it on ordinary hosts and only
  * install it when asked to, for example with `npm install --cpu=wasm32`.
  *
- * `napi.wasm.optionalDependency: false` omits the WASI packages.
+ * `napi.wasm.optionalDependency: false` omits the WASI packages. The
+ * Emscripten package is never declared: the root package does not load it.
  */
 export function resolveRootOptionalDependencies({
   existing,
@@ -275,8 +277,8 @@ export function resolveRootOptionalDependencies({
   const declareWasi = wasm?.optionalDependency ?? true
   for (const target of targets) {
     if (
-      (target.platform === 'wasi' || target.platform === 'emscripten') &&
-      !declareWasi
+      target.platform === 'emscripten' ||
+      (target.platform === 'wasi' && !declareWasi)
     ) {
       continue
     }
@@ -360,7 +362,9 @@ export async function prePublish(userOptions: PrePublishOptions) {
                   preparedWorkspaceRoot,
                   reconciliationRoot,
                   packageJson.version,
-                  wasiPackageCpu(targets, wasm),
+                  target.platform === 'emscripten'
+                    ? undefined
+                    : wasiPackageCpu(targets, wasm),
                   validationOptions,
                 )
               : await validateReleasePackage(validationOptions),
@@ -425,7 +429,7 @@ export async function prePublish(userOptions: PrePublishOptions) {
           version: packageJson.version,
           wasm,
         })
-        const nodeEngine = wasiIsOnlyTarget(targets)
+        const nodeEngine = onlyWasmTargets(targets)
           ? restrictWasiNodeEngine(
               packageJson.engines?.node ?? MINIMUM_WASI_NODE_VERSION,
             )
@@ -2988,16 +2992,14 @@ function validateEmscriptenReleasePackageManifest(
   supportsBrowser: boolean,
   packagedRuntimeImports: Set<string>,
 ) {
-  const loaderSuffix = wasiLoaderSuffix(target.platformArchABI)
-  const artifact = `${binaryName}.${target.platformArchABI}.wasm`
-  const glue = `${binaryName}.${target.platformArchABI}.mjs`
-  const expectedMain = `${binaryName}.${loaderSuffix}.mjs`
-  const expectedTypes = `${binaryName}.${loaderSuffix}.d.mts`
-  const browserEntry = `${binaryName}.${loaderSuffix}-browser.js`
-  const deferredEntry = `${binaryName}.${loaderSuffix}-deferred.js`
-  const deferredTypeDef = `${binaryName}.${loaderSuffix}-deferred.d.ts`
-  const wasmTypeDef = `${artifact}.d.ts`
-  const expectedBrowser = supportsBrowser ? browserEntry : undefined
+  const layout = emscriptenPackageLayout(
+    binaryName,
+    target.platformArchABI,
+    supportsBrowser,
+  )
+  const expectedMain = layout.loader
+  const expectedTypes = layout.loaderTypeDef
+  const expectedBrowser = layout.browser
 
   if (packageJson.main !== expectedMain) {
     throw new Error(
@@ -3019,12 +3021,9 @@ function validateEmscriptenReleasePackageManifest(
       `Release package ${packageJson.name} must declare type module for its Emscripten JavaScript loaders`,
     )
   }
-  if (
-    packageJson.cpu !== undefined &&
-    !isDeepStrictEqual(packageJson.cpu, ['wasm32'])
-  ) {
+  if (packageJson.cpu !== undefined) {
     throw new Error(
-      `Release package ${packageJson.name} must declare cpu ["wasm32"] or omit cpu`,
+      `Release package ${packageJson.name} must omit cpu: it is installed directly, and npm refuses a direct dependency for another cpu`,
     )
   }
   if (packageJson.os !== undefined) {
@@ -3034,27 +3033,7 @@ function validateEmscriptenReleasePackageManifest(
   }
 
   const exportsMap = asRecord(packageJson.exports)
-  const expectedExports = {
-    '.': {
-      types: `./${expectedTypes}`,
-      ...(expectedBrowser ? { browser: `./${expectedBrowser}` } : {}),
-      default: `./${expectedMain}`,
-    },
-    './workerd': {
-      types: `./${deferredTypeDef}`,
-      default: `./${deferredEntry}`,
-    },
-    './wasm': {
-      types: `./${wasmTypeDef}`,
-      default: `./${artifact}`,
-    },
-    './wasm.wasm': {
-      types: `./${wasmTypeDef}`,
-      default: `./${artifact}`,
-    },
-    './package.json': './package.json',
-  }
-  for (const [subpath, expectedExport] of Object.entries(expectedExports)) {
+  for (const [subpath, expectedExport] of Object.entries(layout.exports)) {
     if (!isDeepStrictEqual(exportsMap?.[subpath], expectedExport)) {
       throw new Error(
         `Release package ${packageJson.name} has a stale or invalid ${subpath} export`,
@@ -3104,17 +3083,7 @@ function validateEmscriptenReleasePackageManifest(
     )
   }
 
-  const expectedFiles = [
-    artifact,
-    glue,
-    expectedMain,
-    expectedTypes,
-    ...(expectedBrowser ? [expectedBrowser] : []),
-    deferredEntry,
-    deferredTypeDef,
-    wasmTypeDef,
-  ]
-  const missingExpectedFiles = expectedFiles.filter(
+  const missingExpectedFiles = layout.packageFiles.filter(
     (file) => !packageFiles.includes(file),
   )
   if (missingExpectedFiles.length > 0) {

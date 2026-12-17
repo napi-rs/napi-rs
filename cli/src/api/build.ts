@@ -37,6 +37,7 @@ import {
   debugFactory,
   DEFAULT_TYPE_DEF_HEADER,
   emscriptenEnvironmentSupportsBrowser,
+  emscriptenPackageLayout,
   fileExists,
   type FallbackBindingConfig,
   getSystemDefaultTarget,
@@ -1404,9 +1405,10 @@ function finalizeTypeDefHeader(header: string) {
  * - {@link writeJsBinding} writes the root loader for `--platform` without
  *   `--no-js-binding` (`rootLoaderCandidate`), and then only when the build has
  *   runtime exports or a WASI flavor to fall back to.
- * - `Builder.writeWasiBinding` writes a flavor's loader set when that flavor is
- *   the build target, or when an earlier build of it left metadata on disk
- *   (`emitsWasiLoader`). A merely configured flavor is skipped, and a build
+ * - `Builder.writeEmscriptenBinding` writes the loaders of an Emscripten build,
+ *   and `Builder.writeWasiBinding` writes a flavor's loader set when that
+ *   flavor is the build target, or when an earlier build of it left metadata on
+ *   disk (`emitsWasmLoader`). A merely configured flavor is skipped, and a build
  *   that skips every flavor emits no loader to carry the export.
  *
  * The export list is only known once typegen has run, and typegen writes the
@@ -1421,10 +1423,10 @@ function finalizeTypeDefHeader(header: string) {
 export function bindingTargetDeclarationPredicate(input: {
   rootLoaderCandidate: boolean
   hasWasiFallback: boolean
-  emitsWasiLoader: boolean
+  emitsWasmLoader: boolean
 }): (exports: readonly string[]) => boolean {
   return (exports) =>
-    input.emitsWasiLoader ||
+    input.emitsWasmLoader ||
     (input.rootLoaderCandidate && (input.hasWasiFallback || exports.length > 0))
 }
 
@@ -2958,8 +2960,8 @@ class Builder {
   }
 
   /**
-   * Whether {@link Builder.writeWasiBinding} will actually write a WASI loader
-   * set. A declared WASI target is not enough: a non-WASI build only
+   * Whether this build writes a wasm loader set: always for an Emscripten or
+   * WASI build. A declared WASI target is not enough: a non-WASI build only
    * regenerates the flavors whose previous loader metadata is still on disk and
    * skips the rest, so a configured-but-never-built flavor leaves no loader to
    * carry `__napiBindingTarget`.
@@ -2968,7 +2970,7 @@ class Builder {
    * `finalOutputDir`, which the staging swap never touches, and nothing writes
    * those files between this probe and `writeWasiBinding`.
    */
-  private async willEmitWasiLoader() {
+  private async willEmitWasmLoader() {
     if (
       this.target.platform === 'wasi' ||
       this.target.platform === 'emscripten'
@@ -3521,7 +3523,7 @@ class Builder {
   }
 
   /**
-   * Emscripten settings the CLI acts on. Each one is resolved once here
+   * Emscripten settings the CLI acts on. Each one is resolved in this one place
    * (env var, then `napi.wasm.emscripten`, then default) and the same value is
    * handed to napi-build, so the loaders and the link flags never disagree.
    */
@@ -4122,11 +4124,19 @@ class Builder {
         artifactReplaced = true
         const glueDest = dest.replace(/\.wasm$/, '.mjs')
         const rawGlue = await readFileAsync(glueSrc, 'utf8')
+        const supportsBrowser = emscriptenEnvironmentSupportsBrowser(
+          this.resolveEmscriptenSettings().environment,
+        )
         const patchedGlue = patchEmscriptenGlueJs(
           rawGlue,
           basename(wasmSrc),
           destName,
-          (message) => debug.warn(message),
+          (message) => {
+            // Pages and workers have no `setImmediate`, so an unpatched glue
+            // would fail there on first use.
+            if (supportsBrowser) throw new Error(message)
+            debug.warn(message)
+          },
         )
         await writeFileAtomic(glueDest, patchedGlue, 'utf8')
         this.outputs.push({
@@ -4329,7 +4339,7 @@ class Builder {
         Boolean(this.options.platform) && !this.options.noJsBinding,
       // the same fallback list `writeJsBinding` is handed
       hasWasiFallback: this.declaredWasiFlavors().length > 0,
-      emitsWasiLoader: await this.willEmitWasiLoader(),
+      emitsWasmLoader: await this.willEmitWasmLoader(),
     })
 
     const { exports, dts, dtsWithTypeImports, header } = await generateTypeDef({
@@ -4774,32 +4784,19 @@ export = binding
     assertEmscriptenLoaderIdentsFree(idents)
 
     const platformArchABI = this.target.platformArchABI
-    const loaderSuffix = wasiLoaderSuffix(platformArchABI)
     const wasmFileStem = `${this.config.binaryName}.${platformArchABI}`
-    const supportsBrowser = emscriptenEnvironmentSupportsBrowser(
-      this.resolveEmscriptenSettings().environment,
+    const layout = emscriptenPackageLayout(
+      this.config.binaryName,
+      platformArchABI,
+      emscriptenEnvironmentSupportsBrowser(
+        this.resolveEmscriptenSettings().environment,
+      ),
     )
 
-    const nodeBindingPath = join(
-      dir,
-      `${this.config.binaryName}.${loaderSuffix}.mjs`,
-    )
-    const browserBindingPath = join(
-      dir,
-      `${this.config.binaryName}.${loaderSuffix}-browser.js`,
-    )
-    const deferredBindingPath = join(
-      dir,
-      `${this.config.binaryName}.${loaderSuffix}-deferred.js`,
-    )
-    const deferredTypeDefPath = join(
-      dir,
-      `${this.config.binaryName}.${loaderSuffix}-deferred.d.ts`,
-    )
-    const bindingTypeDefPath = join(
-      dir,
-      `${this.config.binaryName}.${loaderSuffix}.d.mts`,
-    )
+    const nodeBindingPath = join(dir, layout.loader)
+    const deferredBindingPath = join(dir, layout.deferred)
+    const deferredTypeDefPath = join(dir, layout.deferredTypeDef)
+    const bindingTypeDefPath = join(dir, layout.loaderTypeDef)
 
     await writeFileAtomic(
       nodeBindingPath,
@@ -4811,7 +4808,8 @@ export = binding
       ),
       'utf8',
     )
-    if (supportsBrowser) {
+    const browserBindingPath = layout.browser && join(dir, layout.browser)
+    if (browserBindingPath) {
       await writeFileAtomic(
         browserBindingPath,
         createEmscriptenBrowserBinding(
@@ -4835,7 +4833,7 @@ export = binding
     await writeFileAtomic(
       deferredTypeDefPath,
       createEmscriptenDeferredBindingTypeDef(
-        `./${this.config.binaryName}.${loaderSuffix}.mjs`,
+        `./${layout.loader}`,
         this.enableTypeDef,
         platformArchABI,
       ),
@@ -4871,7 +4869,7 @@ export default binding
 
     const outputs: Output[] = [
       { kind: 'js', path: nodeBindingPath },
-      ...(supportsBrowser
+      ...(browserBindingPath
         ? [{ kind: 'js' as const, path: browserBindingPath }]
         : []),
       { kind: 'js', path: deferredBindingPath },
@@ -4879,7 +4877,7 @@ export default binding
       { kind: 'dts', path: bindingTypeDefPath },
     ]
 
-    if (supportsBrowser && !wasiWroteBrowserEntry) {
+    if (browserBindingPath && !wasiWroteBrowserEntry) {
       const browserEntryPath = join(dir, 'browser.js')
       await writeFileAtomic(
         browserEntryPath,
