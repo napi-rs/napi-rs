@@ -32,12 +32,18 @@ const RESPONSE_HEADER_SIZE = 16
 const RESPONSE_PAYLOAD_SIZE = 10240
 const RESPONSE_BUFFER_SIZE = RESPONSE_HEADER_SIZE + RESPONSE_PAYLOAD_SIZE
 
+const STATUS_SUCCESS = 0
+const STATUS_ERROR = 1
+// the payload did not fit, the caller has to provide a bigger buffer
+const STATUS_OVERFLOW = 2
+const STATUS_WAITING = 21
+
 /**
  * @param {Int32Array} sab
  * @param {Uint8Array} payload
  */
 const writeResponsePayload = (sab, payload) => {
-  if (payload.length > RESPONSE_PAYLOAD_SIZE) {
+  if (payload.length > sab.byteLength - RESPONSE_HEADER_SIZE) {
     throw new RangeError('payload overflow')
   }
   new Uint8Array(sab.buffer).set(payload, RESPONSE_HEADER_SIZE)
@@ -177,7 +183,12 @@ const decodeValue = (memfs, payload, type) => {
       if (obj.__constructor__) {
         const ctor = obj.__constructor__
         delete obj.__constructor__
-        Object.setPrototypeOf(obj, memfs[ctor].prototype)
+        // classes such as `Dirent` are not exported by the `memfs` module itself,
+        // only by the `fs` object it creates
+        const Ctor = memfs[ctor] ?? memfs.fs?.[ctor]
+        if (Ctor) {
+          Object.setPrototypeOf(obj, Ctor.prototype)
+        }
       }
 
       for (const value of Object.values(obj)) {
@@ -220,28 +231,70 @@ const decodeValue = (memfs, payload, type) => {
 
 /**
  * @param {import('memfs').IFs} fs
- * @returns {(e: { data: { __fs__: { sab: Int32Array, type: keyof import('memfs').IFs, payload: any[] } } }) => void}
+ * @returns {(e: { data: { __fs__: { sab: Int32Array, type: keyof import('memfs').IFs, payload: any[], token?: number, cancel?: boolean } } }) => void}
  */
 // oxlint-disable-next-line no-unused-vars -- fixed in an upcoming release
-export const createOnMessage = (fs) =>
-  function onMessage(e) {
+export const createOnMessage = (fs) => {
+  /**
+   * Responses that did not fit into the buffer provided by the caller.
+   * They are copied into a bigger buffer when the caller asks for it.
+   * @type {Map<number, { status: number, type: number, payload: Uint8Array }>}
+   */
+  const pendingResponses = new Map()
+  let nextToken = 0
+
+  /**
+   * @param {Int32Array} sab
+   * @param {number} status
+   * @param {number} type
+   * @param {Uint8Array} payload
+   */
+  const respond = (sab, status, type, payload) => {
+    Atomics.store(sab, 1, type)
+    Atomics.store(sab, 2, payload.length)
+    if (payload.length > sab.byteLength - RESPONSE_HEADER_SIZE) {
+      const token = (nextToken = (nextToken % 0x7fffffff) + 1)
+      pendingResponses.set(token, { status, type, payload })
+      Atomics.store(sab, 3, token)
+      Atomics.store(sab, 0, STATUS_OVERFLOW)
+      return
+    }
+    writeResponsePayload(sab, payload)
+    Atomics.store(sab, 0, status)
+  }
+
+  return function onMessage(e) {
     if (e.data.__fs__) {
       /**
-       * 0..4                    status(int32_t):        21(waiting) 0(success) 1(error)
-       * 5..8                    type(napi_valuetype):   0(undefined) 1(null) 2(boolean) 3(number) 4(string) 6(jsonstring) 9(bigint) 10(buffer) -1(unsupported)
-       * 9..16                   payload_size(uint32_t)  <= 10240
+       * 0..4                    status(int32_t):        21(waiting) 0(success) 1(error) 2(overflow)
+       * 4..8                    type(napi_valuetype):   0(undefined) 1(null) 2(boolean) 3(number) 4(string) 6(jsonstring) 9(bigint) 10(buffer) -1(unsupported)
+       * 8..12                   payload_size(uint32_t)
+       * 12..16                  token(int32_t):         only set for status 2(overflow)
        * 16..16 + payload_size   payload_content
+       *
+       * The caller allocates a buffer for the response. If the payload is larger than
+       * the buffer, only status, type, payload_size and token are written. The caller
+       * then allocates a buffer of the right size and sends `{ token, sab }` (or
+       * `{ token, cancel: true }` if it can not), the response is written to the new buffer.
        */
-      const { sab, type, payload } = e.data.__fs__
+      const { sab, type, payload, token, cancel } = e.data.__fs__
+      if (token !== undefined) {
+        const pending = pendingResponses.get(token)
+        pendingResponses.delete(token)
+        if (!pending || cancel) return
+        try {
+          respond(sab, pending.status, pending.type, pending.payload)
+        } finally {
+          Atomics.notify(sab, 0)
+        }
+        return
+      }
       const fn = fs[type]
       try {
         const ret = fn.apply(fs, payload)
         const t = getType(ret)
-        Atomics.store(sab, 1, t)
         const v = encodeValue(fs, ret, t)
-        Atomics.store(sab, 2, v.length)
-        writeResponsePayload(sab, v)
-        Atomics.store(sab, 0, 0) // success
+        respond(sab, STATUS_SUCCESS, t, v)
       } catch (/** @type {any} */ err) {
         let t = getType(err)
         let v
@@ -261,20 +314,13 @@ export const createOnMessage = (fs) =>
           t = getType(fallback)
           v = encodeValue(fs, fallback, t)
         }
-        if (v.length > RESPONSE_PAYLOAD_SIZE) {
-          const overflowErr = new RangeError('payload overflow')
-          t = getType(overflowErr)
-          v = encodeValue(fs, overflowErr, t)
-        }
-        Atomics.store(sab, 1, t)
-        Atomics.store(sab, 2, v.length)
-        writeResponsePayload(sab, v)
-        Atomics.store(sab, 0, 1) // error
+        respond(sab, STATUS_ERROR, t, v)
       } finally {
         Atomics.notify(sab, 0)
       }
     }
   }
+}
 
 /**
  * @param {typeof import('memfs')} memfs
@@ -290,7 +336,7 @@ export const createFsProxy = (memfs) =>
         return function (...args) {
           const sab = new SharedArrayBuffer(RESPONSE_BUFFER_SIZE)
           const i32arr = new Int32Array(sab)
-          Atomics.store(i32arr, 0, 21)
+          Atomics.store(i32arr, 0, STATUS_WAITING)
 
           postMessage({
             __fs__: {
@@ -300,14 +346,38 @@ export const createFsProxy = (memfs) =>
             },
           })
 
-          Atomics.wait(i32arr, 0, 21)
+          Atomics.wait(i32arr, 0, STATUS_WAITING)
 
-          const status = Atomics.load(i32arr, 0)
-          const type = Atomics.load(i32arr, 1)
-          const size = Atomics.load(i32arr, 2)
-          const content = new Uint8Array(sab, RESPONSE_HEADER_SIZE, size)
+          let response = i32arr
+          if (Atomics.load(response, 0) === STATUS_OVERFLOW) {
+            // the response is bigger than the buffer, ask for it again in a bigger one
+            const size = Atomics.load(response, 2)
+            const token = Atomics.load(response, 3)
+            let largeSab
+            try {
+              largeSab = new SharedArrayBuffer(
+                Math.ceil((RESPONSE_HEADER_SIZE + size) / 4) * 4,
+              )
+            } catch (err) {
+              postMessage({ __fs__: { token, cancel: true } })
+              throw err
+            }
+            response = new Int32Array(largeSab)
+            Atomics.store(response, 0, STATUS_WAITING)
+            postMessage({ __fs__: { sab: response, token } })
+            Atomics.wait(response, 0, STATUS_WAITING)
+          }
+
+          const status = Atomics.load(response, 0)
+          const type = Atomics.load(response, 1)
+          const size = Atomics.load(response, 2)
+          const content = new Uint8Array(
+            response.buffer,
+            RESPONSE_HEADER_SIZE,
+            size,
+          )
           const value = decodeValue(memfs, content, type)
-          if (status === 1) {
+          if (status === STATUS_ERROR) {
             throw value
           }
           return value
