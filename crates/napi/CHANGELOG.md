@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.17.1](https://github.com/napi-rs/napi-rs/compare/napi-v3.17.0...napi-v3.17.1) - 2026-12-17
+
+### Other
+
+- *(napi)* skip building throwaway errors in Either conversion ([#3794](https://github.com/napi-rs/napi-rs/pull/3794))
+- *(napi)* avoid cloning and locking unique storage during borrow registration ([#3789](https://github.com/napi-rs/napi-rs/pull/3789))
+- *(napi)* close native borrow scopes once and recycle unique storage ([#3788](https://github.com/napi-rs/napi-rs/pull/3788))
+
 ## [3.17.0](https://github.com/napi-rs/napi-rs/compare/napi-v3.16.3...napi-v3.17.0) - 2026-12-07
 
 ### Added
