@@ -56,9 +56,8 @@ impl<T: for<'task> ScopedTask<'task>> AsyncTask<T> {
 }
 
 type AbortCallback = Rc<RefCell<Vec<Box<dyn Fn()>>>>;
-/// Arguments of `signal.addEventListener('abort', listener, options)`.
-type AddEventListenerArgs<'env> =
-  FnArgs<(&'env str, Function<'env, (), Unknown<'env>>, Object<'env>)>;
+/// Arguments of `signal.addEventListener('abort', listener)`.
+type AddEventListenerArgs<'env> = FnArgs<(&'env str, Function<'env, (), Unknown<'env>>)>;
 
 /// <https://developer.mozilla.org/zh-CN/docs/Web/API/AbortController>
 pub struct AbortSignal {
@@ -179,9 +178,8 @@ impl FromNapiValue for AbortSignal {
       register_stack(stack_ptr);
       // Listen with `addEventListener` rather than assigning `onabort`, so an `onabort` handler
       // set by the caller keeps working. One listener serves every entry pushed onto the stack
-      // later, and `once` removes it after the signal fires.
-      let mut options = Object::new(&js_env)?;
-      options.set_named_property("once", true)?;
+      // later. It stays registered, like the `onabort` handler did, so a synthetic `abort` event
+      // can't remove it; `on_abort` ignores events while the signal hasn't aborted.
       let add_event_listener: Function<AddEventListenerArgs, Unknown> =
         signal.get_named_property("addEventListener")?;
       add_event_listener.apply(
@@ -189,7 +187,6 @@ impl FromNapiValue for AbortSignal {
         FnArgs::from((
           "abort",
           js_env.create_function::<(), Unknown>("onabort", on_abort)?,
-          options,
         )),
       )?;
     }
@@ -254,6 +251,27 @@ fn on_abort_impl(
         Status::InvalidArg,
         "Value is not an AbortSignal".to_owned(),
       ));
+    }
+    // A synthetic `abort` event, as from `signal.dispatchEvent(new Event('abort'))`, must not
+    // cancel anything while the signal itself hasn't aborted.
+    let signal = Object(
+      Value {
+        env,
+        value: this,
+        value_type: ValueType::Object,
+      },
+      PhantomData,
+    );
+    if !signal
+      .get_named_property_unchecked::<Unknown>("aborted")?
+      .coerce_to_bool()?
+    {
+      let mut undefined = ptr::null_mut();
+      check_status!(
+        sys::napi_get_undefined(env, &mut undefined),
+        "Get undefined in AbortSignal::on_abort callback failed"
+      )?;
+      return Ok(undefined);
     }
     let abort_controller_stack = &*(async_task as *const AbortSignalStack);
     // Mark every entry aborted before any callback runs: a callback can register on another
