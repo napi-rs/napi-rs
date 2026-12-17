@@ -5567,6 +5567,7 @@ test('stripSemverBuildMetadata ignores SemVer 2.0 build metadata', (t) => {
 })
 
 test('generated loaders ignore semver +build metadata in NAPI_RS_ENFORCE_VERSION_CHECK', (t) => {
+  let packageJsonReads = 0
   const runNativeLoader = (
     bakedVersion: string,
     bindingPackageVersion: string,
@@ -5594,6 +5595,7 @@ test('generated loaders ignore semver +build metadata in NAPI_RS_ENFORCE_VERSION
           return binding
         }
         if (id === '@scope/test-darwin-arm64/package.json') {
+          packageJsonReads++
           return { version: bindingPackageVersion }
         }
         if (id === '@scope/test-wasm32-wasip1') {
@@ -5701,6 +5703,11 @@ test('generated loaders ignore semver +build metadata in NAPI_RS_ENFORCE_VERSION
     String((wasiMismatch?.cause as Error | undefined)?.message ?? ''),
     /WASI binding package version mismatch, expected 1\.2\.3-rc\.1 but got 1\.2\.3-rc\.2/,
   )
+
+  // Without the env var the binding's package.json is never read
+  packageJsonReads = 0
+  t.is((runNativeLoader('1.2.3', '9.9.9', {}).sum as () => number)(), 42)
+  t.is(packageJsonReads, 0)
 
   // ESM loader bakes stripped version and includes the runtime strip helper
   const esm = createEsmBinding(

@@ -280,9 +280,11 @@ function createCommonBinding(
       ? `
 ${identLow}try {
 ${ident}const binding = require('${pkgName}-${tuple}')
-${ident}const bindingPackageVersion = require('${pkgName}-${tuple}/package.json').version
-${ident}if (__napiStripBuildMetadata(bindingPackageVersion) !== '${expectedVersion}' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-${ident}  throw new Error(\`Native binding package version mismatch, expected ${expectedVersion} but got \${bindingPackageVersion}. You can reinstall dependencies to fix this issue.\`)
+${ident}if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
+${ident}  const bindingPackageVersion = require('${pkgName}-${tuple}/package.json').version
+${ident}  if (__napiStripBuildMetadata(bindingPackageVersion) !== '${expectedVersion}') {
+${ident}    throw new Error(\`Native binding package version mismatch, expected ${expectedVersion} but got \${bindingPackageVersion}. You can reinstall dependencies to fix this issue.\`)
+${ident}  }
 ${ident}}
 ${ident}return binding
 ${identLow}} catch (e) {
