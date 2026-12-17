@@ -108,7 +108,7 @@ pub async fn read_file_async(path: String) -> Result<Buffer> {
 }
 ```
 
-more examples at [examples](./examples/napi)
+more examples at [examples](https://github.com/napi-rs/napi-rs/tree/main/examples/napi)
 
 ## Building
 
@@ -181,7 +181,7 @@ napi build [--release] ./dll
 napi build [--release] ./artifacts
 ```
 
-There are [documents](./cli) which contains more details about the `@napi-rs/cli` usage.
+There are [documents](https://github.com/napi-rs/napi-rs/tree/main/cli) which contains more details about the `@napi-rs/cli` usage.
 
 ### wasm32-wasip1-threads allocator lock
 
