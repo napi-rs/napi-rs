@@ -916,6 +916,9 @@ unsafe extern "C" fn call_js_cb<
   // (aborted, or its env is) with calls still queued: Node-API hands back the
   // data of each such call, which is ours to free.
   if raw_env.is_null() || js_callback.is_null() {
+    if data.is_null() {
+      return;
+    }
     unsafe {
       if CalleeHandled {
         drop(Box::<
