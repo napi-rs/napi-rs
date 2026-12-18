@@ -1,0 +1,14 @@
+[package]
+edition = "2021"
+name = "napi-emscripten-reexport-example"
+publish = false
+version = "0.1.0"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+napi-shared = { path = "../napi-shared" }
+
+[build-dependencies]
+napi-build = { path = "../../crates/build" }

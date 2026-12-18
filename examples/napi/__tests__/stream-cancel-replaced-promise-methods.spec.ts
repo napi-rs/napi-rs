@@ -8,6 +8,11 @@ import { ClosableStreamRead } from '../index.cjs'
 // right after each threadsafe-function call, but emnapi (WebAssembly) can run other queued
 // calls first, and there the reads of tests running at the same time saw the replacement.
 
+// wasm32-unknown-emscripten: a built-in Tokio `async fn` rejects without the
+// hosted event loop.
+const noTokioAsync =
+  Boolean(process.env.EMSCRIPTEN_TEST) && !process.env.EMSCRIPTEN_HOSTED_TOKIO
+
 // A stream whose custom reader's `read()` never settles; `cancel` becomes `reader.cancel`.
 function neverSettlingReader(cancel: (reason: unknown) => unknown) {
   let resolve!: () => void
@@ -65,7 +70,7 @@ async function cancelWhileReplaced(
   }
 }
 
-test.serial(
+test.serial.skipIf(noTokioAsync)(
   'a replaced Promise.prototype.catch does not make a failed cancel unhandled',
   async (t) => {
     for (const method of ['close', 'closeQueued'] as const) {
@@ -83,7 +88,7 @@ test.serial(
   },
 )
 
-test.serial(
+test.serial.skipIf(noTokioAsync)(
   'a replaced Promise.prototype.then does not change how a cancel follows a native Promise',
   async (t) => {
     const cases: [string, () => unknown, string | null][] = [

@@ -1382,6 +1382,172 @@ jobs:
           NODE_OPTIONS: '--max-old-space-size=8192'
           SKIP_UNWIND_TEST: 1
 
+  # Mirrors test-node-wasi: build examples/napi for wasm32-unknown-emscripten
+  # and run the same ava suite through emscripten-test-setup.mjs. The async
+  # runtime examples then cover the Emscripten loaders (eager, deferred and
+  # workerd), a `web,worker,node` + exnref build, and asyncRuntime hosts.
+  test-emscripten:
+    runs-on: ubuntu-latest
+    name: Test Emscripten target
+    timeout-minutes: 40
+    needs: audit
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Setup node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: 'yarn'
+          cache-dependency-path: 'yarn.lock'
+      - name: Install
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-emscripten
+          components: clippy
+      - name: Setup emsdk
+        uses: emscripten-core/setup-emsdk@v16
+        with:
+          version: '7.0.4'
+          actions-cache-folder: 'emsdk-cache'
+      - name: Install dependencies
+        run: yarn install --immutable --mode=skip-build
+      - name: Lint napi on wasm32-unknown-emscripten
+        run: >
+          cargo clippy -p napi --target wasm32-unknown-emscripten
+          --features "napi10,async,tokio_rt,tokio_time,tokio_macros,tokio_io_util,async-runtime,serde-json,latin1,chrono_date,object_indexmap,deferred_trace,web_stream,error_anyhow"
+          -- -D warnings
+      - name: Build
+        run: |
+          yarn build
+          yarn workspace @examples/napi build --target wasm32-unknown-emscripten --release
+      - name: Test
+        run: >
+          yarn workspace @examples/napi test -s
+          --node-arguments=--import=./emscripten-test-setup.mjs
+          '__tests__/**/*.spec.{ts,cts,js,cjs,mjs}'
+          '!__tests__/wasi-binding-target-conflict.spec.ts'
+          '!__tests__/wasi-eager-before-exit.spec.ts'
+          '!__tests__/wasi-env-cleanup-export.spec.ts'
+          '!__tests__/wasi-heap-sync-exports.spec.ts'
+          '!__tests__/wasi-worker-termination.spec.ts'
+        env:
+          WASI_TEST: 'true'
+          EMSCRIPTEN_TEST: 'true'
+          NODE_OPTIONS: '--max-old-space-size=8192'
+      # A dev build has no LTO, so the linker loads a dependency only for a
+      # symbol it needs. This crate only re-exports napi-shared.
+      - name: Test napi items of a crate that is only re-exported
+        run: |
+          node cli/cli.mjs build --cwd examples/emscripten-reexport --target wasm32-unknown-emscripten --platform
+          node examples/emscripten-reexport/test.mjs
+      - name: Test asyncRuntime hosts and the deferred loader
+        run: |
+          yarn workspace @examples/shared-async-runtime build:emscripten
+          yarn workspace @examples/shared-async-runtime test:wasi
+        env:
+          EMSCRIPTEN_TEST: 'true'
+      - name: Test the workerd loader (node environment, nodejs_compat)
+        run: |
+          node cli/cli.mjs build \
+            --cwd examples/custom-async-runtime \
+            --target wasm32-unknown-emscripten \
+            --platform \
+            --js index.cjs \
+            --no-default-features \
+            --features async-runtime \
+            --dts index.d.cts
+          node examples/custom-async-runtime/test-workerd.mjs emscripten
+      # The harness builds this lane itself: the environment changes which
+      # loaders are packaged, so it must come from the NAPI-RS config.
+      - name: Test the workerd loader (web,worker,node + exnref, with and without nodejs_compat)
+        run: node examples/custom-async-runtime/test-workerd.mjs emscripten --environment web,worker,node
+        env:
+          NAPI_EMSCRIPTEN_EXNREF: '1'
+
+  # The experimental hosted Tokio event loop needs tokio-rs/tokio#8479, which
+  # is not merged yet. This job patches it in by commit, so nothing in
+  # Cargo.toml changes. It is not in `done`: a change on the Tokio side must
+  # not fail every pull request here.
+  test-emscripten-hosted-tokio:
+    name: Test Emscripten hosted Tokio event loop (${{ matrix.io }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # Without Tokio's I/O driver a loop wakes from `on_work_available`,
+        # with it from its epoll descriptor.
+        include:
+          - io: no I/O driver
+            features: ''
+          - io: I/O driver
+            features: tokio_net
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    needs: audit
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Setup node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: 'yarn'
+          cache-dependency-path: 'yarn.lock'
+      - name: Install
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-emscripten
+          components: clippy
+      - name: Setup emsdk
+        uses: emscripten-core/setup-emsdk@v16
+        with:
+          version: '7.0.4'
+          actions-cache-folder: 'emsdk-cache'
+      - name: Install dependencies
+        run: yarn install --immutable --mode=skip-build
+      - name: Type-check the hosted Tokio event loop
+        if: matrix.features == ''
+        run: |
+          cargo clippy -p napi --target wasm32-unknown-emscripten \
+            --features "napi10,async,tokio_rt,tokio_time,tokio_macros,tokio_io_util,async-runtime,serde-json,tokio_net,tokio_fs" \
+            --config 'patch.crates-io.tokio.git="https://github.com/tokio-rs/tokio"' \
+            --config 'patch.crates-io.tokio.rev="d1b77258004521e72e41206314908bb55f7b8f3d"' \
+            -- -D warnings
+        env:
+          RUSTFLAGS: '--cfg tokio_unstable --cfg napi_unstable_emscripten_tokio'
+      # Build examples/napi on the hosted loop and run the suite.
+      # EMSCRIPTEN_HOSTED_TOKIO runs the tests that need a built-in Tokio
+      # `async fn`; the ones that need threads stay skipped.
+      - name: Test the hosted Tokio event loop
+        run: |
+          yarn build
+          yarn workspace @examples/napi build --target wasm32-unknown-emscripten --release ${FEATURES:+--features "$FEATURES"} -- \
+            --config 'patch.crates-io.tokio.git="https://github.com/tokio-rs/tokio"' \
+            --config 'patch.crates-io.tokio.rev="d1b77258004521e72e41206314908bb55f7b8f3d"'
+          yarn workspace @examples/napi test -s \
+            --node-arguments=--import=./emscripten-test-setup.mjs \
+            '__tests__/**/*.spec.{ts,cts,js,cjs,mjs}' \
+            '!__tests__/wasi-binding-target-conflict.spec.ts' \
+            '!__tests__/wasi-eager-before-exit.spec.ts' \
+            '!__tests__/wasi-env-cleanup-export.spec.ts' \
+            '!__tests__/wasi-heap-sync-exports.spec.ts' \
+            '!__tests__/wasi-worker-termination.spec.ts'
+        env:
+          RUSTFLAGS: '--cfg tokio_unstable --cfg napi_unstable_emscripten_tokio'
+          WASI_TEST: 'true'
+          EMSCRIPTEN_TEST: 'true'
+          EMSCRIPTEN_HOSTED_TOKIO: 'true'
+          NODE_OPTIONS: '--max-old-space-size=8192'
+          FEATURES: ${{ matrix.features }}
+
   test-latest-bun:
     runs-on: ubuntu-latest
     name: Test latest bun
@@ -1476,6 +1642,7 @@ jobs:
       - test-shared-async-runtime-wasi
       - test-node-wasi
       - wasi-sdk
+      - test-emscripten
       - test-latest-bun
     steps:
       # `skipped` is included because a failed `audit` (or a failed

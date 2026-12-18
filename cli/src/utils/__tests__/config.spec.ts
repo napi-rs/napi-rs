@@ -223,3 +223,32 @@ test('should reject invalid napi.fallbackBinding config', async (t) => {
     }
   }
 })
+
+test('should keep napi.wasm.emscripten options', async (t) => {
+  const emscripten = {
+    environment: 'web,worker',
+    stackSizeBytes: 2097152,
+    nodeRawFs: false,
+    nodeRawSockets: false,
+    nodeHostEnv: false,
+    jspi: true,
+    exnref: false,
+    tokioHostedEventLoop: true,
+  }
+  const packageJson = join(tmpdir(), 'napi-emscripten-config.json')
+  await writeFile(
+    packageJson,
+    JSON.stringify({
+      name: '@napi-rs/emscripten-config',
+      version: '0.0.0',
+      napi: {
+        binaryName: 'demo',
+        targets: ['wasm32-unknown-emscripten'],
+        wasm: { emscripten },
+      },
+    }),
+  )
+  t.teardown(() => unlink(packageJson))
+  const config = await readNapiConfig(packageJson)
+  t.deepEqual(config.wasm?.emscripten, emscripten)
+})

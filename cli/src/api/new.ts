@@ -12,7 +12,6 @@ import {
   type NewOptions as RawNewOptions,
 } from '../def/new.js'
 import {
-  AVAILABLE_TARGETS,
   CLI_VERSION,
   debugFactory,
   serializeJson,
@@ -21,6 +20,7 @@ import {
   DEFAULT_TARGETS,
   getWasiTarget,
   mkdirAsync,
+  NEW_PROJECT_TARGETS,
   parseTriple,
   readdirAsync,
   statAsync,
@@ -715,7 +715,7 @@ function processOptions(options: RawNewOptions) {
 
   if (!options.targets?.length) {
     if (options.enableAllTargets) {
-      options.targets = AVAILABLE_TARGETS.concat()
+      options.targets = NEW_PROJECT_TARGETS.concat()
       debug('Enable all targets')
     } else if (options.enableDefaultTargets) {
       options.targets = DEFAULT_TARGETS.concat()

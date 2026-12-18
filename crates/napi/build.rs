@@ -4,6 +4,23 @@ extern crate napi_build as _;
 
 fn main() {
   println!("cargo::rustc-check-cfg=cfg(tokio_unstable)");
+  println!("cargo::rustc-check-cfg=cfg(napi_unstable_emscripten_tokio)");
+  // The experimental hosted Tokio event loop (`emscripten_hosted_tokio` in
+  // `src/tokio_runtime.rs`): single-threaded Emscripten built with `--cfg
+  // tokio_unstable --cfg napi_unstable_emscripten_tokio`.
+  println!("cargo::rustc-check-cfg=cfg(napi_emscripten_hosted_tokio)");
+  if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("emscripten")
+    && std::env::var_os("CARGO_CFG_TOKIO_UNSTABLE").is_some()
+    && std::env::var_os("CARGO_CFG_NAPI_UNSTABLE_EMSCRIPTEN_TOKIO").is_some()
+  {
+    let atomics = std::env::var("CARGO_CFG_TARGET_FEATURE")
+      .is_ok_and(|features| features.split(',').any(|feature| feature == "atomics"));
+    assert!(
+      !atomics,
+      "`napi_unstable_emscripten_tokio` requires single-threaded Emscripten without `target_feature = \"atomics\"`"
+    );
+    println!("cargo::rustc-cfg=napi_emscripten_hosted_tokio");
+  }
   // The two WASI targets are indistinguishable at cfg level on current rustc:
   // `rustc --print cfg` emits IDENTICAL sets for wasm32-wasip1 and
   // wasm32-wasip1-threads (same `target_env = "p1"`, and `target_feature =

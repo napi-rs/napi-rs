@@ -176,7 +176,8 @@ export interface UserNapiConfig {
     /**
      * Initial linear memory, in 64 KiB pages, for the **threadless**
      * (`wasm32-wasip1`) loaders only: the Node CJS loader, the browser loader
-     * and the deferred `./workerd` loader.
+     * and the deferred `./workerd` loader. The single-threaded
+     * `wasm32-unknown-emscripten` build uses it too.
      *
      * The threaded loaders allocate one `shared: true` memory that every
      * wasi-threads worker maps, so every worker stack and every thread's
@@ -287,6 +288,84 @@ export interface UserNapiConfig {
      * @default false
      */
     asyncRuntime?: boolean
+
+    /**
+     * Emscripten (`wasm32-unknown-emscripten`) build configuration.
+     */
+    emscripten?: {
+      /**
+       * Target Emscripten execution environments passed to `-sENVIRONMENT=...`.
+       * Defaults to `'node'`, covering both Node.js and serverless runtimes
+       * with Node.js compatibility layers (such as Cloudflare Workers with
+       * `nodejs_compat`). Set `'web,worker'` for browser-only builds.
+       *
+       * @default 'node'
+       */
+      environment?: string
+      /**
+       * Linear-memory stack size (`-sSTACK_SIZE`) in bytes. Must be a positive
+       * 16-byte multiple below 4 GiB.
+       *
+       * @default 1048576 (1 MiB)
+       */
+      stackSizeBytes?: number
+      /**
+       * Enable `-sNODERAWFS=1` so Rust `std::fs` maps directly onto `node:fs`.
+       * Defaults to `true` only when `environment` is `'node'` (since
+       * `NODERAWFS` requires Node.js at runtime), and `false` otherwise.
+       *
+       * @default true (when `environment` is `'node'`)
+       */
+      nodeRawFs?: boolean
+      /**
+       * Enable `-sNODERAWSOCKETS=1` so POSIX sockets and `epoll` map directly
+       * onto `node:net` (requires Emscripten 6.0.8+). Defaults to `true` only
+       * when `environment` is `'node'`, and `false` otherwise.
+       *
+       * @default true (when `environment` is `'node'`)
+       */
+      nodeRawSockets?: boolean
+      /**
+       * Enable `-sNODE_HOST_ENV=1` so host `process.env` is exposed as POSIX
+       * `environ` (`std::env`; requires Emscripten 4.0.21+). Defaults to `true`
+       * only when `environment` is `'node'`, and `false` otherwise.
+       *
+       * @default true (when `environment` is `'node'`)
+       */
+      nodeHostEnv?: boolean
+      /**
+       * Enable `-sJSPI=1` (JavaScript Promise Integration).
+       *
+       * Experimental: pair with `-Cpanic=abort` (unwinding across suspended
+       * JSPI activations is untested). Concurrent suspended activations also
+       * require an Emscripten build with per-activation C stacks.
+       *
+       * @default false
+       */
+      jspi?: boolean
+      /**
+       * Opt into standardized `exnref` WebAssembly exception handling
+       * (`-C llvm-args=-wasm-use-legacy-eh=false`, `-fwasm-exceptions`,
+       * `-sWASM_LEGACY_EXCEPTIONS=0`, and
+       * `-sBINARYEN_EXTRA_PASSES=--translate-to-exnref` to translate Rust's
+       * prebuilt legacy-EH `std` at link time). Defaults to `false` to match
+       * rustc's prebuilt `std` and Emscripten's default legacy Wasm EH without
+       * forcing a Binaryen translation pass on debug links.
+       *
+       * @default false
+       */
+      exnref?: boolean
+      /**
+       * Experimental: enable hosted Tokio `LocalEventLoop` integration
+       * (`--cfg=tokio_unstable --cfg=napi_unstable_emscripten_tokio`). Needs a
+       * patched Tokio with `Builder::build_local_event_loop`
+       * (tokio-rs/tokio#8479, not merged yet) and Emscripten 6.0.12+. Does not
+       * support `target_feature = "atomics"`.
+       *
+       * @default false
+       */
+      tokioHostedEventLoop?: boolean
+    }
 
     /**
      * Browser wasm binding configuration

@@ -105,17 +105,17 @@ version = "0.1"
 # `dladdr`/`dlopen` and the `RTLD_*` constants used to pin the addon image, see
 # `retain_current_module_for_unload_safety`. Windows uses `GetModuleHandleExW`
 # declared inline, so it needs no extra dependency.
-[target.'cfg(unix)'.dependencies]
+[target.'cfg(all(unix, not(target_family = "wasm")))'.dependencies]
 libc = "0.2"
 
-[target.'cfg(any(all(target_family = "wasm", tokio_unstable), not(target_family = "wasm")))'.dependencies]
+[target.'cfg(any(all(target_family = "wasm", not(target_os = "emscripten"), tokio_unstable), not(target_family = "wasm")))'.dependencies]
 tokio = { version = "1", features = [
   "rt",
   "rt-multi-thread",
   "sync",
 ], optional = true }
 
-[target.'cfg(all(target_family = "wasm", not(tokio_unstable)))'.dependencies]
+[target.'cfg(any(all(target_family = "wasm", not(tokio_unstable)), target_os = "emscripten"))'.dependencies]
 tokio = { version = "1", features = ["rt", "sync"], optional = true }
 
 [dependencies.serde]

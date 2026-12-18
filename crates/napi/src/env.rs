@@ -1195,18 +1195,8 @@ impl Env {
       hook: Box::new(cleanup_fn),
     };
     let hook_ref = Box::leak(Box::new(hook));
-    #[cfg(not(target_family = "wasm"))]
-    {
-      check_status!(unsafe {
-        sys::napi_add_env_cleanup_hook(
-          self.0,
-          Some(cleanup_env::<T>),
-          (hook_ref as *mut CleanupEnvHookData<T>).cast(),
-        )
-      })?;
-    }
-
-    #[cfg(all(target_family = "wasm", not(feature = "noop")))]
+    // See `crate::napi_add_env_cleanup_hook` for why this does not call `sys::`.
+    #[cfg(not(all(target_family = "wasm", feature = "noop")))]
     {
       check_status!(unsafe {
         crate::napi_add_env_cleanup_hook(
@@ -1224,21 +1214,9 @@ impl Env {
   where
     T: 'static,
   {
-    #[cfg(not(target_family = "wasm"))]
-    {
-      check_status!(unsafe {
-        sys::napi_remove_env_cleanup_hook(self.0, Some(cleanup_env::<T>), hook.0 as *mut _)
-      })
-    }
-
-    // Mirror `add_env_cleanup_hook`: on wasm the cleanup hooks resolve through
-    // the `napi` wasm import module (`#[link(wasm_import_module = "napi")]` in
-    // `lib.rs`), which is also where the emnapi archives bind their own
-    // references. Going through `sys` here would emit an `env`-module import
-    // for the same symbol instead, so removal would target a different
-    // implementation than the one registration went through and the hook would
-    // still fire at env teardown.
-    #[cfg(all(target_family = "wasm", not(feature = "noop")))]
+    // Mirror `add_env_cleanup_hook`: removal must reach the implementation that
+    // registration went through, or the hook still fires at env teardown.
+    #[cfg(not(all(target_family = "wasm", feature = "noop")))]
     {
       check_status!(unsafe {
         crate::napi_remove_env_cleanup_hook(self.0, Some(cleanup_env::<T>), hook.0 as *mut _)

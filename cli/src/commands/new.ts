@@ -6,9 +6,9 @@ import { Option } from 'clipanion'
 import { newProject } from '../api/new.js'
 import { BaseNewCommand } from '../def/new.js'
 import {
-  AVAILABLE_TARGETS,
   debugFactory,
   DEFAULT_TARGETS,
+  NEW_PROJECT_TARGETS,
   type TargetTriple,
 } from '../utils/index.js'
 import {
@@ -95,13 +95,13 @@ export class NewCommand extends BaseNewCommand {
 
   private async fetchTargets(): Promise<TargetTriple[]> {
     if (this.enableAllTargets) {
-      return AVAILABLE_TARGETS.concat()
+      return NEW_PROJECT_TARGETS.concat()
     }
 
     const targets = await checkbox({
       loop: false,
       message: 'Choose target(s) your crate will be compiled to',
-      choices: AVAILABLE_TARGETS.map((target) => ({
+      choices: NEW_PROJECT_TARGETS.map((target) => ({
         name: target,
         value: target,
         // @ts-expect-error
