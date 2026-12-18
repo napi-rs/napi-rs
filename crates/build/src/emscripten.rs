@@ -21,16 +21,6 @@ const DEFAULT_ENVIRONMENT: &str = "node";
 /// `AsyncTask` and `ThreadsafeFunction` work on the host event loop.
 const SINGLE_THREAD_STUB_MEMBERS: &[&str] = &["async_work.c.o", "threadsafe_function.c.o"];
 
-/// Optional wasm exports that `napi-rs` defines depending on enabled features.
-const OPTIONAL_EXPORTS: &[&str] = &[
-  "napi_prepare_wasm_env_cleanup_begin",
-  "napi_prepare_wasm_env_cleanup_finish",
-  "napi_wasm_env_cleanup_pending",
-  "napi_wasm_runtime_work_pending",
-  "napi_wasm_async_work_pending",
-  "napi_wasm_cancel_pending_async_work",
-];
-
 fn env_var_non_empty(name: &str) -> Option<String> {
   env::var(name)
     .ok()
@@ -462,8 +452,9 @@ fn emit_link_args(stack_size: u32, out_dir: &Path, pkg_name: &str) {
     "cargo:rustc-link-arg=-sEXPORTED_RUNTIME_METHODS=[\"emnapiInit\",\"wasmExports\",\"wasmMemory\"]"
   );
   // Keep rustc's own `-sEXPORTED_FUNCTIONS` list (it holds the addon's
-  // `#[no_mangle]` exports) and only add what the loader needs on top.
-  for symbol in ["malloc", "free"].iter().chain(OPTIONAL_EXPORTS) {
+  // `#[no_mangle]` exports, the loader's hooks included) and only add what
+  // emnapi needs on top.
+  for symbol in ["malloc", "free"] {
     println!("cargo:rustc-link-arg=-Wl,--export-if-defined={symbol}");
   }
 }
@@ -502,25 +493,22 @@ fn link_emnapi(out_dir: &Path) {
     }
   }
 
+  // The loaders and the event loop integration are single-threaded.
   let target_features = env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
-  let has_atomics = target_features
+  if target_features
     .split(',')
-    .any(|feature| feature.trim() == "atomics");
+    .any(|feature| feature.trim() == "atomics")
+  {
+    panic!(
+      "wasm32-unknown-emscripten with `target_feature = \"atomics\"` (pthreads) is not supported"
+    );
+  }
 
-  let mt_archive = emnapi_link_dir.join("libemnapi-mt.a");
   let st_archive = emnapi_link_dir.join("libemnapi.a");
   let napi_js = dist_dir.join("library_napi.js");
   println!("cargo::rerun-if-changed={}", napi_js.display());
 
-  if has_atomics && mt_archive.is_file() {
-    println!("cargo::rerun-if-changed={}", mt_archive.display());
-    println!(
-      "cargo:rustc-link-search=native={}",
-      emnapi_link_dir.display()
-    );
-    println!("cargo:rustc-link-lib=static=emnapi-mt");
-    println!("cargo:rustc-link-arg=--js-library={}", napi_js.display());
-  } else if st_archive.is_file() {
+  if st_archive.is_file() {
     println!("cargo::rerun-if-changed={}", st_archive.display());
     let objs = prepare_emnapi_single_thread_objects(&st_archive, out_dir)
       .unwrap_or_else(|e| panic!("Failed to unpack {}: {e}", st_archive.display()));

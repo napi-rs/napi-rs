@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { runInNewContext } from 'node:vm'
 import { Worker } from 'node:worker_threads'
 
 import ava, { type ExecutionContext } from 'ava'
@@ -28,7 +29,6 @@ import {
   appendEmscriptenLoaderDeclarations,
   assertEmscriptenLoaderIdentsFree,
   createEmscriptenBrowserBinding,
-  createEmscriptenBrowserEntry,
   createEmscriptenDeferredBinding,
   createEmscriptenDeferredBindingTypeDef,
   createEmscriptenNodeBinding,
@@ -7014,10 +7014,6 @@ test('createEmscriptenDeferredBindingTypeDef', (t) => {
   )
 })
 
-test('createEmscriptenBrowserEntry re-exports the default too', (t) => {
-  t.snapshot(createEmscriptenBrowserEntry('@scope/demo', 'wasm32-emscripten'))
-})
-
 test('appendEmscriptenLoaderDeclarations adds the loader exports once', (t) => {
   const typeDef = appendEmscriptenLoaderDeclarations(
     'export declare function add(a: number, b: number): number\n',
@@ -7223,7 +7219,19 @@ async function importDeferredEmscriptenLoader(
 test('deferred emscripten instantiate cleans up if dispose() runs from a moduleOverrides getter', async (t) => {
   const { mod, emnapiStub } = await importDeferredEmscriptenLoader(
     t,
-    'export default async function createModule() {\n  return { wasmExports: {}, emnapiInit() { return { ok: true } } }\n}\n',
+    `const hook = (value) => () => value
+export default async function createModule() {
+  return {
+    _napi_prepare_wasm_env_cleanup_begin: hook(0),
+    _napi_prepare_wasm_env_cleanup_finish: hook(0),
+    _napi_wasm_env_cleanup_pending: hook(0),
+    _napi_wasm_async_work_pending: hook(0),
+    _napi_wasm_cancel_pending_async_work: hook(0),
+    _napi_wasm_runtime_work_pending: hook(0),
+    emnapiInit() { return { ok: true } },
+  }
+}
+`,
   )
   let disposePromise: Promise<void> | undefined
   const overrides = {
@@ -7366,4 +7374,90 @@ export default async function createModule() {
   // Nothing is left to dispose afterwards.
   await mod.dispose()
   t.is(emnapiStub.destroyed, 1)
+})
+
+// Glue that instantiates through `Module.instantiateWasm`, as Emscripten's does,
+// and reads `instance.exports` in `receiveInstance`.
+const INSTANTIATING_EMSCRIPTEN_GLUE = `const hook = (value) => () => value
+export default function createModule(Module) {
+  return new Promise((resolve) => {
+    Module.instantiateWasm({}, (instance) => {
+      instance.exports
+      resolve({
+        _napi_prepare_wasm_env_cleanup_begin: hook(0),
+        _napi_prepare_wasm_env_cleanup_finish: hook(0),
+        _napi_wasm_env_cleanup_pending: hook(0),
+        _napi_wasm_async_work_pending: hook(0),
+        _napi_wasm_cancel_pending_async_work: hook(0),
+        _napi_wasm_runtime_work_pending: hook(0),
+        emnapiInit() { return { ok: true } },
+      })
+    })
+  })
+}
+`
+
+test('deferred emscripten createInstance rejects when a custom instantiateWasm rejects', async (t) => {
+  t.timeout(10_000)
+  const { mod, emnapiStub } = await importDeferredEmscriptenLoader(
+    t,
+    INSTANTIATING_EMSCRIPTEN_GLUE,
+  )
+  await t.throwsAsync(
+    () =>
+      mod.createInstance(new Uint8Array([0, 1, 2, 3]), {
+        instantiateWasm: () => Promise.reject(new Error('instantiate failed')),
+      }),
+    { message: 'instantiate failed' },
+  )
+  t.is(emnapiStub.destroyed, 1)
+})
+
+test('deferred emscripten createInstance takes a WebAssembly.Module from another realm', async (t) => {
+  t.timeout(10_000)
+  const { mod } = await importDeferredEmscriptenLoader(
+    t,
+    INSTANTIATING_EMSCRIPTEN_GLUE,
+  )
+  const foreignModule = runInNewContext(
+    'new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]))',
+  )
+  t.false(foreignModule instanceof WebAssembly.Module)
+  const instance = await mod.createInstance(foreignModule)
+  t.true(instance.exports.ok)
+  await instance.dispose()
+})
+
+test('deferred emscripten dispose() also waits for the disposal of an earlier instance', async (t) => {
+  const state = { created: 0, pending: [1, 0] }
+  ;(globalThis as any).__napiDemoDisposalState = state
+  t.teardown(() => delete (globalThis as any).__napiDemoDisposalState)
+  const { mod } = await importDeferredEmscriptenLoader(
+    t,
+    `const hook = (value) => () => value
+export default async function createModule() {
+  const id = globalThis.__napiDemoDisposalState.created++
+  return {
+    _napi_prepare_wasm_env_cleanup_begin: hook(1),
+    _napi_prepare_wasm_env_cleanup_finish: hook(0),
+    _napi_wasm_env_cleanup_pending: hook(0),
+    _napi_wasm_async_work_pending: hook(0),
+    _napi_wasm_cancel_pending_async_work: hook(0),
+    _napi_wasm_runtime_work_pending: () => globalThis.__napiDemoDisposalState.pending[id],
+    emnapiInit() { return {} },
+  }
+}
+`,
+  )
+  await mod.instantiate(new Uint8Array([0, 1, 2, 3]))
+  const first = mod.dispose()
+  await mod.instantiate(new Uint8Array([0, 1, 2, 3]))
+  let secondSettled = false
+  const second = mod.dispose().then(() => {
+    secondSettled = true
+  })
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  t.false(secondSettled)
+  state.pending[0] = 0
+  await Promise.all([first, second])
 })

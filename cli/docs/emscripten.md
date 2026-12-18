@@ -43,7 +43,9 @@ Compared to `wasm32-wasip1`, the Emscripten target provides:
    `"nodeRawSockets": false` and `"nodeHostEnv": false`.
 
 3. Call `napi_build::setup()` (or `napi_build::setup_with(...)`) from your
-   crate's `build.rs`, and include `@emnapi/runtime` in your dependencies.
+   crate's `build.rs`. Install `emnapi` (its C archive and JS libraries are
+   linked into the `.wasm`) and add `@emnapi/runtime` of the same version to
+   your dependencies; `napi build` stops when the two versions differ.
    This target needs emnapi `>= 2.0.0-beta.2`; the CLI and `napi-build` stop
    with an error on emnapi 1.x.
 
@@ -106,7 +108,7 @@ Add `wasm32-unknown-emscripten` to `napi.targets` in `package.json`:
 
 | Option                 | Default                               | Description                                                                                                                                                                                                                                                                                                                               |
 | ---------------------- | ------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `environment`          | `'node'`                              | Passed to `-sENVIRONMENT=...`. Defaults to `'node'` (covering Node.js and Cloudflare Workers with `nodejs_compat`). Set `'web,worker'` (or `'web,worker,node'`) to also emit browser loaders (`-browser.js` and `browser.js`).                                                                                                            |
+| `environment`          | `'node'`                              | Passed to `-sENVIRONMENT=...`. Defaults to `'node'` (covering Node.js and Cloudflare Workers with `nodejs_compat`). Set `'web,worker'` (or `'web,worker,node'`) to also emit the browser loader (`-browser.js`).                                                                                                                          |
 | `stackSizeBytes`       | `1048576` (1 MiB)                     | Linear-memory stack size (`-sSTACK_SIZE`) in bytes. Must be a positive 16-byte multiple below 4 GiB. Emscripten's default 64 KiB is too small for typical Rust async state machines.                                                                                                                                                      |
 | `exnref`               | `false`                               | Opt into standardized `exnref` Wasm exception handling (`-C llvm-args=-wasm-use-legacy-eh=false`, `-fwasm-exceptions`, `-sWASM_LEGACY_EXCEPTIONS=0`, `-sBINARYEN_EXTRA_PASSES=--translate-to-exnref` to translate prebuilt legacy-EH `std`). Defaults to `false` to match rustc's prebuilt `std` without forcing Binaryen on debug links. |
 | `nodeRawFs`            | `true` when `environment` is `'node'` | Enables `-sNODERAWFS=1` to map Rust `std::fs` directly onto `node:fs`.                                                                                                                                                                                                                                                                    |
@@ -144,7 +146,7 @@ The build emits:
 - `<binaryName>.wasm32-emscripten.debug.wasm` — the same module with its DWARF and names, only when the profile has debug info (the `.wasm` above ships without them, as on WASI)
 - `<binaryName>.wasm32-emscripten.mjs` — Emscripten ES6 modular glue factory
 - `<binaryName>.emscripten.mjs` / `.d.mts` — Node.js ESM loader (top-level `await`, exporting `__napiModule` and `__napiDispose`)
-- `<binaryName>.emscripten-browser.js` and `browser.js` — browser ESM loaders (emitted only when `environment` includes `web`, `webview`, or `worker`, since the default `'node'` build strips browser glue)
+- `<binaryName>.emscripten-browser.js` — browser ESM loader (emitted only when `environment` includes `web`, `webview`, or `worker`, since the default `'node'` build strips browser glue)
 - `<binaryName>.emscripten-deferred.js` / `.d.ts` — deferred loader exporting `instantiate(wasmModule)`, `createInstance(wasmModule)`, and `dispose()` for Cloudflare Workers (`workerd`) and other hosts that provide pre-compiled `WebAssembly.Module` imports
 
 Dependencies that use `wasm-bindgen` or `js-sys` on every `wasm32` target do
@@ -176,6 +178,10 @@ export default {
 }
 ```
 
+Both take Emscripten `Module` options as a second argument. A custom
+`instantiateWasm(imports, receiveInstance)` there reports an asynchronous
+failure by returning a promise that rejects; the loader then rejects too.
+
 With the default `node` environment (`NODERAWFS`, `NODERAWSOCKETS`,
 `NODE_HOST_ENV`), enable `nodejs_compat` in your `wrangler.toml` /
 `wrangler.jsonc`. For Workers without `nodejs_compat` or browser-only builds,
@@ -201,7 +207,7 @@ does not know them (for example esbuild with `platform: 'browser'`) must mark
    `examples/napi` suite on the hosted loop. Set `"tokioHostedEventLoop": true` (or pass
    `--cfg=tokio_unstable --cfg=napi_unstable_emscripten_tokio` in rustflags).
    `napi` then attaches Tokio's `LocalEventLoop` to Emscripten's timers,
-   immediates, keepalive and epoll readiness listeners, and detaches on
+   immediates and epoll readiness listeners, and detaches on
    `__napiDispose()` / `dispose()`. To keep one loop per context (for example
    concurrent Workers requests), use the hidden
    `napi::bindgen_prelude::EmscriptenEventLoop` API (`new()`, `enter(...)`,

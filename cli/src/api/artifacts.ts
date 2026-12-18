@@ -290,19 +290,6 @@ async function collectArtifactsUnlocked(
       )
       throw error
     }
-  } else if (emscriptenTargets.length > 0 && emscriptenSupportsBrowser) {
-    const emscriptenBrowserTarget = emscriptenTargets[0]
-    const browserSource = emscriptenSources
-      .get(emscriptenBrowserTarget.platformArchABI)
-      ?.files.get('browser.js')
-    if (browserSource) {
-      addPendingWrite(
-        pendingWrites,
-        join(packageRoot, 'browser.js'),
-        browserSource,
-        await readFileAsync(browserSource),
-      )
-    }
   }
   const previouslyManagedRootEntries = await collectManagedRootEntries(
     packageRoot,
@@ -495,21 +482,13 @@ async function findEmscriptenArtifactSource(
         missing.push(fileName)
       }
     }
-    if (supportsBrowser) {
-      const browserPath = join(dir, 'browser.js')
-      if (await fileExists(browserPath)) {
-        files.set('browser.js', browserPath)
-      }
-    }
     if (missing.length === 0) {
       return { dir, files }
     }
     const failure = `${dir} (missing ${missing.join(', ')})`
     // A candidate containing part of a loader set is authoritative but
     // incomplete. Falling through would combine it with stale local outputs.
-    // Count only required Emscripten files so an unrelated `browser.js` alone
-    // does not prevent falling through to the next candidate.
-    if (missing.length < requiredFiles.length) {
+    if (files.size > 0) {
       throw new Error(
         `Incomplete artifact source found for ${target.triple}: ${failure}`,
       )

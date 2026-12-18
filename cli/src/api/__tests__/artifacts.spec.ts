@@ -1755,7 +1755,7 @@ test('an explicit build output without the declared root entry is rejected', asy
   )
 })
 
-test('collectArtifacts copies complete emscripten artifacts, stages browser.js, and guards stale cleanup', async (t) => {
+test('collectArtifacts copies complete emscripten artifacts, no root browser.js, and guards stale cleanup', async (t) => {
   const { tmpDir } = t.context
   const pkgJsonPath = join(tmpDir, 'package.json')
   await writeFile(
@@ -1820,9 +1820,10 @@ test('collectArtifacts copies complete emscripten artifacts, stages browser.js, 
       `expected package root ${fileName}`,
     )
   }
-  t.true(
+  // The root package does not depend on the emscripten package.
+  t.false(
     existsSync(join(tmpDir, 'browser.js')),
-    'expected root browser.js to be staged for emscripten-only package',
+    'expected no root browser.js for an emscripten-only package',
   )
 
   // Removing a required file from the authoritative artifact source must fail

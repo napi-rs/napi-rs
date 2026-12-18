@@ -1,6 +1,9 @@
 #[cfg(all(
   not(feature = "noop"),
-  any(feature = "tokio_rt", target_family = "wasm")
+  any(
+    all(feature = "async-runtime", feature = "tokio_rt"),
+    target_family = "wasm"
+  )
 ))]
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(not(feature = "noop"))]
@@ -1909,12 +1912,17 @@ pub use emscripten_hosted_tokio::EmscriptenEventLoop;
 /// construction — it can never trigger a fresh one). Lets the shutdown paths drain a
 /// lazily-created runtime without forcing `RT`'s construction. (`LazyLock::get` would
 /// express this directly, but it is stable only since Rust 1.89 and MSRV is 1.88.)
-#[cfg(all(feature = "tokio_rt", not(feature = "noop")))]
+#[cfg(all(
+  feature = "tokio_rt",
+  not(feature = "noop"),
+  any(feature = "async-runtime", target_os = "emscripten")
+))]
 static RT_CONSTRUCTED: AtomicBool = AtomicBool::new(false);
 
 #[cfg(all(feature = "tokio_rt", not(feature = "noop")))]
 #[cfg_attr(napi_emscripten_hosted_tokio, allow(dead_code))]
 static RT: LazyLock<RwLock<Option<Runtime>>> = LazyLock::new(|| {
+  #[cfg(any(feature = "async-runtime", target_os = "emscripten"))]
   RT_CONSTRUCTED.store(true, Ordering::SeqCst);
   RwLock::new(Some(create_runtime()))
 });
@@ -1925,6 +1933,7 @@ static RT: LazyLock<RwLock<Option<Runtime>>> = LazyLock::new(|| {
 /// module registration in a new `worker_threads` env deadlocks: [`block_on`] holds the read lock
 /// while its future waits for that env, and the write lock waits for [`block_on`].
 #[cfg(all(feature = "tokio_rt", not(feature = "noop")))]
+#[cfg_attr(napi_emscripten_hosted_tokio, allow(dead_code))]
 fn fill_empty_tokio_runtime() {
   if RT.read().map_or(true, |rt| rt.is_none()) {
     if let Ok(mut rt) = RT.write() {
@@ -1941,8 +1950,14 @@ fn fill_empty_tokio_runtime() {
 /// `block_on`, `spawn_blocking`, `within_runtime_if_available`) panics on the empty slot until
 /// it is refilled. Gated on `RT_CONSTRUCTED` so this never forces a first `LazyLock`
 /// construction, preserving the "selecting a custom backend never constructs Tokio" promise.
-#[cfg(all(feature = "tokio_rt", not(feature = "noop")))]
-#[cfg_attr(not(feature = "async-runtime"), allow(dead_code))]
+#[cfg(all(
+  feature = "tokio_rt",
+  not(feature = "noop"),
+  any(
+    feature = "async-runtime",
+    all(target_os = "emscripten", not(napi_emscripten_hosted_tokio))
+  )
+))]
 fn refill_drained_tokio_runtime() {
   if RT_CONSTRUCTED.load(Ordering::SeqCst) {
     fill_empty_tokio_runtime();
@@ -2116,9 +2131,24 @@ pub fn shutdown_async_runtime() {
   #[cfg(all(feature = "tokio_rt", napi_emscripten_hosted_tokio))]
   emscripten_hosted_tokio::shutdown();
   #[cfg(all(feature = "tokio_rt", not(napi_emscripten_hosted_tokio)))]
-  if let Some(rt) = RT.write().ok().and_then(|mut rt| rt.take()) {
+  if let Some(rt) = take_built_in_runtime() {
     shutdown_tokio_runtime(rt);
   }
+}
+
+/// Take the built-in Tokio runtime out of `RT` to shut it down. On Emscripten, Tokio starts on
+/// first use, so a runtime that nothing used is not built here only to be shut down.
+#[cfg(all(
+  feature = "tokio_rt",
+  not(feature = "noop"),
+  not(napi_emscripten_hosted_tokio)
+))]
+fn take_built_in_runtime() -> Option<Runtime> {
+  #[cfg(target_os = "emscripten")]
+  if !RT_CONSTRUCTED.load(Ordering::SeqCst) {
+    return None;
+  }
+  RT.write().ok().and_then(|mut rt| rt.take())
 }
 
 /// How long [`shutdown_tokio_runtime`] waits for the built-in Tokio runtime's threads to exit
@@ -2155,7 +2185,6 @@ const TOKIO_SHUTDOWN_JOIN_TIMEOUT: std::time::Duration = std::time::Duration::fr
 /// async code), so that case keeps the non-blocking `shutdown_background`. So does wasm, where
 /// the JavaScript thread must not block (see `napi_prepare_wasm_env_cleanup`).
 #[cfg(all(feature = "tokio_rt", not(feature = "noop")))]
-#[cfg_attr(napi_emscripten_hosted_tokio, allow(dead_code))]
 fn shutdown_tokio_runtime(rt: Runtime) {
   #[cfg(not(target_family = "wasm"))]
   if tokio::runtime::Handle::try_current().is_err() {
@@ -2231,7 +2260,7 @@ pub(crate) fn begin_shutdown_async_runtime() -> bool {
   #[cfg(all(feature = "tokio_rt", napi_emscripten_hosted_tokio))]
   emscripten_hosted_tokio::shutdown();
   #[cfg(all(feature = "tokio_rt", not(napi_emscripten_hosted_tokio)))]
-  if let Some(rt) = RT.write().ok().and_then(|mut rt| rt.take()) {
+  if let Some(rt) = take_built_in_runtime() {
     rt.shutdown_background();
   }
   false
@@ -4035,9 +4064,6 @@ fn execute_erased_future(
 
     #[cfg(napi_emscripten_hosted_tokio)]
     {
-      if wasm_env_disposing() {
-        refuse_tokio_helper_during_wasm_env_disposal("spawn");
-      }
       let event_loop = emscripten_hosted_tokio::current();
       let handle = event_loop.handle();
       let jh = handle.spawn(inner);

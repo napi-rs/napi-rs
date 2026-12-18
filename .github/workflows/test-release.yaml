@@ -1416,10 +1416,11 @@ jobs:
           actions-cache-folder: 'emsdk-cache'
       - name: Install dependencies
         run: yarn install --immutable --mode=skip-build
-      - name: Check napi on wasm32-unknown-emscripten
+      - name: Lint napi on wasm32-unknown-emscripten
         run: >
-          cargo check -p napi --target wasm32-unknown-emscripten
+          cargo clippy -p napi --target wasm32-unknown-emscripten
           --features "napi10,async,tokio_rt,tokio_time,tokio_macros,tokio_io_util,async-runtime,serde-json,latin1,chrono_date,object_indexmap,deferred_trace,web_stream,error_anyhow"
+          -- -D warnings
       - name: Build
         run: |
           yarn build
