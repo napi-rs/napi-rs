@@ -57,3 +57,15 @@ pub fn issue_2325_u32_or_promise(input: Either<u32, Promise<u32>>) -> String {
     Either::B(_) => "as Promise".to_owned(),
   }
 }
+
+/// `Unknown` holds any value as it is, so it takes `2.5` that `i32` would truncate.
+#[napi]
+pub fn issue_2325_i32_or_unknown(input: Either<i32, Unknown>) -> Result<String> {
+  match input {
+    Either::A(a) => Ok(format!("as i32: {a}")),
+    Either::B(b) => Ok(format!(
+      "as Unknown: {}",
+      b.coerce_to_number()?.get_double()?
+    )),
+  }
+}

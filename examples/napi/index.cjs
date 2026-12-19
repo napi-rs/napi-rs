@@ -1368,6 +1368,7 @@ module.exports.intoInstanceDisposedInCallback = nativeBinding.intoInstanceDispos
 module.exports.intoTwoDisposableFinalizeCallbacks = nativeBinding.intoTwoDisposableFinalizeCallbacks
 module.exports.intoUtf8 = nativeBinding.intoUtf8
 module.exports.issue2325I32OrF64 = nativeBinding.issue2325I32OrF64
+module.exports.issue2325I32OrUnknown = nativeBinding.issue2325I32OrUnknown
 module.exports.issue2325I64OrF64 = nativeBinding.issue2325I64OrF64
 module.exports.issue2325OptionI32OrF64 = nativeBinding.issue2325OptionI32OrF64
 module.exports.issue2325U32I32OrF64 = nativeBinding.issue2325U32I32OrF64

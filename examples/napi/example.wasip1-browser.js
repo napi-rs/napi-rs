@@ -1825,6 +1825,7 @@ export const intoTwoDisposableFinalizeCallbacks =
   __napiModule.exports.intoTwoDisposableFinalizeCallbacks;
 export const intoUtf8 = __napiModule.exports.intoUtf8;
 export const issue2325I32OrF64 = __napiModule.exports.issue2325I32OrF64;
+export const issue2325I32OrUnknown = __napiModule.exports.issue2325I32OrUnknown;
 export const issue2325I64OrF64 = __napiModule.exports.issue2325I64OrF64;
 export const issue2325OptionI32OrF64 = __napiModule.exports.issue2325OptionI32OrF64;
 export const issue2325U32I32OrF64 = __napiModule.exports.issue2325U32I32OrF64;

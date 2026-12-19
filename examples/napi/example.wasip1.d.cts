@@ -1986,6 +1986,9 @@ export declare function intoUtf8(s: string): string
 
 export declare function issue2325I32OrF64(input: number): string
 
+/** `Unknown` holds any value as it is, so it takes `2.5` that `i32` would truncate. */
+export declare function issue2325I32OrUnknown(input: number | unknown): string
+
 /** `i64` holds every integer up to `2^63 - 1`, and `2^63` is the first number above it. */
 export declare function issue2325I64OrF64(input: number): string
 

@@ -3,6 +3,7 @@ import test from 'ava'
 import {
   eitherStringOrNumber,
   issue2325I32OrF64,
+  issue2325I32OrUnknown,
   issue2325I64OrF64,
   issue2325OptionI32OrF64,
   issue2325U32I32OrF64,
@@ -61,6 +62,11 @@ test('Either<Option<i32>, f64> passes the check on to i32', (t) => {
   t.is(issue2325OptionI32OrF64(2), 'as Option<i32>: 2')
   t.is(issue2325OptionI32OrF64(null), 'as Option<i32>: None')
   t.is(issue2325OptionI32OrF64(undefined), 'as Option<i32>: None')
+})
+
+test('Either<i32, Unknown> keeps a fractional number as Unknown', (t) => {
+  t.is(issue2325I32OrUnknown(2.5), 'as Unknown: 2.5')
+  t.is(issue2325I32OrUnknown(2), 'as i32: 2')
 })
 
 // Replacing `Promise.prototype.catch` affects every Promise in this process, so the test runs
