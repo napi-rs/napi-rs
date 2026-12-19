@@ -1,4 +1,7 @@
-use crate::{bindgen_prelude::ToNapiValue, check_status, sys, type_of, Error, Result};
+use crate::{
+  bindgen_prelude::{ToNapiValue, ValidateNapiValue},
+  check_status, sys, type_of, Error, Result,
+};
 
 macro_rules! impl_number_conversions {
   ( $( ($name:literal, $t:ty as $st:ty, $get:ident, $create:ident) ,)* ) => {
@@ -12,8 +15,6 @@ macro_rules! impl_number_conversions {
           crate::ValueType::Number
         }
       }
-
-      impl $crate::bindgen_prelude::ValidateNapiValue for $t { }
 
       impl ToNapiValue for $t {
         unsafe fn to_napi_value(env: $crate::sys::napi_env, val: $t) -> Result<$crate::sys::napi_value> {
@@ -70,6 +71,28 @@ impl_number_conversions!(
   ("i64", i64 as i64, napi_get_value_int64, napi_create_int64),
   ("f64", f64 as f64, napi_get_value_double, napi_create_double),
 );
+
+impl ValidateNapiValue for f64 {}
+
+macro_rules! impl_integer_validation {
+  ( $( $t:ty ),* ) => {
+    $(
+      impl ValidateNapiValue for $t {
+        unsafe fn is_lossless(env: sys::napi_env, napi_val: sys::napi_value) -> bool {
+          let mut value = 0.0;
+          let status = unsafe { sys::napi_get_value_double(env, napi_val, &mut value) };
+          // `NaN` is not equal to itself. `value as i128` is exact for every integer `$t`
+          // holds and saturates beyond them, the infinities included.
+          status == sys::Status::napi_ok
+            && value.trunc() == value
+            && <$t>::try_from(value as i128).is_ok()
+        }
+      }
+    )*
+  };
+}
+
+impl_integer_validation!(u8, i8, u16, i16, u32, i32, i64);
 
 impl ToNapiValue for f32 {
   unsafe fn to_napi_value(env: crate::sys::napi_env, val: f32) -> Result<crate::sys::napi_value> {

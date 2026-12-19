@@ -1985,6 +1985,20 @@ export declare function intoTwoDisposableFinalizeCallbacks(firstId: number, seco
 
 export declare function intoUtf8(s: string): string
 
+export declare function issue2325I32OrF64(input: number): string
+
+/** `i64` holds every integer up to `2^63 - 1`, and `2^63` is the first number above it. */
+export declare function issue2325I64OrF64(input: number): string
+
+/** `Option<T>` passes the check on to `T`, and takes `null` and `undefined` as `None`. */
+export declare function issue2325OptionI32OrF64(input: number | undefined | null | number): string
+
+/**
+ * `u32` wraps negative numbers (`-1` becomes `4294967295`) and `i32` truncates numbers above
+ * `2^31 - 1`, so each one gives way to the next variant outside its range.
+ */
+export declare function issue2325U32I32OrF64(input: number): string
+
 /**
  * `Either<&T, ..>` discrimination calls `T::validate()` to decide the branch and treats an
  * error as "not this branch". Before the fix, `validate()` errored on the wrong lookup key,

@@ -118,6 +118,7 @@ mod fn_strict;
 mod fn_ts_override;
 mod function;
 mod generator;
+mod issue_2325;
 mod issue_3427;
 mod issue_3583;
 mod issue_3600;

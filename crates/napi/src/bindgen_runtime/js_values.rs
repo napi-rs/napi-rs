@@ -184,6 +184,22 @@ pub trait ValidateNapiValue: TypeName {
       ))
     }
   }
+
+  /// Whether [`FromNapiValue::from_napi_value`] takes the value as it is, once
+  /// [`ValidateNapiValue::validate`] has accepted it.
+  ///
+  /// The integer types return `false` for a number they would truncate or wrap, such as
+  /// `2.5`, `NaN` or `-1` for `u32`. `Either` passes over such a variant when a later one
+  /// takes the value as it is, so `Either<i32, f64>` gives `B(2.5)` for `2.5`.
+  ///
+  /// # Safety
+  ///
+  /// The caller must ensure that:
+  /// - The `env` is a valid napi env pointer
+  /// - The `napi_val` is a valid js value pointer
+  unsafe fn is_lossless(_env: sys::napi_env, _napi_val: sys::napi_value) -> bool {
+    true
+  }
 }
 
 impl<T: TypeName> TypeName for Option<T> {
@@ -219,6 +235,16 @@ impl<T: ValidateNapiValue> ValidateNapiValue for Option<T> {
         ),
       ))
     }
+  }
+
+  unsafe fn is_lossless(env: sys::napi_env, napi_val: sys::napi_value) -> bool {
+    let mut result = -1;
+    let status = unsafe { sys::napi_typeof(env, napi_val, &mut result) };
+    status == sys::Status::napi_ok
+      && (matches!(
+        ValueType::from(result),
+        ValueType::Null | ValueType::Undefined
+      ) || unsafe { T::is_lossless(env, napi_val) })
   }
 }
 
@@ -314,6 +340,10 @@ impl<T: ValidateNapiValue> ValidateNapiValue for Rc<T> {
       ))
     }
   }
+
+  unsafe fn is_lossless(env: sys::napi_env, napi_val: sys::napi_value) -> bool {
+    unsafe { T::is_lossless(env, napi_val) }
+  }
 }
 
 impl<T> FromNapiValue for Rc<T>
@@ -384,6 +414,10 @@ impl<T: ValidateNapiValue> ValidateNapiValue for Arc<T> {
       ))
     }
   }
+
+  unsafe fn is_lossless(env: sys::napi_env, napi_val: sys::napi_value) -> bool {
+    unsafe { T::is_lossless(env, napi_val) }
+  }
 }
 
 impl<T> FromNapiValue for Arc<T>
@@ -453,6 +487,10 @@ impl<T: ValidateNapiValue> ValidateNapiValue for Mutex<T> {
         ),
       ))
     }
+  }
+
+  unsafe fn is_lossless(env: sys::napi_env, napi_val: sys::napi_value) -> bool {
+    unsafe { T::is_lossless(env, napi_val) }
   }
 }
 

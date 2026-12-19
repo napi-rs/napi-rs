@@ -1,0 +1,68 @@
+import test from 'ava'
+
+import {
+  eitherStringOrNumber,
+  issue2325I32OrF64,
+  issue2325I64OrF64,
+  issue2325OptionI32OrF64,
+  issue2325U32I32OrF64,
+} from '../index.cjs'
+
+// Regression test for issue #2325.
+//
+// `Either` takes the first variant whose `validate()` passes, and an integer type only checks
+// that the value is a number. Node-API then truncates or wraps it, so before the fix
+// `Either<i32, f64>` turned `2.21` into `A(2)`. An integer variant now gives way to a later
+// variant that holds the number as it is.
+
+test('Either<i32, f64> keeps a fractional number as f64', (t) => {
+  t.is(issue2325I32OrF64(2.21), 'as f64: 2.21')
+  t.is(issue2325I32OrF64(-0.5), 'as f64: -0.5')
+})
+
+test('Either<i32, f64> keeps an integer as i32', (t) => {
+  t.is(issue2325I32OrF64(2), 'as i32: 2')
+  t.is(issue2325I32OrF64(2.0), 'as i32: 2')
+  t.is(issue2325I32OrF64(-2), 'as i32: -2')
+  // `Number.isInteger(-0)` is true, and i32 has no negative zero.
+  t.is(issue2325I32OrF64(-0), 'as i32: 0')
+  t.is(issue2325I32OrF64(2 ** 31 - 1), 'as i32: 2147483647')
+  t.is(issue2325I32OrF64(-(2 ** 31)), 'as i32: -2147483648')
+})
+
+test('Either<i32, f64> keeps NaN, infinities and numbers outside i32 as f64', (t) => {
+  t.is(issue2325I32OrF64(Number.NaN), 'as f64: NaN')
+  t.is(issue2325I32OrF64(Number.POSITIVE_INFINITY), 'as f64: inf')
+  t.is(issue2325I32OrF64(Number.NEGATIVE_INFINITY), 'as f64: -inf')
+  t.is(issue2325I32OrF64(2 ** 31), 'as f64: 2147483648')
+  t.is(issue2325I32OrF64(-(2 ** 31) - 1), 'as f64: -2147483649')
+})
+
+test('Either3<u32, i32, f64> picks the first variant that holds the number', (t) => {
+  t.is(issue2325U32I32OrF64(7), 'as u32: 7')
+  t.is(issue2325U32I32OrF64(-1), 'as i32: -1')
+  t.is(issue2325U32I32OrF64(2 ** 31), 'as u32: 2147483648')
+  t.is(issue2325U32I32OrF64(2 ** 32 - 1), 'as u32: 4294967295')
+  t.is(issue2325U32I32OrF64(2 ** 32), 'as f64: 4294967296')
+  t.is(issue2325U32I32OrF64(1.5), 'as f64: 1.5')
+})
+
+test('Either<i64, f64> keeps integers up to 2^63 - 1 as i64', (t) => {
+  t.is(issue2325I64OrF64(2 ** 53), 'as i64: 9007199254740992')
+  t.is(issue2325I64OrF64(2 ** 53 + 2), 'as i64: 9007199254740994')
+  t.is(issue2325I64OrF64(-(2 ** 63)), 'as i64: -9223372036854775808')
+  t.is(issue2325I64OrF64(2 ** 63), 'as f64: 9223372036854776000')
+  t.is(issue2325I64OrF64(0.5), 'as f64: 0.5')
+})
+
+test('Either<Option<i32>, f64> passes the check on to i32', (t) => {
+  t.is(issue2325OptionI32OrF64(2.5), 'as f64: 2.5')
+  t.is(issue2325OptionI32OrF64(2), 'as Option<i32>: 2')
+  t.is(issue2325OptionI32OrF64(null), 'as Option<i32>: None')
+  t.is(issue2325OptionI32OrF64(undefined), 'as Option<i32>: None')
+})
+
+test('Either still truncates when no variant holds the number', (t) => {
+  // `Either<String, u32>`: nothing holds 2.5, so u32 takes it as before.
+  t.is(eitherStringOrNumber(2.5), 2)
+})
