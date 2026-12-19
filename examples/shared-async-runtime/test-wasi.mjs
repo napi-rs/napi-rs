@@ -74,7 +74,8 @@ test('generated loader is threadless and lists every export', () => {
     assert.match(loaderSource, /asyncWorkPoolSize:\s*0/)
   }
   const lists = isEmscripten
-    ? (name) => new RegExp(`^export const ${name} = `, 'm').test(loaderSource)
+    ? (name) =>
+        new RegExp(`^  __napiExport\\d+ as ${name},$`, 'm').test(loaderSource)
     : (name) => metadata.exports.includes(name)
   for (const name of [
     ...ADAPTER_FUNCTION_EXPORTS,
@@ -145,7 +146,7 @@ test('the generated loader bootstraps the CurrentThread hosts', () => {
   const destroyBody = loaderSource.slice(
     loaderSource.indexOf(
       isEmscripten
-        ? 'export async function __napiDispose() {'
+        ? 'export function __napiDispose() {'
         : 'function __destroyEmnapiContext() {',
     ),
   )

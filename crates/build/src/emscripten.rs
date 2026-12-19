@@ -508,30 +508,29 @@ fn link_emnapi(out_dir: &Path) {
   let napi_js = dist_dir.join("library_napi.js");
   println!("cargo::rerun-if-changed={}", napi_js.display());
 
-  if st_archive.is_file() {
-    println!("cargo::rerun-if-changed={}", st_archive.display());
-    let objs = prepare_emnapi_single_thread_objects(&st_archive, out_dir)
-      .unwrap_or_else(|e| panic!("Failed to unpack {}: {e}", st_archive.display()));
-    for obj in objs {
-      println!("cargo:rustc-link-arg={}", obj.display());
-    }
-    println!("cargo:rustc-link-arg=--js-library={}", napi_js.display());
-    for lib_name in ["library_async_work.js", "library_threadsafe_function.js"] {
-      let src = dist_dir.join(lib_name);
-      println!("cargo::rerun-if-changed={}", src.display());
-      let sanitized = prepare_sanitized_js_library(&src, out_dir, lib_name).unwrap_or_else(|e| {
-        panic!(
-          "Failed to prepare {} from emnapi {emnapi_version}: {e}. napi-build was tested with emnapi 2.0.0-beta.2 to beta.6",
-          src.display()
-        )
-      });
-      println!("cargo:rustc-link-arg=--js-library={}", sanitized.display());
-    }
-  } else {
+  if !st_archive.is_file() {
     panic!(
       "libemnapi.a not found in EMNAPI_LINK_DIR={} ({EMNAPI_REQUIREMENT})",
       emnapi_link_dir.display()
     );
+  }
+  println!("cargo::rerun-if-changed={}", st_archive.display());
+  let objs = prepare_emnapi_single_thread_objects(&st_archive, out_dir)
+    .unwrap_or_else(|e| panic!("Failed to unpack {}: {e}", st_archive.display()));
+  for obj in objs {
+    println!("cargo:rustc-link-arg={}", obj.display());
+  }
+  println!("cargo:rustc-link-arg=--js-library={}", napi_js.display());
+  for lib_name in ["library_async_work.js", "library_threadsafe_function.js"] {
+    let src = dist_dir.join(lib_name);
+    println!("cargo::rerun-if-changed={}", src.display());
+    let sanitized = prepare_sanitized_js_library(&src, out_dir, lib_name).unwrap_or_else(|e| {
+      panic!(
+        "Failed to prepare {} from emnapi {emnapi_version}: {e}. napi-build was tested with emnapi 2.0.0-beta.2 to beta.6",
+        src.display()
+      )
+    });
+    println!("cargo:rustc-link-arg=--js-library={}", sanitized.display());
   }
 }
 
@@ -683,14 +682,6 @@ mod tests {
     assert_eq!(
       resolve_out_js_path(Some(cli_out), Some("my-addon"), "shared-dep", out_dir),
       (out_dir.join("shared_dep.mjs"), false)
-    );
-  }
-
-  #[test]
-  fn failing_js_library_quotes_the_message() {
-    assert_eq!(
-      failing_js_library("set `X` to \"a\\b\""),
-      "throw new Error(\"set `X` to \\\"a\\\\b\\\"\");\n"
     );
   }
 

@@ -81,7 +81,6 @@ import {
 import {
   appendEmscriptenLoaderDeclarations,
   assertBindingTargetIdentFree,
-  assertEmscriptenLoaderIdentsFree,
   createCjsBinding,
   createEmscriptenBrowserBinding,
   createEmscriptenDeferredBinding,
@@ -3609,7 +3608,6 @@ class Builder {
 
     const emnapiPkgDir = dirname(require.resolve('emnapi/package.json'))
     const emnapiVersion: string = require('emnapi/package.json').version
-    // emnapi 1.x's library_napi.js does not load in current emcc.
     if (!gte(emnapiVersion, MIN_EMSCRIPTEN_EMNAPI_VERSION)) {
       throw new Error(
         `wasm32-unknown-emscripten requires emnapi >= ${MIN_EMSCRIPTEN_EMNAPI_VERSION}, found emnapi@${emnapiVersion}. Upgrade the emnapi dependency.`,
@@ -4774,8 +4772,6 @@ export = binding
     if (hostContract.warning) {
       debug.warn(hostContract.warning)
     }
-
-    assertEmscriptenLoaderIdentsFree(idents)
 
     const platformArchABI = this.target.platformArchABI
     const wasmFileStem = `${this.config.binaryName}.${platformArchABI}`

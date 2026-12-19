@@ -122,10 +122,10 @@ Add `wasm32-unknown-emscripten` to `napi.targets` in `package.json`:
 CLI and `napi-build`. `napi build` rejects a `NAPI_EMSCRIPTEN_ENVIRONMENT` that
 adds or drops browser support (`web`, `webview` or `worker`) compared to
 `environment`, because `create-npm-dirs`, `artifacts` and `pre-publish` read only
-the config; change `environment` in the config for that. When `exnref` or `tokioHostedEventLoop` needs extra
-rustflags and no `RUSTFLAGS` is set, the CLI sets
-`CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUSTFLAGS`, which makes Cargo ignore
-`[build] rustflags` for this target.
+the config; change `environment` in the config for that. When `exnref` or
+`tokioHostedEventLoop` needs extra rustflags and no `RUSTFLAGS` is set, the CLI
+sets `CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUSTFLAGS`, which makes Cargo
+ignore `[build] rustflags` for this target.
 
 The build runs on one thread and grows its memory on demand, like the
 threadless WASI loaders. So `-sINITIAL_MEMORY` comes from
@@ -148,6 +148,9 @@ The build emits:
 - `<binaryName>.emscripten.mjs` / `.d.mts` — Node.js ESM loader (top-level `await`, exporting `__napiModule` and `__napiDispose`)
 - `<binaryName>.emscripten-browser.js` — browser ESM loader (emitted only when `environment` includes `web`, `webview`, or `worker`, since the default `'node'` build strips browser glue)
 - `<binaryName>.emscripten-deferred.js` / `.d.ts` — deferred loader exporting `instantiate(wasmModule)`, `createInstance(wasmModule)`, and `dispose()` for Cloudflare Workers (`workerd`) and other hosts that provide pre-compiled `WebAssembly.Module` imports
+
+When CI builds in one job and publishes in another, upload the glue and the
+loaders together with the `.wasm`: `napi artifacts` needs all of them.
 
 Dependencies that use `wasm-bindgen` or `js-sys` on every `wasm32` target do
 not work here. `wasm-bindgen` also targets Emscripten, so the module imports
@@ -204,7 +207,8 @@ does not know them (for example esbuild with `platform: 'browser'`) must mark
 3. **Hosted Tokio `LocalEventLoop` (experimental)**: needs Tokio from git
    with `Builder::build_local_event_loop` (tokio-rs/tokio#8479, merged but not
    released yet) and Emscripten 6.0.12+. CI patches that Tokio in and runs the
-   `examples/napi` suite on the hosted loop. Set `"tokioHostedEventLoop": true` (or pass
+   `examples/napi` suite on the hosted loop. Set
+   `"tokioHostedEventLoop": true` (or pass
    `--cfg=tokio_unstable --cfg=napi_unstable_emscripten_tokio` in rustflags).
    `napi` then attaches Tokio's `LocalEventLoop` to Emscripten's timers,
    immediates and epoll readiness listeners, and detaches on

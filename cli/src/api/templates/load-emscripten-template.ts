@@ -16,31 +16,13 @@ const ASYNC_RUNTIME_DEFERRED_IMPORT = `import {
 `
 
 /**
- * Module-scope names of the eager loaders. Each ident becomes an
- * `export const`, so an addon export with one of these names would make the
- * loader a SyntaxError.
+ * The eager loaders' own export names. Addon exports are exported through
+ * aliases, so they never shadow a name the loader uses, such as `URL`.
  */
-const EMSCRIPTEN_LOADER_RESERVED_IDENTS = [
-  NAPI_BINDING_TARGET_STAMP_FN,
-  '__EmnapiContext',
-  '__installCurrentThreadHosts',
-  '__createEmscriptenModule',
-  '__readFileSync',
-  '__EMSCRIPTEN_POLL_INTERVAL_MS',
-  '__emnapiContextOptions',
-  '__reportHostDisposalError',
-  '__drainEmscriptenWasmExports',
-  '__loadEmscriptenModule',
-  '__wasmUrl',
-  '__emnapiContext',
-  '__disposed',
-  '__disposePromise',
-  '__currentThreadHostsDisposer',
-  '__disposeCurrentThreadHosts',
-  '__emscriptenModule',
-  '__napiExports',
+const EMSCRIPTEN_LOADER_RESERVED_EXPORTS = [
   '__napiModule',
   '__napiDispose',
+  'default',
 ]
 
 // Replaces `emSetImmediate` when the host has no `setImmediate`, and in
@@ -97,11 +79,10 @@ if (!emSetImmediate || globalThis.navigator?.userAgent === 'Cloudflare-Workers')
   }
 }`
 
-/** Reject addon exports that clash with the Emscripten loader's own names. */
 export function assertEmscriptenLoaderIdentsFree(idents: string[]): void {
   assertBindingTargetIdentFree(idents)
   const clash = idents.find((ident) =>
-    EMSCRIPTEN_LOADER_RESERVED_IDENTS.includes(ident),
+    EMSCRIPTEN_LOADER_RESERVED_EXPORTS.includes(ident),
   )
   if (clash !== undefined) {
     throw new Error(
@@ -110,14 +91,12 @@ export function assertEmscriptenLoaderIdentsFree(idents: string[]): void {
   }
 }
 
-// Helpers shared by the eager and deferred loaders.
 const EMSCRIPTEN_LOADER_HELPERS = `const __EMSCRIPTEN_POLL_INTERVAL_MS = 1
 
 // emnapi runs threadsafe-function and async-work turns through \`setImmediate\`.
-// workerd's (with \`nodejs_compat\`) is a timer of about 0.2 ms, and without one
-// emnapi opens a new MessageChannel per call, so both use one channel per
-// instance, like the glue's immediates. The port listens only while a callback
-// is pending, so an idle channel does not keep a host such as Deno alive.
+// Where the glue's immediates use a channel (see \`patchEmscriptenGlueJs\`),
+// emnapi gets one channel per instance too: without one, it opens a channel
+// per call.
 function __emnapiContextOptions() {
   if (
     (typeof globalThis.setImmediate === 'function' &&
@@ -185,7 +164,7 @@ async function __drainEmscriptenWasmExports(emscriptenModule) {
   await drainAsyncWork()
   if (call('napi_prepare_wasm_env_cleanup_begin')) {
     while (call('napi_wasm_runtime_work_pending') > 0) {
-      await sleep(0)
+      await sleep(__EMSCRIPTEN_POLL_INTERVAL_MS)
     }
   }
   call('napi_prepare_wasm_env_cleanup_finish')
@@ -352,9 +331,14 @@ function __disposeCurrentThreadHosts() {
     : ''
   const disposeAsyncRuntime = (indent: string) =>
     asyncRuntime ? `${indent}__disposeCurrentThreadHosts()\n` : ''
-  const namedExports = idents
-    .map((ident) => `export const ${ident} = __napiExports.${ident}`)
-    .join('\n')
+  const namedExports = idents.length
+    ? `${idents
+        .map((ident, i) => `const __napiExport${i} = __napiExports.${ident}`)
+        .join('\n')}
+export {
+${idents.map((ident, i) => `  __napiExport${i} as ${ident},`).join('\n')}
+}`
+    : ''
 
   return `/* eslint-disable */
 /* prettier-ignore */
@@ -366,7 +350,6 @@ ${asyncRuntimeImport}import __createEmscriptenModule from './${wasmFileStem}.mjs
 ${BINDING_TARGET_STAMP_HELPER}
 ${EMSCRIPTEN_LOADER_HELPERS}
 ${wasmSetup}const __emnapiContext = new __EmnapiContext(__emnapiContextOptions())
-let __disposed = false
 let __disposePromise
 ${asyncRuntimeState}let __emscriptenModule
 let __napiExports
@@ -388,19 +371,12 @@ ${disposeAsyncRuntime('  ')}  try {
 
 export const ${NAPI_BINDING_TARGET_EXPORT} = '${platformArchABI}'
 export const __napiModule = __emscriptenModule
-export async function __napiDispose() {
-  if (__disposed) {
-    return
-  }
-  if (__disposePromise) {
-    return __disposePromise
-  }
-  __disposePromise = (async () => {
+export function __napiDispose() {
+  __disposePromise ??= (async () => {
     try {
       await __drainEmscriptenWasmExports(__emscriptenModule)
     } finally {
 ${disposeAsyncRuntime('      ')}      __emnapiContext.destroy()
-      __disposed = true
     }
   })()
   return __disposePromise
@@ -535,6 +511,32 @@ function __instantiateWasmSource(wasmSource, imports) {
   )
 }
 
+// One \`beforeExit\` listener destroys the live instances, as emnapi's would
+// for each: one per context makes Node.js warn past 10 instances.
+const __liveContexts = new Set()
+function __destroyLiveContexts() {
+  for (const context of __liveContexts) {
+    try {
+      context.destroy()
+    } catch {}
+  }
+  __liveContexts.clear()
+}
+function __setContextLive(context, live) {
+  const process = globalThis.process
+  if (typeof process?.once !== 'function') {
+    return
+  }
+  if (live) {
+    if (__liveContexts.size === 0) {
+      process.once('beforeExit', __destroyLiveContexts)
+    }
+    __liveContexts.add(context)
+  } else if (__liveContexts.delete(context) && __liveContexts.size === 0) {
+    process.removeListener('beforeExit', __destroyLiveContexts)
+  }
+}
+
 export const ${NAPI_BINDING_TARGET_EXPORT} = '${platformArchABI}'
 
 /**
@@ -542,14 +544,12 @@ export const ${NAPI_BINDING_TARGET_EXPORT} = '${platformArchABI}'
  * \`WebAssembly.Module\` or \`BufferSource\`.
  */
 export async function createInstance(wasmSource, moduleOverrides) {
-  if (wasmSource == null) {
-    throw new TypeError(
-      'createInstance(wasmSource) requires a WebAssembly.Module or BufferSource',
-    )
-  }
-  const emnapiContext = new __EmnapiContext(__emnapiContextOptions())
+  const emnapiContext = new __EmnapiContext({
+    ...__emnapiContextOptions(),
+    autoDestroy: false,
+  })
+  __setContextLive(emnapiContext, true)
 ${instanceHostState}  let emscriptenModule
-  let disposed = false
   let disposePromise
 
   try {
@@ -558,24 +558,20 @@ ${instanceHostState}  let emscriptenModule
       (imports) => __instantiateWasmSource(wasmSource, imports),
       moduleOverrides,
     )
+    // Do not keep the bytes for the life of the instance.
+    wasmSource = undefined
     const exports = emscriptenModule.emnapiInit({
       context: emnapiContext,
     })
 ${installAsyncRuntime}    ${NAPI_BINDING_TARGET_STAMP_FN}(exports, '${platformArchABI}')
 
-    const disposeInstance = async () => {
-      if (disposed) {
-        return
-      }
-      if (disposePromise) {
-        return disposePromise
-      }
-      disposePromise = (async () => {
+    const disposeInstance = () => {
+      disposePromise ??= (async () => {
         try {
           await __drainEmscriptenWasmExports(emscriptenModule)
         } finally {
-${disposeAsyncRuntime('          ')}          emnapiContext.destroy()
-          disposed = true
+${disposeAsyncRuntime('          ')}          __setContextLive(emnapiContext, false)
+          emnapiContext.destroy()
         }
       })()
       return disposePromise
@@ -587,7 +583,8 @@ ${disposeAsyncRuntime('          ')}          emnapiContext.destroy()
       dispose: disposeInstance,
     }
   } catch (error) {
-${disposeAsyncRuntime('    ')}    try {
+${disposeAsyncRuntime('    ')}    __setContextLive(emnapiContext, false)
+    try {
       emnapiContext.destroy()
     } catch {}
     throw error
@@ -612,28 +609,22 @@ export function instantiate(wasmSource, moduleOverrides) {
   if (__singletonPromise) {
     return __singletonPromise
   }
-  // Defer createInstance to a microtask so __singletonPromise is recorded
-  // before any getter on moduleOverrides can invoke dispose().
-  const currentPromise = Promise.resolve()
-    .then(() => createInstance(wasmSource, moduleOverrides))
-    .then(
-      async (instance) => {
-        if (__singletonPromise !== currentPromise) {
-          await instance.dispose()
-          throw new Error(
-            'Emscripten binding was disposed during instantiation',
-          )
-        }
-        __singletonInstance = instance
-        return instance.exports
-      },
-      (error) => {
-        if (__singletonPromise === currentPromise) {
-          __singletonPromise = undefined
-        }
-        throw error
-      },
-    )
+  const currentPromise = createInstance(wasmSource, moduleOverrides).then(
+    async (instance) => {
+      if (__singletonPromise !== currentPromise) {
+        await instance.dispose()
+        throw new Error('Emscripten binding was disposed during instantiation')
+      }
+      __singletonInstance = instance
+      return instance.exports
+    },
+    (error) => {
+      if (__singletonPromise === currentPromise) {
+        __singletonPromise = undefined
+      }
+      throw error
+    },
+  )
   __singletonPromise = currentPromise
   return currentPromise
 }
@@ -679,24 +670,16 @@ export function appendEmscriptenLoaderDeclarations(
   typeDef: string,
   selfSpecifier: string,
 ): string {
-  const declarations: string[] = []
-  if (!/\bdeclare\s+(?:const|let|var)\s+__napiModule\b/.test(typeDef)) {
-    declarations.push(
-      'export declare const __napiModule: Record<string, unknown>',
-    )
-  }
-  if (!/\bdeclare\s+function\s+__napiDispose\b/.test(typeDef)) {
-    declarations.push('export declare function __napiDispose(): Promise<void>')
-  }
+  const declarations = [
+    'export declare const __napiModule: Record<string, unknown>',
+    'export declare function __napiDispose(): Promise<void>',
+  ]
   // The loader's default export is the addon exports object.
   if (!/^\s*export\s+(?:default\b|\{[^}]*\bdefault\b)/m.test(typeDef)) {
     declarations.push(
       `declare const __napiDefault: Omit<typeof import('${selfSpecifier}'), '__napiModule' | '__napiDispose' | 'default'>`,
       'export default __napiDefault',
     )
-  }
-  if (declarations.length === 0) {
-    return typeDef
   }
   const separator = typeDef.endsWith('\n') ? '' : '\n'
   return `${typeDef}${separator}${declarations.join('\n')}\n`
@@ -708,7 +691,7 @@ export function createEmscriptenDeferredBindingTypeDef(
   platformArchABI = 'wasm32-emscripten',
 ): string {
   const addonExportsType = enableTypeDef
-    ? `Omit<typeof import('${bindingEntrySpecifier}'), '__napiModule' | '__napiDispose' | '${NAPI_BINDING_TARGET_EXPORT}'> & { readonly ${NAPI_BINDING_TARGET_EXPORT}?: '${platformArchABI}' }`
+    ? `Omit<typeof import('${bindingEntrySpecifier}'), '__napiModule' | '__napiDispose' | 'default' | '${NAPI_BINDING_TARGET_EXPORT}'> & { readonly ${NAPI_BINDING_TARGET_EXPORT}?: '${platformArchABI}' }`
     : `Record<string, unknown> & { readonly ${NAPI_BINDING_TARGET_EXPORT}?: '${platformArchABI}' }`
   return `/* auto-generated by NAPI-RS */
 /* eslint-disable */

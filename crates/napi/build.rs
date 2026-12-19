@@ -4,7 +4,6 @@ extern crate napi_build as _;
 
 fn main() {
   println!("cargo::rustc-check-cfg=cfg(tokio_unstable)");
-  println!("cargo::rustc-check-cfg=cfg(napi_unstable_emscripten_tokio)");
   // The experimental hosted Tokio event loop (`emscripten_hosted_tokio` in
   // `src/tokio_runtime.rs`): single-threaded Emscripten built with `--cfg
   // tokio_unstable --cfg napi_unstable_emscripten_tokio`.

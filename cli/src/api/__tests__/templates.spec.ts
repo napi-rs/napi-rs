@@ -7014,26 +7014,47 @@ test('createEmscriptenDeferredBindingTypeDef', (t) => {
   )
 })
 
-test('appendEmscriptenLoaderDeclarations adds the loader exports once', (t) => {
-  const typeDef = appendEmscriptenLoaderDeclarations(
-    'export declare function add(a: number, b: number): number\n',
-    './demo.emscripten.mjs',
-  )
-  t.snapshot(typeDef)
-  t.is(
-    appendEmscriptenLoaderDeclarations(typeDef, './demo.emscripten.mjs'),
-    typeDef,
+test('appendEmscriptenLoaderDeclarations adds the loader exports', (t) => {
+  t.snapshot(
+    appendEmscriptenLoaderDeclarations(
+      'export declare function add(a: number, b: number): number\n',
+      './demo.emscripten.mjs',
+    ),
   )
 })
 
-test('emscripten loaders reject exports that clash with their own names', (t) => {
-  for (const ident of ['__napiModule', '__napiDispose', '__napiExports']) {
+test('emscripten loaders reject exports that clash with their own export names', (t) => {
+  for (const ident of ['__napiModule', '__napiDispose', 'default']) {
     t.throws(() => assertEmscriptenLoaderIdentsFree([ident]), {
       message: new RegExp(`\`${ident}\` is reserved`),
     })
     t.throws(() => createEmscriptenNodeBinding('demo', [ident]))
   }
-  t.notThrows(() => assertEmscriptenLoaderIdentsFree(['add', 'readFileSync']))
+  t.notThrows(() =>
+    assertEmscriptenLoaderIdentsFree(['add', 'readFileSync', '__napiExports']),
+  )
+})
+
+// Addon exports are exported through aliases, so one named like a global the
+// loader uses does not shadow it.
+test('eager emscripten loader exports names that the loader itself uses', async (t) => {
+  const idents = ['Object', 'Promise', 'URL', 'WebAssembly', 'fetch']
+  const dir = await writeEmscriptenFixture(
+    t,
+    `export default async function createModule() {
+  return { emnapiInit() { return { ${idents.map((ident) => `${ident}: '${ident}'`).join(', ')} } } }
+}
+`,
+  )
+  const loaderPath = join(dir, 'demo.emscripten.mjs')
+  await writeFile(
+    loaderPath,
+    createEmscriptenNodeBinding('demo.wasm32-emscripten', idents),
+  )
+  const mod = await import(pathToFileURL(loaderPath).href)
+  for (const ident of idents) {
+    t.is(mod[ident], ident)
+  }
 })
 
 test('patchEmscriptenGlueJs patches readable and minified glue', (t) => {
@@ -7093,7 +7114,6 @@ async function pickEmscriptenSetImmediate(
   globals: Record<string, unknown>,
   declaresClear = true,
 ) {
-  const { runInNewContext } = await import('node:vm')
   const glue = patchEmscriptenGlueJs(
     [
       'var setImmediateWrapped = (func) => setImmediate(func);',
@@ -7173,11 +7193,9 @@ test('patched emscripten glue schedules immediates on a MessageChannel without s
  * Import a deferred Emscripten loader whose glue is `glueSource`, with a
  * stub `@emnapi/runtime` that counts `Context.destroy()` calls.
  */
-async function importDeferredEmscriptenLoader(
-  t: ExecutionContext,
-  glueSource: string,
-) {
-  const tmpDir = await mkdtemp(join(tmpdir(), 'napi-rs-emscripten-deferred-'))
+// A directory with a stub `@emnapi/runtime` and `glueSource` as the glue.
+async function writeEmscriptenFixture(t: ExecutionContext, glueSource: string) {
+  const tmpDir = await mkdtemp(join(tmpdir(), 'napi-rs-emscripten-'))
   t.teardown(() => rm(tmpDir, { recursive: true, force: true }))
   await writeFile(
     join(tmpDir, 'package.json'),
@@ -7195,9 +7213,18 @@ async function importDeferredEmscriptenLoader(
   )
   await writeFile(
     join(emnapiStubDir, 'index.js'),
-    'export let destroyed = 0\nexport class Context {\n  destroy() {\n    destroyed += 1\n  }\n}\n',
+    'export let destroyed = 0\nexport const contextOptions = []\nexport class Context {\n  constructor(options) {\n    contextOptions.push(options)\n  }\n  destroy() {\n    destroyed += 1\n  }\n}\n',
   )
   await writeFile(join(tmpDir, 'demo.wasm32-emscripten.mjs'), glueSource)
+  return tmpDir
+}
+
+async function importDeferredEmscriptenLoader(
+  t: ExecutionContext,
+  glueSource: string,
+) {
+  const tmpDir = await writeEmscriptenFixture(t, glueSource)
+  const emnapiStubDir = join(tmpDir, 'node_modules', '@emnapi', 'runtime')
   const deferredPath = join(tmpDir, 'demo.emscripten-deferred.js')
   await writeFile(
     deferredPath,
@@ -7214,9 +7241,7 @@ async function importDeferredEmscriptenLoader(
   }
 }
 
-// No runtime lane reaches this: dispose() called while instantiate() reads the
-// caller's moduleOverrides must still destroy the context once.
-test('deferred emscripten instantiate cleans up if dispose() runs from a moduleOverrides getter', async (t) => {
+test('deferred emscripten instantiate fails if dispose() runs before it settles', async (t) => {
   const { mod, emnapiStub } = await importDeferredEmscriptenLoader(
     t,
     `const hook = (value) => () => value
@@ -7233,20 +7258,49 @@ export default async function createModule() {
 }
 `,
   )
-  let disposePromise: Promise<void> | undefined
-  const overrides = {
-    get trigger() {
-      disposePromise = mod.dispose()
-      return true
-    },
-  }
-  await t.throwsAsync(
-    () => mod.instantiate(new Uint8Array([0, 1, 2, 3]), overrides),
-    { message: /disposed during instantiation/ },
-  )
-  await disposePromise
+  const pending = mod.instantiate(new Uint8Array([0, 1, 2, 3]))
+  await mod.dispose()
+  await t.throwsAsync(() => pending, {
+    message: /disposed during instantiation/,
+  })
   t.is(emnapiStub.destroyed, 1)
 })
+
+// emnapi adds a `beforeExit` listener per context, and Node.js warns past 10.
+// Serial, because other tests add listeners too.
+test.serial(
+  'deferred emscripten instances share one beforeExit listener',
+  async (t) => {
+    const { mod, emnapiStub } = await importDeferredEmscriptenLoader(
+      t,
+      `const hook = (value) => () => value
+export default async function createModule() {
+  return {
+    _napi_prepare_wasm_env_cleanup_begin: hook(0),
+    _napi_prepare_wasm_env_cleanup_finish: hook(0),
+    _napi_wasm_env_cleanup_pending: hook(0),
+    _napi_wasm_async_work_pending: hook(0),
+    _napi_wasm_cancel_pending_async_work: hook(0),
+    _napi_wasm_runtime_work_pending: hook(0),
+    emnapiInit() { return { ok: true } },
+  }
+}
+`,
+    )
+    const before = process.listenerCount('beforeExit')
+    const instances = await Promise.all(
+      [1, 2, 3].map(() => mod.createInstance(new Uint8Array([0, 1, 2, 3]))),
+    )
+    t.is(process.listenerCount('beforeExit'), before + 1)
+    t.true(
+      emnapiStub.contextOptions.every(
+        (options: { autoDestroy?: boolean }) => options.autoDestroy === false,
+      ),
+    )
+    await Promise.all(instances.map((instance) => instance.dispose()))
+    t.is(process.listenerCount('beforeExit'), before)
+  },
+)
 
 // A host can guard the wasm exports so that, after a trap, every call returns
 // `undefined` instead of entering the broken instance (as `@rolldown/workerd`
@@ -7411,6 +7465,25 @@ test('deferred emscripten createInstance rejects when a custom instantiateWasm r
     { message: 'instantiate failed' },
   )
   t.is(emnapiStub.destroyed, 1)
+})
+
+test('deferred emscripten createInstance needs no wasm source with a custom instantiateWasm', async (t) => {
+  t.timeout(10_000)
+  const { mod } = await importDeferredEmscriptenLoader(
+    t,
+    INSTANTIATING_EMSCRIPTEN_GLUE,
+  )
+  const instance = await mod.createInstance(undefined, {
+    instantiateWasm: (
+      _imports: unknown,
+      receiveInstance: (instance: unknown) => void,
+    ) => {
+      receiveInstance({ exports: {} })
+      return {}
+    },
+  })
+  t.true(instance.exports.ok)
+  await instance.dispose()
 })
 
 test('deferred emscripten createInstance takes a WebAssembly.Module from another realm', async (t) => {

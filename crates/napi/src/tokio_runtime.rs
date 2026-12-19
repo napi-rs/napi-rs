@@ -1352,8 +1352,7 @@ fn create_runtime() -> Runtime {
 /// `--cfg=tokio_unstable --cfg=napi_unstable_emscripten_tokio`.
 ///
 /// Experimental: needs `Builder::build_local_event_loop` from
-/// tokio-rs/tokio#8479, which is merged but not released yet. CI patches in
-/// Tokio from git to run the `examples/napi` suite on this loop.
+/// tokio-rs/tokio#8479, which is merged but not released yet.
 ///
 /// The adapter attaches Tokio's host-driven `LocalEventLoop` directly to
 /// Emscripten's JavaScript host loop (`emscripten_epoll_listener_add`,
@@ -1361,15 +1360,8 @@ fn create_runtime() -> Runtime {
 /// tasks, timers, and `tokio::net` I/O make progress on Node.js, browsers,
 /// and serverless runtimes without worker threads or JSPI. Ticks only run from
 /// host callbacks, never on the caller's stack, so a spawned task never runs
-/// before `spawn` returns.
-///
-/// Each [`EmscriptenEventLoop`] wraps an `Rc<Host>` at a fixed address; host
-/// callbacks, root futures, and spawned tasks hold a strong `Rc<Host>`, so:
-/// - multiplexed hosts (such as concurrent requests or per-instance contexts)
-///   can isolate work with [`EmscriptenEventLoop::new`] and
-///   [`EmscriptenEventLoop::enter`] without cross-request I/O leaks;
-/// - shutting down or dropping a loop from inside a tick detaches and shuts
-///   down cleanly once the tick returns without tripping `RefCell` borrows.
+/// before `spawn` returns. Shutting down or dropping a loop from inside a tick
+/// finishes once the tick returns.
 #[cfg(all(
   feature = "tokio_rt",
   not(feature = "noop"),
@@ -1419,17 +1411,14 @@ mod emscripten_hosted_tokio {
   thread_local! {
     /// This thread's lazily-created ambient hosted event loop.
     static AMBIENT: RefCell<Option<EmscriptenEventLoop>> = const { RefCell::new(None) };
-    /// Stack of loops entered via [`EmscriptenEventLoop::enter`], innermost last.
-    static ENTERED: RefCell<Vec<EmscriptenEventLoop>> = const { RefCell::new(Vec::new()) };
     /// Live loops indexed by Tokio runtime [`Id`] so [`EmscriptenEventLoop::current`]
     /// resolves back to the calling task's own loop. Dead entries are pruned on insert.
     static LOOPS: RefCell<Vec<(Id, Weak<Host>)>> = const { RefCell::new(Vec::new()) };
-    /// Active ticks on this thread. `Runtime::enter()` does not increment
-    /// this, so entering a context without driving a loop does not suppress
-    /// ticks.
+    /// Active ticks on this thread.
     static DRIVING: Cell<usize> = const { Cell::new(0) };
-    /// Loops whose host callback fired while another tick was still active
-    /// (for example a tick suspended by JSPI).
+    /// Loops whose host callback fired during another tick; they tick once it
+    /// ends. Emscripten delivers host callbacks from a microtask or an
+    /// immediate, so this needs a tick that yields to the JavaScript event loop.
     static DEFERRED: RefCell<Vec<Weak<Host>>> = const { RefCell::new(Vec::new()) };
   }
 
@@ -1450,16 +1439,6 @@ mod emscripten_hosted_tokio {
     fn drop(&mut self) {
       DRIVING.set(DRIVING.get() - 1);
       resume_deferred();
-    }
-  }
-
-  struct EnteredGuard;
-
-  impl Drop for EnteredGuard {
-    fn drop(&mut self) {
-      ENTERED.with(|entered| {
-        entered.borrow_mut().pop();
-      });
     }
   }
 
@@ -1537,33 +1516,6 @@ mod emscripten_hosted_tokio {
       }
       host.listen(true)?;
       Ok(host)
-    }
-
-    fn spawn_local_inner<F>(&self, future: F) -> JoinHandle<F::Output>
-    where
-      F: Future + 'static,
-      F::Output: 'static,
-    {
-      match self.rt.try_borrow() {
-        Ok(slot) => slot
-          .as_ref()
-          .expect("Cannot spawn on a shut-down EmscriptenEventLoop")
-          .spawn_local(future),
-        Err(_) => {
-          assert!(
-            !self.closed.get(),
-            "Cannot spawn on a shut-down EmscriptenEventLoop"
-          );
-          tokio::task::spawn_local(future)
-        }
-      }
-    }
-
-    fn tick(&self) {
-      // Run the tick through an `extern "C"` nounwind trampoline so a foreign
-      // exception or uncontained unwind cannot escape a Tokio tick and leave
-      // `Driving` or the `RefCell` borrow stuck.
-      tick_nounwind(self as *const Self);
     }
 
     fn turn(&self) {
@@ -1698,7 +1650,7 @@ mod emscripten_hosted_tokio {
         DEFERRED.with(|deferred| deferred.borrow_mut().push(self.this.clone()));
         return;
       }
-      self.tick();
+      self.turn();
     }
   }
 
@@ -1706,11 +1658,6 @@ mod emscripten_hosted_tokio {
     fn drop(&mut self) {
       self.shutdown();
     }
-  }
-
-  extern "C" fn tick_nounwind(host: *const Host) {
-    // SAFETY: called synchronously from `Host::tick(&self)`.
-    unsafe { &*host }.turn();
   }
 
   extern "C" fn ready_cb(_epfd: i32, user_data: *mut c_void) {
@@ -1789,22 +1736,10 @@ mod emscripten_hosted_tokio {
       })
     }
 
-    /// Return the active event loop: the innermost [`Self::enter`] scope, else
-    /// the loop whose context is entered (the calling task's own loop inside a
-    /// hosted task), else [`Self::ambient`].
+    /// Return the active event loop: the loop whose Tokio context is entered
+    /// (inside [`Self::enter`], or the calling task's own loop inside a hosted
+    /// task), else [`Self::ambient`].
     pub fn current() -> Self {
-      // Ticks run only from host callbacks, never inside `enter`, so a scope on
-      // this stack was entered inside the active context and wins over it.
-      if let Some(entered) = ENTERED.with(|entered| {
-        entered
-          .borrow()
-          .iter()
-          .rev()
-          .find(|loop_ref| !loop_ref.0.closed.get())
-          .cloned()
-      }) {
-        return entered;
-      }
       if let Ok(handle) = Handle::try_current() {
         let id = handle.id();
         let task_loop = LOOPS.with(|loops| {
@@ -1822,14 +1757,12 @@ mod emscripten_hosted_tokio {
       Self::ambient()
     }
 
-    /// Run `f` with `self` as the current event loop so `#[napi] async fn`,
-    /// `napi::spawn`, and [`Self::current`] target `self`. Restores the
-    /// previous loop when `f` returns or unwinds.
+    /// Run `f` with `self` as the current event loop and Tokio context, so
+    /// `#[napi] async fn`, `napi::spawn`, Tokio calls in `f`, and
+    /// [`Self::current`] target `self`. Restores the previous loop when `f`
+    /// returns or unwinds.
     pub fn enter<R>(&self, f: impl FnOnce() -> R) -> R {
-      ENTERED.with(|entered| {
-        entered.borrow_mut().push(self.clone());
-      });
-      let _guard = EnteredGuard;
+      let _context = self.0.handle.enter();
       f()
     }
 
@@ -1841,8 +1774,13 @@ mod emscripten_hosted_tokio {
       F: Future + 'static,
       F::Output: 'static,
     {
+      assert!(
+        !self.0.closed.get(),
+        "Cannot spawn on a shut-down EmscriptenEventLoop"
+      );
       let hold = self.clone();
-      self.0.spawn_local_inner(async move {
+      let _context = self.0.handle.enter();
+      tokio::task::spawn_local(async move {
         let out = future.await;
         drop(hold);
         out
@@ -1853,10 +1791,6 @@ mod emscripten_hosted_tokio {
     pub fn handle(&self) -> Handle {
       self.0.handle.clone()
     }
-  }
-
-  pub(super) fn current() -> EmscriptenEventLoop {
-    EmscriptenEventLoop::current()
   }
 
   /// Tokio's `Handle::block_on` parks the thread and never drives this loop's
@@ -1876,10 +1810,7 @@ mod emscripten_hosted_tokio {
   }
 
   pub(super) fn shutdown() {
-    let ambient = AMBIENT.with(|slot| slot.borrow_mut().take());
-    if let Some(ambient) = ambient {
-      ambient.0.shutdown();
-    }
+    drop(AMBIENT.with(|slot| slot.borrow_mut().take()));
     let live_loops: Vec<Rc<Host>> = LOOPS.with(|loops| {
       loops
         .borrow_mut()
@@ -1889,13 +1820,6 @@ mod emscripten_hosted_tokio {
     });
     for host in live_loops {
       host.shutdown();
-    }
-    // Release any runtime parked via `create_custom_tokio_runtime` without constructing `RT`.
-    if let Some(user_rt) = super::USER_DEFINED_RT
-      .get()
-      .and_then(|rt| rt.write().ok().and_then(|mut rt| rt.take()))
-    {
-      super::shutdown_tokio_runtime(user_rt);
     }
   }
 }
@@ -1991,19 +1915,20 @@ pub fn create_custom_tokio_runtime(rt: Runtime) {
   crate::bindgen_runtime::retain_current_module_for_unload_safety();
 
   // The experimental hosted loop never uses `RT`, so a custom runtime has no
-  // effect there. It is only stored so shutdown can release it.
+  // effect there.
   #[cfg(napi_emscripten_hosted_tokio)]
   {
-    static WARNED: AtomicBool = AtomicBool::new(false);
-    if !WARNED.swap(true, Ordering::Relaxed) {
-      eprintln!(
-        "napi: create_custom_tokio_runtime has no effect with the hosted Tokio event loop on wasm32-unknown-emscripten; use EmscriptenEventLoop::from_builder instead"
-      );
-    }
+    eprintln!(
+      "napi: create_custom_tokio_runtime has no effect with the hosted Tokio event loop on wasm32-unknown-emscripten; use EmscriptenEventLoop::from_builder instead"
+    );
+    shutdown_tokio_runtime(rt);
   }
 
-  USER_DEFINED_RT.get_or_init(move || RwLock::new(Some(rt)));
-  IS_USER_DEFINED_RT.get_or_init(|| true);
+  #[cfg(not(napi_emscripten_hosted_tokio))]
+  {
+    USER_DEFINED_RT.get_or_init(move || RwLock::new(Some(rt)));
+    IS_USER_DEFINED_RT.get_or_init(|| true);
+  }
 }
 
 #[cfg(all(feature = "tokio_rt", feature = "noop"))]
@@ -2033,7 +1958,7 @@ pub fn start_async_runtime() {
   // loader's back — neither the custom backend (through `activate`) nor the built-in Tokio
   // runtime the teardown drained. See [`WASM_ENV_DISPOSING`]. Module registration releases the
   // latch before calling this, so a new environment still starts normally.
-  // On Emscripten without `async-runtime` nothing follows it.
+  // On the hosted loop without `async-runtime` nothing follows it.
   #[cfg(all(target_family = "wasm", not(feature = "noop")))]
   #[allow(clippy::needless_return)]
   if wasm_env_disposing() {
@@ -2356,7 +2281,7 @@ where
     // `spawn_local` keeps the loop alive until the task ends, so work spawned
     // inside `EmscriptenEventLoop::enter` is not cancelled when the caller
     // drops the loop.
-    emscripten_hosted_tokio::current().spawn_local(fut)
+    EmscriptenEventLoop::current().spawn_local(fut)
   }
   #[cfg(not(napi_emscripten_hosted_tokio))]
   RT.read()
@@ -2423,7 +2348,7 @@ where
     // Tokio's blocking pool needs threads, which single-threaded Emscripten
     // does not have. Run the closure as a task instead: it blocks the loop
     // while it runs, the same trade-off Tokio makes for its own fs work there.
-    emscripten_hosted_tokio::current().spawn_local(async move { func() })
+    EmscriptenEventLoop::current().spawn_local(async move { func() })
   }
   #[cfg(not(napi_emscripten_hosted_tokio))]
   RT.read()
@@ -2452,7 +2377,7 @@ pub fn within_runtime_if_available<F: FnOnce() -> T, T>(f: F) -> T {
   }
   #[cfg(napi_emscripten_hosted_tokio)]
   {
-    let handle = emscripten_hosted_tokio::current().handle();
+    let handle = EmscriptenEventLoop::current().handle();
     let rt_guard = handle.enter();
     let ret = f();
     drop(rt_guard);
@@ -4065,7 +3990,7 @@ fn execute_erased_future(
 
     #[cfg(napi_emscripten_hosted_tokio)]
     {
-      let event_loop = emscripten_hosted_tokio::current();
+      let event_loop = EmscriptenEventLoop::current();
       let handle = event_loop.handle();
       let jh = handle.spawn(inner);
       deferred_for_panic.mark_returned();

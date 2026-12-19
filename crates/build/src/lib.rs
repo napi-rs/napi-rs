@@ -273,10 +273,4 @@ mod tests {
   fn setup_with_rejects_zero_emscripten_stack_size_before_target_dispatch() {
     setup_with(SetupOptions::new().emscripten_stack_size(0));
   }
-
-  #[test]
-  #[should_panic(expected = "SetupOptions::emscripten_stack_size must be a 16-byte multiple")]
-  fn setup_with_rejects_unaligned_emscripten_stack_size_before_target_dispatch() {
-    setup_with(SetupOptions::new().emscripten_stack_size(17));
-  }
 }

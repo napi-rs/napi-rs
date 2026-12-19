@@ -169,37 +169,12 @@ async function collectArtifactsUnlocked(
   }
 
   const wasiTargets = targets.filter((target) => target.platform === 'wasi')
-  const wasiSources = new Map<string, WasiArtifactSource>()
-  for (const target of wasiTargets) {
-    const artifactPath = artifactsByIdentity.get(
-      artifactName(binaryName, target),
-    )![0]
-    const candidates = options.buildOutputDir
-      ? [buildOutputDir]
-      : [...new Set([dirname(artifactPath), cwd])]
-    try {
-      wasiSources.set(
-        target.platformArchABI,
-        await findWasiArtifactSource(candidates, binaryName, target),
-      )
-    } catch (error) {
-      await removeTargetDestinations(
-        resolvedPaths.boundary,
-        packageRoot,
-        npmDir,
-        binaryName,
-        [target],
-        protectedSourcePaths,
-      )
-      throw error
-    }
-  }
-
   const emscriptenTargets = targets.filter(
     (target) => target.platform === 'emscripten',
   )
+  const wasiSources = new Map<string, WasiArtifactSource>()
   const emscriptenSources = new Map<string, WasiArtifactSource>()
-  for (const target of emscriptenTargets) {
+  for (const target of [...wasiTargets, ...emscriptenTargets]) {
     const artifactPath = artifactsByIdentity.get(
       artifactName(binaryName, target),
     )![0]
@@ -207,15 +182,30 @@ async function collectArtifactsUnlocked(
       ? [buildOutputDir]
       : [...new Set([dirname(artifactPath), cwd])]
     try {
-      emscriptenSources.set(
-        target.platformArchABI,
-        await findEmscriptenArtifactSource(
-          candidates,
-          binaryName,
-          target,
-          emscriptenSupportsBrowser,
-        ),
-      )
+      if (target.platform === 'wasi') {
+        wasiSources.set(
+          target.platformArchABI,
+          await findArtifactSource(
+            candidates,
+            target,
+            requiredWasiFiles(binaryName, target),
+            ['browser.js'],
+          ),
+        )
+      } else {
+        emscriptenSources.set(
+          target.platformArchABI,
+          await findArtifactSource(
+            candidates,
+            target,
+            requiredEmscriptenFiles(
+              binaryName,
+              target,
+              emscriptenSupportsBrowser,
+            ),
+          ),
+        )
+      }
     } catch (error) {
       await removeTargetDestinations(
         resolvedPaths.boundary,
@@ -417,12 +407,12 @@ function requiredWasiFiles(binaryName: string, target: Target) {
   return files
 }
 
-async function findWasiArtifactSource(
+async function findArtifactSource(
   candidateDirs: string[],
-  binaryName: string,
   target: Target,
+  requiredFiles: string[],
+  optionalFiles: string[] = [],
 ): Promise<WasiArtifactSource> {
-  const requiredFiles = requiredWasiFiles(binaryName, target)
   const failures: string[] = []
   for (const dir of candidateDirs) {
     const files = new Map<string, string>()
@@ -435,51 +425,10 @@ async function findWasiArtifactSource(
         missing.push(fileName)
       }
     }
-    const browserPath = join(dir, 'browser.js')
-    if (await fileExists(browserPath)) {
-      files.set('browser.js', browserPath)
-    }
-    if (missing.length === 0) {
-      return { dir, files }
-    }
-    const failure = `${dir} (missing ${missing.join(', ')})`
-    // A candidate containing part of a loader set is authoritative but
-    // incomplete. Falling through would combine it with stale local outputs.
-    if (files.size > 0) {
-      throw new Error(
-        `Incomplete artifact source found for ${target.triple}: ${failure}`,
-      )
-    }
-    failures.push(failure)
-  }
-  throw new Error(
-    `No complete artifact source found for ${target.triple}: ${failures.join(
-      '; ',
-    )}`,
-  )
-}
-
-async function findEmscriptenArtifactSource(
-  candidateDirs: string[],
-  binaryName: string,
-  target: Target,
-  supportsBrowser: boolean,
-): Promise<WasiArtifactSource> {
-  const requiredFiles = requiredEmscriptenFiles(
-    binaryName,
-    target,
-    supportsBrowser,
-  )
-  const failures: string[] = []
-  for (const dir of candidateDirs) {
-    const files = new Map<string, string>()
-    const missing: string[] = []
-    for (const fileName of requiredFiles) {
+    for (const fileName of optionalFiles) {
       const path = join(dir, fileName)
       if (await fileExists(path)) {
         files.set(fileName, path)
-      } else {
-        missing.push(fileName)
       }
     }
     if (missing.length === 0) {
