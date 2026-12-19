@@ -45,9 +45,14 @@ macro_rules! either_n {
       where $( $parameter: TypeName + FromNapiValue + ValidateNapiValue ),+
     {
       unsafe fn from_napi_value(env: sys::napi_env, napi_val: sys::napi_value) -> crate::Result<Self> {
-        let mut ret;
+        // The first variant that would change the value (an integer type given `2.5`) is
+        // only used when no later variant takes the value as it is. Once it is kept, the
+        // value is a number, so only the later variants that may take a number are checked.
+        // Checking an object type such as `Promise` would create a rejected promise and call
+        // `catch` on it.
+        let mut lossy = None;
         $(
-          if unsafe {
+          if (lossy.is_none() || may_take_number::<$parameter>()) && unsafe {
             match $parameter::validate(env, napi_val) {
               Ok(maybe_rejected_promise) => {
                 if maybe_rejected_promise.is_null() {
@@ -59,19 +64,25 @@ macro_rules! either_n {
               },
               Err(_) => false
             }
-          } && unsafe { { ret = $parameter ::from_napi_value(env, napi_val).map(Self:: $parameter ); ret.is_ok() } } {
-            ret
-          } else
+          } {
+            if unsafe { $parameter::is_lossless(env, napi_val) } {
+              if let Ok(value) = unsafe { $parameter::from_napi_value(env, napi_val) } {
+                return Ok(Self:: $parameter (value));
+              }
+            } else if lossy.is_none() {
+              lossy = unsafe { $parameter::from_napi_value(env, napi_val) }.ok().map(Self:: $parameter);
+            }
+          }
         )+
-        {
-          Err(crate::Error::new(
+        lossy.ok_or_else(|| {
+          crate::Error::new(
             Status::InvalidArg,
             format!(
               concat!("Value is none of these types ", $( "`{", stringify!( $parameter ), "}`, " ),+ ),
               $( $parameter = $parameter::type_name(), )+
             ),
-          ))
-        }
+          )
+        })
       }
     }
 
@@ -178,6 +189,11 @@ either_n!(Either23, A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, T, 
 either_n!(Either24, A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, T, U, V, W, X);
 either_n!(Either25, A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, T, U, V, W, X, Y);
 either_n!(Either26, A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, T, U, V, W, X, Y, Z);
+
+/// Whether a variant of type `T` may take a number: its `value_type()` is `Number` or `Unknown`.
+fn may_take_number<T: TypeName>() -> bool {
+  matches!(T::value_type(), ValueType::Number | ValueType::Unknown)
+}
 
 fn silence_rejected_promise(env: sys::napi_env, promise: sys::napi_value) -> crate::Result<()> {
   let mut catch_method = std::ptr::null_mut();
