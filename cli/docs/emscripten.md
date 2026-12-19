@@ -21,9 +21,9 @@ Compared to `wasm32-wasip1`, the Emscripten target provides:
   `epoll` onto `node:net`, and `-sNODE_HOST_ENV=1` exposes `process.env` as
   `std::env`.
 - **Single-threaded host-loop Tokio integration (experimental)** — optional
-  hosted Tokio `LocalEventLoop` support. It needs a patched Tokio
-  (tokio-rs/tokio#8479, not merged yet), which CI patches in to run the
-  `examples/napi` suite on it. See
+  hosted Tokio `LocalEventLoop` support. It needs Tokio from git
+  (tokio-rs/tokio#8479, merged but not released yet), which CI patches in to
+  run the `examples/napi` suite on it. See
   [Async execution](#async-execution-on-emscripten).
 - **Zero duplicate binding layers** — existing NAPI-RS crates keep the exact
   same `#[napi]` Rust API for native `.node` addons and WebAssembly builds.
@@ -115,7 +115,7 @@ Add `wasm32-unknown-emscripten` to `napi.targets` in `package.json`:
 | `nodeRawSockets`       | `true` when `environment` is `'node'` | Enables `-sNODERAWSOCKETS=1` to map POSIX sockets and `epoll` directly onto `node:net` (requires Emscripten 6.0.8+).                                                                                                                                                                                                                      |
 | `nodeHostEnv`          | `true` when `environment` is `'node'` | Enables `-sNODE_HOST_ENV=1` to expose host `process.env` through POSIX `environ` (`std::env`; requires Emscripten 4.0.21+).                                                                                                                                                                                                               |
 | `jspi`                 | `false`                               | Experimental: enables `-sJSPI=1` (JavaScript Promise Integration). Pair with `-Cpanic=abort` (unwinding across suspended activations is untested); concurrent activations require per-activation C stacks.                                                                                                                                |
-| `tokioHostedEventLoop` | `false`                               | Experimental. Passes `--cfg=tokio_unstable --cfg=napi_unstable_emscripten_tokio` so `napi` attaches Tokio's `LocalEventLoop` to Emscripten's host loop. Needs a patched Tokio (tokio-rs/tokio#8479) and Emscripten 6.0.12+. Single-threaded only (no `atomics`).                                                                          |
+| `tokioHostedEventLoop` | `false`                               | Experimental. Passes `--cfg=tokio_unstable --cfg=napi_unstable_emscripten_tokio` so `napi` attaches Tokio's `LocalEventLoop` to Emscripten's host loop. Needs Tokio from git (tokio-rs/tokio#8479) and Emscripten 6.0.12+. Single-threaded only (no `atomics`).                                                                           |
 
 `NAPI_EMSCRIPTEN_ENVIRONMENT`, `NAPI_EMSCRIPTEN_EXNREF` and
 `NAPI_EMSCRIPTEN_JSPI` override `environment`, `exnref` and `jspi` for both the
@@ -201,9 +201,9 @@ does not know them (for example esbuild with `platform: 'browser'`) must mark
 2. **Custom `napi-async-runtime`**: Enable `napi.wasm.asyncRuntime: true` and
    register a `CurrentThread` `AsyncRuntime` backend as on `wasm32-wasip1`.
    This is the supported way to run `#[napi] async fn` on this target.
-3. **Hosted Tokio `LocalEventLoop` (experimental)**: needs a patched Tokio
-   with `Builder::build_local_event_loop` (tokio-rs/tokio#8479, not merged
-   yet) and Emscripten 6.0.12+. CI patches that Tokio in and runs the
+3. **Hosted Tokio `LocalEventLoop` (experimental)**: needs Tokio from git
+   with `Builder::build_local_event_loop` (tokio-rs/tokio#8479, merged but not
+   released yet) and Emscripten 6.0.12+. CI patches that Tokio in and runs the
    `examples/napi` suite on the hosted loop. Set `"tokioHostedEventLoop": true` (or pass
    `--cfg=tokio_unstable --cfg=napi_unstable_emscripten_tokio` in rustflags).
    `napi` then attaches Tokio's `LocalEventLoop` to Emscripten's timers,

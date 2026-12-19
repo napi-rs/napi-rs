@@ -1470,9 +1470,9 @@ jobs:
           NAPI_EMSCRIPTEN_EXNREF: '1'
 
   # The experimental hosted Tokio event loop needs tokio-rs/tokio#8479, which
-  # is not merged yet. This job patches it in by commit, so nothing in
-  # Cargo.toml changes. It is not in `done`: a change on the Tokio side must
-  # not fail every pull request here.
+  # is merged but not released yet. This job patches Tokio in by commit, so
+  # nothing in Cargo.toml changes. It stays out of `done` until a Tokio release
+  # has it.
   test-emscripten-hosted-tokio:
     name: Test Emscripten hosted Tokio event loop (${{ matrix.io }})
     strategy:
@@ -1519,7 +1519,7 @@ jobs:
           cargo clippy -p napi --target wasm32-unknown-emscripten \
             --features "napi10,async,tokio_rt,tokio_time,tokio_macros,tokio_io_util,async-runtime,serde-json,tokio_net,tokio_fs" \
             --config 'patch.crates-io.tokio.git="https://github.com/tokio-rs/tokio"' \
-            --config 'patch.crates-io.tokio.rev="d1b77258004521e72e41206314908bb55f7b8f3d"' \
+            --config 'patch.crates-io.tokio.rev="1f8d97c74d7f0d86201b804ee7dc39a5a53cce2e"' \
             -- -D warnings
         env:
           RUSTFLAGS: '--cfg tokio_unstable --cfg napi_unstable_emscripten_tokio'
@@ -1531,7 +1531,7 @@ jobs:
           yarn build
           yarn workspace @examples/napi build --target wasm32-unknown-emscripten --release ${FEATURES:+--features "$FEATURES"} -- \
             --config 'patch.crates-io.tokio.git="https://github.com/tokio-rs/tokio"' \
-            --config 'patch.crates-io.tokio.rev="d1b77258004521e72e41206314908bb55f7b8f3d"'
+            --config 'patch.crates-io.tokio.rev="1f8d97c74d7f0d86201b804ee7dc39a5a53cce2e"'
           yarn workspace @examples/napi test -s \
             --node-arguments=--import=./emscripten-test-setup.mjs \
             '__tests__/**/*.spec.{ts,cts,js,cjs,mjs}' \

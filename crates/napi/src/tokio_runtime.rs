@@ -1351,9 +1351,9 @@ fn create_runtime() -> Runtime {
 /// `wasm32-unknown-emscripten` builds compiled with
 /// `--cfg=tokio_unstable --cfg=napi_unstable_emscripten_tokio`.
 ///
-/// Experimental: needs tokio-rs/tokio#8479 (a patched Tokio that provides
-/// `Builder::build_local_event_loop`). CI patches it in to run the
-/// `examples/napi` suite on this loop.
+/// Experimental: needs `Builder::build_local_event_loop` from
+/// tokio-rs/tokio#8479, which is merged but not released yet. CI patches in
+/// Tokio from git to run the `examples/napi` suite on this loop.
 ///
 /// The adapter attaches Tokio's host-driven `LocalEventLoop` directly to
 /// Emscripten's JavaScript host loop (`emscripten_epoll_listener_add`,
@@ -1380,13 +1380,14 @@ mod emscripten_hosted_tokio {
   use std::ffi::c_void;
   use std::future::Future;
   use std::io;
-  use std::os::fd::{AsRawFd, RawFd};
+  use std::os::fd::RawFd;
   use std::rc::{Rc, Weak};
   use std::sync::atomic::{AtomicPtr, Ordering::Relaxed};
   use std::sync::Arc;
   use std::time::{Duration, Instant};
 
-  use tokio::runtime::{Builder, Handle, Id, LocalEventLoop};
+  use tokio::runtime::event_loop::LocalEventLoop;
+  use tokio::runtime::{Builder, Handle, Id};
   use tokio::task::JoinHandle;
 
   type Callback = extern "C" fn(*mut c_void);
@@ -1518,7 +1519,7 @@ mod emscripten_hosted_tokio {
         .build_local_event_loop(Default::default())?;
       let handle = rt.handle().clone();
       let id = handle.id();
-      let epfd = rt.event_fd().map(|fd| fd.as_raw_fd());
+      let epfd = rt.event_fd();
       let host = Rc::new_cyclic(|this| Self {
         this: this.clone(),
         id,
@@ -1735,7 +1736,7 @@ mod emscripten_hosted_tokio {
   /// A single-threaded Tokio [`LocalEventLoop`] hosted on Emscripten's
   /// JavaScript event loop, shared by its clones.
   ///
-  /// Experimental: needs tokio-rs/tokio#8479.
+  /// Experimental: needs tokio-rs/tokio#8479, which is merged but not released yet.
   ///
   /// Every `#[napi] async fn` root and every task started with
   /// [`EmscriptenEventLoop::spawn_local`], `napi::spawn`, or
@@ -4089,7 +4090,7 @@ fn execute_erased_future(
       // before reaching here.
       drop(inner);
       #[cfg(target_os = "emscripten")]
-      let message = "Built-in Tokio async tasks on wasm32-unknown-emscripten require the experimental hosted Tokio LocalEventLoop (needs a patched tokio with tokio-rs/tokio#8479, plus --cfg=tokio_unstable --cfg=napi_unstable_emscripten_tokio), or enable async-runtime and register a custom AsyncRuntime backend.";
+      let message = "Built-in Tokio async tasks on wasm32-unknown-emscripten require the experimental hosted Tokio LocalEventLoop (needs a Tokio with tokio-rs/tokio#8479, plus --cfg=tokio_unstable --cfg=napi_unstable_emscripten_tokio), or enable async-runtime and register a custom AsyncRuntime backend.";
       #[cfg(not(target_os = "emscripten"))]
       let message = "Built-in Tokio async tasks require a threaded WASI target. Use wasm32-wasip1-threads, or enable async-runtime and register a custom AsyncRuntime backend for wasm32-wasip1.";
       deferred_for_threadless.reject(Error::new(crate::Status::GenericFailure, message));

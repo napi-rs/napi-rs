@@ -357,9 +357,9 @@ export interface UserNapiConfig {
       exnref?: boolean
       /**
        * Experimental: enable hosted Tokio `LocalEventLoop` integration
-       * (`--cfg=tokio_unstable --cfg=napi_unstable_emscripten_tokio`). Needs a
-       * patched Tokio with `Builder::build_local_event_loop`
-       * (tokio-rs/tokio#8479, not merged yet) and Emscripten 6.0.12+. Does not
+       * (`--cfg=tokio_unstable --cfg=napi_unstable_emscripten_tokio`). Needs
+       * Tokio from git with `Builder::build_local_event_loop`
+       * (tokio-rs/tokio#8479, merged but not released yet) and Emscripten 6.0.12+. Does not
        * support `target_feature = "atomics"`.
        *
        * @default false
