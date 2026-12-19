@@ -1986,14 +1986,29 @@ export declare function intoUtf8(s: string): string
 
 export declare function issue2325I32OrF64(input: number): string
 
+/**
+ * Once `i32` has kept `2.5` as `2`, the nested `Either` cannot hold the number, so it is not
+ * validated and its `Promise` never calls `catch`.
+ */
+export declare function issue2325I32OrNestedPromise(input: number | string | Promise<number>): string
+
+/** The nested `Either` would only truncate `2.5` again, so `i32` keeps it as before. */
+export declare function issue2325I32OrNestedU32(input: number | number | string): string
+
 /** `Unknown` holds any value as it is, so it takes `2.5` that `i32` would truncate. */
 export declare function issue2325I32OrUnknown(input: number | unknown): string
 
 /** `i64` holds every integer up to `2^63 - 1`, and `2^63` is the first number above it. */
 export declare function issue2325I64OrF64(input: number): string
 
+/** A later `f64` takes `2.5` that the nested `Either` would truncate, and an integer stays in it. */
+export declare function issue2325NestedI32OrF64(input: number | string | number): string
+
 /** `Option<T>` passes the check on to `T`, and takes `null` and `undefined` as `None`. */
 export declare function issue2325OptionI32OrF64(input: number | undefined | null | number): string
+
+/** With nothing kept before it, the nested `Either` picks its own variant. */
+export declare function issue2325StringOrNestedF64(input: string | number): string
 
 /**
  * `u32` wraps negative numbers (`-1` becomes `4294967295`) and `i32` truncates numbers above

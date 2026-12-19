@@ -47,12 +47,13 @@ macro_rules! either_n {
       unsafe fn from_napi_value(env: sys::napi_env, napi_val: sys::napi_value) -> crate::Result<Self> {
         // The first variant that would change the value (an integer type given `2.5`) is
         // only used when no later variant takes the value as it is. Once it is kept, the
-        // value is a number, so only the later variants that may take a number are checked.
-        // Checking an object type such as `Promise` would create a rejected promise and call
-        // `catch` on it.
+        // value is a number, and a later variant is validated only if it may hold that number
+        // as it is (a nested `Either` answers without validating its variants). That keeps out
+        // object types such as `Promise`, whose validation would create a rejected promise and
+        // call `catch` on it.
         let mut lossy = None;
         $(
-          if (lossy.is_none() || may_take_number::<$parameter>()) && unsafe {
+          if (lossy.is_none() || unsafe { may_hold_number::<$parameter>(env, napi_val) }) && unsafe {
             match $parameter::validate(env, napi_val) {
               Ok(maybe_rejected_promise) => {
                 if maybe_rejected_promise.is_null() {
@@ -128,6 +129,16 @@ macro_rules! either_n {
           ret
         }
       }
+
+      // Only a number can lose information. The `Either` keeps one as it is when one of its
+      // variants may, which is checked without validating them.
+      unsafe fn is_lossless(env: sys::napi_env, napi_val: sys::napi_value) -> bool {
+        let mut value_type = 0;
+        let status = unsafe { sys::napi_typeof(env, napi_val, &mut value_type) };
+        status != sys::Status::napi_ok
+          || value_type != sys::ValueType::napi_number
+          $( || unsafe { may_hold_number::<$parameter>(env, napi_val) } )+
+      }
     }
 
     impl<Data, $( $parameter: AsRef<Data> ),+ > AsRef<Data> for $either_name < $( $parameter ),+ >
@@ -190,9 +201,14 @@ either_n!(Either24, A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, T, 
 either_n!(Either25, A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, T, U, V, W, X, Y);
 either_n!(Either26, A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, T, U, V, W, X, Y, Z);
 
-/// Whether a variant of type `T` may take a number: its `value_type()` is `Number` or `Unknown`.
-fn may_take_number<T: TypeName>() -> bool {
+/// Whether a variant of type `T` may hold a number as it is, without validating it: its
+/// `value_type()` is `Number` or `Unknown` and its `is_lossless` holds.
+unsafe fn may_hold_number<T: ValidateNapiValue>(
+  env: sys::napi_env,
+  napi_val: sys::napi_value,
+) -> bool {
   matches!(T::value_type(), ValueType::Number | ValueType::Unknown)
+    && unsafe { T::is_lossless(env, napi_val) }
 }
 
 fn silence_rejected_promise(env: sys::napi_env, promise: sys::napi_value) -> crate::Result<()> {

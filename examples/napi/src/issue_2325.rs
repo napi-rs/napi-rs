@@ -69,3 +69,46 @@ pub fn issue_2325_i32_or_unknown(input: Either<i32, Unknown>) -> Result<String> 
     )),
   }
 }
+
+/// The nested `Either` would only truncate `2.5` again, so `i32` keeps it as before.
+#[napi]
+pub fn issue_2325_i32_or_nested_u32(input: Either<i32, Either<u32, String>>) -> String {
+  match input {
+    Either::A(a) => format!("A({a})"),
+    Either::B(Either::A(b)) => format!("B(A({b}))"),
+    Either::B(Either::B(s)) => format!("B(B({s}))"),
+  }
+}
+
+/// Once `i32` has kept `2.5` as `2`, the nested `Either` cannot hold the number, so it is not
+/// validated and its `Promise` never calls `catch`.
+#[napi]
+pub fn issue_2325_i32_or_nested_promise(
+  input: Either<i32, Either<String, Promise<u32>>>,
+) -> String {
+  match input {
+    Either::A(a) => format!("A({a})"),
+    Either::B(Either::A(s)) => format!("B(A({s}))"),
+    Either::B(Either::B(_)) => "B(B(Promise))".to_owned(),
+  }
+}
+
+/// With nothing kept before it, the nested `Either` picks its own variant.
+#[napi]
+pub fn issue_2325_string_or_nested_f64(input: Either<String, Either<i32, f64>>) -> String {
+  match input {
+    Either::A(s) => format!("A({s})"),
+    Either::B(Either::A(a)) => format!("B(A({a}))"),
+    Either::B(Either::B(b)) => format!("B(B({b}))"),
+  }
+}
+
+/// A later `f64` takes `2.5` that the nested `Either` would truncate, and an integer stays in it.
+#[napi]
+pub fn issue_2325_nested_i32_or_f64(input: Either<Either<i32, String>, f64>) -> String {
+  match input {
+    Either::A(Either::A(a)) => format!("A(A({a}))"),
+    Either::A(Either::B(s)) => format!("A(B({s}))"),
+    Either::B(b) => format!("B({b})"),
+  }
+}

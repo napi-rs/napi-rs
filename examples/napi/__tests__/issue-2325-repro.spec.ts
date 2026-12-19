@@ -3,9 +3,13 @@ import test from 'ava'
 import {
   eitherStringOrNumber,
   issue2325I32OrF64,
+  issue2325I32OrNestedPromise,
+  issue2325I32OrNestedU32,
   issue2325I32OrUnknown,
   issue2325I64OrF64,
+  issue2325NestedI32OrF64,
   issue2325OptionI32OrF64,
+  issue2325StringOrNestedF64,
   issue2325U32I32OrF64,
   issue2325U32OrPromise,
 } from '../index.cjs'
@@ -86,6 +90,44 @@ test.serial(
     }
     t.is(issue2325U32OrPromise(7), 'as u32: 7')
     t.is(issue2325U32OrPromise(Promise.resolve(7)), 'as Promise')
+  },
+)
+
+test('a nested Either that would truncate again leaves the number to i32', (t) => {
+  t.is(issue2325I32OrNestedU32(2.5), 'A(2)')
+  t.is(issue2325I32OrNestedU32(2), 'A(2)')
+  t.is(issue2325I32OrNestedU32('x'), 'B(B(x))')
+})
+
+test('a nested Either picks its own variant when nothing was kept before it', (t) => {
+  t.is(issue2325StringOrNestedF64(2.5), 'B(B(2.5))')
+  t.is(issue2325StringOrNestedF64(2), 'B(A(2))')
+  t.is(issue2325StringOrNestedF64('x'), 'A(x)')
+})
+
+test('a later f64 takes the number that a nested Either would truncate', (t) => {
+  t.is(issue2325NestedI32OrF64(2.5), 'B(2.5)')
+  t.is(issue2325NestedI32OrF64(2), 'A(A(2))')
+  t.is(issue2325NestedI32OrF64('x'), 'A(B(x))')
+})
+
+// Replacing `Promise.prototype.catch` affects every Promise in this process, so the test runs
+// serially and puts it back before anything else can run.
+test.serial(
+  'a nested Either with a Promise is not validated after i32 kept the number',
+  (t) => {
+    const prototype = Promise.prototype as unknown as Record<string, unknown>
+    const original = prototype.catch
+    prototype.catch = function () {
+      throw new Error('replaced catch')
+    }
+    try {
+      t.is(issue2325I32OrNestedPromise(2.5), 'A(2)')
+    } finally {
+      prototype.catch = original
+    }
+    t.is(issue2325I32OrNestedPromise('x'), 'B(A(x))')
+    t.is(issue2325I32OrNestedPromise(Promise.resolve(7)), 'B(B(Promise))')
   },
 )
 

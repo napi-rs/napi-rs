@@ -191,7 +191,8 @@ pub trait ValidateNapiValue: TypeName {
   /// The integer types return `false` for a number they would truncate or wrap, such as
   /// `2.5`, `NaN` or `-1` for `u32`. `Either` passes over such a variant when a later one
   /// whose `value_type()` is `Number` or `Unknown` takes the value as it is, so
-  /// `Either<i32, f64>` gives `B(2.5)` for `2.5`.
+  /// `Either<i32, f64>` gives `B(2.5)` for `2.5`. To rule out a later variant without
+  /// validating it, `Either` also calls this before `validate`, so it must not run JavaScript.
   ///
   /// # Safety
   ///
