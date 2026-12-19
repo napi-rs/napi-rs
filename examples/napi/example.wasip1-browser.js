@@ -1828,6 +1828,7 @@ export const issue2325I32OrF64 = __napiModule.exports.issue2325I32OrF64;
 export const issue2325I64OrF64 = __napiModule.exports.issue2325I64OrF64;
 export const issue2325OptionI32OrF64 = __napiModule.exports.issue2325OptionI32OrF64;
 export const issue2325U32I32OrF64 = __napiModule.exports.issue2325U32I32OrF64;
+export const issue2325U32OrPromise = __napiModule.exports.issue2325U32OrPromise;
 export const issue3427Either = __napiModule.exports.issue3427Either;
 export const issue3427Option = __napiModule.exports.issue3427Option;
 export const issue3427Strict = __napiModule.exports.issue3427Strict;

@@ -1371,6 +1371,7 @@ module.exports.issue2325I32OrF64 = nativeBinding.issue2325I32OrF64
 module.exports.issue2325I64OrF64 = nativeBinding.issue2325I64OrF64
 module.exports.issue2325OptionI32OrF64 = nativeBinding.issue2325OptionI32OrF64
 module.exports.issue2325U32I32OrF64 = nativeBinding.issue2325U32I32OrF64
+module.exports.issue2325U32OrPromise = nativeBinding.issue2325U32OrPromise
 module.exports.issue3427Either = nativeBinding.issue3427Either
 module.exports.issue3427Option = nativeBinding.issue3427Option
 module.exports.issue3427Strict = nativeBinding.issue3427Strict

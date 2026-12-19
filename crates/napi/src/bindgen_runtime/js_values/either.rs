@@ -46,10 +46,12 @@ macro_rules! either_n {
     {
       unsafe fn from_napi_value(env: sys::napi_env, napi_val: sys::napi_value) -> crate::Result<Self> {
         // The first variant that would change the value (an integer type given `2.5`) is
-        // only used when no later variant takes the value as it is.
+        // only used when no later variant takes the value as it is. Once it is kept, only
+        // the later number types are checked, so a `Promise` variant never validates a
+        // number (that creates a rejected promise and calls `catch` on it).
         let mut lossy = None;
         $(
-          if unsafe {
+          if (lossy.is_none() || $parameter::value_type() == ValueType::Number) && unsafe {
             match $parameter::validate(env, napi_val) {
               Ok(maybe_rejected_promise) => {
                 if maybe_rejected_promise.is_null() {

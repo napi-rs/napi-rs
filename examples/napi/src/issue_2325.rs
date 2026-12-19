@@ -47,3 +47,13 @@ pub fn issue_2325_option_i32_or_f64(input: Either<Option<i32>, f64>) -> String {
     Either::B(b) => format!("as f64: {b}"),
   }
 }
+
+/// Once `u32` has kept `2.5` as `2`, the `Promise<u32>` variant is not checked: checking a
+/// number against it creates a rejected promise and calls `catch` on it.
+#[napi]
+pub fn issue_2325_u32_or_promise(input: Either<u32, Promise<u32>>) -> String {
+  match input {
+    Either::A(a) => format!("as u32: {a}"),
+    Either::B(_) => "as Promise".to_owned(),
+  }
+}

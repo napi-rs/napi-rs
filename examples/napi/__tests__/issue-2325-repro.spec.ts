@@ -6,6 +6,7 @@ import {
   issue2325I64OrF64,
   issue2325OptionI32OrF64,
   issue2325U32I32OrF64,
+  issue2325U32OrPromise,
 } from '../index.cjs'
 
 // Regression test for issue #2325.
@@ -61,6 +62,26 @@ test('Either<Option<i32>, f64> passes the check on to i32', (t) => {
   t.is(issue2325OptionI32OrF64(null), 'as Option<i32>: None')
   t.is(issue2325OptionI32OrF64(undefined), 'as Option<i32>: None')
 })
+
+// Replacing `Promise.prototype.catch` affects every Promise in this process, so the test runs
+// serially and puts it back before anything else can run.
+test.serial(
+  'Either<u32, Promise<u32>> keeps the u32 fallback without checking the Promise',
+  (t) => {
+    const prototype = Promise.prototype as unknown as Record<string, unknown>
+    const original = prototype.catch
+    prototype.catch = function () {
+      throw new Error('replaced catch')
+    }
+    try {
+      t.is(issue2325U32OrPromise(2.5), 'as u32: 2')
+    } finally {
+      prototype.catch = original
+    }
+    t.is(issue2325U32OrPromise(7), 'as u32: 7')
+    t.is(issue2325U32OrPromise(Promise.resolve(7)), 'as Promise')
+  },
+)
 
 test('Either still truncates when no variant holds the number', (t) => {
   // `Either<String, u32>`: nothing holds 2.5, so u32 takes it as before.

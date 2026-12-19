@@ -2007,6 +2007,12 @@ export declare function issue2325OptionI32OrF64(input: number | undefined | null
 export declare function issue2325U32I32OrF64(input: number): string
 
 /**
+ * Once `u32` has kept `2.5` as `2`, the `Promise<u32>` variant is not checked: checking a
+ * number against it creates a rejected promise and calls `catch` on it.
+ */
+export declare function issue2325U32OrPromise(input: number | Promise<number>): string
+
+/**
  * `Either<&T, ..>` discrimination calls `T::validate()` to decide the branch and treats an
  * error as "not this branch". Before the fix, `validate()` errored on the wrong lookup key,
  * so the class branch was skipped and the call threw instead of matching a valid instance.
