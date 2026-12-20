@@ -128,3 +128,26 @@ pub async fn event_loop_id_after_sleep(ms: u32) -> Result<String> {
     Err(Error::from_reason("needs the hosted Tokio event loop"))
   }
 }
+
+/// Shuts the hosted Tokio runtime down from inside its own task, then starts
+/// work on the next ambient loop while that tick is still running. Needs the
+/// hosted Tokio event loop on wasm32-unknown-emscripten.
+#[napi]
+pub async fn shutdown_runtime_in_task() -> Result<()> {
+  #[cfg(all(
+    target_os = "emscripten",
+    tokio_unstable,
+    napi_unstable_emscripten_tokio
+  ))]
+  {
+    napi::bindgen_prelude::shutdown_async_runtime();
+    drop(napi::bindgen_prelude::spawn(async {}));
+    Ok(())
+  }
+  #[cfg(not(all(
+    target_os = "emscripten",
+    tokio_unstable,
+    napi_unstable_emscripten_tokio
+  )))]
+  Err(Error::from_reason("needs the hosted Tokio event loop"))
+}

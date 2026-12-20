@@ -180,7 +180,10 @@ async function collectArtifactsUnlocked(
     )![0]
     const candidates = options.buildOutputDir
       ? [buildOutputDir]
-      : [...new Set([dirname(artifactPath), cwd])]
+      : target.platform === 'emscripten'
+        ? // The glue is the other half of the `.wasm`'s link.
+          [dirname(artifactPath)]
+        : [...new Set([dirname(artifactPath), cwd])]
     try {
       if (target.platform === 'wasi') {
         wasiSources.set(

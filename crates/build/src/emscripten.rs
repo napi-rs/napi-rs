@@ -323,19 +323,19 @@ fn failing_js_library(message: &str) -> String {
 }
 
 fn find_emnapi_dist_dir(emnapi_link_dir: &Path) -> Option<PathBuf> {
+  let has_library = |dist: &PathBuf| dist.join("library_napi.js").is_file();
   // Expected layout inside the `emnapi` npm package:
   //   <emnapi>/lib/wasm32-emscripten  ->  <emnapi>/dist
-  let candidate = emnapi_link_dir.parent()?.parent()?.join("dist");
-  if candidate.join("library_napi.js").is_file() {
-    return Some(candidate);
-  }
-  if let Some(pkg_dir) = env_var_non_empty("EMNAPI_PACKAGE_DIR") {
-    let from_pkg = PathBuf::from(pkg_dir).join("dist");
-    if from_pkg.join("library_napi.js").is_file() {
-      return Some(from_pkg);
-    }
-  }
-  None
+  emnapi_link_dir
+    .parent()
+    .and_then(Path::parent)
+    .map(|dir| dir.join("dist"))
+    .filter(has_library)
+    .or_else(|| {
+      env_var_non_empty("EMNAPI_PACKAGE_DIR")
+        .map(|dir| PathBuf::from(dir).join("dist"))
+        .filter(has_library)
+    })
 }
 
 /// The env vars `setup()` reads; `@napi-rs/cli` sets them from the NAPI-RS config.

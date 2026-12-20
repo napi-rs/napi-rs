@@ -152,7 +152,11 @@ test('the generated loader bootstraps the CurrentThread hosts', () => {
   )
   assert.ok(
     destroyBody.indexOf('__disposeCurrentThreadHosts()') <
-      destroyBody.indexOf('__emnapiContext.destroy()'),
+      destroyBody.indexOf(
+        isEmscripten
+          ? '__releaseEmnapiContext(__emnapiContext'
+          : '__emnapiContext.destroy()',
+      ),
   )
 })
 
@@ -351,5 +355,18 @@ test(
     const api = await deferred.instantiate(wasm)
     assert.equal(await api.plus100(1), 101)
     await deferred.dispose()
+  },
+)
+
+// Last, because it disposes the binding that the tests above share.
+test(
+  'the eager Emscripten loader disposes with a pending task',
+  { skip: !isEmscripten },
+  async () => {
+    const { __napiDispose } = await import(pathToFileURL(loaderPath).href)
+    const pending = binding.sleepThenAdd(1, 2, 60_000)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    await __napiDispose()
+    await assert.rejects(pending, /task was cancelled before completion/)
   },
 )

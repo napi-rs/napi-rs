@@ -328,6 +328,20 @@ try {
   if (isEmscripten) {
     assert.match(publicWorkerdPath, /\.emscripten-deferred\.js$/)
     assert.match(publicWasmPath, /\.wasm32-emscripten\.wasm$/)
+    if (process.env.NAPI_EMSCRIPTEN_EXNREF === '1') {
+      // Only an exnref module compiles with V8's legacy exception handling off.
+      const check = spawnSync(
+        process.execPath,
+        [
+          '--no-experimental-wasm-legacy-eh',
+          '-e',
+          'new WebAssembly.Module(require("node:fs").readFileSync(process.argv[1]))',
+          publicWasmPath,
+        ],
+        { encoding: 'utf8' },
+      )
+      assert.equal(check.status, 0, check.stderr)
+    }
   } else {
     await assert.rejects(
       access(join(consumerDir, 'node_modules', flavorPackageName)),

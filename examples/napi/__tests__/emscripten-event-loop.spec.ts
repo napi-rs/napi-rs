@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs'
 import test from 'ava'
 
 import {
+  asyncMultiTwo,
   callInNewEventLoop,
   eventLoopIdAfterSleep,
   shutdownRuntime,
@@ -15,6 +16,15 @@ test.after(() => {
 // `EmscriptenEventLoop` exists only with the hosted Tokio event loop on
 // wasm32-unknown-emscripten.
 const hostedTokio = Boolean(process.env.EMSCRIPTEN_HOSTED_TOKIO)
+
+test.skipIf(!process.env.EMSCRIPTEN_TEST || hostedTokio)(
+  'a built-in Tokio async fn rejects without the hosted loop',
+  async (t) => {
+    await t.throwsAsync(() => asyncMultiTwo(2), {
+      message: /require the experimental hosted Tokio LocalEventLoop/,
+    })
+  },
+)
 
 test.skipIf(!hostedTokio)(
   'an async fn called inside EmscriptenEventLoop::enter runs on that loop',
@@ -47,11 +57,18 @@ test.skipIf(!hostedTokio)(
   'dispose drops a sleeping task instead of waiting for it',
   async (t) => {
     const instance = await createIsolatedInstance()
+    const { asyncFnSleep, asyncTaskSettleCounters } = instance.exports
     // Its promise stays pending, as on every wasm target: a dropped task does
     // not reject there.
-    instance.exports.asyncFnSleep(60_000)
+    asyncFnSleep(60_000)
+    // The task first runs on a later host tick. Wait until it sleeps.
+    while (asyncTaskSettleCounters().asyncFnSleepsStarted === 0) {
+      await new Promise((resolve) => setTimeout(resolve, 1))
+    }
+    const start = performance.now()
     await instance.dispose()
-    t.pass()
+    // Waiting for the sleep would take 60 s. Dropping it takes milliseconds.
+    t.true(performance.now() - start < 5_000)
   },
 )
 
@@ -63,6 +80,20 @@ test.skipIf(!hostedTokio)(
       const { asyncFnSleep, shutdownRuntime } = instance.exports
       t.is(await asyncFnSleep(1), 1)
       shutdownRuntime()
+      t.is(await asyncFnSleep(1), 1)
+    } finally {
+      await instance.dispose()
+    }
+  },
+)
+
+test.skipIf(!hostedTokio)(
+  'a shutdown from inside a task finishes after the tick',
+  async (t) => {
+    const instance = await createIsolatedInstance()
+    try {
+      const { asyncFnSleep, shutdownRuntimeInTask } = instance.exports
+      await shutdownRuntimeInTask()
       t.is(await asyncFnSleep(1), 1)
     } finally {
       await instance.dispose()

@@ -1425,6 +1425,10 @@ jobs:
         run: |
           yarn build
           yarn workspace @examples/napi build --target wasm32-unknown-emscripten --release
+          # A `node` build only warns when a glue patch misses. Fail here.
+          glue=examples/napi/example.wasm32-emscripten.mjs
+          grep -q __siPending "$glue"
+          if grep -Eq 'else if ?\(globalThis\.addEventListener\)' "$glue"; then exit 1; fi
       - name: Test
         run: >
           yarn workspace @examples/napi test -s

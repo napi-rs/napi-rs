@@ -7191,7 +7191,7 @@ test('patched emscripten glue schedules immediates on a MessageChannel without s
 
 /**
  * Import a deferred Emscripten loader whose glue is `glueSource`, with a
- * stub `@emnapi/runtime` that counts `Context.destroy()` calls.
+ * stub `@emnapi/runtime` that counts `Context.destroy()` and `abort()` calls.
  */
 // A directory with a stub `@emnapi/runtime` and `glueSource` as the glue.
 async function writeEmscriptenFixture(t: ExecutionContext, glueSource: string) {
@@ -7213,7 +7213,7 @@ async function writeEmscriptenFixture(t: ExecutionContext, glueSource: string) {
   )
   await writeFile(
     join(emnapiStubDir, 'index.js'),
-    'export let destroyed = 0\nexport const contextOptions = []\nexport class Context {\n  constructor(options) {\n    contextOptions.push(options)\n  }\n  destroy() {\n    destroyed += 1\n  }\n}\n',
+    'export let destroyed = 0\nexport let aborted = 0\nexport const contextOptions = []\nexport class Context {\n  constructor(options) {\n    contextOptions.push(options)\n  }\n  destroy() {\n    destroyed += 1\n  }\n  abort() {\n    aborted += 1\n  }\n}\n',
   )
   await writeFile(join(tmpDir, 'demo.wasm32-emscripten.mjs'), glueSource)
   return tmpDir
@@ -7366,7 +7366,8 @@ export default async function createModule() {
 })
 
 // After a trap the instance's state can be inconsistent, so the drain must not
-// enter it again, even though each call it makes would fail safely.
+// enter it again, even though each call it makes would fail safely. Neither may
+// `Context.destroy()`, which runs the cleanup hooks inside the instance.
 test('deferred emscripten dispose stops calling into the instance after a trap', async (t) => {
   const calls: string[] = []
   ;(globalThis as any).__napiDemoCalls = calls
@@ -7393,7 +7394,8 @@ export default async function createModule() {
   const instance = await mod.createInstance(new Uint8Array([0, 1, 2, 3]))
   await instance.dispose()
   t.deepEqual(calls, ['async', 'begin'])
-  t.is(emnapiStub.destroyed, 1)
+  t.is(emnapiStub.destroyed, 0)
+  t.is(emnapiStub.aborted, 1)
 })
 
 test('deferred emscripten dispose() called during a disposal waits for it', async (t) => {

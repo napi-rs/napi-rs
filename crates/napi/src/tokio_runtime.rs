@@ -1448,10 +1448,8 @@ mod emscripten_hosted_tokio {
     }
     for host in DEFERRED.take() {
       if let Some(host) = host.upgrade() {
-        if !host.closed.get() {
-          let _ = host.listen(true);
-          host.schedule();
-        }
+        let _ = host.listen(true);
+        host.schedule();
       }
     }
   }
@@ -2246,8 +2244,9 @@ pub(crate) fn finish_shutdown_async_runtime() {
 /// rest, and replaces "Access tokio runtime failed in spawn" with a message that says what
 /// actually happened.
 ///
-/// On wasm a panic aborts to an `unreachable` trap (both wasm targets build `panic = "abort"`),
-/// which JavaScript sees as a thrown error from the offending call — loud, attributable, and
+/// On WASI a panic aborts to an `unreachable` trap. On Emscripten it unwinds to a thrown error
+/// under `#[napi(catch_unwind)]`, and aborts at the `extern "C"` boundary without it. Either way
+/// JavaScript sees a thrown error from the offending call — loud, attributable, and
 /// exactly what a call that cannot be answered deserves.
 #[cfg(all(target_family = "wasm", feature = "tokio_rt", not(feature = "noop")))]
 #[cold]
@@ -2377,11 +2376,7 @@ pub fn within_runtime_if_available<F: FnOnce() -> T, T>(f: F) -> T {
   }
   #[cfg(napi_emscripten_hosted_tokio)]
   {
-    let handle = EmscriptenEventLoop::current().handle();
-    let rt_guard = handle.enter();
-    let ret = f();
-    drop(rt_guard);
-    ret
+    EmscriptenEventLoop::current().enter(f)
   }
   #[cfg(not(napi_emscripten_hosted_tokio))]
   RT.read()

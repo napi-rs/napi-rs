@@ -38,9 +38,11 @@ Compared to `wasm32-wasip1`, the Emscripten target provides:
 
 2. Install and activate the Emscripten SDK (`emsdk`) so `emcc` is on `PATH` (or
    set `EMSDK` to your emsdk root directory). CI tests Emscripten 7.0.4. The
-   default `-sNODERAWSOCKETS=1` needs Emscripten 6.0.2+ (6.0.8+ for `epoll`),
-   and `-sNODE_HOST_ENV=1` needs 4.0.21+. On older releases set
-   `"nodeRawSockets": false` and `"nodeHostEnv": false`.
+   default `-sNODERAWSOCKETS=1` needs Emscripten 6.0.2+ (6.0.8+ for `epoll`);
+   on older releases set `"nodeRawSockets": false`. Releases before 4.0.21
+   have no `NODE_HOST_ENV` setting, and `napi-build` passes one whenever
+   `nodeHostEnv` or `nodeRawFs` is on, so there also set
+   `"nodeHostEnv": false` and `"nodeRawFs": false`.
 
 3. Call `napi_build::setup()` (or `napi_build::setup_with(...)`) from your
    crate's `build.rs`. Install `emnapi` (its C archive and JS libraries are
@@ -150,7 +152,8 @@ The build emits:
 - `<binaryName>.emscripten-deferred.js` / `.d.ts` — deferred loader exporting `instantiate(wasmModule)`, `createInstance(wasmModule)`, and `dispose()` for Cloudflare Workers (`workerd`) and other hosts that provide pre-compiled `WebAssembly.Module` imports
 
 When CI builds in one job and publishes in another, upload the glue and the
-loaders together with the `.wasm`: `napi artifacts` needs all of them.
+loaders together with the `.wasm`: `napi artifacts` reads them from the
+`.wasm`'s directory (or `--build-output-dir`) and stops when one is missing.
 
 Dependencies that use `wasm-bindgen` or `js-sys` on every `wasm32` target do
 not work here. `wasm-bindgen` also targets Emscripten, so the module imports

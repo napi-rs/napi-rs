@@ -1523,6 +1523,7 @@ module.exports.shorterEscapableScope = nativeBinding.shorterEscapableScope
 module.exports.shorterScope = nativeBinding.shorterScope
 module.exports.shutdownAsyncRuntimeNow = nativeBinding.shutdownAsyncRuntimeNow
 module.exports.shutdownRuntime = nativeBinding.shutdownRuntime
+module.exports.shutdownRuntimeInTask = nativeBinding.shutdownRuntimeInTask
 module.exports.spawnAsyncTask = nativeBinding.spawnAsyncTask
 module.exports.spawnFutureLifetime = nativeBinding.spawnFutureLifetime
 module.exports.spawnThreadInThread = nativeBinding.spawnThreadInThread

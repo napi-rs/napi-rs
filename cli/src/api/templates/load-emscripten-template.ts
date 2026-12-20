@@ -186,6 +186,20 @@ async function __drainEmscriptenWasmExports(emscriptenModule) {
       await sleep(__EMSCRIPTEN_POLL_INTERVAL_MS)
     }
   }
+  return trapped
+}
+
+// \`destroy()\` runs the cleanup hooks inside the instance, and a trapped
+// instance must not run again. \`abort()\` (emnapi 2.0.0-beta.5+) runs none
+// and removes the \`beforeExit\` listener.
+function __releaseEmnapiContext(context, trapped) {
+  if (!trapped) {
+    context.destroy()
+  } else if (typeof context.abort === 'function') {
+    context.abort()
+  } else {
+    context.suppressDestroy?.()
+  }
 }
 
 // Emscripten does not see an asynchronous instantiation failure, so a custom
@@ -364,7 +378,10 @@ try {
 ${installAsyncRuntime}  ${NAPI_BINDING_TARGET_STAMP_FN}(__napiExports, '${platformArchABI}')
 } catch (error) {
 ${disposeAsyncRuntime('  ')}  try {
-    __emnapiContext.destroy()
+    __releaseEmnapiContext(
+      __emnapiContext,
+      error instanceof globalThis.WebAssembly.RuntimeError,
+    )
   } catch {}
   throw error
 }
@@ -373,10 +390,11 @@ export const ${NAPI_BINDING_TARGET_EXPORT} = '${platformArchABI}'
 export const __napiModule = __emscriptenModule
 export function __napiDispose() {
   __disposePromise ??= (async () => {
+    let trapped = false
     try {
-      await __drainEmscriptenWasmExports(__emscriptenModule)
+      trapped = await __drainEmscriptenWasmExports(__emscriptenModule)
     } finally {
-${disposeAsyncRuntime('      ')}      __emnapiContext.destroy()
+${disposeAsyncRuntime('      ')}      __releaseEmnapiContext(__emnapiContext, trapped)
     }
   })()
   return __disposePromise
@@ -567,11 +585,12 @@ ${installAsyncRuntime}    ${NAPI_BINDING_TARGET_STAMP_FN}(exports, '${platformAr
 
     const disposeInstance = () => {
       disposePromise ??= (async () => {
+        let trapped = false
         try {
-          await __drainEmscriptenWasmExports(emscriptenModule)
+          trapped = await __drainEmscriptenWasmExports(emscriptenModule)
         } finally {
 ${disposeAsyncRuntime('          ')}          __setContextLive(emnapiContext, false)
-          emnapiContext.destroy()
+          __releaseEmnapiContext(emnapiContext, trapped)
         }
       })()
       return disposePromise
@@ -585,7 +604,10 @@ ${disposeAsyncRuntime('          ')}          __setContextLive(emnapiContext, fa
   } catch (error) {
 ${disposeAsyncRuntime('    ')}    __setContextLive(emnapiContext, false)
     try {
-      emnapiContext.destroy()
+      __releaseEmnapiContext(
+        emnapiContext,
+        error instanceof globalThis.WebAssembly.RuntimeError,
+      )
     } catch {}
     throw error
   }

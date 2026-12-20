@@ -402,6 +402,9 @@ const Napi4Test = Number(process.versions.napi) >= 4 ? test : test.skip
 // rejects there without the hosted event loop.
 const isEmscripten = Boolean(process.env.EMSCRIPTEN_TEST)
 const noTokioAsync = isEmscripten && !process.env.EMSCRIPTEN_HOSTED_TOKIO
+// The Emscripten lanes set WASI_TEST too, but they unwind panics and reach
+// the host file system.
+const isWasi = Boolean(process.env.WASI_TEST) && !isEmscripten
 
 test.after(() => {
   shutdownRuntime()
@@ -1092,7 +1095,7 @@ test('class', (t) => {
         new CatchOnConstructor2()
       },
       (() =>
-        process.env.WASI_TEST
+        isWasi
           ? undefined
           : {
               message: 'CatchOnConstructor2 panic',
@@ -1409,7 +1412,7 @@ test('should be able to into_reference', (t) => {
 })
 
 test('callback', (t) => {
-  if (!process.env.WASI_TEST) {
+  if (!isWasi) {
     getCwd((cwd) => {
       t.is(cwd, process.cwd())
     })
@@ -1709,7 +1712,7 @@ test('Result', (t) => {
   t.is(errorWithCause?.message, 'Manual Error')
   t.is((errorWithCause?.cause as Error)?.message, 'Inner Error')
   if (!process.env.SKIP_UNWIND_TEST) {
-    t.throws(() => panic(), void 0, `Don't panic`)
+    t.throws(() => panic(), isWasi ? void 0 : { message: "Don't panic" })
   }
   t.throws(() => errorMessageContainsNullByte('\u001a\u0000'))
 
@@ -1915,7 +1918,7 @@ test('aliased rust struct and enum', (t) => {
 })
 
 test('serde-json', (t) => {
-  if (process.env.WASI_TEST || process.platform === 'freebsd') {
+  if (isWasi || process.platform === 'freebsd') {
     t.pass()
     return
   }
@@ -1928,7 +1931,7 @@ test('serde-json', (t) => {
 })
 
 test('serde-json-ref', (t) => {
-  if (process.env.WASI_TEST || process.platform === 'freebsd') {
+  if (isWasi || process.platform === 'freebsd') {
     t.pass()
     return
   }
@@ -2527,7 +2530,7 @@ test('within async runtime', (t) => {
 })
 
 test('panic in async fn', async (t) => {
-  if (!process.env.SKIP_UNWIND_TEST && !process.env.WASI_TEST) {
+  if (!process.env.SKIP_UNWIND_TEST && !isWasi && !noTokioAsync) {
     await t.throwsAsync(() => panicInAsync(), {
       message: 'panic in async function',
     })
@@ -2774,7 +2777,7 @@ AbortSignalTest('async task with an already aborted signal', async (t) => {
 test('async task with different resolved values', async (t) => {
   const r1 = await asyncTaskOptionalReturn()
   t.falsy(r1)
-  if (!process.env.WASI_TEST) {
+  if (!isWasi) {
     await asyncTaskReadFile(import.meta.filename)
   }
   const r2 = await asyncResolveArray(2)
@@ -3403,7 +3406,7 @@ test('provide undefined to tsfn', async (t) => {
 })
 
 test('Throw from ThreadsafeFunction JavaScript callback', async (t) => {
-  if (isEmscripten) {
+  if (noTokioAsync) {
     t.pass()
     return
   }
