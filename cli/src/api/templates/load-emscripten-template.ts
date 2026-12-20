@@ -23,6 +23,8 @@ const EMSCRIPTEN_LOADER_RESERVED_EXPORTS = [
   '__napiModule',
   '__napiDispose',
   'default',
+  // The declaration file's name for the default export.
+  '__napiDefault',
 ]
 
 // Replaces `emSetImmediate` when the host has no `setImmediate`, and in
@@ -699,15 +701,17 @@ export async function dispose() {
 export function appendEmscriptenLoaderDeclarations(
   typeDef: string,
   selfSpecifier: string,
+  platformArchABI = 'wasm32-emscripten',
 ): string {
   const declarations = [
     'export declare const __napiModule: Record<string, unknown>',
     'export declare function __napiDispose(): Promise<void>',
   ]
-  // The loader's default export is the addon exports object.
+  // The loader's default export is the addon exports object, which has no
+  // `__napiBindingTarget` when a `module_exports` hook froze it.
   if (!/^\s*export\s+(?:default\b|\{[^}]*\bdefault\b)/m.test(typeDef)) {
     declarations.push(
-      `declare const __napiDefault: Omit<typeof import('${selfSpecifier}'), '__napiModule' | '__napiDispose' | 'default'>`,
+      `declare const __napiDefault: Omit<typeof import('${selfSpecifier}'), '__napiModule' | '__napiDispose' | 'default' | '${NAPI_BINDING_TARGET_EXPORT}'> & { readonly ${NAPI_BINDING_TARGET_EXPORT}?: '${platformArchABI}' }`,
       'export default __napiDefault',
     )
   }

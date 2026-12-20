@@ -41,6 +41,10 @@ test('CounterRepro should complete without crashing (issue #3119)', async (t) =>
 
 // This version forces GC to make the bug more deterministic
 test('CounterRepro should survive forced GC (issue #3119)', async (t) => {
+  if (noTokioAsync) {
+    t.pass()
+    return
+  }
   if (typeof CounterRepro === 'undefined') {
     t.pass('CounterRepro not available, skipping test')
     return
@@ -71,6 +75,10 @@ test('CounterRepro should survive forced GC (issue #3119)', async (t) => {
 
 // Test that demonstrates the reference loss issue
 test('CounterRepro iterator should maintain reference to instance', async (t) => {
+  if (noTokioAsync) {
+    t.pass()
+    return
+  }
   if (typeof CounterRepro === 'undefined') {
     t.pass('CounterRepro not available, skipping test')
     return

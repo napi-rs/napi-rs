@@ -178,12 +178,14 @@ async function collectArtifactsUnlocked(
     const artifactPath = artifactsByIdentity.get(
       artifactName(binaryName, target),
     )![0]
-    const candidates = options.buildOutputDir
-      ? [buildOutputDir]
-      : target.platform === 'emscripten'
-        ? // The glue is the other half of the `.wasm`'s link.
+    const candidates =
+      target.platform === 'emscripten'
+        ? // The glue is the other half of the `.wasm`'s link, so it comes from
+          // the same build even with `--build-output-dir`.
           [dirname(artifactPath)]
-        : [...new Set([dirname(artifactPath), cwd])]
+        : options.buildOutputDir
+          ? [buildOutputDir]
+          : [...new Set([dirname(artifactPath), cwd])]
     try {
       if (target.platform === 'wasi') {
         wasiSources.set(
@@ -1211,6 +1213,22 @@ async function removeTargetDestinations(
   const paths = targets.flatMap((target) =>
     targetDestinationPaths(packageRoot, npmDir, binaryName, target),
   )
+  for (const target of targets) {
+    if (target.platform !== 'emscripten') {
+      continue
+    }
+    const { glue } = emscriptenPackageLayout(
+      binaryName,
+      target.platformArchABI,
+      true,
+    )
+    for (const fileName of allManagedEmscriptenFiles(binaryName, target)) {
+      const path = join(packageRoot, fileName)
+      if (await isOwnedEmscriptenRootFile(path, fileName, glue, true)) {
+        paths.push(path)
+      }
+    }
+  }
   const removals = [
     ...new Set(
       paths.filter((path) => !protectedSourcePaths.has(resolve(path))),
@@ -1245,7 +1263,6 @@ function targetDestinationPaths(
     const emscriptenDir = join(npmDir, target.platformArchABI)
     for (const fileName of allManagedEmscriptenFiles(binaryName, target)) {
       paths.push(join(emscriptenDir, fileName))
-      paths.push(join(packageRoot, fileName))
     }
   }
   return paths

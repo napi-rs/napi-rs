@@ -4854,6 +4854,7 @@ export default binding
         this.typeDefRenderedHeader,
       ),
       `./${basename(nodeBindingPath)}`,
+      platformArchABI,
     )
     await writeFileAtomic(bindingTypeDefPath, bindingTypeDef, 'utf8')
 

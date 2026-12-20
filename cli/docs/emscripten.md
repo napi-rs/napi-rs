@@ -153,10 +153,13 @@ The build emits:
 
 In Node.js the loaders run the addon's env cleanup hooks at the end of a normal
 exit, after the `exit` listeners, so those listeners can still call the addon.
+The exception is an `exit` listener that a `beforeExit` listener adds: it can
+run after the cleanup.
 
 When CI builds in one job and publishes in another, upload the glue and the
 loaders together with the `.wasm`: `napi artifacts` reads them from the
-`.wasm`'s directory (or `--build-output-dir`) and stops when one is missing.
+`.wasm`'s directory, also with `--build-output-dir`, and stops when one is
+missing.
 
 Dependencies that use `wasm-bindgen` or `js-sys` on every `wasm32` target do
 not work here. `wasm-bindgen` also targets Emscripten, so the module imports
@@ -209,7 +212,10 @@ does not know them (for example esbuild with `platform: 'browser'`) must mark
    and `library_threadsafe_function.js`). Both run on the JavaScript thread.
 2. **Custom `napi-async-runtime`**: Enable `napi.wasm.asyncRuntime: true` and
    register a `CurrentThread` `AsyncRuntime` backend as on `wasm32-wasip1`.
-   This is the supported way to run `#[napi] async fn` on this target.
+   This is the supported way to run `#[napi] async fn` on this target. The
+   addon must export the seven host exports of the `napi-async-runtime`
+   crate; `napi build` and the loaders check them as on WASI (see
+   [Shared async runtime hosts](./wasi.md#shared-async-runtime-hosts)).
 3. **Hosted Tokio `LocalEventLoop` (experimental)**: needs Tokio from git
    with `Builder::build_local_event_loop` (tokio-rs/tokio#8479, merged but not
    released yet) and Emscripten 6.0.12+. CI patches that Tokio in and runs the

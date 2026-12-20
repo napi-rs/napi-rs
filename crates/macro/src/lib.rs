@@ -161,11 +161,7 @@ pub fn module_exports(_attr: TokenStream, input: TokenStream) -> TokenStream {
       #call_expr
     }
   };
-  let emscripten_register_name = format_ident!(
-    "__napi_register__module_exports_{}_{}",
-    env::var("CARGO_CRATE_NAME").unwrap_or_default(),
-    fn_name
-  );
+  let emscripten_register_name = emscripten_module_exports_register_ident(&fn_name);
   let register = quote! {
     #[cfg(not(target_family = "wasm"))]
     napi::ctor::declarative::ctor! {
@@ -196,6 +192,22 @@ pub fn module_exports(_attr: TokenStream, input: TokenStream) -> TokenStream {
   .into()
 }
 
+#[cfg(feature = "compat-mode")]
+static MODULE_EXPORTS_INDEX: std::sync::atomic::AtomicUsize =
+  std::sync::atomic::AtomicUsize::new(0);
+
+/// `#[no_mangle]` names are global, so two `#[module_exports]` functions with the same name in
+/// different modules need different symbols.
+#[cfg(feature = "compat-mode")]
+fn emscripten_module_exports_register_ident(fn_name: &syn::Ident) -> syn::Ident {
+  format_ident!(
+    "__napi_register__module_exports_{}_{}_{}",
+    env::var("CARGO_CRATE_NAME").unwrap_or_default(),
+    fn_name,
+    MODULE_EXPORTS_INDEX.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+  )
+}
+
 #[proc_macro_attribute]
 pub fn module_init(_: TokenStream, input: TokenStream) -> TokenStream {
   let input = parse_macro_input!(input as ItemFn);
@@ -206,4 +218,16 @@ pub fn module_init(_: TokenStream, input: TokenStream) -> TokenStream {
     }
   }
   .into()
+}
+
+#[cfg(all(test, feature = "compat-mode"))]
+mod tests {
+  #[test]
+  fn module_exports_register_idents_are_unique() {
+    let fn_name = format_ident!("init");
+    assert_ne!(
+      super::emscripten_module_exports_register_ident(&fn_name),
+      super::emscripten_module_exports_register_ident(&fn_name),
+    );
+  }
 }

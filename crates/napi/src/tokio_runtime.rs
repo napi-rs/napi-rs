@@ -2061,7 +2061,8 @@ pub fn shutdown_async_runtime() {
 }
 
 /// Take the built-in Tokio runtime out of `RT` to shut it down. On Emscripten, Tokio starts on
-/// first use, so a runtime that nothing used is not built here only to be shut down.
+/// first use, so a runtime that nothing used is not built here only to be shut down; a runtime
+/// that `create_custom_tokio_runtime` parked is still taken.
 #[cfg(all(
   feature = "tokio_rt",
   not(feature = "noop"),
@@ -2070,7 +2071,9 @@ pub fn shutdown_async_runtime() {
 fn take_built_in_runtime() -> Option<Runtime> {
   #[cfg(target_os = "emscripten")]
   if !RT_CONSTRUCTED.load(Ordering::SeqCst) {
-    return None;
+    return USER_DEFINED_RT
+      .get()
+      .and_then(|rt| rt.write().ok().and_then(|mut rt| rt.take()));
   }
   RT.write().ok().and_then(|mut rt| rt.take())
 }

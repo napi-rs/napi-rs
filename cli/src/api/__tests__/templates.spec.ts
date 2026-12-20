@@ -7025,7 +7025,12 @@ test('appendEmscriptenLoaderDeclarations adds the loader exports', (t) => {
 })
 
 test('emscripten loaders reject exports that clash with their own export names', (t) => {
-  for (const ident of ['__napiModule', '__napiDispose', 'default']) {
+  for (const ident of [
+    '__napiModule',
+    '__napiDispose',
+    'default',
+    '__napiDefault',
+  ]) {
     t.throws(() => assertEmscriptenLoaderIdentsFree([ident]), {
       message: new RegExp(`\`${ident}\` is reserved`),
     })

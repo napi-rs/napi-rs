@@ -2,13 +2,13 @@
 // require() it. Load it first and seed index.cjs's require cache with it.
 import { createRequire, Module } from 'node:module'
 import { dirname } from 'node:path'
-import { fileURLToPath } from 'node:url'
 
 const require = createRequire(import.meta.url)
 const filename = require.resolve('./index.cjs')
 
 // Child processes the suite spawns load index.cjs too; hand them the shim.
-const importFlag = `--import=${fileURLToPath(import.meta.url)}`
+// A URL, because NODE_OPTIONS splits a path with spaces.
+const importFlag = `--import=${import.meta.url}`
 if (!(process.env.NODE_OPTIONS ?? '').includes(importFlag)) {
   process.env.NODE_OPTIONS =
     `${process.env.NODE_OPTIONS ?? ''} ${importFlag}`.trim()
