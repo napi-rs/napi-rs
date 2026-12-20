@@ -189,10 +189,50 @@ async function __drainEmscriptenWasmExports(emscriptenModule) {
   return trapped
 }
 
+// emnapi destroys a context at \`beforeExit\`, but an \`exit\` listener can still
+// call the addon, and emnapi frees the env once the context is destroyed.
+// Node.js runs native cleanup hooks after the \`exit\` listeners, so the loaders
+// suppress that destroy and destroy their live contexts in an \`exit\` listener
+// added at \`beforeExit\`, which runs after the ones added before it. One
+// listener serves every context: one per context makes Node.js warn past 10.
+const __liveContexts = new Set()
+function __destroyLiveContexts() {
+  for (const context of __liveContexts) {
+    try {
+      context.destroy()
+    } catch {}
+  }
+  __liveContexts.clear()
+}
+function __destroyLiveContextsAtExit() {
+  globalThis.process.once('exit', __destroyLiveContexts)
+}
+function __setContextLive(context, live) {
+  const process = globalThis.process
+  if (typeof process?.once !== 'function') {
+    return
+  }
+  if (live) {
+    if (__liveContexts.size === 0) {
+      process.once('beforeExit', __destroyLiveContextsAtExit)
+    }
+    __liveContexts.add(context)
+  } else if (__liveContexts.delete(context) && __liveContexts.size === 0) {
+    process.removeListener('beforeExit', __destroyLiveContextsAtExit)
+    process.removeListener('exit', __destroyLiveContexts)
+  }
+}
+function __createEmnapiContext() {
+  const context = new __EmnapiContext(__emnapiContextOptions())
+  context.suppressDestroy()
+  __setContextLive(context, true)
+  return context
+}
+
 // \`destroy()\` runs the cleanup hooks inside the instance, and a trapped
-// instance must not run again. \`abort()\` (emnapi 2.0.0-beta.5+) runs none
-// and removes the \`beforeExit\` listener.
+// instance must not run again. \`abort()\` (emnapi 2.0.0-beta.5+) runs none.
 function __releaseEmnapiContext(context, trapped) {
+  __setContextLive(context, false)
   if (!trapped) {
     context.destroy()
   } else if (typeof context.abort === 'function') {
@@ -363,7 +403,7 @@ ${asyncRuntimeImport}import __createEmscriptenModule from './${wasmFileStem}.mjs
 
 ${BINDING_TARGET_STAMP_HELPER}
 ${EMSCRIPTEN_LOADER_HELPERS}
-${wasmSetup}const __emnapiContext = new __EmnapiContext(__emnapiContextOptions())
+${wasmSetup}const __emnapiContext = __createEmnapiContext()
 let __disposePromise
 ${asyncRuntimeState}let __emscriptenModule
 let __napiExports
@@ -529,32 +569,6 @@ function __instantiateWasmSource(wasmSource, imports) {
   )
 }
 
-// One \`beforeExit\` listener destroys the live instances, as emnapi's would
-// for each: one per context makes Node.js warn past 10 instances.
-const __liveContexts = new Set()
-function __destroyLiveContexts() {
-  for (const context of __liveContexts) {
-    try {
-      context.destroy()
-    } catch {}
-  }
-  __liveContexts.clear()
-}
-function __setContextLive(context, live) {
-  const process = globalThis.process
-  if (typeof process?.once !== 'function') {
-    return
-  }
-  if (live) {
-    if (__liveContexts.size === 0) {
-      process.once('beforeExit', __destroyLiveContexts)
-    }
-    __liveContexts.add(context)
-  } else if (__liveContexts.delete(context) && __liveContexts.size === 0) {
-    process.removeListener('beforeExit', __destroyLiveContexts)
-  }
-}
-
 export const ${NAPI_BINDING_TARGET_EXPORT} = '${platformArchABI}'
 
 /**
@@ -562,11 +576,7 @@ export const ${NAPI_BINDING_TARGET_EXPORT} = '${platformArchABI}'
  * \`WebAssembly.Module\` or \`BufferSource\`.
  */
 export async function createInstance(wasmSource, moduleOverrides) {
-  const emnapiContext = new __EmnapiContext({
-    ...__emnapiContextOptions(),
-    autoDestroy: false,
-  })
-  __setContextLive(emnapiContext, true)
+  const emnapiContext = __createEmnapiContext()
 ${instanceHostState}  let emscriptenModule
   let disposePromise
 
@@ -589,8 +599,7 @@ ${installAsyncRuntime}    ${NAPI_BINDING_TARGET_STAMP_FN}(exports, '${platformAr
         try {
           trapped = await __drainEmscriptenWasmExports(emscriptenModule)
         } finally {
-${disposeAsyncRuntime('          ')}          __setContextLive(emnapiContext, false)
-          __releaseEmnapiContext(emnapiContext, trapped)
+${disposeAsyncRuntime('          ')}          __releaseEmnapiContext(emnapiContext, trapped)
         }
       })()
       return disposePromise
@@ -602,8 +611,7 @@ ${disposeAsyncRuntime('          ')}          __setContextLive(emnapiContext, fa
       dispose: disposeInstance,
     }
   } catch (error) {
-${disposeAsyncRuntime('    ')}    __setContextLive(emnapiContext, false)
-    try {
+${disposeAsyncRuntime('    ')}    try {
       __releaseEmnapiContext(
         emnapiContext,
         error instanceof globalThis.WebAssembly.RuntimeError,

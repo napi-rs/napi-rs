@@ -151,6 +151,9 @@ The build emits:
 - `<binaryName>.emscripten-browser.js` — browser ESM loader (emitted only when `environment` includes `web`, `webview`, or `worker`, since the default `'node'` build strips browser glue)
 - `<binaryName>.emscripten-deferred.js` / `.d.ts` — deferred loader exporting `instantiate(wasmModule)`, `createInstance(wasmModule)`, and `dispose()` for Cloudflare Workers (`workerd`) and other hosts that provide pre-compiled `WebAssembly.Module` imports
 
+In Node.js the loaders run the addon's env cleanup hooks at the end of a normal
+exit, after the `exit` listeners, so those listeners can still call the addon.
+
 When CI builds in one job and publishes in another, upload the glue and the
 loaders together with the `.wasm`: `napi artifacts` reads them from the
 `.wasm`'s directory (or `--build-output-dir`) and stops when one is missing.

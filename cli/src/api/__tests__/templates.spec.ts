@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -7213,7 +7214,7 @@ async function writeEmscriptenFixture(t: ExecutionContext, glueSource: string) {
   )
   await writeFile(
     join(emnapiStubDir, 'index.js'),
-    'export let destroyed = 0\nexport let aborted = 0\nexport const contextOptions = []\nexport class Context {\n  constructor(options) {\n    contextOptions.push(options)\n  }\n  destroy() {\n    destroyed += 1\n  }\n  abort() {\n    aborted += 1\n  }\n}\n',
+    'export let destroyed = 0\nexport let aborted = 0\nexport let suppressed = 0\nexport class Context {\n  suppressDestroy() {\n    suppressed += 1\n  }\n  destroy() {\n    destroyed += 1\n  }\n  abort() {\n    aborted += 1\n  }\n}\n',
   )
   await writeFile(join(tmpDir, 'demo.wasm32-emscripten.mjs'), glueSource)
   return tmpDir
@@ -7292,15 +7293,54 @@ export default async function createModule() {
       [1, 2, 3].map(() => mod.createInstance(new Uint8Array([0, 1, 2, 3]))),
     )
     t.is(process.listenerCount('beforeExit'), before + 1)
-    t.true(
-      emnapiStub.contextOptions.every(
-        (options: { autoDestroy?: boolean }) => options.autoDestroy === false,
-      ),
-    )
+    t.is(emnapiStub.suppressed, 3)
     await Promise.all(instances.map((instance) => instance.dispose()))
     t.is(process.listenerCount('beforeExit'), before)
   },
 )
+
+// An `exit` listener can still call the addon. emnapi's own destroy at
+// `beforeExit` ran before it, and freed the env under that call.
+test('emscripten contexts are destroyed after the exit listeners', async (t) => {
+  const dir = await writeEmscriptenFixture(
+    t,
+    `const hook = (value) => () => value
+export default async function createModule() {
+  return {
+    _napi_prepare_wasm_env_cleanup_begin: hook(0),
+    _napi_prepare_wasm_env_cleanup_finish: hook(0),
+    _napi_wasm_env_cleanup_pending: hook(0),
+    _napi_wasm_async_work_pending: hook(0),
+    _napi_wasm_cancel_pending_async_work: hook(0),
+    _napi_wasm_runtime_work_pending: hook(0),
+    emnapiInit() { return { ok: true } },
+  }
+}
+`,
+  )
+  await writeFile(
+    join(dir, 'demo.emscripten-deferred.js'),
+    createEmscriptenDeferredBinding(
+      'demo.wasm32-emscripten',
+      'wasm32-emscripten',
+    ),
+  )
+  await writeFile(
+    join(dir, 'main.mjs'),
+    `import { Context } from '@emnapi/runtime'
+import { createInstance } from './demo.emscripten-deferred.js'
+Context.prototype.destroy = () => console.log('destroy')
+await createInstance(new Uint8Array([0, 1, 2, 3]))
+process.on('exit', () => console.log('exit listener'))
+`,
+  )
+  const result = spawnSync(process.execPath, ['main.mjs'], {
+    cwd: dir,
+    encoding: 'utf8',
+  })
+  t.is(result.stderr, '')
+  t.is(result.stdout, 'exit listener\ndestroy\n')
+})
 
 // A host can guard the wasm exports so that, after a trap, every call returns
 // `undefined` instead of entering the broken instance (as `@rolldown/workerd`
