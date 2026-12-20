@@ -11,6 +11,7 @@ members = [
   "./examples/napi-shared",
   "./examples/napi-compat-mode",
   "./examples/custom-async-runtime",
+  "./examples/emscripten-reexport",
   "./examples/shared-async-runtime",
   "./examples/wasi-heap-sync",
   "./examples/binary",

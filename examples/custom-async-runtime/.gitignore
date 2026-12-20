@@ -21,3 +21,6 @@ wasi-worker.mjs
 .vitest-attachments/
 browser/__screenshots__/
 workerd/worker.bundle.mjs
+# wasm32-unknown-emscripten build outputs
+*.emscripten*
+*.wasm32-emscripten.mjs

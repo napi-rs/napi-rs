@@ -14,6 +14,7 @@ mimalloc = ["mimalloc-safe"]
 dyn-symbols = ["napi/dyn-symbols"]
 error_try_builds = []
 noop = ["napi/noop"]
+tokio_net = ["napi/tokio_net"]
 cfg_attr_napi = [
 ] # for testing cfg_attr(not(feature = "noop"), napi_derive::napi) attribute
 

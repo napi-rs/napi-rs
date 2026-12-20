@@ -228,3 +228,70 @@ test('binaryName rename rewrites browser.js named by v1 WASI artifact metadata',
     "export * from './bar.wasi-browser.js'\n",
   )
 })
+
+test('binaryName rename renames the emscripten files and their package manifest', async (t) => {
+  const projectPath = join(t.context.tmpDir, 'emscripten-rename')
+  await createFixtureProject(projectPath, {
+    packageJson: {
+      name: 'original',
+      napi: {
+        binaryName: 'foo',
+        packageName: '@scope/original',
+        targets: ['wasm32-unknown-emscripten'],
+      },
+    },
+    cargoPackageName: 'foo',
+  })
+  const packageDir = join(projectPath, 'npm', 'wasm32-emscripten')
+  await mkdir(packageDir, { recursive: true })
+  for (const dir of [projectPath, packageDir]) {
+    await writeFile(
+      join(dir, 'foo.emscripten.mjs'),
+      "import __createEmscriptenModule from './foo.wasm32-emscripten.mjs'\n",
+    )
+    await writeFile(join(dir, 'foo.wasm32-emscripten.mjs'), 'glue\n')
+    await writeFile(join(dir, 'foo.wasm32-emscripten.wasm'), 'wasm')
+  }
+  await writeFile(
+    join(packageDir, 'package.json'),
+    `${JSON.stringify(
+      {
+        name: '@scope/original-wasm32-emscripten',
+        main: 'foo.emscripten.mjs',
+        files: [
+          'foo.wasm32-emscripten.wasm',
+          'foo.wasm32-emscripten.mjs',
+          'foo.emscripten.mjs',
+        ],
+        exports: { '.': { default: './foo.emscripten.mjs' } },
+      },
+      null,
+      2,
+    )}\n`,
+  )
+
+  await renameProject({
+    cwd: projectPath,
+    binaryName: 'bar',
+  })
+
+  for (const dir of [projectPath, packageDir]) {
+    t.false(existsSync(join(dir, 'foo.emscripten.mjs')))
+    t.true(existsSync(join(dir, 'bar.wasm32-emscripten.mjs')))
+    t.true(existsSync(join(dir, 'bar.wasm32-emscripten.wasm')))
+    t.is(
+      await readFile(join(dir, 'bar.emscripten.mjs'), 'utf8'),
+      "import __createEmscriptenModule from './bar.wasm32-emscripten.mjs'\n",
+    )
+  }
+  const manifest = JSON.parse(
+    await readFile(join(packageDir, 'package.json'), 'utf8'),
+  )
+  t.is(manifest.main, 'bar.emscripten.mjs')
+  t.deepEqual(manifest.files, [
+    'bar.wasm32-emscripten.wasm',
+    'bar.wasm32-emscripten.mjs',
+    'bar.emscripten.mjs',
+  ])
+  t.deepEqual(manifest.exports, { '.': { default: './bar.emscripten.mjs' } })
+})

@@ -151,22 +151,35 @@ pub fn module_exports(_attr: TokenStream, input: TokenStream) -> TokenStream {
     panic!("Arguments length of #[module_exports] function must be 1 or 2");
   };
 
+  let register_fn = quote! {
+    unsafe fn register(raw_env: napi::sys::napi_env, raw_exports: napi::sys::napi_value) -> napi::Result<()> {
+      use napi::{Env, JsObject, NapiValue};
+
+      let env = Env::from_raw(raw_env);
+      let exports = JsObject::from_raw_unchecked(raw_env, raw_exports);
+
+      #call_expr
+    }
+  };
+  let emscripten_register_name = emscripten_module_exports_register_ident(&fn_name);
   let register = quote! {
     #[cfg(not(target_family = "wasm"))]
     napi::ctor::declarative::ctor! {
       #[ctor(unsafe)]
       fn __napi_explicit_module_register() {
-        unsafe fn register(raw_env: napi::sys::napi_env, raw_exports: napi::sys::napi_value) -> napi::Result<()> {
-          use napi::{Env, JsObject, NapiValue};
-
-          let env = Env::from_raw(raw_env);
-          let exports = JsObject::from_raw_unchecked(raw_env, raw_exports);
-
-          #call_expr
-        }
+        #register_fn
 
         napi::bindgen_prelude::register_module_exports(register)
       }
+    }
+
+    // Exported and called by the loader, like the register functions of `#[napi]` items.
+    #[cfg(target_os = "emscripten")]
+    #[no_mangle]
+    extern "C" fn #emscripten_register_name() {
+      #register_fn
+
+      napi::bindgen_prelude::register_module_exports(register)
     }
   };
 
@@ -179,6 +192,22 @@ pub fn module_exports(_attr: TokenStream, input: TokenStream) -> TokenStream {
   .into()
 }
 
+#[cfg(feature = "compat-mode")]
+static MODULE_EXPORTS_INDEX: std::sync::atomic::AtomicUsize =
+  std::sync::atomic::AtomicUsize::new(0);
+
+/// `#[no_mangle]` names are global, so two `#[module_exports]` functions with the same name in
+/// different modules need different symbols.
+#[cfg(feature = "compat-mode")]
+fn emscripten_module_exports_register_ident(fn_name: &syn::Ident) -> syn::Ident {
+  format_ident!(
+    "__napi_register__module_exports_{}_{}_{}",
+    env::var("CARGO_CRATE_NAME").unwrap_or_default(),
+    fn_name,
+    MODULE_EXPORTS_INDEX.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+  )
+}
+
 #[proc_macro_attribute]
 pub fn module_init(_: TokenStream, input: TokenStream) -> TokenStream {
   let input = parse_macro_input!(input as ItemFn);
@@ -189,4 +218,16 @@ pub fn module_init(_: TokenStream, input: TokenStream) -> TokenStream {
     }
   }
   .into()
+}
+
+#[cfg(all(test, feature = "compat-mode"))]
+mod tests {
+  #[test]
+  fn module_exports_register_idents_are_unique() {
+    let fn_name = format_ident!("init");
+    assert_ne!(
+      super::emscripten_module_exports_register_ident(&fn_name),
+      super::emscripten_module_exports_register_ident(&fn_name),
+    );
+  }
 }

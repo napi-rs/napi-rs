@@ -53,6 +53,16 @@ const allocId = () => nextId++
 const isWasi = Boolean(process.env.WASI_TEST)
 const isThreadlessWasi =
   Boolean(process.env.NAPI_RS_TEST_THREADLESS_WASI_BUFFER) && !isWasi
+// wasm32-unknown-emscripten has no threads (an AsyncTask runs on the JS
+// thread), and a built-in Tokio `async fn` rejects without the hosted loop.
+const isEmscripten = Boolean(process.env.EMSCRIPTEN_TEST)
+const noTokioAsync = isEmscripten && !process.env.EMSCRIPTEN_HOSTED_TOKIO
+// WASI traps on a panic. The Emscripten lanes set WASI_TEST too, but they
+// unwind.
+const panicUnwinds =
+  !process.env.SKIP_UNWIND_TEST &&
+  (!isWasi || isEmscripten) &&
+  !isThreadlessWasi
 
 const disposedMsg = (name: string) => ({
   message: `Instance of \`${name}\` has already been disposed`,
@@ -493,7 +503,7 @@ test('re-entrant dispose during return-value conversion, field getter, and sette
   t.is(getDisposableDropCount(id3), 1)
 })
 
-test.skipIf(isThreadlessWasi)(
+test.skipIf(isThreadlessWasi || noTokioAsync)(
   'async fn keeps disposed instance alive until future settles',
   async (t) => {
     const id = allocId()
@@ -540,7 +550,7 @@ test.skipIf(isThreadlessWasi)(
   },
 )
 
-test.skipIf(isThreadlessWasi)(
+test.skipIf(isThreadlessWasi || isEmscripten)(
   'AsyncTask keeps disposed instance alive until task settles',
   async (t) => {
     const id = allocId()
@@ -596,7 +606,7 @@ test('Reference, WeakReference, and SharedReference coordination', (t) => {
   t.true(weak.isAlive())
   t.is(weak.tryGetValue(), 71)
   t.true(weak.tryUpgrade())
-  if (!process.env.SKIP_UNWIND_TEST && !isWasi && !isThreadlessWasi) {
+  if (panicUnwinds) {
     // WeakReference::get / get_mut panic on #[napi(disposable)] classes.
     t.true(weak.getPanics())
     t.true(weak.getMutPanics())
@@ -611,7 +621,7 @@ test('Reference, WeakReference, and SharedReference coordination', (t) => {
   t.is(weak.tryGetValue(), null)
   t.false(weak.tryUpgrade())
   t.throws(() => weak.tryToJs())
-  if (!process.env.SKIP_UNWIND_TEST && !isWasi && !isThreadlessWasi) {
+  if (panicUnwinds) {
     t.true(weak.getPanics())
     t.true(weak.getMutPanics())
   }

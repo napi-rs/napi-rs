@@ -216,14 +216,7 @@ pub(crate) fn begin(env: sys::napi_env) -> Option<RegistrationId> {
   let id = NEXT_REGISTRATION_ID.fetch_add(1, Ordering::Relaxed);
   #[cfg(feature = "napi3")]
   {
-    #[cfg(not(target_family = "wasm"))]
-    let status = unsafe {
-      sys::napi_add_env_cleanup_hook(env, Some(env_registration_cleanup), id as *mut c_void)
-    };
-    // `sys::` would import the symbol from the `env` wasm module; emnapi provides it
-    // under `napi` (see `crate::napi_add_env_cleanup_hook`). emnapi runs the hook
-    // from `Context.destroy()`.
-    #[cfg(target_family = "wasm")]
+    // Not `sys::`: see `crate::napi_add_env_cleanup_hook`.
     let status = unsafe {
       crate::napi_add_env_cleanup_hook(env, Some(env_registration_cleanup), id as *mut c_void)
     };
