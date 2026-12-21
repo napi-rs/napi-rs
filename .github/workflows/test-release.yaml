@@ -850,7 +850,7 @@ jobs:
           rm -rf examples/napi/__tests__
           mv examples/napi/dist/__tests__ examples/napi/
       - name: Start VM
-        uses: cross-platform-actions/action@v1.8.0
+        uses: cross-platform-actions/action@v1.9.0
         with:
           operating_system: freebsd
           version: '15.1'
@@ -915,7 +915,7 @@ jobs:
       - name: Build
         run: yarn workspace @examples/shared-async-runtime build --target aarch64-unknown-freebsd -x -- -Zbuild-std=std,panic_abort
       - name: Start VM
-        uses: cross-platform-actions/action@v1.8.0
+        uses: cross-platform-actions/action@v1.9.0
         with:
           operating_system: freebsd
           architecture: arm64
