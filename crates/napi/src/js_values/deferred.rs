@@ -193,8 +193,8 @@ impl Drop for DeferredHandleScope {
 ///
 /// Every caller is on the JavaScript thread (the exports are entered from it), and the counter
 /// is a thread local, so nesting is per-thread and a `wasm32-wasip1-threads` worker never
-/// observes a raised barrier. Both wasm targets build `panic = "abort"`, so there is no unwind
-/// path that could skip the lowering.
+/// observes a raised barrier. No panic can skip the lowering: WASI builds `panic = "abort"`, and
+/// on Emscripten an unwind aborts at the `extern "C"` export boundary.
 #[cfg(all(
   target_family = "wasm",
   not(feature = "noop"),

@@ -16,3 +16,6 @@ index.d.cts
 index.js
 wasi-worker-browser.mjs
 wasi-worker.mjs
+# wasm32-unknown-emscripten build outputs
+*.emscripten*
+*.wasm32-emscripten.mjs

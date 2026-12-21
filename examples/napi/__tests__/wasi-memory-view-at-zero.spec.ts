@@ -24,9 +24,11 @@ import {
 // the threadless flavor it is a JS-owned copy, and native has no wasm memory.
 // `index.cjs` loads the threadless flavor only when NAPI_RS_WASI_FLAVOR names
 // it, same as in values.spec.ts.
+// wasm32-unknown-emscripten memory is not shared either.
 const isWasiThreads =
   Boolean(process.env.WASI_TEST) &&
-  process.env.NAPI_RS_WASI_FLAVOR !== 'wasm32-wasip1'
+  process.env.NAPI_RS_WASI_FLAVOR !== 'wasm32-wasip1' &&
+  !process.env.EMSCRIPTEN_TEST
 
 function wasmMemory(): SharedArrayBuffer {
   const { buffer } = getBuffer()
