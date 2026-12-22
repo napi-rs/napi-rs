@@ -264,6 +264,22 @@ pub fn abort_signal_nested_on_abort_state() -> u32 {
   NESTED_ON_ABORT.load(Ordering::SeqCst)
 }
 
+/// Registers a Rust `AbortSignal::on_abort` callback that calls `callback`, so JavaScript can
+/// convert the same signal again while its abort callbacks run.
+#[napi]
+pub fn abort_signal_call_on_abort(
+  env: Env,
+  signal: AbortSignal,
+  callback: Function<(), ()>,
+) -> Result<()> {
+  let callback = callback.create_ref()?;
+  signal.on_abort(move || {
+    // An exception that `callback` throws stays pending and surfaces from the abort listener.
+    let _ = callback.borrow_back(&env).and_then(|cb| cb.call(()));
+  });
+  Ok(())
+}
+
 pub struct SpawnedSignalWhenExecuting(u32);
 
 #[napi]

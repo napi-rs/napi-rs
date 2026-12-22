@@ -313,7 +313,10 @@ fn on_abort_impl(
       )?;
       return Ok(undefined);
     }
-    let entries = &(*stack).entries;
+    // The signal aborts only once, so its entries are done after this. Take them out of the stack
+    // before any callback runs: a callback can run JavaScript that converts this signal again,
+    // which pushes onto the stack. A repeated `abort` event finds no callback to run twice.
+    let entries = std::mem::take(&mut (*stack).entries);
     // Mark every entry aborted before any callback runs: a callback can register on another
     // entry of the same signal, and that registration must run at once too.
     for abort_controller in entries.iter() {
@@ -325,9 +328,10 @@ fn on_abort_impl(
         cb();
       }
 
-      // This entry's task has completed, so there is nothing to cancel. Other tasks that share
-      // the signal still need their cancellation.
-      if abort_controller.status.get() == 1 {
+      // This entry's task has completed or is already cancelled, so there is nothing to cancel.
+      // Cancelling a work again while its completion callback runs would complete it twice. Other
+      // tasks that share the signal still need their cancellation.
+      if abort_controller.status.get() != 0 {
         continue;
       }
       let raw_async_work = abort_controller.raw_work.get();

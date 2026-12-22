@@ -2025,6 +2025,7 @@ export const UnwrapForgerySurface = __napiModule.exports.UnwrapForgerySurface
 export const UseNullableClass = __napiModule.exports.UseNullableClass
 export const WellKnownSymbolClass = __napiModule.exports.WellKnownSymbolClass
 export const Width = __napiModule.exports.Width
+export const abortSignalCallOnAbort = __napiModule.exports.abortSignalCallOnAbort
 export const abortSignalCountOnAbort = __napiModule.exports.abortSignalCountOnAbort
 export const abortSignalNestedOnAbort = __napiModule.exports.abortSignalNestedOnAbort
 export const abortSignalNestedOnAbortState = __napiModule.exports.abortSignalNestedOnAbortState

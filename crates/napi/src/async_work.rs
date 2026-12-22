@@ -178,8 +178,10 @@ impl<T> AsyncWorkPromise<T> {
   pub fn cancel(&mut self) -> Result<()> {
     // The complete callback frees the `napi_async_work` handle once it has run;
     // after that there is nothing left to cancel and `napi_cancel_async_work`
-    // would touch freed memory.
-    if self.status.get() == 1 {
+    // would touch freed memory. A work that is already cancelled must not be
+    // cancelled again either: JavaScript can get here while the complete callback
+    // runs, and the host would then complete the work a second time.
+    if self.status.get() != 0 {
       return Ok(());
     }
     // must be happened in the main thread, relaxed is enough

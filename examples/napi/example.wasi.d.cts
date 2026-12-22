@@ -891,6 +891,12 @@ export interface A {
   foo: number
 }
 
+/**
+ * Registers a Rust `AbortSignal::on_abort` callback that calls `callback`, so JavaScript can
+ * convert the same signal again while its abort callbacks run.
+ */
+export declare function abortSignalCallOnAbort(signal: AbortSignal, callback: () => void): void
+
 /** Registers a Rust `AbortSignal::on_abort` callback that counts its calls. */
 export declare function abortSignalCountOnAbort(signal: AbortSignal): void
 

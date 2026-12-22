@@ -300,6 +300,52 @@ test.serial(
   },
 )
 
+// Only a real abort cancels tasks and runs the Rust `on_abort` callbacks, and it runs them once.
+test.serial(
+  'abort events before and after the abort cancel nothing and run no callback',
+  async (t) => {
+    const controller = new AbortController()
+    const { signal } = controller
+    const before = abortSignalOnAbortCalls()
+    abortSignalCountOnAbort(signal)
+    const task = asyncTaskAbortProbeAfter(signal, () =>
+      signal.dispatchEvent(new Event('abort')),
+    )
+    t.is(await settledWithin(task), 1)
+    t.is(abortSignalOnAbortCalls(), before)
+    controller.abort()
+    t.is(abortSignalOnAbortCalls(), before + 1)
+    signal.dispatchEvent(new Event('abort'))
+    t.is(abortSignalOnAbortCalls(), before + 1)
+  },
+)
+
+// JavaScript that runs while an abort is handled, or while a cancelled work completes, can reach
+// the same signal or task again. Spawned so a crash is reported, not fatal to ava. See
+// abort-reentrancy.js for the modes.
+for (const mode of [
+  'convert-in-callback',
+  'event-in-completion',
+  'event-in-completion-pre-aborted',
+  'cancel-in-completion',
+]) {
+  test.skipIf(Boolean(process.env.WASI_TEST))(
+    `reaching an aborted signal or task again is safe (${mode})`,
+    (t) => {
+      const result = spawnSync(
+        process.execPath,
+        [join(__dirname, 'abort-reentrancy.js'), mode],
+        { encoding: 'utf8', env: process.env, timeout: 60_000 },
+      )
+      const output = `${result.stdout}\n${result.stderr}`
+      t.is(result.error, undefined, result.error?.stack)
+      t.is(result.signal, null, output)
+      t.is(result.status, 0, output)
+      t.true(result.stdout.includes(`abort re-entrancy ok (${mode})`), output)
+    },
+  )
+}
+
 test.serial.skipIf(Boolean(process.env.WASI_TEST))(
   'an already aborted AsyncTask rejects without waiting for a busy pool',
   async (t) => {
