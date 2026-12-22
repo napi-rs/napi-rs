@@ -121,7 +121,10 @@ fn is_registered_stack(ptr: *const AbortSignalStack) -> bool {
 fn wrapped_stack(env: sys::napi_env, value: sys::napi_value) -> Option<*mut AbortSignalStack> {
   let mut stack = ptr::null_mut();
   let status = unsafe { sys::napi_unwrap(env, value, &mut stack) };
-  (status == sys::Status::napi_ok && is_registered_stack(stack.cast())).then(|| stack.cast())
+  if status != sys::Status::napi_ok || stack.is_null() || !is_registered_stack(stack.cast()) {
+    return None;
+  }
+  Some(stack.cast())
 }
 
 /// Listens with `addEventListener` rather than assigning `onabort`, so an `onabort` handler set
@@ -178,7 +181,7 @@ impl FromNapiValue for AbortSignal {
     let mut maybe_stack = ptr::null_mut();
     let unwrap_status = unsafe { sys::napi_unwrap(env, signal.0.value, &mut maybe_stack) };
     let stack_ptr: *mut AbortSignalStack = if unwrap_status == sys::Status::napi_ok {
-      if !is_registered_stack(maybe_stack.cast()) {
+      if maybe_stack.is_null() || !is_registered_stack(maybe_stack.cast()) {
         return Err(Error::new(
           Status::InvalidArg,
           "Value is not an AbortSignal".to_owned(),
@@ -203,8 +206,11 @@ impl FromNapiValue for AbortSignal {
       if wrap_status != sys::Status::napi_ok {
         // The finalizer will never run; reclaim the box here.
         drop(unsafe { Box::from_raw(stack_ptr) });
+        return Err(Error::new(
+          Status::from(wrap_status),
+          "Wrap AbortSignal failed".to_owned(),
+        ));
       }
-      check_status!(wrap_status, "Wrap AbortSignal failed")?;
       register_stack(stack_ptr);
       stack_ptr
     };
