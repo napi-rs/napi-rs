@@ -2007,6 +2007,44 @@ export declare function intoTwoDisposableFinalizeCallbacks(firstId: number, seco
 
 export declare function intoUtf8(s: string): string
 
+export declare function issue2325I32OrF64(input: number): string
+
+/**
+ * Once `i32` has kept `2.5` as `2`, the nested `Either` cannot hold the number, so it is not
+ * validated and its `Promise` never calls `catch`.
+ */
+export declare function issue2325I32OrNestedPromise(input: number | string | Promise<number>): string
+
+/** The nested `Either` would only truncate `2.5` again, so `i32` keeps it as before. */
+export declare function issue2325I32OrNestedU32(input: number | number | string): string
+
+/** `Unknown` holds any value as it is, so it takes `2.5` that `i32` would truncate. */
+export declare function issue2325I32OrUnknown(input: number | unknown): string
+
+/** `i64` holds every integer up to `2^63 - 1`, and `2^63` is the first number above it. */
+export declare function issue2325I64OrF64(input: number): string
+
+/** A later `f64` takes `2.5` that the nested `Either` would truncate, and an integer stays in it. */
+export declare function issue2325NestedI32OrF64(input: number | string | number): string
+
+/** `Option<T>` passes the check on to `T`, and takes `null` and `undefined` as `None`. */
+export declare function issue2325OptionI32OrF64(input: number | undefined | null | number): string
+
+/** With nothing kept before it, the nested `Either` picks its own variant. */
+export declare function issue2325StringOrNestedF64(input: string | number): string
+
+/**
+ * `u32` wraps negative numbers (`-1` becomes `4294967295`) and `i32` truncates numbers above
+ * `2^31 - 1`, so each one gives way to the next variant outside its range.
+ */
+export declare function issue2325U32I32OrF64(input: number): string
+
+/**
+ * Once `u32` has kept `2.5` as `2`, the `Promise<u32>` variant is not checked: checking a
+ * number against it creates a rejected promise and calls `catch` on it.
+ */
+export declare function issue2325U32OrPromise(input: number | Promise<number>): string
+
 /**
  * `Either<&T, ..>` discrimination calls `T::validate()` to decide the branch and treats an
  * error as "not this branch". Before the fix, `validate()` errored on the wrong lookup key,
