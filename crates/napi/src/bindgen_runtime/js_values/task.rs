@@ -227,14 +227,16 @@ impl FromNapiValue for AbortSignal {
         return Err(err);
       }
     }
-    unsafe { &mut *stack_ptr }.entries.push(abort_signal);
     // An already-aborted signal never fires `abort` again, so mark the task cancelled immediately.
+    // The listener has nothing to do for it then, so it needs no entry.
     if signal
       .get_named_property_unchecked::<Unknown>("aborted")?
       .coerce_to_bool()?
     {
       aborted.set(true);
       task_status.set(2);
+    } else {
+      unsafe { &mut *stack_ptr }.entries.push(abort_signal);
     }
     Ok(AbortSignal {
       raw_work: async_work_inner,
