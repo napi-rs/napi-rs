@@ -202,13 +202,13 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@emnapi/core@npm:2.0.0-beta.6, @emnapi/core@npm:^2.0.0-beta.5":
-  version: 2.0.0-beta.6
-  resolution: "@emnapi/core@npm:2.0.0-beta.6"
+"@emnapi/core@npm:2.0.0-rc.1, @emnapi/core@npm:^2.0.0-beta.5":
+  version: 2.0.0-rc.1
+  resolution: "@emnapi/core@npm:2.0.0-rc.1"
   dependencies:
     "@emnapi/wasi-threads": "npm:2.3.0"
     tslib: "npm:^2.4.0"
-  checksum: 10c0/37936ef956454bb157e6818113e41b53845aa00390dda6da9c77101c1e906c1d869d6b4306e574ae632d47e2804cd8b3d15c0b8c2cd7013cec484a56d4a0d558
+  checksum: 10c0/d62112e958fc1bc2466956d1581f7052e8f1c0f13b673fe69a4d61fde18b6a150a7ad0b07d240a6700248a61e15098344b71dbb55d327db664e6344c482044a1
   languageName: node
   linkType: hard
 
@@ -230,12 +230,12 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@emnapi/runtime@npm:2.0.0-beta.6, @emnapi/runtime@npm:^2.0.0-beta.5":
-  version: 2.0.0-beta.6
-  resolution: "@emnapi/runtime@npm:2.0.0-beta.6"
+"@emnapi/runtime@npm:2.0.0-rc.1, @emnapi/runtime@npm:^2.0.0-beta.5":
+  version: 2.0.0-rc.1
+  resolution: "@emnapi/runtime@npm:2.0.0-rc.1"
   dependencies:
     tslib: "npm:^2.4.0"
-  checksum: 10c0/65cdb74ffb0c12e6648f21221a166213e710b09f01cc9ce069f39b31a818e8ad261514ea1714f7deb6eff151fe1a7850ab9c125b5b6646dc50703daef331508f
+  checksum: 10c0/f036533932992844279ebc8892abcb21de7850218e7c9c5dc9e7ef947138b52a59671b196aace36e90aa4f673e18f144159c2722ee0d2363a0935889c1377460
   languageName: node
   linkType: hard
 
@@ -478,8 +478,8 @@ __metadata:
   version: 0.0.0-use.local
   resolution: "@examples/custom-async-runtime@workspace:examples/custom-async-runtime"
   dependencies:
-    "@emnapi/core": "npm:2.0.0-beta.6"
-    "@emnapi/runtime": "npm:2.0.0-beta.6"
+    "@emnapi/core": "npm:2.0.0-rc.1"
+    "@emnapi/runtime": "npm:2.0.0-rc.1"
     "@napi-rs/cli": "workspace:*"
     "@napi-rs/wasm-runtime": "workspace:*"
     "@vitest/browser-playwright": "npm:^5.0.0"
@@ -495,8 +495,8 @@ __metadata:
   version: 0.0.0-use.local
   resolution: "@examples/napi@workspace:examples/napi"
   dependencies:
-    "@emnapi/core": "npm:2.0.0-beta.6"
-    "@emnapi/runtime": "npm:2.0.0-beta.6"
+    "@emnapi/core": "npm:2.0.0-rc.1"
+    "@emnapi/runtime": "npm:2.0.0-rc.1"
     "@napi-rs/cli": "workspace:*"
     "@napi-rs/triples": "workspace:*"
     "@napi-rs/wasm-runtime": "workspace:*"
@@ -530,8 +530,8 @@ __metadata:
   version: 0.0.0-use.local
   resolution: "@examples/shared-async-runtime@workspace:examples/shared-async-runtime"
   dependencies:
-    "@emnapi/core": "npm:2.0.0-beta.6"
-    "@emnapi/runtime": "npm:2.0.0-beta.6"
+    "@emnapi/core": "npm:2.0.0-rc.1"
+    "@emnapi/runtime": "npm:2.0.0-rc.1"
     "@napi-rs/async-runtime": "workspace:*"
     "@napi-rs/cli": "workspace:*"
     "@napi-rs/wasm-runtime": "workspace:*"
@@ -542,8 +542,8 @@ __metadata:
   version: 0.0.0-use.local
   resolution: "@examples/wasi-heap-sync@workspace:examples/wasi-heap-sync"
   dependencies:
-    "@emnapi/core": "npm:2.0.0-beta.6"
-    "@emnapi/runtime": "npm:2.0.0-beta.6"
+    "@emnapi/core": "npm:2.0.0-rc.1"
+    "@emnapi/runtime": "npm:2.0.0-rc.1"
     "@napi-rs/cli": "workspace:*"
     "@napi-rs/wasm-runtime": "workspace:*"
   languageName: unknown
@@ -1709,7 +1709,7 @@ __metadata:
     es-toolkit: "npm:^1.53.1"
     js-yaml: "npm:^5.5.0"
     obug: "npm:^3.0.0"
-    oxc-parser: "npm:^0.163.0"
+    oxc-parser: "npm:^0.164.0"
     semver: "npm:^7.8.6"
     tsdown: "npm:^0.23.4"
     tslib: "npm:^2.9.1"
@@ -2146,8 +2146,8 @@ __metadata:
   version: 0.0.0-use.local
   resolution: "@napi-rs/wasm-runtime@workspace:wasm-runtime"
   dependencies:
-    "@emnapi/core": "npm:2.0.0-beta.6"
-    "@emnapi/runtime": "npm:2.0.0-beta.6"
+    "@emnapi/core": "npm:2.0.0-rc.1"
+    "@emnapi/runtime": "npm:2.0.0-rc.1"
     "@tybys/wasm-util": "npm:^0.11.0"
     buffer: "npm:^6.0.3"
     esbuild: "npm:^0.28.1"
@@ -2161,8 +2161,8 @@ __metadata:
     tslib: "npm:^2.8.1"
     wabt: "npm:^1.0.39"
   peerDependencies:
-    "@emnapi/core": ^1.7.1 || 2.0.0-beta.2 || 2.0.0-beta.3 || 2.0.0-beta.4 || 2.0.0-beta.5 || 2.0.0-beta.6
-    "@emnapi/runtime": ^1.7.1 || 2.0.0-beta.2 || 2.0.0-beta.3 || 2.0.0-beta.4 || 2.0.0-beta.5 || 2.0.0-beta.6
+    "@emnapi/core": ^1.7.1 || 2.0.0-beta.2 || 2.0.0-beta.3 || 2.0.0-beta.4 || 2.0.0-beta.5 || 2.0.0-beta.6 || 2.0.0-rc.1
+    "@emnapi/runtime": ^1.7.1 || 2.0.0-beta.2 || 2.0.0-beta.3 || 2.0.0-beta.4 || 2.0.0-beta.5 || 2.0.0-beta.6 || 2.0.0-rc.1
   languageName: unknown
   linkType: soft
 
@@ -2965,135 +2965,135 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@oxc-parser/binding-android-arm-eabi@npm:0.163.0":
-  version: 0.163.0
-  resolution: "@oxc-parser/binding-android-arm-eabi@npm:0.163.0"
+"@oxc-parser/binding-android-arm-eabi@npm:0.164.0":
+  version: 0.164.0
+  resolution: "@oxc-parser/binding-android-arm-eabi@npm:0.164.0"
   conditions: os=android & cpu=arm
   languageName: node
   linkType: hard
 
-"@oxc-parser/binding-android-arm64@npm:0.163.0":
-  version: 0.163.0
-  resolution: "@oxc-parser/binding-android-arm64@npm:0.163.0"
+"@oxc-parser/binding-android-arm64@npm:0.164.0":
+  version: 0.164.0
+  resolution: "@oxc-parser/binding-android-arm64@npm:0.164.0"
   conditions: os=android & cpu=arm64
   languageName: node
   linkType: hard
 
-"@oxc-parser/binding-darwin-arm64@npm:0.163.0":
-  version: 0.163.0
-  resolution: "@oxc-parser/binding-darwin-arm64@npm:0.163.0"
+"@oxc-parser/binding-darwin-arm64@npm:0.164.0":
+  version: 0.164.0
+  resolution: "@oxc-parser/binding-darwin-arm64@npm:0.164.0"
   conditions: os=darwin & cpu=arm64
   languageName: node
   linkType: hard
 
-"@oxc-parser/binding-darwin-x64@npm:0.163.0":
-  version: 0.163.0
-  resolution: "@oxc-parser/binding-darwin-x64@npm:0.163.0"
+"@oxc-parser/binding-darwin-x64@npm:0.164.0":
+  version: 0.164.0
+  resolution: "@oxc-parser/binding-darwin-x64@npm:0.164.0"
   conditions: os=darwin & cpu=x64
   languageName: node
   linkType: hard
 
-"@oxc-parser/binding-freebsd-x64@npm:0.163.0":
-  version: 0.163.0
-  resolution: "@oxc-parser/binding-freebsd-x64@npm:0.163.0"
+"@oxc-parser/binding-freebsd-x64@npm:0.164.0":
+  version: 0.164.0
+  resolution: "@oxc-parser/binding-freebsd-x64@npm:0.164.0"
   conditions: os=freebsd & cpu=x64
   languageName: node
   linkType: hard
 
-"@oxc-parser/binding-linux-arm-gnueabihf@npm:0.163.0":
-  version: 0.163.0
-  resolution: "@oxc-parser/binding-linux-arm-gnueabihf@npm:0.163.0"
+"@oxc-parser/binding-linux-arm-gnueabihf@npm:0.164.0":
+  version: 0.164.0
+  resolution: "@oxc-parser/binding-linux-arm-gnueabihf@npm:0.164.0"
   conditions: os=linux & cpu=arm
   languageName: node
   linkType: hard
 
-"@oxc-parser/binding-linux-arm-musleabihf@npm:0.163.0":
-  version: 0.163.0
-  resolution: "@oxc-parser/binding-linux-arm-musleabihf@npm:0.163.0"
+"@oxc-parser/binding-linux-arm-musleabihf@npm:0.164.0":
+  version: 0.164.0
+  resolution: "@oxc-parser/binding-linux-arm-musleabihf@npm:0.164.0"
   conditions: os=linux & cpu=arm
   languageName: node
   linkType: hard
 
-"@oxc-parser/binding-linux-arm64-gnu@npm:0.163.0":
-  version: 0.163.0
-  resolution: "@oxc-parser/binding-linux-arm64-gnu@npm:0.163.0"
+"@oxc-parser/binding-linux-arm64-gnu@npm:0.164.0":
+  version: 0.164.0
+  resolution: "@oxc-parser/binding-linux-arm64-gnu@npm:0.164.0"
   conditions: os=linux & cpu=arm64 & libc=glibc
   languageName: node
   linkType: hard
 
-"@oxc-parser/binding-linux-arm64-musl@npm:0.163.0":
-  version: 0.163.0
-  resolution: "@oxc-parser/binding-linux-arm64-musl@npm:0.163.0"
+"@oxc-parser/binding-linux-arm64-musl@npm:0.164.0":
+  version: 0.164.0
+  resolution: "@oxc-parser/binding-linux-arm64-musl@npm:0.164.0"
   conditions: os=linux & cpu=arm64 & libc=musl
   languageName: node
   linkType: hard
 
-"@oxc-parser/binding-linux-ppc64-gnu@npm:0.163.0":
-  version: 0.163.0
-  resolution: "@oxc-parser/binding-linux-ppc64-gnu@npm:0.163.0"
+"@oxc-parser/binding-linux-ppc64-gnu@npm:0.164.0":
+  version: 0.164.0
+  resolution: "@oxc-parser/binding-linux-ppc64-gnu@npm:0.164.0"
   conditions: os=linux & cpu=ppc64 & libc=glibc
   languageName: node
   linkType: hard
 
-"@oxc-parser/binding-linux-riscv64-gnu@npm:0.163.0":
-  version: 0.163.0
-  resolution: "@oxc-parser/binding-linux-riscv64-gnu@npm:0.163.0"
+"@oxc-parser/binding-linux-riscv64-gnu@npm:0.164.0":
+  version: 0.164.0
+  resolution: "@oxc-parser/binding-linux-riscv64-gnu@npm:0.164.0"
   conditions: os=linux & cpu=riscv64 & libc=glibc
   languageName: node
   linkType: hard
 
-"@oxc-parser/binding-linux-riscv64-musl@npm:0.163.0":
-  version: 0.163.0
-  resolution: "@oxc-parser/binding-linux-riscv64-musl@npm:0.163.0"
+"@oxc-parser/binding-linux-riscv64-musl@npm:0.164.0":
+  version: 0.164.0
+  resolution: "@oxc-parser/binding-linux-riscv64-musl@npm:0.164.0"
   conditions: os=linux & cpu=riscv64 & libc=musl
   languageName: node
   linkType: hard
 
-"@oxc-parser/binding-linux-s390x-gnu@npm:0.163.0":
-  version: 0.163.0
-  resolution: "@oxc-parser/binding-linux-s390x-gnu@npm:0.163.0"
+"@oxc-parser/binding-linux-s390x-gnu@npm:0.164.0":
+  version: 0.164.0
+  resolution: "@oxc-parser/binding-linux-s390x-gnu@npm:0.164.0"
   conditions: os=linux & cpu=s390x & libc=glibc
   languageName: node
   linkType: hard
 
-"@oxc-parser/binding-linux-x64-gnu@npm:0.163.0":
-  version: 0.163.0
-  resolution: "@oxc-parser/binding-linux-x64-gnu@npm:0.163.0"
+"@oxc-parser/binding-linux-x64-gnu@npm:0.164.0":
+  version: 0.164.0
+  resolution: "@oxc-parser/binding-linux-x64-gnu@npm:0.164.0"
   conditions: os=linux & cpu=x64 & libc=glibc
   languageName: node
   linkType: hard
 
-"@oxc-parser/binding-linux-x64-musl@npm:0.163.0":
-  version: 0.163.0
-  resolution: "@oxc-parser/binding-linux-x64-musl@npm:0.163.0"
+"@oxc-parser/binding-linux-x64-musl@npm:0.164.0":
+  version: 0.164.0
+  resolution: "@oxc-parser/binding-linux-x64-musl@npm:0.164.0"
   conditions: os=linux & cpu=x64 & libc=musl
   languageName: node
   linkType: hard
 
-"@oxc-parser/binding-openharmony-arm64@npm:0.163.0":
-  version: 0.163.0
-  resolution: "@oxc-parser/binding-openharmony-arm64@npm:0.163.0"
+"@oxc-parser/binding-openharmony-arm64@npm:0.164.0":
+  version: 0.164.0
+  resolution: "@oxc-parser/binding-openharmony-arm64@npm:0.164.0"
   conditions: os=openharmony & cpu=arm64
   languageName: node
   linkType: hard
 
-"@oxc-parser/binding-win32-arm64-msvc@npm:0.163.0":
-  version: 0.163.0
-  resolution: "@oxc-parser/binding-win32-arm64-msvc@npm:0.163.0"
+"@oxc-parser/binding-win32-arm64-msvc@npm:0.164.0":
+  version: 0.164.0
+  resolution: "@oxc-parser/binding-win32-arm64-msvc@npm:0.164.0"
   conditions: os=win32 & cpu=arm64
   languageName: node
   linkType: hard
 
-"@oxc-parser/binding-win32-ia32-msvc@npm:0.163.0":
-  version: 0.163.0
-  resolution: "@oxc-parser/binding-win32-ia32-msvc@npm:0.163.0"
+"@oxc-parser/binding-win32-ia32-msvc@npm:0.164.0":
+  version: 0.164.0
+  resolution: "@oxc-parser/binding-win32-ia32-msvc@npm:0.164.0"
   conditions: os=win32 & cpu=ia32
   languageName: node
   linkType: hard
 
-"@oxc-parser/binding-win32-x64-msvc@npm:0.163.0":
-  version: 0.163.0
-  resolution: "@oxc-parser/binding-win32-x64-msvc@npm:0.163.0"
+"@oxc-parser/binding-win32-x64-msvc@npm:0.164.0":
+  version: 0.164.0
+  resolution: "@oxc-parser/binding-win32-x64-msvc@npm:0.164.0"
   conditions: os=win32 & cpu=x64
   languageName: node
   linkType: hard
@@ -3105,142 +3105,142 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@oxc-project/types@npm:^0.163.0":
-  version: 0.163.0
-  resolution: "@oxc-project/types@npm:0.163.0"
-  checksum: 10c0/3854c040638cf228a38c73fad3bb8822277ad6d2003d614a649f3664d7c7bbb93887b7e5b8084bff27156b726f6491c88dc53aacfd6e6d9cca24588f244fb778
+"@oxc-project/types@npm:^0.164.0":
+  version: 0.164.0
+  resolution: "@oxc-project/types@npm:0.164.0"
+  checksum: 10c0/40b2476dd2e9c0b98e3eac7cbd4af303203bf1caefd95968379c1aefe545b438d52b174bb3c85662ea8509101e7f830df230cfadf455fb62ee2c4bbeb9aaca7e
   languageName: node
   linkType: hard
 
-"@oxfmt/binding-android-arm-eabi@npm:0.83.0":
-  version: 0.83.0
-  resolution: "@oxfmt/binding-android-arm-eabi@npm:0.83.0"
+"@oxfmt/binding-android-arm-eabi@npm:0.84.0":
+  version: 0.84.0
+  resolution: "@oxfmt/binding-android-arm-eabi@npm:0.84.0"
   conditions: os=android & cpu=arm
   languageName: node
   linkType: hard
 
-"@oxfmt/binding-android-arm64@npm:0.83.0":
-  version: 0.83.0
-  resolution: "@oxfmt/binding-android-arm64@npm:0.83.0"
+"@oxfmt/binding-android-arm64@npm:0.84.0":
+  version: 0.84.0
+  resolution: "@oxfmt/binding-android-arm64@npm:0.84.0"
   conditions: os=android & cpu=arm64
   languageName: node
   linkType: hard
 
-"@oxfmt/binding-darwin-arm64@npm:0.83.0":
-  version: 0.83.0
-  resolution: "@oxfmt/binding-darwin-arm64@npm:0.83.0"
+"@oxfmt/binding-darwin-arm64@npm:0.84.0":
+  version: 0.84.0
+  resolution: "@oxfmt/binding-darwin-arm64@npm:0.84.0"
   conditions: os=darwin & cpu=arm64
   languageName: node
   linkType: hard
 
-"@oxfmt/binding-darwin-x64@npm:0.83.0":
-  version: 0.83.0
-  resolution: "@oxfmt/binding-darwin-x64@npm:0.83.0"
+"@oxfmt/binding-darwin-x64@npm:0.84.0":
+  version: 0.84.0
+  resolution: "@oxfmt/binding-darwin-x64@npm:0.84.0"
   conditions: os=darwin & cpu=x64
   languageName: node
   linkType: hard
 
-"@oxfmt/binding-freebsd-x64@npm:0.83.0":
-  version: 0.83.0
-  resolution: "@oxfmt/binding-freebsd-x64@npm:0.83.0"
+"@oxfmt/binding-freebsd-x64@npm:0.84.0":
+  version: 0.84.0
+  resolution: "@oxfmt/binding-freebsd-x64@npm:0.84.0"
   conditions: os=freebsd & cpu=x64
   languageName: node
   linkType: hard
 
-"@oxfmt/binding-linux-arm-gnueabihf@npm:0.83.0":
-  version: 0.83.0
-  resolution: "@oxfmt/binding-linux-arm-gnueabihf@npm:0.83.0"
+"@oxfmt/binding-linux-arm-gnueabihf@npm:0.84.0":
+  version: 0.84.0
+  resolution: "@oxfmt/binding-linux-arm-gnueabihf@npm:0.84.0"
   conditions: os=linux & cpu=arm
   languageName: node
   linkType: hard
 
-"@oxfmt/binding-linux-arm-musleabihf@npm:0.83.0":
-  version: 0.83.0
-  resolution: "@oxfmt/binding-linux-arm-musleabihf@npm:0.83.0"
+"@oxfmt/binding-linux-arm-musleabihf@npm:0.84.0":
+  version: 0.84.0
+  resolution: "@oxfmt/binding-linux-arm-musleabihf@npm:0.84.0"
   conditions: os=linux & cpu=arm
   languageName: node
   linkType: hard
 
-"@oxfmt/binding-linux-arm64-gnu@npm:0.83.0":
-  version: 0.83.0
-  resolution: "@oxfmt/binding-linux-arm64-gnu@npm:0.83.0"
+"@oxfmt/binding-linux-arm64-gnu@npm:0.84.0":
+  version: 0.84.0
+  resolution: "@oxfmt/binding-linux-arm64-gnu@npm:0.84.0"
   conditions: os=linux & cpu=arm64 & libc=glibc
   languageName: node
   linkType: hard
 
-"@oxfmt/binding-linux-arm64-musl@npm:0.83.0":
-  version: 0.83.0
-  resolution: "@oxfmt/binding-linux-arm64-musl@npm:0.83.0"
+"@oxfmt/binding-linux-arm64-musl@npm:0.84.0":
+  version: 0.84.0
+  resolution: "@oxfmt/binding-linux-arm64-musl@npm:0.84.0"
   conditions: os=linux & cpu=arm64 & libc=musl
   languageName: node
   linkType: hard
 
-"@oxfmt/binding-linux-ppc64-gnu@npm:0.83.0":
-  version: 0.83.0
-  resolution: "@oxfmt/binding-linux-ppc64-gnu@npm:0.83.0"
+"@oxfmt/binding-linux-ppc64-gnu@npm:0.84.0":
+  version: 0.84.0
+  resolution: "@oxfmt/binding-linux-ppc64-gnu@npm:0.84.0"
   conditions: os=linux & cpu=ppc64 & libc=glibc
   languageName: node
   linkType: hard
 
-"@oxfmt/binding-linux-riscv64-gnu@npm:0.83.0":
-  version: 0.83.0
-  resolution: "@oxfmt/binding-linux-riscv64-gnu@npm:0.83.0"
+"@oxfmt/binding-linux-riscv64-gnu@npm:0.84.0":
+  version: 0.84.0
+  resolution: "@oxfmt/binding-linux-riscv64-gnu@npm:0.84.0"
   conditions: os=linux & cpu=riscv64 & libc=glibc
   languageName: node
   linkType: hard
 
-"@oxfmt/binding-linux-riscv64-musl@npm:0.83.0":
-  version: 0.83.0
-  resolution: "@oxfmt/binding-linux-riscv64-musl@npm:0.83.0"
+"@oxfmt/binding-linux-riscv64-musl@npm:0.84.0":
+  version: 0.84.0
+  resolution: "@oxfmt/binding-linux-riscv64-musl@npm:0.84.0"
   conditions: os=linux & cpu=riscv64 & libc=musl
   languageName: node
   linkType: hard
 
-"@oxfmt/binding-linux-s390x-gnu@npm:0.83.0":
-  version: 0.83.0
-  resolution: "@oxfmt/binding-linux-s390x-gnu@npm:0.83.0"
+"@oxfmt/binding-linux-s390x-gnu@npm:0.84.0":
+  version: 0.84.0
+  resolution: "@oxfmt/binding-linux-s390x-gnu@npm:0.84.0"
   conditions: os=linux & cpu=s390x & libc=glibc
   languageName: node
   linkType: hard
 
-"@oxfmt/binding-linux-x64-gnu@npm:0.83.0":
-  version: 0.83.0
-  resolution: "@oxfmt/binding-linux-x64-gnu@npm:0.83.0"
+"@oxfmt/binding-linux-x64-gnu@npm:0.84.0":
+  version: 0.84.0
+  resolution: "@oxfmt/binding-linux-x64-gnu@npm:0.84.0"
   conditions: os=linux & cpu=x64 & libc=glibc
   languageName: node
   linkType: hard
 
-"@oxfmt/binding-linux-x64-musl@npm:0.83.0":
-  version: 0.83.0
-  resolution: "@oxfmt/binding-linux-x64-musl@npm:0.83.0"
+"@oxfmt/binding-linux-x64-musl@npm:0.84.0":
+  version: 0.84.0
+  resolution: "@oxfmt/binding-linux-x64-musl@npm:0.84.0"
   conditions: os=linux & cpu=x64 & libc=musl
   languageName: node
   linkType: hard
 
-"@oxfmt/binding-openharmony-arm64@npm:0.83.0":
-  version: 0.83.0
-  resolution: "@oxfmt/binding-openharmony-arm64@npm:0.83.0"
+"@oxfmt/binding-openharmony-arm64@npm:0.84.0":
+  version: 0.84.0
+  resolution: "@oxfmt/binding-openharmony-arm64@npm:0.84.0"
   conditions: os=openharmony & cpu=arm64
   languageName: node
   linkType: hard
 
-"@oxfmt/binding-win32-arm64-msvc@npm:0.83.0":
-  version: 0.83.0
-  resolution: "@oxfmt/binding-win32-arm64-msvc@npm:0.83.0"
+"@oxfmt/binding-win32-arm64-msvc@npm:0.84.0":
+  version: 0.84.0
+  resolution: "@oxfmt/binding-win32-arm64-msvc@npm:0.84.0"
   conditions: os=win32 & cpu=arm64
   languageName: node
   linkType: hard
 
-"@oxfmt/binding-win32-ia32-msvc@npm:0.83.0":
-  version: 0.83.0
-  resolution: "@oxfmt/binding-win32-ia32-msvc@npm:0.83.0"
+"@oxfmt/binding-win32-ia32-msvc@npm:0.84.0":
+  version: 0.84.0
+  resolution: "@oxfmt/binding-win32-ia32-msvc@npm:0.84.0"
   conditions: os=win32 & cpu=ia32
   languageName: node
   linkType: hard
 
-"@oxfmt/binding-win32-x64-msvc@npm:0.83.0":
-  version: 0.83.0
-  resolution: "@oxfmt/binding-win32-x64-msvc@npm:0.83.0"
+"@oxfmt/binding-win32-x64-msvc@npm:0.84.0":
+  version: 0.84.0
+  resolution: "@oxfmt/binding-win32-x64-msvc@npm:0.84.0"
   conditions: os=win32 & cpu=x64
   languageName: node
   linkType: hard
@@ -6175,14 +6175,14 @@ __metadata:
   linkType: hard
 
 "emnapi@npm:^2.0.0-beta.5":
-  version: 2.0.0-beta.6
-  resolution: "emnapi@npm:2.0.0-beta.6"
+  version: 2.0.0-rc.1
+  resolution: "emnapi@npm:2.0.0-rc.1"
   peerDependencies:
     node-addon-api: ">= 6.1.0"
   peerDependenciesMeta:
     node-addon-api:
       optional: true
-  checksum: 10c0/5b6cb844fc28e4b614ddd4e1d8bf824b036a490520a6228b6a59847f990da6570600927205327f7aa83b7cf60cc2931f750e456c4d5ae79bfaffee151ad5a3ea
+  checksum: 10c0/3d9f3a2e40f214d7fee47d96f8ecb0a2f13f55536e3e03a849bc41a6765b95a3ce6a4c349a3a43ae827c61452e026328e8b4ebc92124baa1a9ad43b1bf50b893
   languageName: node
   linkType: hard
 
@@ -8611,7 +8611,7 @@ __metadata:
     lerna: "npm:^10.0.0"
     lint-staged: "npm:^17.0.7"
     npm-run-all2: "npm:^9.0.1"
-    oxfmt: "npm:^0.83.0"
+    oxfmt: "npm:^0.84.0"
     oxlint: "npm:^1.81.0"
     shx: "npm:^0.4.0"
     sinon: "npm:^22.0.0"
@@ -9170,30 +9170,30 @@ __metadata:
   languageName: node
   linkType: hard
 
-"oxc-parser@npm:^0.163.0":
-  version: 0.163.0
-  resolution: "oxc-parser@npm:0.163.0"
+"oxc-parser@npm:^0.164.0":
+  version: 0.164.0
+  resolution: "oxc-parser@npm:0.164.0"
   dependencies:
-    "@oxc-parser/binding-android-arm-eabi": "npm:0.163.0"
-    "@oxc-parser/binding-android-arm64": "npm:0.163.0"
-    "@oxc-parser/binding-darwin-arm64": "npm:0.163.0"
-    "@oxc-parser/binding-darwin-x64": "npm:0.163.0"
-    "@oxc-parser/binding-freebsd-x64": "npm:0.163.0"
-    "@oxc-parser/binding-linux-arm-gnueabihf": "npm:0.163.0"
-    "@oxc-parser/binding-linux-arm-musleabihf": "npm:0.163.0"
-    "@oxc-parser/binding-linux-arm64-gnu": "npm:0.163.0"
-    "@oxc-parser/binding-linux-arm64-musl": "npm:0.163.0"
-    "@oxc-parser/binding-linux-ppc64-gnu": "npm:0.163.0"
-    "@oxc-parser/binding-linux-riscv64-gnu": "npm:0.163.0"
-    "@oxc-parser/binding-linux-riscv64-musl": "npm:0.163.0"
-    "@oxc-parser/binding-linux-s390x-gnu": "npm:0.163.0"
-    "@oxc-parser/binding-linux-x64-gnu": "npm:0.163.0"
-    "@oxc-parser/binding-linux-x64-musl": "npm:0.163.0"
-    "@oxc-parser/binding-openharmony-arm64": "npm:0.163.0"
-    "@oxc-parser/binding-win32-arm64-msvc": "npm:0.163.0"
-    "@oxc-parser/binding-win32-ia32-msvc": "npm:0.163.0"
-    "@oxc-parser/binding-win32-x64-msvc": "npm:0.163.0"
-    "@oxc-project/types": "npm:^0.163.0"
+    "@oxc-parser/binding-android-arm-eabi": "npm:0.164.0"
+    "@oxc-parser/binding-android-arm64": "npm:0.164.0"
+    "@oxc-parser/binding-darwin-arm64": "npm:0.164.0"
+    "@oxc-parser/binding-darwin-x64": "npm:0.164.0"
+    "@oxc-parser/binding-freebsd-x64": "npm:0.164.0"
+    "@oxc-parser/binding-linux-arm-gnueabihf": "npm:0.164.0"
+    "@oxc-parser/binding-linux-arm-musleabihf": "npm:0.164.0"
+    "@oxc-parser/binding-linux-arm64-gnu": "npm:0.164.0"
+    "@oxc-parser/binding-linux-arm64-musl": "npm:0.164.0"
+    "@oxc-parser/binding-linux-ppc64-gnu": "npm:0.164.0"
+    "@oxc-parser/binding-linux-riscv64-gnu": "npm:0.164.0"
+    "@oxc-parser/binding-linux-riscv64-musl": "npm:0.164.0"
+    "@oxc-parser/binding-linux-s390x-gnu": "npm:0.164.0"
+    "@oxc-parser/binding-linux-x64-gnu": "npm:0.164.0"
+    "@oxc-parser/binding-linux-x64-musl": "npm:0.164.0"
+    "@oxc-parser/binding-openharmony-arm64": "npm:0.164.0"
+    "@oxc-parser/binding-win32-arm64-msvc": "npm:0.164.0"
+    "@oxc-parser/binding-win32-ia32-msvc": "npm:0.164.0"
+    "@oxc-parser/binding-win32-x64-msvc": "npm:0.164.0"
+    "@oxc-project/types": "npm:^0.164.0"
   dependenciesMeta:
     "@oxc-parser/binding-android-arm-eabi":
       optional: true
@@ -9233,33 +9233,33 @@ __metadata:
       optional: true
     "@oxc-parser/binding-win32-x64-msvc":
       optional: true
-  checksum: 10c0/1ec878d0db21ee248131bbe3cb009a7d114c135b6ed3bb47c10c2ea46f713abf9e5cba92892fd90c5838fe790cc6f2d083512a86d41912d0fc71cbc1a71b3150
+  checksum: 10c0/7197ee5ee74bdaa21c5502f6b3a405cd7ced9e9b2b23d536adcc0a0299c5b12c2a8da0a91180d096785510dff36f5fe06680fc499d423fecf1d1c62d9a39ad49
   languageName: node
   linkType: hard
 
-"oxfmt@npm:^0.83.0":
-  version: 0.83.0
-  resolution: "oxfmt@npm:0.83.0"
+"oxfmt@npm:^0.84.0":
+  version: 0.84.0
+  resolution: "oxfmt@npm:0.84.0"
   dependencies:
-    "@oxfmt/binding-android-arm-eabi": "npm:0.83.0"
-    "@oxfmt/binding-android-arm64": "npm:0.83.0"
-    "@oxfmt/binding-darwin-arm64": "npm:0.83.0"
-    "@oxfmt/binding-darwin-x64": "npm:0.83.0"
-    "@oxfmt/binding-freebsd-x64": "npm:0.83.0"
-    "@oxfmt/binding-linux-arm-gnueabihf": "npm:0.83.0"
-    "@oxfmt/binding-linux-arm-musleabihf": "npm:0.83.0"
-    "@oxfmt/binding-linux-arm64-gnu": "npm:0.83.0"
-    "@oxfmt/binding-linux-arm64-musl": "npm:0.83.0"
-    "@oxfmt/binding-linux-ppc64-gnu": "npm:0.83.0"
-    "@oxfmt/binding-linux-riscv64-gnu": "npm:0.83.0"
-    "@oxfmt/binding-linux-riscv64-musl": "npm:0.83.0"
-    "@oxfmt/binding-linux-s390x-gnu": "npm:0.83.0"
-    "@oxfmt/binding-linux-x64-gnu": "npm:0.83.0"
-    "@oxfmt/binding-linux-x64-musl": "npm:0.83.0"
-    "@oxfmt/binding-openharmony-arm64": "npm:0.83.0"
-    "@oxfmt/binding-win32-arm64-msvc": "npm:0.83.0"
-    "@oxfmt/binding-win32-ia32-msvc": "npm:0.83.0"
-    "@oxfmt/binding-win32-x64-msvc": "npm:0.83.0"
+    "@oxfmt/binding-android-arm-eabi": "npm:0.84.0"
+    "@oxfmt/binding-android-arm64": "npm:0.84.0"
+    "@oxfmt/binding-darwin-arm64": "npm:0.84.0"
+    "@oxfmt/binding-darwin-x64": "npm:0.84.0"
+    "@oxfmt/binding-freebsd-x64": "npm:0.84.0"
+    "@oxfmt/binding-linux-arm-gnueabihf": "npm:0.84.0"
+    "@oxfmt/binding-linux-arm-musleabihf": "npm:0.84.0"
+    "@oxfmt/binding-linux-arm64-gnu": "npm:0.84.0"
+    "@oxfmt/binding-linux-arm64-musl": "npm:0.84.0"
+    "@oxfmt/binding-linux-ppc64-gnu": "npm:0.84.0"
+    "@oxfmt/binding-linux-riscv64-gnu": "npm:0.84.0"
+    "@oxfmt/binding-linux-riscv64-musl": "npm:0.84.0"
+    "@oxfmt/binding-linux-s390x-gnu": "npm:0.84.0"
+    "@oxfmt/binding-linux-x64-gnu": "npm:0.84.0"
+    "@oxfmt/binding-linux-x64-musl": "npm:0.84.0"
+    "@oxfmt/binding-openharmony-arm64": "npm:0.84.0"
+    "@oxfmt/binding-win32-arm64-msvc": "npm:0.84.0"
+    "@oxfmt/binding-win32-ia32-msvc": "npm:0.84.0"
+    "@oxfmt/binding-win32-x64-msvc": "npm:0.84.0"
     tinypool: "npm:2.2.0"
   peerDependencies:
     "@astrojs/compiler-rs": ^0.5.0 || ^0.6.0
@@ -9313,7 +9313,7 @@ __metadata:
       optional: true
   bin:
     oxfmt: bin/oxfmt
-  checksum: 10c0/2d265590620f378cf0e35981012cf703dfe5d88fecaa90e56e8550a6ceb1d8beaa983827740afcef88d219ab6c5e691ac485924822dc78ece3c5e250e7af23c7
+  checksum: 10c0/43cd263fab549fc75031f253581b8a87e29b6ab3ff9262761f74619d970c3c2e0a408f5ef1e34d375adbbb65eb140d5006bc930a7dafcc5a4ebd4e1702789342
   languageName: node
   linkType: hard
 

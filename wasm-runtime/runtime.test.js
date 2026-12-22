@@ -46,11 +46,13 @@ const writeModulePackage = async (
   ])
 }
 
-const createRuntimeFixture = async (generation) => {
+const createRuntimeFixture = async (
+  generation,
+  emnapiVersion = generation === 'v1' ? '1.11.1' : '2.0.0-beta.4',
+) => {
   const fixtureDirectory = await mkdtemp(
     join(tmpdir(), `napi-rs-wasm-runtime-${generation}-`),
   )
-  const emnapiVersion = generation === 'v1' ? '1.11.1' : '2.0.0-beta.4'
 
   await mkdir(join(fixtureDirectory, 'dist'), { recursive: true })
   await Promise.all([
@@ -69,6 +71,10 @@ const createRuntimeFixture = async (generation) => {
     cp(
       join(runtimeDirectory, 'runtime-node.js'),
       join(fixtureDirectory, 'runtime-node.js'),
+    ),
+    cp(
+      join(runtimeDirectory, 'emnapi-instantiate.js'),
+      join(fixtureDirectory, 'emnapi-instantiate.js'),
     ),
     cp(
       join(runtimeDirectory, 'dist', 'emnapi-pairing.cjs'),
@@ -240,6 +246,67 @@ for (const generation of ['v1', 'v2']) {
     assert.equal(nodeEsmRuntime.wasmUtilGeneration, generation)
   })
 }
+
+// 2.0.0-rc.1 replaced `instantiateNapiModule(Sync)` with
+// `instantiateAddon(Sync)`, whose result has `addonModule` but no `napiModule`.
+test('keeps instantiateNapiModule(Sync) on a core that only has instantiateAddon(Sync)', async (t) => {
+  const fixtureDirectory = await createRuntimeFixture('v2', '2.0.0-rc.1')
+  t.after(() => rm(fixtureDirectory, { force: true, recursive: true }))
+  const coreDirectory = join(
+    fixtureDirectory,
+    'node_modules',
+    '@emnapi',
+    'core',
+  )
+  const instantiate = `(mode, wasmInput, options) => ({
+  mode,
+  wasmInput,
+  options,
+  addonModule: { exports: {} },
+})`
+  await Promise.all([
+    writeFile(
+      join(coreDirectory, 'index.js'),
+      `const instantiate = ${instantiate}
+export const version = '2.0.0-rc.1'
+export class MessageHandler {}
+export const instantiateAddon = async (...args) => instantiate('async', ...args)
+export const instantiateAddonSync = (...args) => instantiate('sync', ...args)
+`,
+    ),
+    writeFile(
+      join(coreDirectory, 'index.cjs'),
+      `const instantiate = ${instantiate}
+module.exports = {
+  version: '2.0.0-rc.1',
+  MessageHandler: class MessageHandler {},
+  instantiateAddon: async (...args) => instantiate('async', ...args),
+  instantiateAddonSync: (...args) => instantiate('sync', ...args),
+}
+`,
+    ),
+  ])
+
+  const wasmInput = new Uint8Array(0)
+  const options = { asyncWorkPoolSize: 0 }
+  for (const runtime of [
+    createRequire(join(fixtureDirectory, 'test-entry.cjs'))('./runtime.cjs'),
+    await import(pathToFileURL(join(fixtureDirectory, 'runtime.js')).href),
+    await import(pathToFileURL(join(fixtureDirectory, 'runtime-node.js')).href),
+  ]) {
+    const sync = runtime.instantiateNapiModuleSync(wasmInput, options)
+    const async = await runtime.instantiateNapiModule(wasmInput, options)
+    assert.equal(sync.mode, 'sync')
+    assert.equal(async.mode, 'async')
+    for (const source of [sync, async]) {
+      assert.equal(source.wasmInput, wasmInput)
+      assert.equal(source.options, options)
+      assert.equal(typeof source.napiModule, 'object')
+      // The core's MessageHandler reads `addonModule` from an `onLoad` result.
+      assert.equal(source.addonModule, source.napiModule)
+    }
+  }
+})
 
 test('bundling a dynamic-import wasi-worker.mjs with rolldown leaves zero bare @napi-rs/* or @emnapi/* imports', async (t) => {
   const { rolldown } = await import('rolldown')

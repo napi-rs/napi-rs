@@ -22,10 +22,15 @@ const runtimeDirectory = process.env.WASM_RUNTIME_TEST_PACKAGE
 // to this installed directory, so a test can tell two copies of the same
 // version apart. `createContext` returns an instance of the copy's own
 // `Context` (with the generation's `createEnv` arity), the core records which
-// copy ran and with which options, and v2 copies export their own plugins.
+// copy ran and with which options, and v2 copies export their own plugins. From
+// 2.0.0-rc.1 on, a core has `instantiateAddon(Sync)` and `addonModule` in place
+// of `instantiateNapiModule(Sync)` and `napiModule`.
 // The modules are fixed source; the label and version come from `copy.json`.
 const writeEmnapi = async (nodeModules, version, label) => {
   const generation = version.split('.')[0]
+  const [instantiate, moduleKey] = version.startsWith('2.0.0-rc.')
+    ? ['instantiateAddon', 'addonModule']
+    : ['instantiateNapiModule', 'napiModule']
   const copyJson = JSON.stringify({ copy: `${version} ${label}`, version })
   const coreDirectory = join(nodeModules, '@emnapi', 'core')
   const emnapiRuntimeDirectory = join(nodeModules, '@emnapi', 'runtime')
@@ -50,14 +55,15 @@ const writeEmnapi = async (nodeModules, version, label) => {
     writeFile(
       join(coreDirectory, 'index.cjs'),
       `const { copy, version } = require('./copy.json')
-const result = (mode) => (wasm, options) => ({ copy, mode, wasm, options })
+const result = (mode) => (wasm, options) =>
+  ({ copy, mode, wasm, options, ${moduleKey}: { copy } })
 module.exports = {
   version,
   MessageHandler: class MessageHandler {
     constructor(options) { this.copy = copy; this.options = options }
   },
-  instantiateNapiModuleSync: result('sync'),
-  instantiateNapiModule: async (...args) => result('async')(...args),
+  ${instantiate}Sync: result('sync'),
+  ${instantiate}: async (...args) => result('async')(...args),
 }
 `,
     ),
@@ -132,6 +138,10 @@ const writeRuntimePackage = async (nodeModules) => {
     cp(
       join(runtimeDirectory, 'runtime-node.js'),
       join(runtimePackage, 'runtime-node.js'),
+    ),
+    cp(
+      join(runtimeDirectory, 'emnapi-instantiate.js'),
+      join(runtimePackage, 'emnapi-instantiate.js'),
     ),
     cp(
       join(runtimeDirectory, 'dist', 'emnapi-pairing.cjs'),
@@ -263,18 +273,21 @@ const BETA = '2.0.0-beta.2'
 
 // npm: the runtime and its peers hoisted to the root (an unrelated emnapi
 // 1.x), a binding with its own emnapi nested under it.
-const createNpmFixture = async (t) => {
+const createNpmFixture = async (
+  t,
+  { rootVersion = '1.11.3', bindingVersion = BETA } = {},
+) => {
   const root = await tempRoot(t)
   const nodeModules = join(root, 'node_modules')
   await writeRuntimePackage(nodeModules)
-  await writeEmnapi(nodeModules, '1.11.3', 'root')
+  await writeEmnapi(nodeModules, rootVersion, 'root')
   const binding = join(nodeModules, 'binding')
   await writeCaller(binding, 'binding', {
     '@napi-rs/wasm-runtime': '*',
-    '@emnapi/core': BETA,
-    '@emnapi/runtime': BETA,
+    '@emnapi/core': bindingVersion,
+    '@emnapi/runtime': bindingVersion,
   })
-  await writeEmnapi(join(binding, 'node_modules'), BETA, 'binding')
+  await writeEmnapi(join(binding, 'node_modules'), bindingVersion, 'binding')
   const plain = join(nodeModules, 'plain')
   await writeCaller(plain, 'plain', { '@napi-rs/wasm-runtime': '*' })
   return { root, binding, plain }
@@ -314,6 +327,68 @@ test('a binding with its own emnapi runs on its own copy', async (t) => {
   assert.equal(loader.later.defaultContext().copy, '1.11.3 root')
   assert.equal(loader.later.handler().copy, '1.11.3 root')
 })
+
+// 2.0.0-rc.1 renamed `instantiateNapiModule(Sync)`. The runtime must still
+// recognize such a core as a copy of its own, in either position.
+for (const { rootVersion, bindingVersion } of [
+  { rootVersion: '1.11.3', bindingVersion: '2.0.0-rc.1' },
+  { rootVersion: BETA, bindingVersion: '2.0.0-rc.1' },
+  { rootVersion: '2.0.0-rc.1', bindingVersion: BETA },
+]) {
+  test(`a ${bindingVersion} binding next to a ${rootVersion} root runs on its own copy`, async (t) => {
+    const { root, binding, plain } = await createNpmFixture(t, {
+      rootVersion,
+      bindingVersion,
+    })
+    const require = createRequire(import.meta.url)
+    const own = `${bindingVersion} binding`
+    const loader = require(join(binding, 'loader.cjs'))
+    const { emnapiAsyncWorkPlugin, emnapiTSFNPlugin } = loader.runtime
+    const options = {
+      context: loader.ownContext(),
+      plugins: [emnapiAsyncWorkPlugin, emnapiTSFNPlugin],
+    }
+    for (const result of [loader.sync(options), await loader.async(options)]) {
+      assert.equal(result.copy, own)
+      assert.deepEqual(result.napiModule, { copy: own })
+      assert.deepEqual(
+        result.options.plugins.map((plugin) => plugin.copy),
+        [own, own],
+      )
+    }
+    assert.equal(loader.atLoad.defaultContext.copy, own)
+    assert.equal(loader.atLoad.handler.copy, own)
+    assert.equal(loader.atLoad.noContext.copy, own)
+    for (const workerFile of ['worker.mjs', 'worker-esm.mjs']) {
+      assert.deepEqual(await runWorker(join(binding, workerFile)), {
+        handler: own,
+        context: own,
+        instantiated: own,
+        plugins: [own, own],
+      })
+    }
+
+    // A binding whose loader left no trace in `require.cache`: its core is
+    // found next to its runtime.
+    const nested = join(root, 'node_modules', 'nested')
+    await writeEmnapi(join(nested, 'node_modules'), bindingVersion, 'nested')
+    const { createContext } = require(
+      join(nested, 'node_modules', '@emnapi', 'runtime', 'index.cjs'),
+    )
+    const nestedResult = loader.sync({ context: createContext() })
+    assert.equal(nestedResult.copy, `${bindingVersion} nested`)
+    assert.deepEqual(nestedResult.napiModule, {
+      copy: `${bindingVersion} nested`,
+    })
+
+    // A package without its own emnapi keeps the runtime's peers.
+    const other = require(join(plain, 'loader.cjs'))
+    const peers = `${rootVersion} root`
+    const otherResult = other.sync({ context: other.ownContext() })
+    assert.equal(otherResult.copy, peers)
+    assert.deepEqual(otherResult.napiModule, { copy: peers })
+  })
+}
 
 test('the context lookup does not read exports of unrelated modules', async (t) => {
   const { root, binding } = await createNpmFixture(t)
