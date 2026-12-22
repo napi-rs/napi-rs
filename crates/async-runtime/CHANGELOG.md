@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1](https://github.com/napi-rs/napi-rs/compare/napi-async-runtime-v0.3.0...napi-async-runtime-v0.3.1) - 2026-12-22
+
+### Other
+
+- updated the following local packages: napi, napi-derive
+
 ## [0.3.0](https://github.com/napi-rs/napi-rs/compare/napi-async-runtime-v0.2.11...napi-async-runtime-v0.3.0) - 2026-12-07
 
 ### Added
