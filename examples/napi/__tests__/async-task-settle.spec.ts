@@ -191,6 +191,48 @@ test.serial(
   },
 )
 
+// The addon listens with `addEventListener`, so an `onabort` handler set by the caller is kept
+// and still runs.
+test.serial(
+  'an AsyncTask keeps the onabort handler set by the caller',
+  async (t) => {
+    const controller = new AbortController()
+    let calls = 0
+    const onabort = () => {
+      calls += 1
+    }
+    controller.signal.onabort = onabort
+    const task = asyncTaskAbortProbeAfter(controller.signal, () =>
+      controller.abort(),
+    )
+    t.is(controller.signal.onabort, onabort)
+    t.is(calls, 1)
+    await t.throwsAsync(settledWithin(task), {
+      name: 'AbortError',
+      message: 'AbortError',
+    })
+  },
+)
+
+// A synthetic `abort` event doesn't abort the signal: a real abort afterwards must still cancel a
+// task that takes it.
+test.serial(
+  'a synthetic abort event does not stop a later abort from cancelling a task',
+  async (t) => {
+    const controller = new AbortController()
+    t.is(await settledWithin(asyncTaskAbortProbe(controller.signal, false)), 1)
+    controller.signal.dispatchEvent(new Event('abort'))
+    t.false(controller.signal.aborted)
+    const task = asyncTaskAbortProbeAfter(controller.signal, () =>
+      controller.abort(),
+    )
+    await t.throwsAsync(settledWithin(task), {
+      name: 'AbortError',
+      message: 'AbortError',
+    })
+  },
+)
+
 test.serial.skipIf(Boolean(process.env.WASI_TEST))(
   'an already aborted AsyncTask rejects without waiting for a busy pool',
   async (t) => {
