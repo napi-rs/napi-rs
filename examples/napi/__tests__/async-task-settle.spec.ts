@@ -1,5 +1,6 @@
 import { createHook } from 'node:async_hooks'
 import { spawnSync } from 'node:child_process'
+import { EventEmitter, getEventListeners } from 'node:events'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -226,6 +227,72 @@ test.serial(
     const task = asyncTaskAbortProbeAfter(controller.signal, () =>
       controller.abort(),
     )
+    await t.throwsAsync(settledWithin(task), {
+      name: 'AbortError',
+      message: 'AbortError',
+    })
+  },
+)
+
+// `node-abort-controller` calls listeners through an internal `EventEmitter`, so their `this` is
+// the emitter and only the event's `target` is the signal.
+test.serial(
+  'an AsyncTask is cancelled by a signal that calls its listeners with another receiver',
+  async (t) => {
+    const emitter = new EventEmitter()
+    const signal = {
+      aborted: false,
+      addEventListener: (type: string, listener: () => void) =>
+        emitter.on(type, listener),
+    }
+    const abort = () => {
+      signal.aborted = true
+      emitter.emit('abort', { type: 'abort', target: signal })
+    }
+    const task = asyncTaskAbortProbeAfter(
+      signal as unknown as AbortSignal,
+      abort,
+    )
+    await t.throwsAsync(settledWithin(task), {
+      name: 'AbortError',
+      message: 'AbortError',
+    })
+  },
+)
+
+// Every conversion checks if the listener is registered. A second listener would run each
+// `on_abort` callback twice.
+test.serial('conversions of one signal share one abort listener', (t) => {
+  const controller = new AbortController()
+  const before = abortSignalOnAbortCalls()
+  for (let i = 0; i < 3; i++) {
+    abortSignalCountOnAbort(controller.signal)
+  }
+  t.is(getEventListeners(controller.signal, 'abort').length, 1)
+  controller.abort()
+  t.is(abortSignalOnAbortCalls(), before + 3)
+})
+
+// A signal whose listener could not be added must not be taken for one that already has it: its
+// tasks could never be cancelled.
+test.serial(
+  'a signal whose addEventListener failed can still cancel a later AsyncTask',
+  async (t) => {
+    const controller = new AbortController()
+    const { signal } = controller
+    Object.defineProperty(signal, 'addEventListener', {
+      configurable: true,
+      value: () => {
+        throw new Error('addEventListener failed')
+      },
+    })
+    for (let i = 0; i < 2; i++) {
+      t.throws(() => asyncTaskAbortProbe(signal, false), {
+        message: 'addEventListener failed',
+      })
+    }
+    Reflect.deleteProperty(signal, 'addEventListener')
+    const task = asyncTaskAbortProbeAfter(signal, () => controller.abort())
     await t.throwsAsync(settledWithin(task), {
       name: 'AbortError',
       message: 'AbortError',
