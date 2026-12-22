@@ -2,6 +2,7 @@ import { Buffer } from 'node:buffer'
 import { exec, spawnSync } from 'node:child_process'
 import { join, dirname } from 'node:path'
 import { fileURLToPath, parse as parseLegacyUrl } from 'node:url'
+import { getEventListeners } from 'node:events'
 import { createReadStream } from 'node:fs'
 import { readFile as nodeReadFile } from 'node:fs/promises'
 import { Readable } from 'node:stream'
@@ -2730,17 +2731,22 @@ AbortSignalTest('class instance is rejected as AbortSignal', (t) => {
   t.is(notASignal.name, 'rex')
 })
 
-// The onabort handler is an extractable function value; calling it with a
+// The abort listener is an extractable function value; calling it with a
 // foreign receiver must be rejected instead of casting the receiver's wrap
 // payload to the AbortSignal stack.
-AbortSignalTest('stolen onabort rejects a foreign receiver', async (t) => {
-  const ctrl = new AbortController()
-  await withAbortController(1, 2, ctrl.signal)
-  const stolen = ctrl.signal.onabort as unknown as () => void
-  t.throws(() => stolen.call(new Animal(Kind.Cat, 'felix')), {
-    message: 'Value is not an AbortSignal',
-  })
-})
+AbortSignalTest(
+  'stolen abort listener rejects a foreign receiver',
+  async (t) => {
+    const ctrl = new AbortController()
+    await withAbortController(1, 2, ctrl.signal)
+    const [stolen] = getEventListeners(ctrl.signal, 'abort') as Array<
+      () => void
+    >
+    t.throws(() => stolen.call(new Animal(Kind.Cat, 'felix')), {
+      message: 'Value is not an AbortSignal',
+    })
+  },
+)
 
 AbortSignalTest('two tasks can share one AbortSignal', async (t) => {
   const ctrl = new AbortController()

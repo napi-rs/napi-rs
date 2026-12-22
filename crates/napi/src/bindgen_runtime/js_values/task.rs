@@ -9,8 +9,10 @@ use std::{cell::Cell, panic::UnwindSafe};
 
 use crate::{
   async_work,
-  bindgen_prelude::{FromNapiValue, JsObjectValue, ToNapiValue, TypeName, Unknown},
-  check_status, sys, Env, Error, JsError, JsValue, ScopedTask, Status, Value, ValueType,
+  bindgen_prelude::{
+    FnArgs, FromNapiValue, Function, JsObjectValue, ToNapiValue, TypeName, Unknown,
+  },
+  check_status, sys, type_of, Env, Error, JsError, JsValue, ScopedTask, Status, Value, ValueType,
 };
 
 use super::Object;
@@ -54,6 +56,8 @@ impl<T: for<'task> ScopedTask<'task>> AsyncTask<T> {
 }
 
 type AbortCallback = Rc<RefCell<Vec<Box<dyn Fn()>>>>;
+/// Arguments of `signal.addEventListener('abort', listener)`.
+type AddEventListenerArgs<'env> = FnArgs<(&'env str, Function<'env, (), Unknown<'env>>)>;
 
 /// <https://developer.mozilla.org/zh-CN/docs/Web/API/AbortController>
 pub struct AbortSignal {
@@ -80,8 +84,13 @@ impl AbortSignal {
 impl UnwindSafe for AbortSignal {}
 impl std::panic::RefUnwindSafe for AbortSignal {}
 
-#[repr(transparent)]
-struct AbortSignalStack(Vec<AbortSignal>);
+/// What a conversion wraps onto the JavaScript signal.
+struct AbortSignalStack {
+  /// One entry per conversion of the signal.
+  entries: Vec<AbortSignal>,
+  /// Whether `on_abort` listens on the signal. One listener serves every entry.
+  listening: bool,
+}
 
 /// Registry of live `AbortSignalStack` allocations. `napi_unwrap` and
 /// `napi_remove_wrap` return an untyped payload pointer, so before casting a
@@ -108,9 +117,35 @@ fn is_registered_stack(ptr: *const AbortSignalStack) -> bool {
     .contains(&(ptr as usize))
 }
 
+/// The stack that a conversion by this addon binary wrapped onto `value`, if there is one.
+fn wrapped_stack(env: sys::napi_env, value: sys::napi_value) -> Option<*mut AbortSignalStack> {
+  let mut stack = ptr::null_mut();
+  let status = unsafe { sys::napi_unwrap(env, value, &mut stack) };
+  if status != sys::Status::napi_ok || stack.is_null() || !is_registered_stack(stack.cast()) {
+    return None;
+  }
+  Some(stack.cast())
+}
+
+/// Listens with `addEventListener` rather than assigning `onabort`, so an `onabort` handler set
+/// by the caller keeps working. The listener stays registered, so a synthetic `abort` event can't
+/// remove it; `on_abort` ignores events while the signal hasn't aborted.
+fn listen_for_abort(env: &Env, signal: Object) -> crate::Result<()> {
+  let add_event_listener: Function<AddEventListenerArgs, Unknown> =
+    signal.get_named_property("addEventListener")?;
+  add_event_listener.apply(
+    signal,
+    FnArgs::from((
+      "abort",
+      env.create_function::<(), Unknown>("onabort", on_abort)?,
+    )),
+  )?;
+  Ok(())
+}
+
 impl FromNapiValue for AbortSignal {
   unsafe fn from_napi_value(env: sys::napi_env, napi_val: sys::napi_value) -> crate::Result<Self> {
-    let mut signal = Object(
+    let signal = Object(
       Value {
         env,
         value: napi_val,
@@ -145,17 +180,19 @@ impl FromNapiValue for AbortSignal {
     //   allocator and ABI boundaries that Rust does not stabilize.
     let mut maybe_stack = ptr::null_mut();
     let unwrap_status = unsafe { sys::napi_unwrap(env, signal.0.value, &mut maybe_stack) };
-    if unwrap_status == sys::Status::napi_ok {
-      if !is_registered_stack(maybe_stack.cast()) {
+    let stack_ptr: *mut AbortSignalStack = if unwrap_status == sys::Status::napi_ok {
+      if maybe_stack.is_null() || !is_registered_stack(maybe_stack.cast()) {
         return Err(Error::new(
           Status::InvalidArg,
           "Value is not an AbortSignal".to_owned(),
         ));
       }
-      let stack = unsafe { &mut *maybe_stack.cast::<AbortSignalStack>() };
-      stack.0.push(abort_signal);
+      maybe_stack.cast()
     } else {
-      let stack_ptr = Box::into_raw(Box::new(AbortSignalStack(vec![abort_signal])));
+      let stack_ptr = Box::into_raw(Box::new(AbortSignalStack {
+        entries: vec![],
+        listening: false,
+      }));
       let wrap_status = unsafe {
         sys::napi_wrap(
           env,
@@ -169,23 +206,38 @@ impl FromNapiValue for AbortSignal {
       if wrap_status != sys::Status::napi_ok {
         // The finalizer will never run; reclaim the box here.
         drop(unsafe { Box::from_raw(stack_ptr) });
+        return Err(Error::new(
+          Status::from(wrap_status),
+          "Wrap AbortSignal failed".to_owned(),
+        ));
       }
-      check_status!(wrap_status, "Wrap AbortSignal failed")?;
       register_stack(stack_ptr);
+      stack_ptr
+    };
+    // `addEventListener` can be missing or throw. The signal stays wrapped then, so record that
+    // nothing listens yet: the next conversion tries again instead of returning a signal that can
+    // never cancel its task.
+    // SAFETY: `napi_val` keeps the signal alive, and the signal owns the stack. No reference into
+    // the stack is held while `listen_for_abort` runs JavaScript, which can convert this signal
+    // again.
+    if unsafe { !(*stack_ptr).listening } {
+      unsafe { (*stack_ptr).listening = true };
+      if let Err(err) = listen_for_abort(&js_env, signal) {
+        unsafe { (*stack_ptr).listening = false };
+        return Err(err);
+      }
     }
     // An already-aborted signal never fires `abort` again, so mark the task cancelled immediately.
+    // The listener has nothing to do for it then, so it needs no entry.
     if signal
       .get_named_property_unchecked::<Unknown>("aborted")?
       .coerce_to_bool()?
     {
       aborted.set(true);
       task_status.set(2);
+    } else {
+      unsafe { &mut *stack_ptr }.entries.push(abort_signal);
     }
-    signal.set_named_property(
-      "onabort",
-      js_env.create_function::<(), Unknown>("onabort", on_abort)?,
-    )?;
-
     Ok(AbortSignal {
       raw_work: async_work_inner,
       status: task_status,
@@ -214,47 +266,80 @@ fn on_abort_impl(
   callback_info: sys::napi_callback_info,
 ) -> Result<sys::napi_value, Error> {
   let mut this = ptr::null_mut();
+  let mut event = ptr::null_mut();
+  let mut argc = 1;
   unsafe {
     check_status!(
       sys::napi_get_cb_info(
         env,
         callback_info,
-        &mut 0,
-        ptr::null_mut(),
+        &mut argc,
+        &mut event,
         &mut this,
         ptr::null_mut(),
       ),
       "Get callback info in AbortController abort callback failed"
     )?;
-    let mut async_task = ptr::null_mut();
-    check_status!(
-      sys::napi_unwrap(env, this, &mut async_task),
-      "Unwrap async_task from AbortSignal failed"
-    )?;
-    // `onabort` is an ordinary extractable function value: it can be stolen
-    // and called with an arbitrary receiver. Only receivers whose payload this
-    // addon binary registered are genuine AbortSignal stacks.
-    if !is_registered_stack(async_task.cast()) {
+    // The listener is an ordinary function value: it can be extracted and called with an arbitrary
+    // receiver and event. Only values whose payload this addon binary registered are genuine
+    // AbortSignal stacks.
+    let mut signal = this;
+    let mut stack = wrapped_stack(env, signal);
+    if stack.is_none() && type_of!(env, event)? == ValueType::Object {
+      // Some `AbortController` polyfills, like `node-abort-controller`, call listeners with their
+      // internal event emitter as `this`. The signal is the event's target there.
+      signal = Object::from_raw(env, event)
+        .get_named_property_unchecked::<Unknown>("target")?
+        .0
+        .value;
+      stack = wrapped_stack(env, signal);
+    }
+    let Some(stack) = stack else {
       return Err(Error::new(
         Status::InvalidArg,
         "Value is not an AbortSignal".to_owned(),
       ));
+    };
+    // A synthetic `abort` event, as from `signal.dispatchEvent(new Event('abort'))`, must not
+    // cancel anything while the signal itself hasn't aborted.
+    let signal = Object(
+      Value {
+        env,
+        value: signal,
+        value_type: ValueType::Object,
+      },
+      PhantomData,
+    );
+    if !signal
+      .get_named_property_unchecked::<Unknown>("aborted")?
+      .coerce_to_bool()?
+    {
+      let mut undefined = ptr::null_mut();
+      check_status!(
+        sys::napi_get_undefined(env, &mut undefined),
+        "Get undefined in AbortSignal::on_abort callback failed"
+      )?;
+      return Ok(undefined);
     }
-    let abort_controller_stack = &*(async_task as *const AbortSignalStack);
+    // The signal aborts only once, so its entries are done after this. Take them out of the stack
+    // before any callback runs: a callback can run JavaScript that converts this signal again,
+    // which pushes onto the stack. A repeated `abort` event finds no callback to run twice.
+    let entries = std::mem::take(&mut (*stack).entries);
     // Mark every entry aborted before any callback runs: a callback can register on another
     // entry of the same signal, and that registration must run at once too.
-    for abort_controller in abort_controller_stack.0.iter() {
+    for abort_controller in entries.iter() {
       abort_controller.aborted.set(true);
     }
-    for abort_controller in abort_controller_stack.0.iter() {
+    for abort_controller in entries.iter() {
       // call abort callback
       for cb in abort_controller.abort.borrow().iter() {
         cb();
       }
 
-      // This entry's task has completed, so there is nothing to cancel. Other tasks that share
-      // the signal still need their cancellation.
-      if abort_controller.status.get() == 1 {
+      // This entry's task has completed or is already cancelled, so there is nothing to cancel.
+      // Cancelling a work again while its completion callback runs would complete it twice. Other
+      // tasks that share the signal still need their cancellation.
+      if abort_controller.status.get() != 0 {
         continue;
       }
       let raw_async_work = abort_controller.raw_work.get();

@@ -1051,6 +1051,7 @@ module.exports.UnwrapForgerySurface = nativeBinding.UnwrapForgerySurface
 module.exports.UseNullableClass = nativeBinding.UseNullableClass
 module.exports.WellKnownSymbolClass = nativeBinding.WellKnownSymbolClass
 module.exports.Width = nativeBinding.Width
+module.exports.abortSignalCallOnAbort = nativeBinding.abortSignalCallOnAbort
 module.exports.abortSignalCountOnAbort = nativeBinding.abortSignalCountOnAbort
 module.exports.abortSignalNestedOnAbort = nativeBinding.abortSignalNestedOnAbort
 module.exports.abortSignalNestedOnAbortState = nativeBinding.abortSignalNestedOnAbortState
