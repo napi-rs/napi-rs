@@ -1,3 +1,9 @@
+import {
+  canInstantiate,
+  instantiateNapiModuleSyncWith,
+  instantiateNapiModuleWith,
+} from './emnapi-instantiate.js'
+
 // One emnapi copy is a pair: an `@emnapi/core` and the `@emnapi/runtime` of
 // the same version, resolved from the same place. A core must only run with
 // a context from its own pair's runtime. The two generations pass different
@@ -109,8 +115,7 @@ function resolvePair(b, anchor, runtime) {
     }
     const core = anchorRequire('@emnapi/core')
     if (
-      typeof core.instantiateNapiModuleSync !== 'function' ||
-      typeof core.instantiateNapiModule !== 'function' ||
+      !canInstantiate(core) ||
       typeof core.MessageHandler !== 'function' ||
       typeof resolvedRuntime.createContext !== 'function' ||
       typeof resolvedRuntime.getDefaultContext !== 'function'
@@ -287,7 +292,7 @@ export function createPairedRuntime({
             )
           ) {
             const core = coreRequire('@emnapi/core')
-            if (typeof core.instantiateNapiModuleSync === 'function') {
+            if (canInstantiate(core)) {
               return internPair({ core, runtime, require: coreRequire })
             }
           }
@@ -522,7 +527,11 @@ export function createPairedRuntime({
 
   function instantiateNapiModuleSync(wasmInput, options) {
     const prepared = prepare(options)
-    return prepared.core.instantiateNapiModuleSync(wasmInput, prepared.options)
+    return instantiateNapiModuleSyncWith(
+      prepared.core,
+      wasmInput,
+      prepared.options,
+    )
   }
 
   function instantiateNapiModule(wasmInput, options) {
@@ -532,7 +541,7 @@ export function createPairedRuntime({
     } catch (error) {
       return Promise.reject(error)
     }
-    return prepared.core.instantiateNapiModule(wasmInput, prepared.options)
+    return instantiateNapiModuleWith(prepared.core, wasmInput, prepared.options)
   }
 
   function createContext(...args) {

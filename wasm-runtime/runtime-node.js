@@ -12,20 +12,21 @@ import {
   emnapiAsyncWorkPlugin,
   emnapiTSFNPlugin,
 } from './dist/emnapi-plugins.js'
+import { canInstantiate } from './emnapi-instantiate.js'
 
-function unwrapNamespace(ns, expectedExport) {
-  if (typeof ns[expectedExport] === 'function') {
+function unwrapNamespace(ns, isComplete) {
+  if (isComplete(ns)) {
     return ns
   }
   const fallback = ns['default']
   return fallback && typeof fallback === 'object' ? fallback : ns
 }
 
-const ownCore = unwrapNamespace(
-  emnapiCoreNamespace,
-  'instantiateNapiModuleSync',
+const ownCore = unwrapNamespace(emnapiCoreNamespace, canInstantiate)
+const ownRuntime = unwrapNamespace(
+  emnapiRuntimeNamespace,
+  (ns) => typeof ns.createContext === 'function',
 )
-const ownRuntime = unwrapNamespace(emnapiRuntimeNamespace, 'createContext')
 
 // A bundler that turns this file into CommonJS can leave `import.meta` empty
 // (esbuild `--format=cjs` does), and `createRequire(undefined)` throws while

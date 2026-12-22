@@ -5,10 +5,18 @@ import {
   emnapiAsyncWorkPlugin,
   emnapiTSFNPlugin,
 } from './dist/emnapi-plugins.js'
+import {
+  instantiateNapiModuleSyncWith,
+  instantiateNapiModuleWith,
+} from './emnapi-instantiate.js'
 
-const { instantiateNapiModuleSync, instantiateNapiModule, MessageHandler } =
-  emnapiCore
+const { MessageHandler } = emnapiCore
 const { createContext, getDefaultContext } = emnapiRuntime
+
+const instantiateNapiModule = (wasmInput, options) =>
+  instantiateNapiModuleWith(emnapiCore, wasmInput, options)
+const instantiateNapiModuleSync = (wasmInput, options) =>
+  instantiateNapiModuleSyncWith(emnapiCore, wasmInput, options)
 
 // Single-threaded (non-shared-memory) WASI builds link an emnapi archive
 // without the C async-work and threadsafe-function implementations (they are

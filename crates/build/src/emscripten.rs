@@ -190,7 +190,7 @@ const INIT_REGION_END: &str = "//#endregion src/emscripten/init.ts";
 /// `library_napi.js` without duplicate-identifier errors in Emscripten's JS
 /// library compiler.
 ///
-/// This matches the exact bundler output of emnapi 2.0.0-beta.2 .. beta.6.
+/// This matches the exact bundler output of emnapi 2.0.0-beta.2 .. rc.1.
 /// It returns an error when that output changes, so the build fails here
 /// instead of with a confusing emcc error.
 pub(crate) fn sanitize_emnapi_js_library(source: &str) -> Result<String, String> {
@@ -526,7 +526,7 @@ fn link_emnapi(out_dir: &Path) {
     println!("cargo::rerun-if-changed={}", src.display());
     let sanitized = prepare_sanitized_js_library(&src, out_dir, lib_name).unwrap_or_else(|e| {
       panic!(
-        "Failed to prepare {} from emnapi {emnapi_version}: {e}. napi-build was tested with emnapi 2.0.0-beta.2 to beta.6",
+        "Failed to prepare {} from emnapi {emnapi_version}: {e}. napi-build was tested with emnapi 2.0.0-beta.2 to rc.1",
         src.display()
       )
     });

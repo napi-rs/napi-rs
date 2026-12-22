@@ -10,13 +10,13 @@ Use matching versions of `@emnapi/core` and `@emnapi/runtime`:
   plugins option. Loading this package does not resolve the v2-only
   `@emnapi/core/plugins` export.
 - v2: the peer range is exactly `2.0.0-beta.2`, `2.0.0-beta.3`,
-  `2.0.0-beta.4`, `2.0.0-beta.5`, or `2.0.0-beta.6`, and this package bundles
-  the async-work and TSFN plugins from `2.0.0-beta.6`. They depend on private
-  core context fields (`2.0.0-beta.3` changed only the TSFN release order,
-  `2.0.0-beta.4` left the plugins unchanged, and `2.0.0-beta.5` added
-  `Context.abort()` checks and the context's pending-task scheduler, both used
-  only when the context has them). Two fields are missing from older cores, and
-  the bundled plugins add them:
+  `2.0.0-beta.4`, `2.0.0-beta.5`, `2.0.0-beta.6`, or `2.0.0-rc.1`, and this
+  package bundles the async-work and TSFN plugins from `2.0.0-rc.1`. They
+  depend on private core context fields (`2.0.0-beta.3` changed only the TSFN
+  release order, `2.0.0-beta.4` and `2.0.0-rc.1` left the plugins unchanged,
+  and `2.0.0-beta.5` added `Context.abort()` checks and the context's
+  pending-task scheduler, both used only when the context has them). Two fields
+  are missing from older cores, and the bundled plugins add them:
   - `2.0.0-beta.1` renamed the context field `napiModule` to `addonModule`, so
     bindings that pin a 2.0.0 alpha keep loading.
   - `2.0.0-beta.6` added `GET_HEAP_DATA_VIEW`, one cached `DataView` of wasm
@@ -25,6 +25,15 @@ Use matching versions of `@emnapi/core` and `@emnapi/runtime`:
 
   A later prerelease that changes the context again needs a new release of
   this package.
+
+`2.0.0-rc.1` replaced `instantiateNapiModule(Sync)` with
+`instantiateAddon(Sync)`, which returns the module as `addonModule` instead of
+`napiModule`. This package keeps exporting `instantiateNapiModule(Sync)` and
+returning `napiModule` with every supported core, so generated loaders and
+workers need no change. `MessageHandler` is the core's own class: from
+`2.0.0-rc.1` on it has `addonModule` but no `napiModule`, and `onLoad` must
+return an object with `addonModule`. With such a core, the result of
+`instantiateNapiModule(Sync)` has both names.
 
 The v2 peer range stays narrow on purpose. With an open range, npm can hoist a
 binding's 2.0.0 alpha core next to this package, and then v1 bindings that
