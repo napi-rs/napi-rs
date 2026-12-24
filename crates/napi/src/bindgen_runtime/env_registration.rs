@@ -311,7 +311,7 @@ fn new_registration(id: RegistrationId, env: sys::napi_env) -> EnvRegistration {
 
 /// The end of `env`'s teardown cancel budget: `budget` from the first call for `env`, kept in
 /// its registration record on this thread, so every env teardown hook of `env` shares it (see
-/// `TEARDOWN_CANCEL_BUDGET` in `tokio_runtime.rs`). The record is removed at the end of the
+/// `TEARDOWN_CANCEL_BUDGET` in `tokio_runtime/task_slot.rs`). The record is removed at the end of the
 /// env's teardown, so a new env at the same address starts a new budget. Without a record (it
 /// cannot be reached), `budget` from now: that hook waits on its own budget.
 #[cfg(all(

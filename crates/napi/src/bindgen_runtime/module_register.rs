@@ -947,7 +947,7 @@ extern "C" fn node_api_module_get_api_version_v1() -> i32 {
 /// configuration whose runtime the teardown actually drained; the latch extends it to the
 /// combined `async-runtime` + `tokio_rt` build, where the built-in runtime is typically never
 /// constructed and a post-barrier call would otherwise construct one. See
-/// `tokio_runtime::refuse_tokio_helper_during_wasm_env_disposal`.
+/// `tokio_runtime::built_in_tokio::refuse_tokio_helper_during_wasm_env_disposal`.
 ///
 /// Repeated calls are harmless — the loaders guard against them anyway, and the env cleanup hook
 /// that `Context.destroy()` runs later performs the same idempotent teardown.
@@ -1164,7 +1164,7 @@ fn wasm_env_cleanup_begin() -> u32 {
   // that calls the raw, synchronous `Context.destroy()` drains that queue with a null env and
   // discards it. Opening before the shutdown covers every cancellation it produces; draining in
   // `finish`, still inside the barrier, is what makes each of those rejections settle its
-  // promise directly. See `tokio_runtime::WASM_CANCEL_MAILBOX`.
+  // promise directly. See `tokio_runtime::wasm_disposal::WASM_CANCEL_MAILBOX`.
   #[cfg(feature = "async-runtime")]
   crate::tokio_runtime::open_wasm_cancel_mailbox();
   // Latch *before* the shutdown, and leave it latched after this returns: the drain that
@@ -1269,7 +1269,7 @@ fn unwind_abandoned_wasm_env_cleanup() -> std::result::Result<(), &'static CStr>
   }
   // Lower the barrier *first*, before anything below can produce a single cancellation. A
   // cancellation raised on this thread while the barrier is up is invoked on the spot
-  // (`tokio_runtime::park_cancel_for_js_thread`), and "on the spot" now means rejecting a
+  // (`tokio_runtime::wasm_disposal::park_cancel_for_js_thread`), and "on the spot" now means rejecting a
   // deferred whose environment is gone. With the barrier down, a cancellation from any thread
   // is parked in the still-open mailbox instead — and taken out of the way below.
   crate::js_values::reset_wasm_env_cleanup_barrier();
@@ -1390,7 +1390,7 @@ pub unsafe extern "C" fn napi_register_module_v1(
   // backend that already stopped, or hand it a raised barrier and a mailbox holding the previous
   // environment's cancellations. This runs before any module-init callback, so no addon code can
   // observe the half-unwound state in between — and before the latch release below, so the
-  // runtime stays refused for the whole of it (see `tokio_runtime::WASM_ENV_DISPOSING`).
+  // runtime stays refused for the whole of it (see `tokio_runtime::wasm_disposal::WASM_ENV_DISPOSING`).
   //
   // Two outcomes, neither of which joins: with no backend work pending it completes the
   // abandoned phase 2 and registration continues; with work still pending it cannot complete
@@ -1410,7 +1410,7 @@ pub unsafe extern "C" fn napi_register_module_v1(
   // against restart is over. This is the only release point, and the only one that is safe:
   // emnapi runs module registration on the main thread only, so a `wasm32-wasip1-threads` worker
   // sharing this linear memory can never reach it mid-disposal. See
-  // `tokio_runtime::WASM_ENV_DISPOSING`.
+  // `tokio_runtime::wasm_disposal::WASM_ENV_DISPOSING`.
   #[cfg(all(
     target_family = "wasm",
     any(feature = "tokio_rt", feature = "async-runtime"),

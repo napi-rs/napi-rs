@@ -573,7 +573,7 @@ struct DeferredHandle {
 /// that waits on the terminating worker itself (its `exit` event, its JavaScript thread, a
 /// threadsafe function of its env) never returns. Only the hook's waits (for a poll that runs on
 /// another thread, for the hand-off of an output) are bounded (see `TEARDOWN_CANCEL_BUDGET` in
-/// `tokio_runtime.rs`), not the drop.
+/// `tokio_runtime/task_slot.rs`), not the drop.
 #[cfg(not(target_family = "wasm"))]
 pub(crate) trait CancelOnTeardown: Send + Sync {
   fn cancel_on_teardown(&self, env: sys::napi_env);
