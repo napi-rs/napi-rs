@@ -6,6 +6,8 @@ use std::sync::RwLock;
 
 #[cfg(all(doc, not(target_family = "wasm")))]
 use super::abandon::queue_abandon;
+#[cfg(feature = "deferred_trace")]
+use super::trace::DeferredTrace;
 #[cfg(target_family = "wasm")]
 use super::wasm_barrier::release_pending_deferred_settle;
 #[cfg(doc)]
@@ -15,8 +17,6 @@ use super::FinalizeCallback;
 use super::{
   abandon::abandon_on_js_thread, ABANDONED_QUEUED, ABANDON_REJECTED, TASK_CANCELLED_ERROR,
 };
-#[cfg(feature = "deferred_trace")]
-use super::{exception_pending, trace::DeferredTrace};
 use crate::{bindgen_runtime::ToNapiValue, check_status, sys, Env, Error, Result};
 
 /// The rejection message of a promise whose user `JsDeferred` (`Env::create_deferred`) was
@@ -230,7 +230,7 @@ pub(super) fn settle_deferred<Data: ToNapiValue, Resolver: FnOnce(Env) -> Result
     .and_then(|res| unsafe { ToNapiValue::to_napi_value(env, res) });
   // The resolver or the conversion of its value may have thrown. No settling call succeeds while
   // that exception is pending: take it, and reject with it below, as an `AsyncTask` does.
-  let thrown = crate::async_work::take_pending_exception(env);
+  let thrown = crate::raw::take_pending_exception(env);
   let result = if thrown.is_some() {
     Err(Error::from_status(crate::Status::PendingException))
   } else {
@@ -272,7 +272,7 @@ pub(super) fn settle_deferred<Data: ToNapiValue, Resolver: FnOnce(Env) -> Result
   }) {
     // An exception pending now is not from building the rejection (the resolve call left it).
     #[cfg(feature = "deferred_trace")]
-    let pending_before_build = exception_pending(env);
+    let pending_before_build = crate::raw::exception_pending(env);
     #[cfg(feature = "deferred_trace")]
     let error = match (thrown, trace) {
       // As is: building an `Error` around it can throw again on wasm (see below).
@@ -306,7 +306,7 @@ pub(super) fn settle_deferred<Data: ToNapiValue, Resolver: FnOnce(Env) -> Result
     #[cfg(feature = "deferred_trace")]
     let error = match error {
       Err(err) if !resolve_attempted && !pending_before_build => {
-        crate::async_work::take_pending_exception(env).ok_or(err)
+        crate::raw::take_pending_exception(env).ok_or(err)
       }
       error => error,
     };
@@ -352,6 +352,6 @@ pub(super) fn settle_deferred<Data: ToNapiValue, Resolver: FnOnce(Env) -> Result
   if abandon_rejects {
     // Entered with no exception pending (see above), so one pending now came from the calls
     // above. Left pending, Node would report it as uncaught.
-    let _ = crate::async_work::take_pending_exception(env);
+    let _ = crate::raw::take_pending_exception(env);
   }
 }

@@ -91,6 +91,7 @@ mod host {
   use std::ptr;
   use std::sync::OnceLock;
 
+  use crate::raw::{named_property, take_pending_exception};
   use crate::sys;
 
   /// What `globalThis.process.versions` tells about the host.
@@ -119,7 +120,7 @@ mod host {
     }
     let verdict = versions_verdict(env);
     // Nothing was pending before, so anything pending now came from the reads above.
-    let threw = crate::async_work::promise::take_pending_exception(env).is_some();
+    let threw = take_pending_exception(env).is_some();
     unsafe { sys::napi_close_handle_scope(env, scope) };
     if threw {
       return Versions::Thenable;
@@ -161,18 +162,6 @@ mod host {
   ) -> Option<sys::napi_value> {
     let value = named_property(env, object, key)?;
     (value_type(env, value)? == sys::ValueType::napi_object).then_some(value)
-  }
-
-  fn named_property(
-    env: sys::napi_env,
-    object: sys::napi_value,
-    key: &CStr,
-  ) -> Option<sys::napi_value> {
-    let mut value = ptr::null_mut();
-    (unsafe { sys::napi_get_named_property(env, object, key.as_ptr(), &mut value) }
-      == sys::Status::napi_ok
-      && !value.is_null())
-    .then_some(value)
   }
 
   fn value_type(env: sys::napi_env, value: sys::napi_value) -> Option<sys::napi_valuetype> {

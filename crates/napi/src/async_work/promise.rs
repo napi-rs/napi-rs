@@ -138,6 +138,7 @@ use std::sync::atomic::Ordering;
 
 use super::settle_mode::SettleMode;
 use crate::bindgen_runtime::env_registration::{PromiseCache, RegistrationId};
+use crate::raw::{exception_pending, take_pending_exception};
 use crate::{check_status, sys, Error, Result, Status};
 
 mod counters;
@@ -260,13 +261,6 @@ impl PromiseSettler {
   }
 }
 
-/// Whether an exception is pending on `env`. `napi_is_exception_pending` has no
-/// `NAPI_PREAMBLE`. `false` when it cannot tell.
-fn exception_pending(env: sys::napi_env) -> bool {
-  let mut pending = false;
-  (unsafe { sys::napi_is_exception_pending(env, &mut pending) } == sys::Status::napi_ok) && pending
-}
-
 /// Creates the promise for one task, settled the way `env`'s [`SettleMode`] says: in deferred
 /// mode the returned settler keeps the deferred for the task's completion; in thenable mode the
 /// promise comes from the env's promise wrapper (or, without one, from a deferred settled right
@@ -305,22 +299,6 @@ pub(super) fn create(env: sys::napi_env) -> Result<(sys::napi_value, PromiseSett
         .map(|settler| (promise, PromiseSettler::Thenable(settler)))
     }
   }
-}
-
-/// Takes the exception pending on `env`, if any. Neither call has a `NAPI_PREAMBLE`.
-pub(crate) fn take_pending_exception(env: sys::napi_env) -> Option<sys::napi_value> {
-  let mut pending = false;
-  if unsafe { sys::napi_is_exception_pending(env, &mut pending) } != sys::Status::napi_ok
-    || !pending
-  {
-    return None;
-  }
-  let mut exception = ptr::null_mut();
-  if unsafe { sys::napi_get_and_clear_last_exception(env, &mut exception) } != sys::Status::napi_ok
-  {
-    return None;
-  }
-  Some(exception)
 }
 
 /// Settles `settler` with `settlement`, reporting whether the promise was settled.

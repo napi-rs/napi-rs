@@ -5,6 +5,7 @@ use super::{
   reference::{ErrorRef, ERROR_VALUE_KEY},
   Error,
 };
+use crate::raw::{data_property, take_pending_exception};
 use crate::{sys, Status, Unknown};
 
 /// How many `cause` links [`Error::from_unknown_without_coercion`] follows.
@@ -45,16 +46,11 @@ fn retain_value_without_coercion(value: Unknown<'_>) -> Option<std::sync::Arc<Er
     clear_pending_exception(env);
     return None;
   }
-  let properties = [sys::napi_property_descriptor {
-    utf8name: ERROR_VALUE_KEY.as_ptr().cast(),
-    name: ptr::null_mut(),
-    method: None,
-    getter: None,
-    setter: None,
-    value: value.0.value,
-    attributes: sys::PropertyAttributes::default,
-    data: ptr::null_mut(),
-  }];
+  let properties = [data_property(
+    ERROR_VALUE_KEY,
+    value.0.value,
+    sys::PropertyAttributes::default,
+  )];
   let status =
     unsafe { sys::napi_define_properties(env, holder, properties.len(), properties.as_ptr()) };
   if status != sys::Status::napi_ok {
@@ -236,16 +232,7 @@ fn probe_get_own_property_descriptor(
     return false;
   }
   let properties = [
-    sys::napi_property_descriptor {
-      utf8name: c"data".as_ptr().cast(),
-      name: ptr::null_mut(),
-      method: None,
-      getter: None,
-      setter: None,
-      value: sentinel,
-      attributes: sys::PropertyAttributes::default,
-      data: ptr::null_mut(),
-    },
+    data_property(c"data", sentinel, sys::PropertyAttributes::default),
     sys::napi_property_descriptor {
       utf8name: c"accessor".as_ptr().cast(),
       name: ptr::null_mut(),
@@ -441,26 +428,12 @@ pub(crate) fn cache_reflect_intrinsics_for_env(
     return;
   }
   let properties = [
-    sys::napi_property_descriptor {
-      utf8name: c"Reflect".as_ptr().cast(),
-      name: ptr::null_mut(),
-      method: None,
-      getter: None,
-      setter: None,
-      value: reflect,
-      attributes: sys::PropertyAttributes::default,
-      data: ptr::null_mut(),
-    },
-    sys::napi_property_descriptor {
-      utf8name: c"getOwnPropertyDescriptor".as_ptr().cast(),
-      name: ptr::null_mut(),
-      method: None,
-      getter: None,
-      setter: None,
-      value: get_own_property_descriptor,
-      attributes: sys::PropertyAttributes::default,
-      data: ptr::null_mut(),
-    },
+    data_property(c"Reflect", reflect, sys::PropertyAttributes::default),
+    data_property(
+      c"getOwnPropertyDescriptor",
+      get_own_property_descriptor,
+      sys::PropertyAttributes::default,
+    ),
   ];
   if unsafe { sys::napi_define_properties(env, holder, properties.len(), properties.as_ptr()) }
     != sys::Status::napi_ok
@@ -725,12 +698,5 @@ fn owned_string_without_coercion(env: sys::napi_env, value: sys::napi_value) -> 
 /// `get message()` must not become the reported error — but it must not hand a
 /// poisoned environment back to the caller either.
 fn clear_pending_exception(env: sys::napi_env) {
-  let mut is_pending = false;
-  if unsafe { sys::napi_is_exception_pending(env, &mut is_pending) } != sys::Status::napi_ok
-    || !is_pending
-  {
-    return;
-  }
-  let mut exception = ptr::null_mut();
-  let _ = unsafe { sys::napi_get_and_clear_last_exception(env, &mut exception) };
+  let _ = take_pending_exception(env);
 }

@@ -136,6 +136,7 @@ mod cleanup_env;
 mod env;
 mod error;
 mod js_values;
+mod raw;
 mod status;
 mod task;
 #[cfg(all(

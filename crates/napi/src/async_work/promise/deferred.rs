@@ -4,7 +4,8 @@ use std::ptr;
 use super::thenable::define_own_data_property;
 #[cfg(doc)]
 use super::SettleMode;
-use super::{exception_pending, take_pending_exception, Settlement};
+use super::Settlement;
+use crate::raw::{exception_pending, take_pending_exception};
 use crate::sys;
 
 /// The deferred of a promise settled at completion ([`SettleMode::Deferred`]). Dropping it

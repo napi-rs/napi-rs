@@ -8,7 +8,7 @@ use super::{
   class_identity, free_empty_class_placeholder, native_borrow, Env, MaybeTypeTag,
   NativeBorrowBarrier, ObjectFinalize, RefEntry, REFERENCE_MAP,
 };
-use crate::{check_status, sys, Error, JsError, Result, Status};
+use crate::{check_status, raw::exception_pending, sys, Error, JsError, Result, Status};
 
 /// Shared teardown for a wrapped `#[napi]` class instance, used by both the GC
 /// finalizer (`raw_finalize_unchecked`) and explicit disposal (`dispose_class_instance`).
@@ -152,12 +152,6 @@ pub(crate) struct DeferredDisposeBatch {
   first_err: Option<DeferredBatchError>,
 }
 
-fn is_exception_pending(env: sys::napi_env) -> bool {
-  let mut is_pending = false;
-  let status = unsafe { sys::napi_is_exception_pending(env, &mut is_pending) };
-  status == sys::Status::napi_ok && is_pending
-}
-
 impl DeferredDisposeBatch {
   pub(crate) fn new(throw_on_err: bool) -> Self {
     Self {
@@ -175,7 +169,7 @@ impl DeferredDisposeBatch {
       return;
     }
     let mut saved = None;
-    if is_exception_pending(env) {
+    if exception_pending(env) {
       let mut exc = ptr::null_mut();
       if unsafe { sys::napi_get_and_clear_last_exception(env, &mut exc) } != sys::Status::napi_ok {
         // Left in place: `env_keeps_pending_exception` reports it.
@@ -196,7 +190,7 @@ impl DeferredDisposeBatch {
     if matches!(self.first_env, Some((first, _)) if first == env) {
       return false;
     }
-    is_exception_pending(env)
+    exception_pending(env)
   }
 
   pub(crate) unsafe fn run(
@@ -221,11 +215,7 @@ impl DeferredDisposeBatch {
 
     let result = unsafe { finalize(env, ptr) };
 
-    if need_js_exception_isolation
-      && !had_preexisting
-      && !env.is_null()
-      && is_exception_pending(env)
-    {
+    if need_js_exception_isolation && !had_preexisting && !env.is_null() && exception_pending(env) {
       let mut exc = ptr::null_mut();
       if unsafe { sys::napi_get_and_clear_last_exception(env, &mut exc) } == sys::Status::napi_ok {
         if self.throw_on_err && self.first_err.is_none() {
@@ -251,7 +241,7 @@ impl DeferredDisposeBatch {
     }
     match self.first_err {
       Some(DeferredBatchError::JsException(env, exc)) => {
-        if !env.is_null() && !is_exception_pending(env) {
+        if !env.is_null() && !exception_pending(env) {
           unsafe { sys::napi_throw(env, exc) };
         }
       }

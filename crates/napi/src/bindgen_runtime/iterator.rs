@@ -1,7 +1,10 @@
 use std::ffi::{c_void, CStr};
 use std::ptr;
 
-use crate::{bindgen_runtime::Unknown, check_status, check_status_or_throw, sys, Env, JsError};
+use crate::{
+  bindgen_runtime::Unknown, check_status, check_status_or_throw, raw::data_property, sys, Env,
+  JsError,
+};
 
 use super::{FromNapiValue, ToNapiValue};
 
@@ -278,16 +281,11 @@ pub unsafe fn create_iterator<'a, T: ScopedGenerator<'a> + 'a>(
     "Create generator state failed"
   );
 
-  let properties = [sys::napi_property_descriptor {
-    utf8name: GENERATOR_STATE_KEY.as_ptr().cast(),
-    name: ptr::null_mut(),
-    method: None,
-    getter: None,
-    setter: None,
-    value: generator_state,
-    attributes: sys::PropertyAttributes::writable,
-    data: ptr::null_mut(),
-  }];
+  let properties = [data_property(
+    GENERATOR_STATE_KEY,
+    generator_state,
+    sys::PropertyAttributes::writable,
+  )];
 
   check_status_or_throw!(
     env,

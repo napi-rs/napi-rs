@@ -5,16 +5,23 @@ use super::counters::{RESOLVERS_RELEASED, WRAPPERS_COMPILED};
 use super::slots::{with_slots, Handle, Slot, SlotState};
 #[cfg(all(doc, feature = "napi4"))]
 use super::DetachedPromise;
+use super::Settlement;
 #[cfg(doc)]
 use super::{conclude, SettleMode};
-use super::{exception_pending, take_pending_exception, Settlement};
 use crate::bindgen_runtime::env_registration::PromiseWrapper;
+use crate::raw::{data_property, exception_pending, named_property, take_pending_exception};
 use crate::{check_status, sys, Error, Result, Status};
 
 /// Own property of the thenable that carries its [`Handle`].
 const HANDLE_KEY: &std::ffi::CStr = c"handle";
 /// Own property of a kept outcome's holder object.
 const VALUE_KEY: &std::ffi::CStr = c"value";
+
+/// All three attributes send Node to its `CreateDataProperty` fast path, which still defines an
+/// own property and never consults the prototype chain. Nothing else holds the object.
+const OWN_DATA: sys::napi_property_attributes = sys::PropertyAttributes::writable
+  | sys::PropertyAttributes::enumerable
+  | sys::PropertyAttributes::configurable;
 
 /// What [`ThenableSettler::settle`] found in its slot.
 enum Observed {
@@ -207,42 +214,11 @@ fn keep_outcome(
 pub(super) fn define_own_data_property(
   env: sys::napi_env,
   object: sys::napi_value,
-  key: &std::ffi::CStr,
+  key: &'static std::ffi::CStr,
   value: sys::napi_value,
 ) -> sys::napi_status {
-  let descriptor = data_property(key, value);
+  let descriptor = data_property(key, value, OWN_DATA);
   unsafe { sys::napi_define_properties(env, object, 1, &descriptor) }
-}
-
-fn data_property(key: &std::ffi::CStr, value: sys::napi_value) -> sys::napi_property_descriptor {
-  sys::napi_property_descriptor {
-    utf8name: key.as_ptr(),
-    name: ptr::null_mut(),
-    method: None,
-    getter: None,
-    setter: None,
-    value,
-    // All three attributes send Node to its `CreateDataProperty` fast path, which still defines
-    // an own property and never consults the prototype chain. Nothing else holds the object.
-    attributes: sys::PropertyAttributes::writable
-      | sys::PropertyAttributes::enumerable
-      | sys::PropertyAttributes::configurable,
-    data: ptr::null_mut(),
-  }
-}
-
-/// Reads `object[key]` where `key` is an own data property this module defined: no prototype
-/// lookup, no user code.
-fn own_data_property(
-  env: sys::napi_env,
-  object: sys::napi_value,
-  key: &std::ffi::CStr,
-) -> Option<sys::napi_value> {
-  let mut value = ptr::null_mut();
-  (unsafe { sys::napi_get_named_property(env, object, key.as_ptr(), &mut value) }
-    == sys::Status::napi_ok
-    && !value.is_null())
-  .then_some(value)
 }
 
 /// The thenable's `then`, shared by every task of an env. The promise's resolve job calls it
@@ -315,7 +291,8 @@ unsafe extern "C" fn thenable_then(
       == sys::Status::napi_ok
       && !holder_value.is_null()
     {
-      if let Some(value) = own_data_property(env, holder_value, VALUE_KEY) {
+      // An own data property of the holder: no prototype lookup, no user code.
+      if let Some(value) = named_property(env, holder_value, VALUE_KEY) {
         // A resolving function never throws; anything pending afterwards came from elsewhere
         // and propagates to the job, which ignores it once the promise is settled.
         call_with_undefined_this(env, argv[if fulfill { 0 } else { 1 }], value);
@@ -333,7 +310,8 @@ fn thenable_handle(env: sys::napi_env, thenable: sys::napi_value) -> Option<Hand
   {
     return None;
   }
-  let handle = own_data_property(env, thenable, HANDLE_KEY)?;
+  // An own data property of the thenable: no prototype lookup, no user code.
+  let handle = named_property(env, thenable, HANDLE_KEY)?;
   let mut number = 0.0;
   if unsafe { sys::napi_get_value_double(env, handle, &mut number) } != sys::Status::napi_ok {
     return None;
@@ -395,8 +373,8 @@ fn create_thenable(
     "Create promise thenable failed in async_work::run"
   )?;
   let properties = [
-    data_property(c"then", then),
-    data_property(HANDLE_KEY, number),
+    data_property(c"then", then, OWN_DATA),
+    data_property(HANDLE_KEY, number, OWN_DATA),
   ];
   check_status!(
     unsafe { sys::napi_define_properties(env, thenable, properties.len(), properties.as_ptr()) },

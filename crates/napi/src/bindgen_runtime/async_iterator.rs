@@ -5,7 +5,9 @@ use std::ptr;
 use super::iterator::{create_generator_method, run_generator_callback, GeneratorCall};
 use crate::{
   bindgen_runtime::{FromNapiValue, Object, ToNapiValue, Unknown},
-  check_status, check_status_or_throw, sys, Env, Value,
+  check_status, check_status_or_throw,
+  raw::data_property,
+  sys, Env, Value,
 };
 
 /// Hidden property name for storing the instance reference in async generators.
@@ -252,16 +254,11 @@ pub unsafe extern "C" fn symbol_async_generator<T: AsyncGenerator>(
   // Store as a hidden property on the generator object
   // Use napi_define_properties with default attributes (non-enumerable, non-writable, non-configurable)
   // to make this property truly hidden from user code
-  let properties = [sys::napi_property_descriptor {
-    utf8name: INSTANCE_REF_KEY.as_ptr().cast(),
-    name: ptr::null_mut(),
-    method: None,
-    getter: None,
-    setter: None,
-    value: ref_holder,
-    attributes: sys::PropertyAttributes::default,
-    data: ptr::null_mut(),
-  }];
+  let properties = [data_property(
+    INSTANCE_REF_KEY,
+    ref_holder,
+    sys::PropertyAttributes::default,
+  )];
 
   check_status_or_throw!(
     env,

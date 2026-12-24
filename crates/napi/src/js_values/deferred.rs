@@ -588,13 +588,13 @@ impl<Data: ToNapiValue, Resolver: FnOnce(Env) -> Result<Data>> JsDeferred<Data, 
           // settle. An exception already pending (left by the caller, or by the settle-time
           // callback of an earlier inline settle) is not this promise's: set it aside, so the
           // settle does not reject with it, and throw it again afterwards.
-          let foreign = crate::async_work::take_pending_exception(env);
+          let foreign = crate::raw::take_pending_exception(env);
           settle_deferred::<Data, Resolver>(env, data);
           if let Some(exception) = foreign {
             // `napi_throw` is refused while another exception is pending, so drop one the
             // settle left (its settle-time callback threw). The first exception wins, as it
             // would have if the settle had run with it pending.
-            let _ = crate::async_work::take_pending_exception(env);
+            let _ = crate::raw::take_pending_exception(env);
             unsafe { sys::napi_throw(env, exception) };
           }
           return;
@@ -634,14 +634,6 @@ impl<Data: ToNapiValue, Resolver: FnOnce(Env) -> Result<Data>> JsDeferred<Data, 
       "Call threadsafe function in JsDeferred failed"
     );
   }
-}
-
-/// Whether a JavaScript exception is pending on `env`. The call has no `NAPI_PREAMBLE`.
-#[cfg(any(not(target_family = "wasm"), feature = "deferred_trace"))]
-fn exception_pending(env: sys::napi_env) -> bool {
-  let mut pending = false;
-  let status = unsafe { sys::napi_is_exception_pending(env, &mut pending) };
-  status == sys::Status::napi_ok && pending
 }
 
 /// What a `JsDeferred` and each of its clones own, and the drop duty: the last one dropped with
@@ -777,7 +769,7 @@ impl Drop for DeferredInner {
     let on_owner = self.handle.owner_thread == std::thread::current().id();
     let origin = self.handle.origin.load(Ordering::Relaxed);
     let is_deferred = matches!(self.target, SettleTarget::Deferred(_));
-    let exception_pending = on_owner && is_deferred && exception_pending(env);
+    let exception_pending = on_owner && is_deferred && crate::raw::exception_pending(env);
     match abandon_action(on_owner, origin, is_deferred, exception_pending) {
       AbandonAction::Queue(reason) => {
         let status = unsafe { (self.abandon)(tsfn, self.target, trace, reason) };

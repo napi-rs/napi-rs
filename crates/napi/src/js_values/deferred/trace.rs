@@ -1,6 +1,6 @@
 use std::ptr;
 
-use crate::{check_status, sys, Env, Error, JsValue, Result};
+use crate::{check_status, raw::data_property, sys, Env, Error, JsValue, Result};
 
 /// A javascript error which keeps a stack trace
 /// to the original caller in an asynchronous context.
@@ -61,26 +61,13 @@ impl DeferredTrace {
       // enumerable); `code` gets the attributes an assignment gave it.
       let message = env.create_string(&err.reason)?;
       let code = env.create_string_from_std(format!("{}", err.status))?;
-      let own_data_property =
-        |name: &'static std::ffi::CStr, value: sys::napi_value, attributes| {
-          sys::napi_property_descriptor {
-            utf8name: name.as_ptr(),
-            name: ptr::null_mut(),
-            method: None,
-            getter: None,
-            setter: None,
-            value,
-            attributes,
-            data: ptr::null_mut(),
-          }
-        };
       let properties = [
-        own_data_property(
+        data_property(
           c"message",
           message.raw(),
           sys::PropertyAttributes::writable | sys::PropertyAttributes::configurable,
         ),
-        own_data_property(
+        data_property(
           c"code",
           code.raw(),
           sys::PropertyAttributes::writable
