@@ -3228,30 +3228,38 @@ test('capture reads lone surrogates without re-validating UTF-8', (t) => {
   }
 })
 
+const RETAINED_VALUES: [string, unknown][] = [
+  ['string', 'a primitive string'],
+  ['number', 42],
+  ['null', null],
+  ['undefined', undefined],
+  ['boolean', false],
+  ['bigint', 7n],
+  ['symbol', Symbol('marker')],
+  ['plain object', { tag: 'marker' }],
+  ['array', [1, 2, 3]],
+  ['function', function marker() {}],
+]
+const ANY_THROWN: [string, unknown][] = [
+  ...RETAINED_VALUES,
+  ['Error', new TypeError('a real error')],
+]
+
+function settle(promise: Promise<unknown>) {
+  return promise.then(
+    (value) => ({ rejected: false, value }),
+    (value: unknown) => ({ rejected: true, value }),
+  )
+}
+
 test.skipIf(noTokioAsync)(
   'a rejected promise settles JavaScript with the identical value',
   async (t) => {
     // The central claim: the value is retained, not coerced, so it comes back as
     // *itself*. Asserting the message is not enough — a synthesized `Error`
     // carrying the same message would pass that and fail this.
-    const rejections: [string, unknown][] = [
-      ['string', 'boom'],
-      ['number', 42],
-      ['null', null],
-      ['undefined', undefined],
-      ['boolean', false],
-      ['bigint', 7n],
-      ['symbol', Symbol('marker')],
-      ['plain object', { tag: 'marker' }],
-      ['array', [1, 2, 3]],
-      ['function', function marker() {}],
-      ['Error', new TypeError('a real error')],
-    ]
-    for (const [label, value] of rejections) {
-      const settled = await asyncPlus100(Promise.reject(value)).then(
-        (resolved) => ({ rejected: false, value: resolved as unknown }),
-        (reason: unknown) => ({ rejected: true, value: reason }),
-      )
+    for (const [label, value] of ANY_THROWN) {
+      const settled = await settle(asyncPlus100(Promise.reject(value)))
       t.true(settled.rejected, `${label} should reject`)
       t.is(settled.value, value, `${label} should reject with the same value`)
     }
@@ -3267,24 +3275,8 @@ test('an AsyncTask rejecting with a captured value settles with the identical va
   // Asserting the message is not enough — the bug this guards against
   // (`JsError::into_value`'s `napi_is_error` gate on the completion path)
   // produced a synthesized `Error` carrying the same reason.
-  const rejections: [string, unknown][] = [
-    ['string', 'boom'],
-    ['number', 42],
-    ['null', null],
-    ['undefined', undefined],
-    ['boolean', false],
-    ['bigint', 7n],
-    ['symbol', Symbol('marker')],
-    ['plain object', { tag: 'marker' }],
-    ['array', [1, 2, 3]],
-    ['function', function marker() {}],
-    ['Error', new TypeError('a real error')],
-  ]
-  for (const [label, value] of rejections) {
-    const settled = await asyncTaskRejectWithCapturedValue(value).then(
-      (resolved) => ({ rejected: false, value: resolved as unknown }),
-      (reason: unknown) => ({ rejected: true, value: reason }),
-    )
+  for (const [label, value] of ANY_THROWN) {
+    const settled = await settle(asyncTaskRejectWithCapturedValue(value))
     t.true(settled.rejected, `${label} should reject`)
     t.is(settled.value, value, `${label} should reject with the same value`)
   }
@@ -3371,11 +3363,10 @@ test.skipIf(noTokioAsync)(
     // reporting the failure as the callback's own status raised a fatal exception
     // for an error that had already been delivered.
     const thrown = 'a primitive string'
-    const settled = await tsfnThrowFromJs(() => {
-      throw thrown
-    }).then(
-      (resolved) => ({ rejected: false, value: resolved as unknown }),
-      (reason: unknown) => ({ rejected: true, value: reason }),
+    const settled = await settle(
+      tsfnThrowFromJs(() => {
+        throw thrown
+      }),
     )
     t.true(settled.rejected)
     t.is(settled.value, thrown)
@@ -3390,44 +3381,17 @@ test.skipIf(noTokioAsync)(
     // a synthesized `Error` carrying the same message would pass that and fail
     // this. `throw null` and `throw Symbol()` additionally used to leave a second
     // exception pending in the env (`napi_coerce_to_string` throws on a symbol).
-    const thrown: [string, unknown][] = [
-      ['string', 'a primitive string'],
-      ['number', 42],
-      ['null', null],
-      ['undefined', undefined],
-      ['boolean', false],
-      ['bigint', 7n],
-      ['symbol', Symbol('marker')],
-      ['plain object', { tag: 'marker' }],
-      ['array', [1, 2, 3]],
-      ['function', function marker() {}],
-      ['Error', new TypeError('a real error')],
-    ]
-    for (const [label, value] of thrown) {
-      const settled = await tsfnThrowFromJsCatchRecover(() => {
-        throw value
-      }).then(
-        (resolved) => ({ rejected: false, value: resolved as unknown }),
-        (reason: unknown) => ({ rejected: true, value: reason }),
+    for (const [label, value] of ANY_THROWN) {
+      const settled = await settle(
+        tsfnThrowFromJsCatchRecover(() => {
+          throw value
+        }),
       )
       t.true(settled.rejected, `${label} should reject`)
       t.is(settled.value, value, `${label} should reject with itself`)
     }
   },
 )
-
-const RETAINED_VALUES: [string, unknown][] = [
-  ['string', 'a primitive string'],
-  ['number', 42],
-  ['null', null],
-  ['undefined', undefined],
-  ['boolean', false],
-  ['bigint', 7n],
-  ['symbol', Symbol('marker')],
-  ['plain object', { tag: 'marker' }],
-  ['array', [1, 2, 3]],
-  ['function', function marker() {}],
-]
 
 test('Env::create_error never hands back a retained non-error value', (t) => {
   // `from_unknown_without_coercion` retains whatever JavaScript handed over,
