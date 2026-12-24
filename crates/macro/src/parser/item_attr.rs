@@ -1,8 +1,8 @@
-use napi_derive_backend::{BindgenResult, Diagnostic};
+use napi_derive_backend::BindgenResult;
 use proc_macro2::Span;
-use syn::parse::Parse;
+use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
-use syn::{Meta, PatType, Token};
+use syn::{Attribute, Meta, PatType, Token};
 
 /// This function does a few things:
 /// - parses the tokens for the given argument `p` to find the `#[napi(ts_arg_type = "MyType")]`
@@ -19,149 +19,79 @@ pub(super) fn find_ts_arg_type_and_remove_attribute(
   p: &mut PatType,
   ts_args_type: Option<&(&str, Span)>,
 ) -> BindgenResult<Option<String>> {
-  let mut ts_type_attr: Option<(usize, String)> = None;
-  for (idx, attr) in p.attrs.iter().enumerate() {
-    if attr.path().is_ident("napi") {
-      if let Some((ts_args_type, _)) = ts_args_type {
-        bail_span!(
-          attr,
-          "Found a 'ts_args_type'=\"{}\" override. Cannot use 'ts_arg_type' at the same time since they are mutually exclusive.",
-          ts_args_type
-        );
-      }
-
-      match &attr.meta {
-        syn::Meta::Path(_) | syn::Meta::NameValue(_) => {
-          bail_span!(
-            attr,
-            "Expects an assignment #[napi(ts_arg_type = \"MyType\")]"
-          )
-        }
-        syn::Meta::List(list) => {
-          let mut found = false;
-          list
-            .parse_args_with(|tokens: &syn::parse::ParseBuffer<'_>| {
-              // tokens:
-              // #[napi(xxx, xxx=xxx)]
-              //        ^^^^^^^^^^^^
-              let list = tokens.parse_terminated(Meta::parse, Token![,])?;
-
-              for meta in list {
-                if meta.path().is_ident("ts_arg_type") {
-                  match meta {
-                    Meta::Path(_) | Meta::List(_) => {
-                      return Err(syn::Error::new(
-                        meta.path().span(),
-                        "Expects an assignment (ts_arg_type = \"MyType\")",
-                      ));
-                    }
-                    Meta::NameValue(name_value) => match name_value.value {
-                      syn::Expr::Lit(syn::ExprLit {
-                        lit: syn::Lit::Str(str),
-                        ..
-                      }) => {
-                        let value = str.value();
-                        found = true;
-                        ts_type_attr = Some((idx, value));
-                      }
-                      _ => {
-                        return Err(syn::Error::new(
-                          name_value.value.span(),
-                          "Expects a string literal",
-                        ));
-                      }
-                    },
-                  }
-                }
-              }
-
-              Ok(())
-            })
-            .map_err(Diagnostic::from)?;
-
-          if !found {
-            bail_span!(attr, "Expects a 'ts_arg_type'");
-          }
-        }
-      }
+  if let Some((ts_args_type, _)) = ts_args_type {
+    if let Some(attr) = p.attrs.iter().find(|attr| attr.path().is_ident("napi")) {
+      bail_span!(
+        attr,
+        "Found a 'ts_args_type'=\"{}\" override. Cannot use 'ts_arg_type' at the same time since they are mutually exclusive.",
+        ts_args_type
+      );
     }
   }
-
-  if let Some((idx, value)) = ts_type_attr {
-    p.attrs.remove(idx);
-    Ok(Some(value))
-  } else {
-    Ok(None)
-  }
+  take_napi_str_attr(&mut p.attrs, "ts_arg_type", "MyType")
 }
 
 pub(super) fn find_enum_value_and_remove_attribute(
   v: &mut syn::Variant,
 ) -> BindgenResult<Option<String>> {
-  let mut name_attr: Option<(usize, String)> = None;
-  for (idx, attr) in v.attrs.iter().enumerate() {
-    if attr.path().is_ident("napi") {
-      match &attr.meta {
-        syn::Meta::Path(_) | syn::Meta::NameValue(_) => {
-          bail_span!(
-            attr,
-            "Expects an assignment #[napi(value = \"enum-variant-value\")]"
-          )
-        }
-        syn::Meta::List(list) => {
-          let mut found = false;
-          list
-            .parse_args_with(|tokens: &syn::parse::ParseBuffer<'_>| {
-              // tokens:
-              // #[napi(xxx, xxx=xxx)]
-              //        ^^^^^^^^^^^^
-              let list = tokens.parse_terminated(Meta::parse, Token![,])?;
+  take_napi_str_attr(&mut v.attrs, "value", "enum-variant-value")
+}
 
-              for meta in list {
-                if meta.path().is_ident("value") {
-                  match meta {
-                    Meta::Path(_) | Meta::List(_) => {
-                      return Err(syn::Error::new(
-                        meta.path().span(),
-                        "Expects an assignment (value = \"enum-variant-value\")",
-                      ));
-                    }
-                    Meta::NameValue(name_value) => match name_value.value {
-                      syn::Expr::Lit(syn::ExprLit {
-                        lit: syn::Lit::Str(str),
-                        ..
-                      }) => {
-                        let value = str.value();
-                        found = true;
-                        name_attr = Some((idx, value));
-                      }
-                      _ => {
-                        return Err(syn::Error::new(
-                          name_value.value.span(),
-                          "Expects a string literal",
-                        ));
-                      }
-                    },
-                  }
-                }
-              }
-
-              Ok(())
-            })
-            .map_err(Diagnostic::from)?;
-
-          if !found {
-            bail_span!(attr, "Expects a 'value'");
-          }
-        }
+/// Removes `#[napi(key = "...")]` from `attrs` and returns its string. `example` is the
+/// string shown in the error messages. Every `#[napi]` attribute must set `key`; the last one
+/// wins, and the others stay in `attrs`.
+fn take_napi_str_attr(
+  attrs: &mut Vec<Attribute>,
+  key: &str,
+  example: &str,
+) -> BindgenResult<Option<String>> {
+  let mut found_attr: Option<(usize, String)> = None;
+  for (idx, attr) in attrs.iter().enumerate() {
+    if !attr.path().is_ident("napi") {
+      continue;
+    }
+    let Meta::List(list) = &attr.meta else {
+      bail_span!(
+        attr,
+        "Expects an assignment #[napi({} = \"{}\")]",
+        key,
+        example
+      )
+    };
+    let mut value = None;
+    // tokens:
+    // #[napi(xxx, xxx=xxx)]
+    //        ^^^^^^^^^^^^
+    for meta in list.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)? {
+      if !meta.path().is_ident(key) {
+        continue;
       }
+      let Meta::NameValue(name_value) = meta else {
+        return Err(
+          syn::Error::new(
+            meta.path().span(),
+            format!("Expects an assignment ({key} = \"{example}\")"),
+          )
+          .into(),
+        );
+      };
+      let syn::Expr::Lit(syn::ExprLit {
+        lit: syn::Lit::Str(str),
+        ..
+      }) = name_value.value
+      else {
+        return Err(syn::Error::new(name_value.value.span(), "Expects a string literal").into());
+      };
+      value = Some(str.value());
+    }
+    match value {
+      Some(value) => found_attr = Some((idx, value)),
+      None => bail_span!(attr, "Expects a '{}'", key),
     }
   }
 
-  if let Some((idx, value)) = name_attr {
-    v.attrs.remove(idx);
-    Ok(Some(value))
-  } else {
-    Ok(None)
-  }
+  Ok(found_attr.map(|(idx, value)| {
+    attrs.remove(idx);
+    value
+  }))
 }
