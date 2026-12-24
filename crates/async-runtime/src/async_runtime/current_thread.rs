@@ -34,24 +34,19 @@ pub(super) struct CurrentThreadExecutor {
   task_dispatch: fn(u64) -> CurrentThreadHostDispatchResult,
   task_drivers: &'static CurrentThreadTaskDriverRegistry,
   metrics: Arc<RuntimeMetrics>,
-  // Deadlock detection. `threadless`: no second thread can EVER deliver a
-  // wake to a parked `block_on`, so a park decision with an
-  // empty queue and no pending wake token is a PROVABLE deadlock (panic
-  // immediately, no timing involved). `park_deadline`: on threaded builds,
-  // the optional bound for a park with zero runtime progress -- off unless
-  // configured, because a legitimately long park must never panic a
-  // production build.
+  // Deadlock detection. `threadless`: no second thread can EVER deliver a wake
+  // to a parked `block_on`, so a park decision with an empty queue and no
+  // pending wake token is a PROVABLE deadlock (panic immediately, no timing
+  // involved). `park_deadline`: on threaded builds, the optional bound for a
+  // park with zero runtime progress -- off unless configured, because a
+  // legitimately long park must never panic a production build.
   threadless: bool,
   park_deadline: Option<Duration>,
-  // HOST-driver timers currently armed on this runtime.
-  // On the THREADED CT flavor a pending entry is a future wake token -- the
-  // host event loop's timer callback -- so the deadline verdict treats a LIVE
-  // wait (deadline still in the future) as a legitimate park. On a THREADLESS
-  // build it is NOT a wake token (the host relay shares the parked thread and
-  // can never run); there the CERTAIN check only consults it to pick the
-  // timer-backed variant of the typed diagnostic. Shared with the `Sleep`
-  // futures minted for this executor (they insert at first poll and remove on
-  // completion/drop).
+  // HOST-driver timers armed on this runtime, shared with the `Sleep` futures
+  // minted for this executor (they insert at first poll and remove on
+  // completion/drop). On a THREADED build a LIVE entry vetoes the deadline
+  // verdict; on a THREADLESS build an entry only selects the timer-backed
+  // variant of the certain diagnostic. The module docs of `timer` explain both.
   pub(super) host_timers: Arc<HostTimerRegistry>,
   // The generation this executor serves, attached by its `RuntimeBackend`.
   // A runnable rejected after the queue closed still owns its
@@ -71,20 +66,17 @@ impl Drop for CurrentThreadExecutor {
 pub(super) struct CurrentThreadQueue {
   pub(super) closed: bool,
   pub(super) runnables: VecDeque<Runnable>,
-  /// Runnables the executor owes a cancellation: the work that was queued
-  /// when a terminal dispatch failure happened (moved here by
-  /// `cancel_work_after_host_dispatch_failure`), a schedule that arrived
-  /// while that transition held the executor closed, or a schedule that
-  /// arrived after shutdown closed the queue. Their `queued_runnables` debit
-  /// has already been taken. They are dropped only on clean stacks: by the
-  /// transition itself when it is not on a waker's stack, and otherwise by
-  /// `retire_rejected_work` at host entry points (a host turn, delivery
-  /// completion, driver unregistration, a drain request) outside `schedule`
-  /// and on the shutdown side (`begin_shutdown`, the generation's idle wait,
-  /// `wait_until_scheduler_idle`, the executor's destructor). Never on the
-  /// waker's stack: that waker may run while its producer holds a mutex
-  /// (`futures::Shared` wakes awaiters under its `wakers` lock) that the
-  /// rejected future's destructor re-locks. See `CurrentThreadScheduleScope`.
+  /// Runnables the executor owes a cancellation: queued when a terminal
+  /// dispatch failure happened (moved here by
+  /// `cancel_work_after_host_dispatch_failure`), scheduled while that
+  /// transition held the executor closed, or scheduled after shutdown closed
+  /// the queue. Their `queued_runnables` debit has already been taken. They are
+  /// dropped only on clean stacks: by the transition itself when it is on one,
+  /// otherwise by `retire_rejected_work` at host entry points outside
+  /// `schedule` and on the shutdown side. Never on a waker's stack: that waker
+  /// may run while its producer holds a mutex (`futures::Shared` wakes awaiters
+  /// under its `wakers` lock) that the rejected future's destructor re-locks.
+  /// See `CurrentThreadScheduleScope`.
   rejected: Vec<Runnable>,
   /// Blocking jobs queued when a terminal dispatch failure happened. Same
   /// contract as `rejected`: dropping a job destroys its closure and its
@@ -100,9 +92,8 @@ impl CurrentThreadExecutor {
   /// Force one blocking turn after this many consecutive runnable polls.
   #[cfg(napi_runtime_os_threads)]
   const RUNNABLE_FAIRNESS_QUANTUM: usize = 16;
-  /// How many retirement turns one waker-stack terminal failure may take --
-  /// the turns another thread's submissions can inflate. The one offer nothing
-  /// can inflate follows them; see `request_rejected_work_retirement`.
+  /// How many ordinary retirement turns one waker-stack terminal failure may
+  /// take; see `request_rejected_work_retirement`.
   pub(super) const REJECTED_WORK_RETIREMENT_ATTEMPTS: usize = 8;
 
   /// Test construction: the build's own [`THREADLESS_BUILD`], deadline off.
@@ -243,10 +234,8 @@ impl CurrentThreadExecutor {
     self.metrics.runnable_scheduled();
     {
       let mut queue = self.queue.lock_unpoisoned();
-      // Never drop a rejected runnable here: that destroys the future inline
-      // on the waker's thread, and a waker can be invoked while its producer
-      // holds a mutex that this future's destructor needs (`futures::Shared`
-      // wakes under its `wakers` lock and its clone re-locks it on drop).
+      // Never drop a rejected runnable here, on what may be a waker's stack;
+      // see `CurrentThreadQueue::rejected`.
       if queue.closed {
         // A wake can be in flight when shutdown starts: `async-task` marks
         // the task SCHEDULED before it invokes this closure, so the abort
@@ -357,24 +346,18 @@ impl CurrentThreadExecutor {
   /// Drive `future` to completion on this thread, draining queued runnables
   /// between polls. This loop OWNS its park site: the future is polled with
   /// this frame's own [`DriverParker`] as its waker, so the park DECISION can
-  /// inspect the wake token directly instead of handing it to
-  /// `futures::executor::block_on`'s opaque parker:
+  /// inspect the wake token. When the future is `Pending` and the queue is
+  /// empty:
   ///
-  ///   * `Pending` + queue empty + wake token pending: a self-waking future
-  ///     (the `PendThenReady` shape) -- consume the token and re-poll. NOT a
-  ///     park, NOT a deadlock; panic only at the park decision, never at
-  ///     Pending-return.
-  ///   * `Pending` + queue empty + NO token, threadless build: PROVABLE
-  ///     deadlock -- no other thread exists that could ever deliver the wake
-  ///     (the block_on-awaiting-JS class). Panic immediately with the typed
-  ///     [`BlockOnDeadlock`] diagnostic. A pending HOST timer is no
-  ///     rescue here: its `setTimeout` relay shares this very thread, so it
-  ///     can never fire while the park holds it -- it only selects the
-  ///     timer-backed variant of the same certain diagnostic.
-  ///   * `Pending` + queue empty + NO token, threaded build: park. When a
-  ///     `park_deadline` is armed, the park is bounded with progress-based
-  ///     reset (see [`park_with_deadline`]) and panics typed if a full
-  ///     window passes with zero runtime progress.
+  /// * wake token pending (a self-waking future): consume the token and
+  ///   re-poll. NOT a park, NOT a deadlock; panic only at the park decision,
+  ///   never at Pending-return.
+  /// * NO token, threadless build: PROVABLE deadlock -- no other thread exists
+  ///   that could ever deliver the wake (the block_on-awaiting-JS class). Panic
+  ///   immediately with the typed [`BlockOnDeadlock`] diagnostic.
+  /// * NO token, threaded build: park. An armed `park_deadline` bounds the park
+  ///   with progress-based reset (see [`park_with_deadline`]) and panics typed
+  ///   if a full window passes with zero runtime progress.
   pub(super) fn block_on(
     self: &Arc<Self>,
     mut future: Pin<&mut dyn Future<Output = ()>>,
@@ -432,17 +415,12 @@ impl CurrentThreadExecutor {
       if parker.consume_permit() {
         continue;
       }
-      // Threadless timer invariant: on a THREADLESS build even a pending
-      // HOST timer is NOT a wake-token source -- the host event loop's
-      // `setTimeout` relay can only run on the very thread that is about to
-      // park, so it can never fire while `block_on` holds it. EVERY threadless
-      // park at this decision is therefore provably dead; a pending timer only
-      // selects the more precise diagnostic. Falling through instead would hit
-      // `parker.park()`, which on the real target (wasm32-wasip1 no_threads
-      // std) is an untyped "condvar wait not supported" abort -- a diagnostics
-      // downgrade, never a rescue. (The deadline verdict's LIVE-wait veto
-      // below stays: it serves the THREADED CT flavor, where the host loop
-      // genuinely runs concurrently.)
+      // A THREADLESS park is provably dead even while a HOST timer is pending:
+      // the event loop's `setTimeout` relay can only run on the very thread
+      // that is about to park. The timer only selects the more precise
+      // diagnostic. Falling through to `parker.park()` is never a rescue: on
+      // the real target (wasm32-wasip1 no_threads std) it is an untyped
+      // "condvar wait not supported" abort.
       if self.threadless {
         if self.host_timers.has_pending() {
           std::panic::panic_any(BlockOnDeadlock::current_thread_certain_timer_backed());
@@ -457,20 +435,16 @@ impl CurrentThreadExecutor {
         Some(deadline) => match park_with_deadline(&parker, deadline, &self.metrics) {
           DeadlineParkOutcome::Woken => {}
           DeadlineParkOutcome::Expired(armed) => {
-            // EXPIRY DECISION (CurrentThread has no parked-driver registry):
-            // a wake can land in the instructions after the window
-            // closed, and the fingerprint read inside `park_with_deadline`
-            // is stale by now. Re-check both before declaring death; a hit
-            // means the park was healthy -- continue the loop (re-poll,
-            // drain, fresh full window on the next park). A LIVE host-timer
-            // wait also vetoes, re-checked LAST -- arming a host timer bumps
-            // no progress
-            // counter, so it is invisible to the fingerprint read: waiting
-            // out a host timer with zero progress is legitimate, its wake is
-            // scheduled on the host loop. `deadline` doubles as the grace
-            // for host firing lag; a timer past due by more than one full
-            // window without firing is the frozen-JS-loop signature this
-            // detection exists for, so it stops vetoing.
+            // EXPIRY DECISION (CurrentThread has no parked-driver registry): a
+            // wake can land in the instructions after the window closed, and
+            // the fingerprint read inside `park_with_deadline` is stale by now,
+            // so re-check both. A LIVE host-timer wait also vetoes, re-checked
+            // LAST: arming a host timer bumps no progress counter, and waiting
+            // it out with zero progress is legitimate. `deadline` doubles as
+            // the grace for host firing lag; a timer past due by more than one
+            // full window is the frozen-JS-loop signature this detection exists
+            // for, so it stops vetoing. A hit means the park was healthy:
+            // continue the loop, and the next park arms a fresh full window.
             if parker.consume_permit()
               || self.metrics.progress_fingerprint() != armed
               || self.host_timers.has_live_wait(deadline)
@@ -510,7 +484,7 @@ impl CurrentThreadExecutor {
       // the generation guard. Isolate user future destructors from shutdown.
       let _ = catch_unwind_contained(|| drop(runnable));
     }
-    // Rejected work (already unaccounted above) is cancelled by whichever
+    // Rejected work, whose debit is already taken, is cancelled by whichever
     // side takes it first: this one, or a host entry that got there earlier.
     #[cfg(napi_runtime_os_threads)]
     let (rejected, rejected_blocking) = rejected;
