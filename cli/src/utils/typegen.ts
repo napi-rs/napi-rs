@@ -69,6 +69,7 @@ interface TypeDefLine {
   asyncIterator?: [yieldType: string, returnType: string, nextType: string]
   js_doc?: string
   js_mod?: string
+  has_hidden_constructor?: boolean
   type_imports?: TypeImport[]
   /** `#[napi]` types `def` names by their path from the module root. */
   root_refs?: string[]
@@ -2584,6 +2585,35 @@ async function readIntermediateTypeFile(file: string) {
   })
 }
 
+function hasConstructorMember(def: string): boolean {
+  let inBlockComment = false
+  return def.split('\n').some((rawLine) => {
+    let line = rawLine.trim()
+    while (line) {
+      if (inBlockComment) {
+        const commentEnd = line.indexOf('*/')
+        if (commentEnd === -1) {
+          return false
+        }
+        inBlockComment = false
+        line = line.slice(commentEnd + 2).trimStart()
+      } else if (line.startsWith('//')) {
+        return false
+      } else if (line.startsWith('/*')) {
+        const commentEnd = line.indexOf('*/', 2)
+        if (commentEnd === -1) {
+          inBlockComment = true
+          return false
+        }
+        line = line.slice(commentEnd + 2).trimStart()
+      } else {
+        return line.startsWith('constructor(')
+      }
+    }
+    return false
+  })
+}
+
 function preprocessTypeDef(defs: TypeDefLine[]): Map<string, TypeDefLine[]> {
   const namespaceGrouped = new Map<string, TypeDefLine[]>()
   const classDefs = new Map<string, TypeDefLine>()
@@ -2609,6 +2639,9 @@ function preprocessTypeDef(defs: TypeDefLine[]): Map<string, TypeDefLine[]> {
       // merge `impl` into class definition
       const classDef = classDefs.get(classKey)
       if (classDef) {
+        if (def.has_hidden_constructor) {
+          classDef.has_hidden_constructor = true
+        }
         const asyncIterator = parseAsyncGeneratorImpl(def.def)
         if (asyncIterator) {
           classDef.asyncIterator = asyncIterator
@@ -2626,6 +2659,17 @@ function preprocessTypeDef(defs: TypeDefLine[]): Map<string, TypeDefLine[]> {
       }
     } else {
       group.push(def)
+    }
+  }
+
+  for (const classDef of classDefs.values()) {
+    if (
+      !classDef.has_hidden_constructor &&
+      !hasConstructorMember(classDef.def)
+    ) {
+      classDef.def = classDef.def
+        ? `protected constructor()\n${classDef.def}`
+        : 'protected constructor()'
     }
   }
 

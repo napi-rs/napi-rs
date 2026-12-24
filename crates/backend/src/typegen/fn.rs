@@ -130,6 +130,7 @@ impl ToTypeDef for NapiFn {
       def,
       js_mod: self.js_mod.to_owned(),
       js_doc: JSDoc::new(&self.comments),
+      has_hidden_constructor: false,
       type_refs: Default::default(),
     })
   }

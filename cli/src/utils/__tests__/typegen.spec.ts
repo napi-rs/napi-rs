@@ -124,12 +124,110 @@ test('simple type aliases stay on one line', async (t) => {
   t.false(/export type CustomU32 =\s*\n/.test(dts))
 })
 
-test('empty classes do not contain a blank body', async (t) => {
+test('empty classes get a protected constructor and no blank body', async (t) => {
   const { dts } = await processInlineTypeDef([
     { kind: 'struct', name: 'Blake2BKey', def: '' },
   ])
-  t.true(dts.includes('export declare class Blake2BKey {}'))
-  t.false(dts.includes('class Blake2BKey {\n\n}'))
+  t.true(
+    dts.includes(
+      'export declare class Blake2BKey {\n  protected constructor()\n}',
+    ),
+  )
+  t.false(dts.includes('class Blake2BKey {\n\n'))
+})
+
+test('a constructor from an impl stays public without a protected constructor', async (t) => {
+  const { dts } = await processInlineTypeDef([
+    { kind: 'struct', name: 'FromImpl', def: 'value: number' },
+    {
+      kind: 'impl',
+      name: 'FromImpl',
+      def: 'constructor(value: number)\nmethod(): void',
+    },
+  ])
+  t.true(dts.includes('constructor(value: number)'))
+  t.false(dts.includes('protected constructor()'))
+  t.is(dts.match(/constructor\(/g)?.length, 1)
+})
+
+test('a hidden constructor stays constructible without a constructor declaration', async (t) => {
+  const { dts } = await processInlineTypeDef([
+    { kind: 'struct', name: 'HiddenCtor', def: '' },
+    {
+      kind: 'impl',
+      name: 'HiddenCtor',
+      def: 'method(): void',
+      has_hidden_constructor: true,
+    },
+  ])
+  t.true(dts.includes('method(): void'))
+  t.false(dts.includes('protected constructor()'))
+  t.false(dts.includes('constructor('))
+})
+
+test('a constructor in a struct definition stays unchanged', async (t) => {
+  const { dts } = await processInlineTypeDef([
+    {
+      kind: 'struct',
+      name: 'FromStruct',
+      def: 'constructor(value: string)\nvalue: string',
+    },
+  ])
+  t.true(dts.includes('constructor(value: string)'))
+  t.false(dts.includes('protected constructor()'))
+  t.is(dts.match(/constructor\(/g)?.length, 1)
+})
+
+test('constructor mentions in comments do not count as constructors', async (t) => {
+  const { dts } = await processInlineTypeDef([
+    {
+      kind: 'struct',
+      name: 'Documented',
+      def: '/**\nconstructor(value) is internal.\n*/\nconstructorName(): string',
+    },
+    {
+      kind: 'struct',
+      name: 'LineCommented',
+      def: '// constructor(value: number)\nmethod(): void',
+    },
+    {
+      kind: 'struct',
+      name: 'BlockCommented',
+      def: '/* constructor(value: number) */ method(): void',
+    },
+    {
+      kind: 'struct',
+      name: 'InlineCommented',
+      def: '/* note */ constructor(value: number)',
+    },
+  ])
+  t.true(dts.includes('protected constructor()'))
+  t.true(dts.includes('constructor(value) is internal.'))
+  t.true(dts.includes('constructorName(): string'))
+  t.true(
+    dts.includes(
+      'class LineCommented {\n  protected constructor()\n  // constructor(value: number)\n  method(): void',
+    ),
+  )
+  t.true(
+    dts.includes(
+      'class BlockCommented {\n  protected constructor()\n  /* constructor(value: number) */ method(): void',
+    ),
+  )
+  t.true(
+    dts.includes(
+      'class InlineCommented {\n  /* note */ constructor(value: number)',
+    ),
+  )
+  t.false(dts.includes('class InlineCommented {\n  protected constructor()'))
+})
+
+test('an interface does not get a protected constructor', async (t) => {
+  const { dts } = await processInlineTypeDef([
+    { kind: 'interface', name: 'Options', def: 'value: number' },
+  ])
+  t.true(dts.includes('export interface Options'))
+  t.false(dts.includes('protected constructor()'))
 })
 
 test('nested namespaces export their root object once', async (t) => {

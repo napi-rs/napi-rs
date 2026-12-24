@@ -24,6 +24,7 @@ pub struct TypeDef {
   pub def: String,
   pub js_mod: Option<String>,
   pub js_doc: JSDoc,
+  pub has_hidden_constructor: bool,
   /// The `#[napi]` types this definition refers to, recorded while its type
   /// strings were built. See [`TypeRefs`].
   pub type_refs: TypeRefs,
@@ -451,10 +452,15 @@ impl Display for TypeDef {
     };
     let unresolved_refs = json_list("unresolved_refs", &self.type_refs.unresolved);
     let ts_override_names = json_list("ts_override_names", &self.type_refs.ts_override_names);
+    let has_hidden_constructor = if self.has_hidden_constructor {
+      ", \"has_hidden_constructor\": true"
+    } else {
+      ""
+    };
 
     write!(
       f,
-      r#"{{"kind": "{}", "name": "{}", "js_doc": "{}", "def": "{}"{}{}{}{}{}{}}}"#,
+      r#"{{"kind": "{}", "name": "{}", "js_doc": "{}", "def": "{}"{}{}{}{}{}{}{}}}"#,
       escape_json(&self.kind),
       escape_json(&self.name),
       escape_json(&self.js_doc.to_string()),
@@ -465,6 +471,7 @@ impl Display for TypeDef {
       root_refs,
       unresolved_refs,
       ts_override_names,
+      has_hidden_constructor,
     )
   }
 }
@@ -1269,6 +1276,7 @@ mod tests {
       def: "method(): \"value\"".to_owned(),
       js_mod: Some("namespace\\\"name".to_owned()),
       js_doc: JSDoc::new(["A \"quoted\" doc"]),
+      has_hidden_constructor: false,
       type_refs: TypeRefs {
         root: vec!["ns.\"Root\"".to_owned()],
         unresolved: vec!["Later\\".to_owned()],
@@ -1591,6 +1599,51 @@ mod tests {
       register_name: syn::Ident::new(name, proc_macro2::Span::call_site()),
       no_export: false,
     }
+  }
+
+  #[test]
+  fn impl_type_def_reports_only_hidden_constructors() {
+    let impl_def = |items| crate::NapiImpl {
+      name: syn::Ident::new("HiddenCtor", proc_macro2::Span::call_site()),
+      js_name: "HiddenCtor".to_owned(),
+      has_lifetime: false,
+      items,
+      task_output_type: None,
+      iterator_yield_type: None,
+      iterator_next_type: None,
+      iterator_return_type: None,
+      async_iterator_yield_type: None,
+      async_iterator_next_type: None,
+      async_iterator_return_type: None,
+      js_mod: None,
+      comments: vec![],
+      register_name: syn::Ident::new("HiddenCtor", proc_macro2::Span::call_site()),
+    };
+
+    let mut hidden_constructor = test_fn("new", "fn new()", &[]);
+    hidden_constructor.kind = crate::FnKind::Constructor;
+    hidden_constructor.skip_typescript = true;
+    let hidden_json = impl_def(vec![hidden_constructor])
+      .to_type_def()
+      .expect("type def")
+      .to_string();
+    assert!(hidden_json.contains(r#""has_hidden_constructor": true"#));
+
+    let mut visible_constructor = test_fn("new", "fn new()", &[]);
+    visible_constructor.kind = crate::FnKind::Constructor;
+    let visible_json = impl_def(vec![visible_constructor])
+      .to_type_def()
+      .expect("type def")
+      .to_string();
+    assert!(!visible_json.contains("has_hidden_constructor"));
+
+    let mut hidden_method = test_fn("method", "fn method()", &[]);
+    hidden_method.skip_typescript = true;
+    let hidden_method_json = impl_def(vec![hidden_method])
+      .to_type_def()
+      .expect("type def")
+      .to_string();
+    assert!(!hidden_method_json.contains("has_hidden_constructor"));
   }
 
   fn test_field(name: &str, ty: &str, ts_type: Option<&str>) -> crate::NapiStructField {
