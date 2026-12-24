@@ -464,55 +464,120 @@ fn current_thread_blocking_admission_rechecks_stop_under_lock() {
   shutdown.join().unwrap();
 }
 
+/// A claimant paused at the claim hook: it holds the blocking-admission lock
+/// until `release` gets a message.
 #[cfg(napi_runtime_os_threads)]
-#[test]
-fn current_thread_fifo_blocking_claim_rechecks_stop_under_lock() {
+struct PausedBlockingClaim {
+  job_ran: Arc<AtomicBool>,
+  release: std::sync::mpsc::Sender<()>,
+  claimed: std::sync::mpsc::Receiver<bool>,
+  claimant: std::thread::JoinHandle<()>,
+}
+
+/// Queues one blocking job and pauses a thread that claims it: from the FIFO, or
+/// as the exact dependency of `owner`, which then owns the blocking lane.
+#[cfg(napi_runtime_os_threads)]
+fn pause_blocking_claim(
+  executor: &Arc<CurrentThreadExecutor>,
+  id: BlockingJobId,
+  owner: Option<BlockingOwnerToken>,
+) -> PausedBlockingClaim {
   use std::sync::mpsc;
 
-  let executor = Arc::new(CurrentThreadExecutor::new(Arc::new(
-    RuntimeMetrics::default(),
-  )));
-  let ran = Arc::new(AtomicBool::new(false));
-  let job_ran = Arc::clone(&ran);
+  let job_ran = Arc::new(AtomicBool::new(false));
+  let ran = Arc::clone(&job_ran);
   {
     let mut state = executor.blocking_admission.state.lock_unpoisoned();
+    state.owner = owner;
     state.queue.push(QueuedBlocking {
-      id: BlockingJobId(u64::MAX - 71),
+      id,
       run: Box::new(move || {
-        job_ran.store(true, Ordering::SeqCst);
+        ran.store(true, Ordering::SeqCst);
       }),
     });
   }
 
   let (claim_locked_tx, claim_locked_rx) = mpsc::channel();
-  let (release_claim_tx, release_claim_rx) = mpsc::channel();
-  let (claim_result_tx, claim_result_rx) = mpsc::channel();
-  let claim_executor = Arc::clone(&executor);
+  let (release, release_claim_rx) = mpsc::channel();
+  let (claim_result_tx, claimed) = mpsc::channel();
+  let executor = Arc::clone(executor);
   let claimant = std::thread::spawn(move || {
+    let _owner = owner.map(|owner| executor.enter_blocking_owner(owner, false));
     pause_at(
       &CURRENT_THREAD_BLOCKING_CLAIM_TEST_HOOK,
       claim_locked_tx,
       release_claim_rx,
     );
-    claim_result_tx
-      .send(claim_executor.run_one_blocking())
-      .unwrap();
+    let claimed = if owner.is_some() {
+      let dependency = TaskDependency::new(u64::MAX, owner);
+      dependency.set_owned(BlockingDependency { job: id, owner });
+      executor.try_run_owned_blocking(&dependency)
+    } else {
+      executor.run_one_blocking()
+    };
+    claim_result_tx.send(claimed).unwrap();
   });
   claim_locked_rx
     .recv_timeout(Duration::from_secs(2))
-    .expect("the FIFO claimant must pause while holding the admission lock");
+    .expect("the claimant must pause while holding the admission lock");
+  PausedBlockingClaim {
+    job_ran,
+    release,
+    claimed,
+    claimant,
+  }
+}
+
+/// Publishes a terminal dispatch cancellation while a claimant holds the
+/// admission lock. The receiver reports when the cancellation has drained the queue.
+#[cfg(napi_runtime_os_threads)]
+fn cancel_behind_a_paused_claim(
+  executor: &Arc<CurrentThreadExecutor>,
+) -> (std::sync::mpsc::Receiver<()>, std::thread::JoinHandle<()>) {
+  use std::sync::mpsc;
+
+  let (published_tx, published_rx) = mpsc::channel();
+  let (done_tx, done_rx) = mpsc::channel();
+  let cancelling_executor = Arc::clone(executor);
+  let cancellation = std::thread::spawn(move || {
+    let cancelling = cancelling_executor
+      .begin_failed_dispatch_cancellation()
+      .expect("the test must publish terminal dispatch cancellation");
+    published_tx.send(()).unwrap();
+    cancelling_executor.cancel_work_after_host_dispatch_failure(cancelling);
+    done_tx.send(()).unwrap();
+  });
+  published_rx
+    .recv_timeout(Duration::from_secs(2))
+    .expect("terminal dispatch cancellation must publish before queue cancellation");
+  assert!(executor.cancelling_failed_dispatch.load(Ordering::Acquire));
+  assert!(
+    matches!(done_rx.try_recv(), Err(mpsc::TryRecvError::Empty)),
+    "terminal cancellation must wait for the blocking-admission lock"
+  );
+  (done_rx, cancellation)
+}
+
+#[cfg(napi_runtime_os_threads)]
+#[test]
+fn current_thread_fifo_blocking_claim_rechecks_stop_under_lock() {
+  let executor = Arc::new(CurrentThreadExecutor::new(Arc::new(
+    RuntimeMetrics::default(),
+  )));
+  let claim = pause_blocking_claim(&executor, BlockingJobId(u64::MAX - 71), None);
 
   executor.stop.begin_shutdown();
-  release_claim_tx.send(()).unwrap();
+  claim.release.send(()).unwrap();
   assert!(
-    !claim_result_rx
+    !claim
+      .claimed
       .recv_timeout(Duration::from_secs(2))
       .expect("the stopped FIFO claim must finish"),
     "stop publication must reject the queued FIFO claim"
   );
-  claimant.join().unwrap();
+  claim.claimant.join().unwrap();
   assert!(
-    !ran.load(Ordering::SeqCst),
+    !claim.job_ran.load(Ordering::SeqCst),
     "queued FIFO work must not start after stop publication"
   );
   assert!(
@@ -539,67 +604,17 @@ fn current_thread_fifo_blocking_claim_rechecks_stop_under_lock() {
 #[cfg(napi_runtime_os_threads)]
 #[test]
 fn current_thread_fifo_blocking_claim_rechecks_terminal_cancellation_under_lock() {
-  use std::sync::mpsc;
-
   let executor = Arc::new(CurrentThreadExecutor::new(Arc::new(
     RuntimeMetrics::default(),
   )));
-  let ran = Arc::new(AtomicBool::new(false));
-  let job_ran = Arc::clone(&ran);
-  {
-    let mut state = executor.blocking_admission.state.lock_unpoisoned();
-    state.queue.push(QueuedBlocking {
-      id: BlockingJobId(u64::MAX - 73),
-      run: Box::new(move || {
-        job_ran.store(true, Ordering::SeqCst);
-      }),
-    });
-  }
+  let claim = pause_blocking_claim(&executor, BlockingJobId(u64::MAX - 73), None);
 
-  let (claim_locked_tx, claim_locked_rx) = mpsc::channel();
-  let (release_claim_tx, release_claim_rx) = mpsc::channel();
-  let (claim_result_tx, claim_result_rx) = mpsc::channel();
-  let claim_executor = Arc::clone(&executor);
-  let claimant = std::thread::spawn(move || {
-    pause_at(
-      &CURRENT_THREAD_BLOCKING_CLAIM_TEST_HOOK,
-      claim_locked_tx,
-      release_claim_rx,
-    );
-    claim_result_tx
-      .send(claim_executor.run_one_blocking())
-      .unwrap();
-  });
-  claim_locked_rx
-    .recv_timeout(Duration::from_secs(2))
-    .expect("the FIFO claimant must pause while holding the admission lock");
+  let (cancellation_done_rx, cancellation) = cancel_behind_a_paused_claim(&executor);
 
-  let (cancellation_published_tx, cancellation_published_rx) = mpsc::channel();
-  let (cancellation_done_tx, cancellation_done_rx) = mpsc::channel();
-  let cancelling_executor = Arc::clone(&executor);
-  let cancellation = std::thread::spawn(move || {
-    let cancelling = cancelling_executor
-      .begin_failed_dispatch_cancellation()
-      .expect("the test must publish terminal dispatch cancellation");
-    cancellation_published_tx.send(()).unwrap();
-    cancelling_executor.cancel_work_after_host_dispatch_failure(cancelling);
-    cancellation_done_tx.send(()).unwrap();
-  });
-  cancellation_published_rx
-    .recv_timeout(Duration::from_secs(2))
-    .expect("terminal dispatch cancellation must publish before queue cancellation");
-  assert!(executor.cancelling_failed_dispatch.load(Ordering::Acquire));
+  claim.release.send(()).unwrap();
   assert!(
-    matches!(
-      cancellation_done_rx.try_recv(),
-      Err(mpsc::TryRecvError::Empty)
-    ),
-    "terminal cancellation must wait for the blocking-admission lock"
-  );
-
-  release_claim_tx.send(()).unwrap();
-  assert!(
-    !claim_result_rx
+    !claim
+      .claimed
       .recv_timeout(Duration::from_secs(2))
       .expect("the cancelled FIFO claim must finish"),
     "terminal cancellation publication must reject the queued FIFO claim"
@@ -607,11 +622,11 @@ fn current_thread_fifo_blocking_claim_rechecks_terminal_cancellation_under_lock(
   cancellation_done_rx
     .recv_timeout(Duration::from_secs(2))
     .expect("terminal cancellation must drain the rejected FIFO job");
-  claimant.join().unwrap();
+  claim.claimant.join().unwrap();
   cancellation.join().unwrap();
 
   assert!(
-    !ran.load(Ordering::SeqCst),
+    !claim.job_ran.load(Ordering::SeqCst),
     "terminally cancelled FIFO work must not start"
   );
   assert!(
@@ -629,62 +644,24 @@ fn current_thread_fifo_blocking_claim_rechecks_terminal_cancellation_under_lock(
 #[cfg(napi_runtime_os_threads)]
 #[test]
 fn current_thread_owned_blocking_claim_rechecks_stop_under_lock() {
-  use std::sync::mpsc;
-
   let executor = Arc::new(CurrentThreadExecutor::new(Arc::new(
     RuntimeMetrics::default(),
   )));
   let owner = executor.fresh_owner_token();
-  let job = BlockingJobId(u64::MAX - 72);
-  let ran = Arc::new(AtomicBool::new(false));
-  let job_ran = Arc::clone(&ran);
-  {
-    let mut state = executor.blocking_admission.state.lock_unpoisoned();
-    state.owner = Some(owner);
-    state.queue.push(QueuedBlocking {
-      id: job,
-      run: Box::new(move || {
-        job_ran.store(true, Ordering::SeqCst);
-      }),
-    });
-  }
-  let dependency = Arc::new(TaskDependency::new(u64::MAX, Some(owner)));
-  dependency.set_owned(BlockingDependency {
-    job,
-    owner: Some(owner),
-  });
-
-  let (claim_locked_tx, claim_locked_rx) = mpsc::channel();
-  let (release_claim_tx, release_claim_rx) = mpsc::channel();
-  let (claim_result_tx, claim_result_rx) = mpsc::channel();
-  let claim_executor = Arc::clone(&executor);
-  let claim_dependency = Arc::clone(&dependency);
-  let claimant = std::thread::spawn(move || {
-    let _owner = claim_executor.enter_blocking_owner(owner, false);
-    pause_at(
-      &CURRENT_THREAD_BLOCKING_CLAIM_TEST_HOOK,
-      claim_locked_tx,
-      release_claim_rx,
-    );
-    claim_result_tx
-      .send(claim_executor.try_run_owned_blocking(&claim_dependency))
-      .unwrap();
-  });
-  claim_locked_rx
-    .recv_timeout(Duration::from_secs(2))
-    .expect("the owner claimant must pause while holding the admission lock");
+  let claim = pause_blocking_claim(&executor, BlockingJobId(u64::MAX - 72), Some(owner));
 
   executor.stop.begin_shutdown();
-  release_claim_tx.send(()).unwrap();
+  claim.release.send(()).unwrap();
   assert!(
-    !claim_result_rx
+    !claim
+      .claimed
       .recv_timeout(Duration::from_secs(2))
       .expect("the stopped owner claim must finish"),
     "stop publication must reject the exact-owner claim"
   );
-  claimant.join().unwrap();
+  claim.claimant.join().unwrap();
   assert!(
-    !ran.load(Ordering::SeqCst),
+    !claim.job_ran.load(Ordering::SeqCst),
     "queued exact-owner work must not start after stop publication"
   );
   assert!(
@@ -712,77 +689,18 @@ fn current_thread_owned_blocking_claim_rechecks_stop_under_lock() {
 #[cfg(napi_runtime_os_threads)]
 #[test]
 fn current_thread_owned_blocking_claim_rechecks_terminal_cancellation_under_lock() {
-  use std::sync::mpsc;
-
   let executor = Arc::new(CurrentThreadExecutor::new(Arc::new(
     RuntimeMetrics::default(),
   )));
   let owner = executor.fresh_owner_token();
-  let job = BlockingJobId(u64::MAX - 74);
-  let ran = Arc::new(AtomicBool::new(false));
-  let job_ran = Arc::clone(&ran);
-  {
-    let mut state = executor.blocking_admission.state.lock_unpoisoned();
-    state.owner = Some(owner);
-    state.queue.push(QueuedBlocking {
-      id: job,
-      run: Box::new(move || {
-        job_ran.store(true, Ordering::SeqCst);
-      }),
-    });
-  }
-  let dependency = Arc::new(TaskDependency::new(u64::MAX, Some(owner)));
-  dependency.set_owned(BlockingDependency {
-    job,
-    owner: Some(owner),
-  });
+  let claim = pause_blocking_claim(&executor, BlockingJobId(u64::MAX - 74), Some(owner));
 
-  let (claim_locked_tx, claim_locked_rx) = mpsc::channel();
-  let (release_claim_tx, release_claim_rx) = mpsc::channel();
-  let (claim_result_tx, claim_result_rx) = mpsc::channel();
-  let claim_executor = Arc::clone(&executor);
-  let claim_dependency = Arc::clone(&dependency);
-  let claimant = std::thread::spawn(move || {
-    let _owner = claim_executor.enter_blocking_owner(owner, false);
-    pause_at(
-      &CURRENT_THREAD_BLOCKING_CLAIM_TEST_HOOK,
-      claim_locked_tx,
-      release_claim_rx,
-    );
-    claim_result_tx
-      .send(claim_executor.try_run_owned_blocking(&claim_dependency))
-      .unwrap();
-  });
-  claim_locked_rx
-    .recv_timeout(Duration::from_secs(2))
-    .expect("the owner claimant must pause while holding the admission lock");
+  let (cancellation_done_rx, cancellation) = cancel_behind_a_paused_claim(&executor);
 
-  let (cancellation_published_tx, cancellation_published_rx) = mpsc::channel();
-  let (cancellation_done_tx, cancellation_done_rx) = mpsc::channel();
-  let cancelling_executor = Arc::clone(&executor);
-  let cancellation = std::thread::spawn(move || {
-    let cancelling = cancelling_executor
-      .begin_failed_dispatch_cancellation()
-      .expect("the test must publish terminal dispatch cancellation");
-    cancellation_published_tx.send(()).unwrap();
-    cancelling_executor.cancel_work_after_host_dispatch_failure(cancelling);
-    cancellation_done_tx.send(()).unwrap();
-  });
-  cancellation_published_rx
-    .recv_timeout(Duration::from_secs(2))
-    .expect("terminal dispatch cancellation must publish before queue cancellation");
-  assert!(executor.cancelling_failed_dispatch.load(Ordering::Acquire));
+  claim.release.send(()).unwrap();
   assert!(
-    matches!(
-      cancellation_done_rx.try_recv(),
-      Err(mpsc::TryRecvError::Empty)
-    ),
-    "terminal cancellation must wait for the blocking-admission lock"
-  );
-
-  release_claim_tx.send(()).unwrap();
-  assert!(
-    !claim_result_rx
+    !claim
+      .claimed
       .recv_timeout(Duration::from_secs(2))
       .expect("the cancelled owner claim must finish"),
     "terminal cancellation publication must reject the exact-owner claim"
@@ -790,11 +708,11 @@ fn current_thread_owned_blocking_claim_rechecks_terminal_cancellation_under_lock
   cancellation_done_rx
     .recv_timeout(Duration::from_secs(2))
     .expect("terminal cancellation must drain the rejected exact-owner job");
-  claimant.join().unwrap();
+  claim.claimant.join().unwrap();
   cancellation.join().unwrap();
 
   assert!(
-    !ran.load(Ordering::SeqCst),
+    !claim.job_ran.load(Ordering::SeqCst),
     "terminally cancelled exact-owner work must not start"
   );
   assert!(
