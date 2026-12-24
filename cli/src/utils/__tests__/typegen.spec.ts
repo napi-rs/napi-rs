@@ -212,6 +212,85 @@ test('spaced and commented constructor declarations count as constructors', asyn
   t.false(dts.includes('protected constructor()'))
 })
 
+test('quoted constructor names count as constructors', async (t) => {
+  const { dts } = await processInlineTypeDef([
+    {
+      kind: 'struct',
+      name: 'DoubleQuotedConstructor',
+      def: '"constructor"()',
+    },
+    {
+      kind: 'struct',
+      name: 'SingleQuotedConstructor',
+      def: "'constructor'()",
+    },
+  ])
+  t.true(dts.includes('"constructor"()'))
+  t.true(dts.includes("'constructor'()"))
+  t.false(dts.includes('protected constructor()'))
+})
+
+test('line-comment trivia after constructor counts as constructor trivia', async (t) => {
+  const { dts } = await processInlineTypeDef([
+    {
+      kind: 'struct',
+      name: 'LineCommentConstructor',
+      def: 'constructor // note\n(a: string)',
+    },
+  ])
+  t.true(dts.includes('constructor // note\n  (a: string)'))
+  t.false(dts.includes('protected constructor()'))
+})
+
+test('block-comment trivia after a modifier counts as constructor trivia', async (t) => {
+  const { dts } = await processInlineTypeDef([
+    {
+      kind: 'struct',
+      name: 'ModifierCommentConstructor',
+      def: 'public /* note */ constructor(a: string)',
+    },
+  ])
+  t.true(dts.includes('public /* note */ constructor(a: string)'))
+  t.false(dts.includes('protected constructor()'))
+})
+
+test('many line-comment segments without an opening parenthesis finish quickly', async (t) => {
+  const comment = Array.from({ length: 40 }, (_, index) => `a${index}`).join(
+    '//',
+  )
+  const start = Date.now()
+  const { dts } = await processInlineTypeDef([
+    {
+      kind: 'struct',
+      name: 'ManyLineCommentSegments',
+      def: `constructor //${comment}`,
+    },
+  ])
+  const elapsed = Date.now() - start
+
+  t.log(`constructor line-comment scan completed in ${elapsed}ms`)
+  t.true(elapsed < 5_000)
+  t.true(dts.includes('protected constructor()'))
+})
+
+test('similar and nested constructor names do not count as constructors', async (t) => {
+  const { dts } = await processInlineTypeDef([
+    {
+      kind: 'struct',
+      name: 'SimilarConstructor',
+      def: '"constructorX"()',
+    },
+    {
+      kind: 'struct',
+      name: 'NestedObjectConstructor',
+      def: 'method(): { constructor(): void }',
+    },
+  ])
+  t.true(dts.includes('"constructorX"()'))
+  t.true(dts.includes('method(): { constructor(): void }'))
+  t.is(dts.match(/protected constructor\(\)/g)?.length, 2)
+})
+
 test('a constructor after a semicolon counts as a constructor', async (t) => {
   const { dts } = await processInlineTypeDef([
     {

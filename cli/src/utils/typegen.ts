@@ -2596,6 +2596,62 @@ function hasConstructorMember(def: string): boolean {
     { kind: 'template' } | { kind: 'interpolation'; braceDepth: number }
   > = []
 
+  const skipConstructorTrivia = (start: number): number => {
+    let cursor = start
+    while (cursor < def.length) {
+      if (/\s/.test(def[cursor])) {
+        cursor += 1
+      } else if (def.startsWith('/*', cursor)) {
+        const commentEnd = def.indexOf('*/', cursor + 2)
+        if (commentEnd === -1) {
+          break
+        }
+        cursor = commentEnd + 2
+      } else if (def.startsWith('//', cursor)) {
+        const newline = def.indexOf('\n', cursor + 2)
+        if (newline === -1) {
+          break
+        }
+        cursor = newline + 1
+      } else {
+        break
+      }
+    }
+    return cursor
+  }
+
+  const isConstructorAt = (start: number): boolean => {
+    let cursor = start
+    for (const modifier of ['public', 'private', 'protected']) {
+      if (def.startsWith(modifier, cursor)) {
+        const triviaStart = cursor + modifier.length
+        const constructorStart = skipConstructorTrivia(triviaStart)
+        if (constructorStart !== triviaStart) {
+          cursor = constructorStart
+          break
+        }
+      }
+    }
+
+    const constructorQuote =
+      def[cursor] === "'" || def[cursor] === '"' ? def[cursor] : undefined
+    if (constructorQuote) {
+      cursor += 1
+    }
+    if (!def.startsWith('constructor', cursor)) {
+      return false
+    }
+    cursor += 'constructor'.length
+    if (constructorQuote) {
+      if (def[cursor] !== constructorQuote) {
+        return false
+      }
+      cursor += 1
+    }
+
+    return def[skipConstructorTrivia(cursor)] === '('
+  }
+
   for (let index = 0; index < def.length; index += 1) {
     const character = def[index]
     const nextCharacter = def[index + 1]
@@ -2654,6 +2710,14 @@ function hasConstructorMember(def: string): boolean {
       index += 1
       continue
     }
+    if (
+      atLineStart &&
+      braceDepth === 0 &&
+      templateStack.length === 0 &&
+      isConstructorAt(index)
+    ) {
+      return true
+    }
     if (character === "'" || character === '"') {
       quote = character
       atLineStart = false
@@ -2670,17 +2734,6 @@ function hasConstructorMember(def: string): boolean {
     }
     if (/\s/.test(character)) {
       continue
-    }
-
-    if (
-      atLineStart &&
-      braceDepth === 0 &&
-      templateStack.length === 0 &&
-      /^(?:(?:public|private|protected)\s+)?constructor(?:\s|\/\*(?:[^*]|\*(?!\/))*\*\/)*\(/.test(
-        def.slice(index),
-      )
-    ) {
-      return true
     }
 
     atLineStart = false
