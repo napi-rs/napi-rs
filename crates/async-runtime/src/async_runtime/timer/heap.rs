@@ -152,6 +152,23 @@ impl TimerHeapInner {
   fn next_deadline(&self) -> Option<Instant> {
     self.queue.peek().map(|(deadline, _)| deadline)
   }
+
+  /// Removes every entry due at `now`, sets its `fired` flag and returns its
+  /// waker, for the caller to wake once the heap lock is released.
+  fn take_due(&mut self, now: Instant) -> Vec<Waker> {
+    let mut due = Vec::new();
+    while let Some((deadline, id)) = self.queue.peek() {
+      if deadline > now {
+        break;
+      }
+      self.queue.pop();
+      if let Some(entry) = self.entries.remove(&id) {
+        entry.fired.store(true, Ordering::SeqCst);
+        due.push(entry.waker);
+      }
+    }
+    due
+  }
 }
 
 impl TimerHeap {
@@ -303,18 +320,7 @@ fn timer_timekeeper_main(
         inner.timekeeper_parker = None;
         return;
       }
-      let now = Instant::now();
-      let mut due = Vec::new();
-      while let Some((deadline, id)) = inner.queue.peek() {
-        if deadline > now {
-          break;
-        }
-        inner.queue.pop();
-        if let Some(entry) = inner.entries.remove(&id) {
-          entry.fired.store(true, Ordering::SeqCst);
-          due.push(entry.waker);
-        }
-      }
+      let due = inner.take_due(Instant::now());
       let deadline = inner.next_deadline();
       inner.timekeeper_parker = deadline.map(|_| Arc::clone(parker));
       (due, deadline)
@@ -451,21 +457,9 @@ impl MultiThreadExecutor {
   /// the lock, before the wake, so the woken poll observes it.
   pub(in crate::async_runtime) fn fire_due_timers(&self) {
     let mut admission = self.begin_deadlock_admission();
-    let due: Vec<Waker> = {
+    let due = {
       let mut inner = self.timers.inner.lock_unpoisoned();
-      let now = Instant::now();
-      let mut due = Vec::new();
-      while let Some((deadline, id)) = inner.queue.peek() {
-        if deadline > now {
-          break;
-        }
-        inner.queue.pop();
-        if let Some(entry) = inner.entries.remove(&id) {
-          entry.fired.store(true, Ordering::SeqCst);
-          due.push(entry.waker);
-        }
-      }
-      due
+      inner.take_due(Instant::now())
     };
     if !due.is_empty()
       && let Some(admission) = admission.as_mut()
