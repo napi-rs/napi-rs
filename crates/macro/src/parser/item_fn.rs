@@ -16,7 +16,7 @@ use super::{
   get_register_ident,
   item_attr::find_ts_arg_type_and_remove_attribute,
   item_struct::GENERATOR_STRUCT,
-  symbol_key_attr,
+  reject_class_struct_attrs, symbol_key_attr,
   types::{
     extract_callback_trait_types, extract_fn_closure_generics, extract_result_ty, replace_self,
   },
@@ -71,18 +71,7 @@ pub(super) fn napi_fn_from_decl(
   parent: Option<&Ident>,
   parent_js_name: Option<String>,
 ) -> BindgenResult<NapiFn> {
-  if let Some(span) = opts.disposable() {
-    return Err(Diagnostic::span_error(
-      *span,
-      "#[napi(disposable)] can only be applied to a class struct",
-    ));
-  }
-  if let Some(span) = opts.copy() {
-    return Err(Diagnostic::span_error(
-      *span,
-      "#[napi(copy)] can only be applied to a class struct",
-    ));
-  }
+  reject_class_struct_attrs(opts)?;
   let symbol_for = opts
     .symbol_for()
     .map(|(name, span)| (name.to_owned(), span));

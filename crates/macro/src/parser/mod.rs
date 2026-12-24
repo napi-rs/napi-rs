@@ -16,6 +16,7 @@ use std::sync::atomic::AtomicUsize;
 use attrs::BindgenAttrs;
 use napi_derive_backend::{rm_raw_prefix, BindgenResult, Diagnostic, Napi};
 use proc_macro2::{Ident, Span, TokenStream};
+use quote::ToTokens;
 use syn::parse::{Parse, ParseStream, Result as SynResult};
 
 pub(crate) use symbol_key::symbol_key_attr;
@@ -29,6 +30,45 @@ fn get_register_ident(name: &str) -> Ident {
     REGISTER_INDEX.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
   );
   Ident::new(&new_name, Span::call_site())
+}
+
+/// For every item but structs, which have narrower checks for both attributes.
+pub(crate) fn reject_class_struct_attrs(opts: &BindgenAttrs) -> BindgenResult<()> {
+  if let Some(span) = opts.disposable() {
+    return Err(Diagnostic::span_error(
+      *span,
+      "#[napi(disposable)] can only be applied to a class struct",
+    ));
+  }
+  if let Some(span) = opts.copy() {
+    return Err(Diagnostic::span_error(
+      *span,
+      "#[napi(copy)] can only be applied to a class struct",
+    ));
+  }
+  Ok(())
+}
+
+fn reject_fn_only_attrs(item: &dyn ToTokens, opts: &BindgenAttrs) -> BindgenResult<()> {
+  if opts.return_if_invalid().is_some() {
+    bail_span!(
+      item,
+      "#[napi(return_if_invalid)] can only be applied to a function or method."
+    );
+  }
+  if opts.catch_unwind().is_some() {
+    bail_span!(
+      item,
+      "#[napi(catch_unwind)] can only be applied to a function or method."
+    );
+  }
+  if opts.no_export().is_some() {
+    bail_span!(
+      item,
+      "#[napi(no_export)] can only be applied to a function."
+    );
+  }
+  Ok(())
 }
 
 struct AnyIdent(Ident);

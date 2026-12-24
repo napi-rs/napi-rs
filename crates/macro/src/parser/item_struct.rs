@@ -17,7 +17,8 @@ use syn::{
 use super::{
   attrs::{record_struct, BindgenAttrs},
   doc_comments::extract_doc_comments,
-  get_register_ident, symbol_key_attr, ConvertToAST, ParseNapi,
+  get_register_ident, reject_class_struct_attrs, reject_fn_only_attrs, symbol_key_attr,
+  ConvertToAST, ParseNapi,
 };
 
 /// Stores (is_sync_generator, is_async_generator) for each struct
@@ -57,24 +58,7 @@ impl ParseNapi for syn::ItemStruct {
         "#[napi] can't be applied to a struct with #[napi(ts_args_type)], #[napi(ts_return_type)], #[napi(skip_typescript)] or #[napi(ts_type)]"
       );
     }
-    if opts.return_if_invalid().is_some() {
-      bail_span!(
-        self,
-        "#[napi(return_if_invalid)] can only be applied to a function or method."
-      );
-    }
-    if opts.catch_unwind().is_some() {
-      bail_span!(
-        self,
-        "#[napi(catch_unwind)] can only be applied to a function or method."
-      );
-    }
-    if opts.no_export().is_some() {
-      bail_span!(
-        self,
-        "#[napi(no_export)] can only be applied to a function."
-      );
-    }
+    reject_fn_only_attrs(self, opts)?;
     if opts.object().is_some() && opts.custom_finalize().is_some() {
       bail_span!(self, "Custom finalize is not supported for #[napi(object)]");
     }
@@ -327,18 +311,7 @@ pub(super) fn convert_fields(
 
     let field_opts = BindgenAttrs::find(&mut field.attrs)?;
 
-    if let Some(span) = field_opts.disposable() {
-      return Err(Diagnostic::span_error(
-        *span,
-        "#[napi(disposable)] can only be applied to a class struct",
-      ));
-    }
-    if let Some(span) = field_opts.copy() {
-      return Err(Diagnostic::span_error(
-        *span,
-        "#[napi(copy)] can only be applied to a class struct",
-      ));
-    }
+    reject_class_struct_attrs(&field_opts)?;
 
     let symbol_for = field_opts
       .symbol_for()

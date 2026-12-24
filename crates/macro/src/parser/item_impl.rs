@@ -9,6 +9,7 @@ use super::{
   doc_comments::extract_doc_comments,
   get_register_ident,
   item_fn::napi_fn_from_decl,
+  reject_class_struct_attrs, reject_fn_only_attrs,
   types::{extract_path_ident, get_ty},
   ConvertToAST, ParseNapi,
 };
@@ -26,36 +27,8 @@ impl ParseNapi for syn::ItemImpl {
         "#[napi] can't be applied to impl with #[napi(ts_args_type)], #[napi(ts_return_type)], #[napi(skip_typescript)] or #[napi(ts_type)] or #[napi(custom_finalize)]"
       );
     }
-    if let Some(span) = opts.disposable() {
-      return Err(Diagnostic::span_error(
-        *span,
-        "#[napi(disposable)] can only be applied to a class struct",
-      ));
-    }
-    if let Some(span) = opts.copy() {
-      return Err(Diagnostic::span_error(
-        *span,
-        "#[napi(copy)] can only be applied to a class struct",
-      ));
-    }
-    if opts.return_if_invalid().is_some() {
-      bail_span!(
-        self,
-        "#[napi(return_if_invalid)] can only be applied to a function or method."
-      );
-    }
-    if opts.catch_unwind().is_some() {
-      bail_span!(
-        self,
-        "#[napi(catch_unwind)] can only be applied to a function or method."
-      );
-    }
-    if opts.no_export().is_some() {
-      bail_span!(
-        self,
-        "#[napi(no_export)] can only be applied to a function."
-      );
-    }
+    reject_class_struct_attrs(opts)?;
+    reject_fn_only_attrs(self, opts)?;
     // #[napi] macro will be remove from impl items after converted to ast
     let napi = self.convert_to_ast(opts);
     self.to_tokens(tokens);

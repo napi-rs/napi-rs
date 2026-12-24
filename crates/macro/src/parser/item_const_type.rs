@@ -1,11 +1,11 @@
-use napi_derive_backend::{BindgenResult, Diagnostic, Napi, NapiConst, NapiItem, NapiType};
+use napi_derive_backend::{BindgenResult, Napi, NapiConst, NapiItem, NapiType};
 use proc_macro2::TokenStream;
 use quote::ToTokens;
 use syn::Visibility;
 
 use super::{
-  attrs::BindgenAttrs, doc_comments::extract_doc_comments, get_register_ident, ConvertToAST,
-  ParseNapi,
+  attrs::BindgenAttrs, doc_comments::extract_doc_comments, get_register_ident,
+  reject_class_struct_attrs, reject_fn_only_attrs, ConvertToAST, ParseNapi,
 };
 
 impl ParseNapi for syn::ItemConst {
@@ -20,36 +20,8 @@ impl ParseNapi for syn::ItemConst {
         "#[napi] can't be applied to a const with #[napi(ts_args_type)], #[napi(ts_return_type)] or #[napi(ts_type)] or #[napi(custom_finalize)]"
       );
     }
-    if let Some(span) = opts.disposable() {
-      return Err(Diagnostic::span_error(
-        *span,
-        "#[napi(disposable)] can only be applied to a class struct",
-      ));
-    }
-    if let Some(span) = opts.copy() {
-      return Err(Diagnostic::span_error(
-        *span,
-        "#[napi(copy)] can only be applied to a class struct",
-      ));
-    }
-    if opts.return_if_invalid().is_some() {
-      bail_span!(
-        self,
-        "#[napi(return_if_invalid)] can only be applied to a function or method."
-      );
-    }
-    if opts.catch_unwind().is_some() {
-      bail_span!(
-        self,
-        "#[napi(catch_unwind)] can only be applied to a function or method."
-      );
-    }
-    if opts.no_export().is_some() {
-      bail_span!(
-        self,
-        "#[napi(no_export)] can only be applied to a function."
-      );
-    }
+    reject_class_struct_attrs(opts)?;
+    reject_fn_only_attrs(self, opts)?;
     let napi = self.convert_to_ast(opts);
     self.to_tokens(tokens);
     napi
@@ -89,36 +61,8 @@ impl ParseNapi for syn::ItemType {
         "#[napi] can't be applied to a type with #[napi(ts_args_type)], #[napi(ts_return_type)] or #[napi(custom_finalize)]"
       );
     }
-    if let Some(span) = opts.disposable() {
-      return Err(Diagnostic::span_error(
-        *span,
-        "#[napi(disposable)] can only be applied to a class struct",
-      ));
-    }
-    if let Some(span) = opts.copy() {
-      return Err(Diagnostic::span_error(
-        *span,
-        "#[napi(copy)] can only be applied to a class struct",
-      ));
-    }
-    if opts.return_if_invalid().is_some() {
-      bail_span!(
-        self,
-        "#[napi(return_if_invalid)] can only be applied to a function or method."
-      );
-    }
-    if opts.catch_unwind().is_some() {
-      bail_span!(
-        self,
-        "#[napi(catch_unwind)] can only be applied to a function or method."
-      );
-    }
-    if opts.no_export().is_some() {
-      bail_span!(
-        self,
-        "#[napi(no_export)] can only be applied to a function."
-      );
-    }
+    reject_class_struct_attrs(opts)?;
+    reject_fn_only_attrs(self, opts)?;
     let napi = self.convert_to_ast(opts);
     self.to_tokens(tokens);
     napi

@@ -1,7 +1,7 @@
 use super::typedef;
 use crate::parser::{
   attrs::{BindgenAttr, BindgenAttrs},
-  ParseNapi,
+  reject_class_struct_attrs, ParseNapi,
 };
 use napi_derive_backend::{BindgenResult, TryToTokens};
 use proc_macro2::{Span, TokenStream};
@@ -22,18 +22,7 @@ pub fn expand(attr: TokenStream, input: TokenStream) -> BindgenResult<TokenStrea
         format!("{attr} is only supported on class methods, accessors and fields"),
       ));
     }
-    if let Some(span) = opts.disposable() {
-      return Err(napi_derive_backend::Diagnostic::span_error(
-        *span,
-        "#[napi(disposable)] can only be applied to a class struct",
-      ));
-    }
-    if let Some(span) = opts.copy() {
-      return Err(napi_derive_backend::Diagnostic::span_error(
-        *span,
-        "#[napi(copy)] can only be applied to a class struct",
-      ));
-    }
+    reject_class_struct_attrs(&opts)?;
     let (js_name, js_name_span) = opts.js_name().map_or_else(
       || (js_mod.ident.to_string(), js_mod.ident.span()),
       |(js_name, span)| (js_name.to_owned(), span),
