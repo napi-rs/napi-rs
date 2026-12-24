@@ -78,10 +78,10 @@ impl Deref for ArrayBuffer<'_> {
 impl<'env> ArrayBuffer<'env> {
   /// Create a new `ArrayBuffer` from a `Vec<u8>`.
   pub fn from_data<D: Into<Vec<u8>>>(env: &Env, data: D) -> Result<Self> {
-    let data = data.into();
+    let mut data = data.into();
     let len = data.len();
     let (arraybuffer_value, data_ptr) =
-      external_arraybuffer_from_vec(env.0, data, "Failed to create arraybuffer")?;
+      external_arraybuffer_from_vec(env.0, &mut data, "Failed to create arraybuffer")?;
 
     Ok(Self {
       value: Value {

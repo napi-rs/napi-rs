@@ -60,11 +60,11 @@ macro_rules! impl_from_slice {
       #[doc = stringify!($rust_type)]
       #[doc = ">`."]
       pub fn from_data<D: Into<Vec<$rust_type>>>(env: &Env, data: D) -> Result<Self> {
-        let data = data.into();
+        let mut data = data.into();
         let len = data.len();
-        let (arraybuffer, data) =
-          external_arraybuffer_from_vec(env.0, data, "Failed to create buffer slice from data")?;
-        Self::over_arraybuffer(env.0, arraybuffer, data, len)
+        let (arraybuffer, data_ptr) =
+          external_arraybuffer_from_vec(env.0, &mut data, "Failed to create buffer slice from data")?;
+        Self::over_arraybuffer(env.0, arraybuffer, data_ptr, len)
       }
 
       #[doc = "Mostly the same with `from_data`"]
@@ -415,11 +415,11 @@ impl<'env> Uint8ClampedSlice<'env> {
 
   /// Create a new `Uint8ClampedSlice` from Vec<u8>
   pub fn from_data<D: Into<Vec<u8>>>(env: &Env, data: D) -> Result<Self> {
-    let data = data.into();
+    let mut data = data.into();
     let len = data.len();
-    let (arraybuffer, data) =
-      external_arraybuffer_from_vec(env.0, data, "Failed to create arraybuffer")?;
-    Self::over_arraybuffer(env.0, arraybuffer, data, len)
+    let (arraybuffer, data_ptr) =
+      external_arraybuffer_from_vec(env.0, &mut data, "Failed to create arraybuffer")?;
+    Self::over_arraybuffer(env.0, arraybuffer, data_ptr, len)
   }
 
   /// Mostly the same with `from_data`

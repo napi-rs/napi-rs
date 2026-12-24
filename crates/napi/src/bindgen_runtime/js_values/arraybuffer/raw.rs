@@ -85,13 +85,13 @@ pub(super) fn create_arraybuffer_copy(
 
 /// Hand `data` over to an external `ArrayBuffer`, and return it with its data
 /// pointer. Where the runtime does not support external buffers, the
-/// `ArrayBuffer` holds a copy instead.
+/// `ArrayBuffer` holds a copy instead and `data` keeps its elements.
 ///
 /// `T` must be a plain number: its elements are copied as bytes.
 #[inline]
 pub(super) fn external_arraybuffer_from_vec<T>(
   env: sys::napi_env,
-  mut data: Vec<T>,
+  data: &mut Vec<T>,
   err_msg: &str,
 ) -> Result<(sys::napi_value, *mut T)> {
   let mut arraybuffer_value = ptr::null_mut();
@@ -130,7 +130,7 @@ pub(super) fn external_arraybuffer_from_vec<T>(
     data_ptr = underlying_data.cast();
   } else {
     check_status!(status, "{err_msg}")?;
-    mem::forget(data);
+    mem::forget(mem::take(data));
   }
   Ok((arraybuffer_value, data_ptr))
 }
