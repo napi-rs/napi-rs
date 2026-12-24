@@ -9,10 +9,6 @@ export type Platform =
   | 'emscripten'
   | 'openharmony'
 
-export const UNIVERSAL_TARGETS = {
-  'universal-apple-darwin': ['aarch64-apple-darwin', 'x86_64-apple-darwin'],
-} as const
-
 const SUB_SYSTEMS = new Set(['android', 'ohos'])
 
 export const AVAILABLE_TARGETS = [
@@ -100,16 +96,6 @@ const CpuToNodeArch: Record<string, NodeJSArch> = {
   // Node.js reports big-endian powerpc64 as `ppc64` too, so a native build
   // on such a host is named the way the generated loader looks it up.
   powerpc64: 'ppc64',
-}
-
-export const NodeArchToCpu: Record<string, string> = {
-  x64: 'x86_64',
-  arm64: 'aarch64',
-  ia32: 'i686',
-  arm: 'armv7',
-  loong64: 'loongarch64',
-  riscv64: 'riscv64gc',
-  ppc64: 'powerpc64le',
 }
 
 const SysToNodePlatform: Record<string, Platform> = {
