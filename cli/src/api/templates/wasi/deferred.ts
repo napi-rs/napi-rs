@@ -1,3 +1,4 @@
+import { ASYNC_RUNTIME_DEFERRED_IMPORT } from '../async-runtime-imports.js'
 import { BINDING_TARGET_STAMP_HELPER } from '../binding-target.js'
 import {
   DEFERRED_ASYNC_WORK_DRAIN,
@@ -37,23 +38,7 @@ export const createWasiDeferredBrowserBinding = (
   asyncRuntime = false,
 ) => {
   const bufferImport = buffer ? `import { Buffer } from 'buffer'` : ''
-  // This flavor creates N independent instances per realm, each with its own
-  // emnapi context and its own `napiModule.exports`, so it uses the
-  // per-instance helpers rather than `installCurrentThreadHosts`: those return
-  // exact, idempotent disposers with no realm-global dedup, roll themselves
-  // back on a setup failure, and degrade to a no-op disposer when the realm has
-  // no `setTimeout`/`clearTimeout`.
-  // The `/workerd` subpath, not the barrel: the barrel's `index.cjs` also
-  // requires `current-thread-hosts.cjs`, whose realm-global registry and Node
-  // timer-handle bookkeeping this flavor never executes, and a CJS barrel is
-  // not tree-shakeable out of a worker bundle.
-  const asyncRuntimeImport = asyncRuntime
-    ? `import {
-  registerWorkerdCurrentThreadTaskHost as __registerWorkerdCurrentThreadTaskHost,
-  registerWorkerdTimerHost as __registerWorkerdTimerHost,
-} from '@napi-rs/async-runtime/workerd'
-`
-    : ''
+  const asyncRuntimeImport = asyncRuntime ? ASYNC_RUNTIME_DEFERRED_IMPORT : ''
   const loaderHeader = `import {
   emnapiAsyncWorkPlugin as __emnapiAsyncWorkPlugin,
   emnapiTSFNPlugin as __emnapiTSFNPlugin,

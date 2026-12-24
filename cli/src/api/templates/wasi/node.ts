@@ -5,6 +5,13 @@ import {
 } from '../binding-target.js'
 import { createWasiThreadCrashLatch } from './crash-latch.js'
 import { createEmnapiContextLifecycle } from './eager-lifecycle.js'
+import {
+  createEmnapiContextOptions,
+  createHostInstall,
+  createInstantiateHooks,
+  createWasmMemory,
+  EMNAPI_PLUGIN_OPTION,
+} from './eager-shared.js'
 import { supportsContextAutoDestroyOptionHelper } from './emnapi-context.js'
 import { WASI_WORKER_CREATION } from './node/create-worker.js'
 import {
@@ -32,14 +39,6 @@ export const createWasiBinding = (
 } = require('@napi-rs/async-runtime')
 `
     : ''
-  // The threaded loader has the thread crash latch, whose disposal releases
-  // the host timers it tracks. See \`__trackCurrentThreadHostTimers\`.
-  const installAsyncRuntimeHosts = asyncRuntime
-    ? `  __currentThreadHostsDisposer = __installCurrentThreadHosts(
-    ${threads ? '__trackCurrentThreadHostTimers(__napiModule.exports)' : '__napiModule.exports'},
-  )
-`
-    : ''
   const workerImports = threads
     ? `const { Worker } = require('node:worker_threads')
 `
@@ -51,11 +50,6 @@ export const createWasiBinding = (
     threads && asyncRuntime
       ? `${indent}__releaseCurrentThreadHostTimers()\n`
       : ''
-  // The threaded context defers emnapi's calls into wasm through
-  // `__wasiSetImmediate`, which a crash disposal closes.
-  const emnapiContextOptions = threads
-    ? '{ autoDestroy: false, features: { setImmediate: __wasiSetImmediate } }'
-    : '{ autoDestroy: false }'
   // Only the threaded flavor has pool workers whose wasm thread can die under
   // this one. See `__disposeWasiBindingAtExit`.
   const threadCrashLatch = threads
@@ -82,8 +76,7 @@ ${releaseCurrentThreadHostTimers('    ')}\
   const workerRuntimeImport = threads
     ? `  createOnMessage: __wasmCreateOnMessageForFsProxy,\n`
     : ''
-  const memoryName = threads ? '__sharedMemory' : '__wasmMemory'
-  const asyncWorkOptions = threads
+  const asyncWorkPoolOptions = threads
     ? `    asyncWorkPoolSize: (function () {
       const threadsSizeFromEnv = Number(process.env.NAPI_RS_ASYNC_WORK_POOL_SIZE ?? process.env.UV_THREADPOOL_SIZE)
       // NaN > 0 is false
@@ -94,34 +87,8 @@ ${releaseCurrentThreadHostTimers('    ')}\
       }
     })(),
     reuseWorker: true,
-    plugins: [
-      __captureWasiThreadManager,
-      __emnapiAsyncWorkPlugin,
-      __emnapiTSFNPlugin,
-    ],
 `
-    : `    asyncWorkPoolSize: 0,
-    plugins: [
-      __captureWasiThreadManager,
-      __emnapiAsyncWorkPlugin,
-      __emnapiTSFNPlugin,
-    ],
-`
-  // Which archive a build links decides who implements async work and
-  // threadsafe functions — see `emnapi_link_library` in
-  // `crates/build/src/wasi.rs`. Without threads it is `emnapi-basic-napi-rs`,
-  // the "basic" model: both stay wasm imports, and the `@emnapi/core`
-  // JavaScript plugins below are what resolves them; without the plugins
-  // instantiation fails with a LinkError naming the missing import. With
-  // threads it is `emnapi-napi-rs-mt`, the full composition, whose C
-  // `async_work.c` / `threadsafe_function.c` run on the uv threadpool inside
-  // the wasm — it imports none of those symbols, so the plugins are inert
-  // there. They are passed in both modes because only the archive knows which
-  // applies, and a plugin nothing imports costs nothing.
-  //
-  // This is why the async-work drain on the disposal path cannot live here:
-  // with threads there is no JavaScript seam at all, so `__drainWasiAsyncWork`
-  // asks the addon instead.
+    : '    asyncWorkPoolSize: 0,\n'
   const emnapiPluginRequire = `  emnapiAsyncWorkPlugin: __emnapiAsyncWorkPlugin,\n  emnapiTSFNPlugin: __emnapiTSFNPlugin,\n`
   const captureAddonCrashFlag = threads
     ? '      __captureWasiAddonCrashFlag(instance)\n'
@@ -206,11 +173,7 @@ const __wasi = new __nodeWASI({
   },
 })
 
-const ${memoryName} = new WebAssembly.Memory({
-  initial: ${initialMemory},
-  maximum: ${maximumMemory},
-${threads ? '  shared: true,\n' : ''}\
-})
+${createWasmMemory(threads, initialMemory, maximumMemory)}
 
 let __wasmFilePath = __nodePath.join(__dirname, '${wasmFileName}.wasm')
 const __wasmDebugFilePath = __nodePath.join(__dirname, '${wasmFileName}.debug.wasm')
@@ -412,7 +375,7 @@ try {
   const __releaseAutoDestroyListener = __captureEmnapiAutoDestroyListener()
   try {
     __emnapiContext = __wrapEmnapiContextDestroyForSettlement(
-      __emnapiCreateContext(${emnapiContextOptions}),
+      __emnapiCreateContext(${createEmnapiContextOptions(threads)}),
       __prepareWasmEnvCleanup,
       __isPreparingWasmEnvCleanup,
     )
@@ -437,31 +400,15 @@ try {
     napiModule: __napiModule,
   } = __emnapiInstantiateNapiModuleSync(__wasmFile, {
     context: __emnapiContext,
-${asyncWorkOptions}\
+${asyncWorkPoolOptions}\
+${EMNAPI_PLUGIN_OPTION}\
     wasi: __wasi,
 ${workerOption}\
-    overwriteImports(importObject) {
-      importObject.env = {
-        ...importObject.env,
-        ...importObject.napi,
-        ...importObject.emnapi,
-        memory: ${memoryName},
-      }
-      return importObject
-    },
-    beforeInit({ instance }) {
-      __napiInstance = instance
-${captureAddonCrashFlag}\
-      for (const name of Object.keys(instance.exports)) {
-        if (name.startsWith('__napi_register__')) {
-          instance.exports[name]()
-        }
-      }
-    },
+${createInstantiateHooks(threads, captureAddonCrashFlag)}\
   }))
   __publishWasiDispose(__napiModule.exports)
 ${threads ? '  __publishWasiThreadPoolReconcile(__napiModule.exports)\n' : ''}\
-${installAsyncRuntimeHosts}\
+${createHostInstall(asyncRuntime, threads)}\
 ${threads && asyncRuntime ? '  __wrapWasiConfigureAsyncRuntime(__napiModule.exports)\n' : ''}\
   // The CommonJS tail below aliases \`__napiModule.exports\`; a named module
   // export does not travel with it, so carry the marker on the binding itself

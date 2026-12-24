@@ -1,9 +1,17 @@
+import { ASYNC_RUNTIME_BOOTSTRAP_IMPORT } from '../async-runtime-imports.js'
 import {
   BINDING_TARGET_STAMP_HELPER,
   NAPI_BINDING_TARGET_STAMP_FN,
 } from '../binding-target.js'
 import { createWasiThreadCrashLatch } from './crash-latch.js'
 import { createEmnapiContextLifecycle } from './eager-lifecycle.js'
+import {
+  createEmnapiContextOptions,
+  createHostInstall,
+  createInstantiateHooks,
+  createWasmMemory,
+  EMNAPI_PLUGIN_OPTION,
+} from './eager-shared.js'
 
 export const createWasiBrowserBinding = (
   wasiFilename: string,
@@ -23,15 +31,7 @@ export const createWasiBrowserBinding = (
   // `reuseWorkerOption` below), and pool pre-creation is asynchronous, so
   // they always initialize asynchronously.
   const effectiveAsyncInit = asyncInit || threads
-  const asyncRuntimeImport = asyncRuntime
-    ? `import { installCurrentThreadHosts as __installCurrentThreadHosts } from '@napi-rs/async-runtime'\n`
-    : ''
-  const installAsyncRuntimeHosts = asyncRuntime
-    ? `  __currentThreadHostsDisposer = __installCurrentThreadHosts(
-    ${threads ? '__trackCurrentThreadHostTimers(__napiModule.exports)' : '__napiModule.exports'},
-  )
-`
-    : ''
+  const asyncRuntimeImport = asyncRuntime ? ASYNC_RUNTIME_BOOTSTRAP_IMPORT : ''
   const fsImport = fs
     ? buffer
       ? `import { memfs, Buffer } from '@napi-rs/wasm-runtime/fs'`
@@ -125,33 +125,9 @@ const __workerPoolSize = Math.max(
   const workerRuntimeImport = threads
     ? `  createOnMessage as __wasmCreateOnMessageForFsProxy,\n`
     : ''
-  const memoryName = threads ? '__sharedMemory' : '__wasmMemory'
   const asyncWorkPoolOption = `    asyncWorkPoolSize: ${threads ? '__asyncWorkPoolSize' : 0},
 `
-  // Which archive a build links decides who implements async work and
-  // threadsafe functions — see `emnapi_link_library` in
-  // `crates/build/src/wasi.rs`. Without threads it is `emnapi-basic-napi-rs`,
-  // the "basic" model: both stay wasm imports, and the `@emnapi/core`
-  // JavaScript plugins below are what resolves them; without the plugins
-  // instantiation fails with a LinkError naming the missing import. With
-  // threads it is `emnapi-napi-rs-mt`, the full composition, whose C
-  // `async_work.c` / `threadsafe_function.c` run on the uv threadpool inside
-  // the wasm — it imports none of those symbols, so the plugins are inert
-  // there. They are passed in both modes because only the archive knows which
-  // applies, and a plugin nothing imports costs nothing.
-  //
-  // This is why the async-work drain on the disposal path cannot live here:
-  // with threads there is no JavaScript seam at all, so `__drainWasiAsyncWork`
-  // asks the addon instead.
   const emnapiPluginImport = `  emnapiAsyncWorkPlugin as __emnapiAsyncWorkPlugin,\n  emnapiTSFNPlugin as __emnapiTSFNPlugin,\n`
-  const emnapiPluginOption = `    plugins: [
-      __captureWasiThreadManager,
-      __emnapiAsyncWorkPlugin,
-      __emnapiTSFNPlugin,
-    ],\n`
-  const emnapiContextOptions = threads
-    ? '{ autoDestroy: false, features: { setImmediate: __wasiSetImmediate } }'
-    : '{ autoDestroy: false }'
   const workerOption = threads
     ? `    onCreateWorker() {
       const worker = new Worker(new URL('./wasi-worker-browser.mjs', import.meta.url), {
@@ -259,11 +235,7 @@ if (!__wasmResponse.ok) {
 }
 const __wasmFile = await __wasmResponse.arrayBuffer()
 
-const ${memoryName} = new WebAssembly.Memory({
-  initial: ${initialMemory},
-  maximum: ${maximumMemory},
-${threads ? '  shared: true,\n' : ''}\
-})
+${createWasmMemory(threads, initialMemory, maximumMemory)}
 ${workerPoolSizeBinding}\
 let __emnapiContext
 ${createEmnapiContextLifecycle(asyncRuntime, threads)}
@@ -273,7 +245,7 @@ let __napiModule
 
 try {
   __emnapiContext = __wrapEmnapiContextDestroyForSettlement(
-    __emnapiCreateContext(${emnapiContextOptions}),
+    __emnapiCreateContext(${createEmnapiContextOptions(threads)}),
     __prepareWasmEnvCleanup,
     __isPreparingWasmEnvCleanup,
   )
@@ -287,30 +259,13 @@ try {
     context: __emnapiContext,
 ${asyncWorkPoolOption}\
 ${reuseWorkerOption}\
-${emnapiPluginOption}\
+${EMNAPI_PLUGIN_OPTION}\
     wasi: __wasi,
 ${workerOption}\
-    overwriteImports(importObject) {
-      importObject.env = {
-        ...importObject.env,
-        ...importObject.napi,
-        ...importObject.emnapi,
-        memory: ${memoryName},
-      }
-      return importObject
-    },
-    beforeInit({ instance }) {
-      __napiInstance = instance
-${captureAddonCrashFlag}\
-      for (const name of Object.keys(instance.exports)) {
-        if (name.startsWith('__napi_register__')) {
-          instance.exports[name]()
-        }
-      }
-    },
+${createInstantiateHooks(threads, captureAddonCrashFlag)}\
   }))
   __publishWasiDispose(__napiModule.exports)
-${installAsyncRuntimeHosts}\
+${createHostInstall(asyncRuntime, threads)}\
   // The default export hands out this object; a named module export does not
   // travel with it, so carry the marker on the binding itself too. After the
   // host install, which hands the same object to addon-provided registration
