@@ -572,7 +572,7 @@ return {
 }
 
 // The 'error' event is dropped when the loader terminates the worker first, so
-// the crash error lost its cause in most crash runs. The worker now writes its
+// the cause of the crash error cannot come from it alone. The worker writes its
 // error into shared memory before it raises the flag, and the loader rebuilds
 // it from there without waiting for any event.
 test('WASI worker hands its error to the loader through the shared crash report', (t) => {

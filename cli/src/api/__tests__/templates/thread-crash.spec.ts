@@ -136,7 +136,7 @@ test('node WASI loader skips the wasm teardown at exit after a thread crash', (t
   assertValidJS(t, code, 'node cjs')
   t.true(code.includes('function __hasWasiThreadCrashed() {'))
 
-  // No crash: the teardown is exactly what it was.
+  // No crash: the full teardown.
   t.deepEqual(runWasiExitListener(code, {}), ['destroy', 'terminate'])
 
   for (const crash of CRASH_SIGNALS) {
@@ -374,9 +374,9 @@ return (async () => {
 }
 
 // The published disposer runs the same wasm teardown as the 'exit' listener,
-// behind an async-work drain. An app that handled the rethrown worker error
-// and then disposed blocked in the same raw atomic wait. After a crash it only
-// stops the workers and rejects, since nothing was cleaned up.
+// behind an async-work drain, so it would block in the same raw atomic wait.
+// After a crash it only stops the workers and rejects, since nothing was
+// cleaned up.
 test('node WASI public disposer skips the wasm teardown after a thread crash', async (t) => {
   const code = createWasiBinding('test', '@scope/test')
   assertValidJS(t, code, 'node cjs')
@@ -387,8 +387,8 @@ test('node WASI public disposer skips the wasm teardown after a thread crash', a
     ),
   )
 
-  // No crash: the disposal chain is exactly what it was, and it removes the
-  // 'exit' listener when it completes.
+  // No crash: the whole disposal chain, which removes the 'exit' listener when
+  // it completes.
   const clean = await runWasiPublicDisposer(code, {})
   t.deepEqual(clean.steps, [
     'async work',
@@ -436,9 +436,8 @@ test('node WASI public disposer skips the wasm teardown after a thread crash', a
 
 // emnapi's Node Context refs a MessagePort (refCounter.refHandle) while async
 // work or threadsafe-function requests are in flight. The dead thread's requests
-// never finish, so after the crash disposal rejected nothing else was left
-// running and the port alone kept the process from exiting. On emnapi before
-// 2.0.0-beta.5 (no Context.abort()) the crash path unrefs it without touching
+// never finish, so after the crash disposal the port alone would keep the
+// process from exiting. On emnapi before 2.0.0-beta.5 (no Context.abort()) the crash path unrefs it without touching
 // anything else on the context; the no-crash path never touches it.
 test('node WASI crash disposal releases the waiting-request port', async (t) => {
   const code = createWasiBinding('test', '@scope/test')
@@ -582,11 +581,10 @@ return __disposeWasiBindingAfterThreadCrash
 })
 
 // A CurrentThread sleep arms a referenced host timeout through the
-// `@napi-rs/async-runtime` timer host. Only `__disposeCurrentThreadHosts`
-// released it, from `__destroyEmnapiContext`, which the crash paths never
-// reach: its unregister calls enter wasm. A dispose() that rejected after a
-// crash left the process alive until the longest sleep ended. The threaded
-// asyncRuntime loader now clears those timeouts itself on every crash path.
+// `@napi-rs/async-runtime` timer host. `__disposeCurrentThreadHosts` releases
+// it, but the crash paths cannot call that: its unregister calls enter wasm.
+// So the threaded asyncRuntime loader clears those timeouts itself on every
+// crash path. Otherwise the process stays alive until the longest sleep ends.
 const threadedAsyncRuntimeCode = createWasiBinding('test', '@scope/test', {
   threads: true,
   asyncRuntime: true,
@@ -672,11 +670,10 @@ test('node WASI crash paths release the CurrentThread host timers', async (t) =>
 // emnapi defers its calls back into wasm (`_emnapi_set_immediate` for libuv
 // handle closes and threadsafe-function finalizers, threadsafe-function
 // dispatch, the finalizer queue) through the context's `features.setImmediate`.
-// One queued before the crash disposal ran after it, on the main thread, while a
-// terminated pool worker still held napi's heap-sync allocator lock: the free in
-// the finalizer spun on that lock forever. The threaded loader gates that
-// callback; the crash disposal closes the gate before it terminates the
-// workers.
+// One queued before the crash disposal would run after it, on the main thread,
+// where the free in a finalizer spins forever if a terminated pool worker holds
+// napi's heap-sync allocator lock. The threaded loader gates that callback; the
+// crash disposal closes the gate before it terminates the workers.
 test('node WASI crash disposal drops emnapi deferred calls into wasm', async (t) => {
   for (const [label, code] of [
     ['node cjs', createWasiBinding('test', '@scope/test')],
@@ -881,11 +878,10 @@ return {
 
 // The crash latch is up as soon as a worker raises the shared flag, reports an
 // 'error', or emnapi records a fatal error, which is often well before the app
-// calls dispose(). A CurrentThread sleep that fired in that window still
-// settled the addon's promise, so its wasm callback ran on this thread after a
-// thread died. Both threaded asyncRuntime loaders (Node and browser) now treat
-// the latch as a release: the timeout is dropped when it settles, and a sleep
-// armed after the crash is never armed.
+// calls dispose(). A CurrentThread sleep that fires in that window must not
+// settle the addon's promise, whose wasm callback would run after a thread
+// died. So both threaded asyncRuntime loaders treat the latch as a release: the
+// timeout is dropped when it settles, and no sleep is armed after the crash.
 test('threaded WASI loaders drop CurrentThread host timers once a thread crashed, before dispose()', async (t) => {
   const browserAsyncRuntime = asyncRuntimeLoaderCases.find(
     ({ name }) => name === 'browser esm',
@@ -1186,11 +1182,10 @@ async function settleWithin(promise: Promise<unknown>, ms = 2000) {
   }
 }
 
-// The entry check only sees a crash that came first. A worker that dies while
-// dispose() is waiting leaves the async-work drain polling a count the dead
-// thread never releases, and its 1 ms timer plus the 50 ms keep-alive interval
-// held the process open for good with the promise pending. The drain now stops
-// on the next turn and the disposer rejects through the crash disposal.
+// The entry check only sees a crash that came first. When a worker dies while
+// dispose() is waiting, the async-work drain polls a count the dead thread
+// never releases, with timers that hold the process open. The drain must stop
+// on the next turn, and the disposer reject through the crash disposal.
 test('node WASI disposal stops the async-work drain when a worker crashes mid-flight', async (t) => {
   const binding = createInflightWasiDisposal({
     asyncWorkPending: 1,
@@ -1314,11 +1309,9 @@ test('node WASI crash abort leaves a poll outside disposal and rollback alone', 
   t.false(binding.steps.includes('port unref'))
 })
 
-// The initialization rollback runs the same drain as dispose(). A worker that
-// died while it polled left the count above zero, and the rollback polled it
-// forever with its timers holding the process open. It now stops, skips the
-// barrier and the destroy, and lets the initialization error through with the
-// crash attached.
+// The initialization rollback runs the same drain as dispose(). When a worker
+// dies while it polls, it must stop, skip the barrier and the destroy, and let
+// the initialization error through with the crash attached.
 test('node WASI initialization rollback stops its async-work drain when a worker crashes', async (t) => {
   const binding = createInflightWasiDisposal({
     asyncWorkPending: 1,
@@ -1454,9 +1447,9 @@ test('node WASI initialization rollback without a crash is unchanged', async (t)
 
 // The shared flag is raised before this thread has processed the worker's
 // 'error' event, and once the workers are terminated emnapi ignores that event,
-// so `_fatalError` was often still unset when the crash error was built and
-// the cause was lost. The loader's own listener keeps the first error, and the
-// crash error picks it up whenever it arrives.
+// so `_fatalError` is often unset when the crash error is built. The loader's
+// own listener keeps the first error, and the crash error picks it up whenever
+// it arrives.
 test('node WASI crash error takes its cause from the worker error listener', async (t) => {
   // The event lands while the crash disposal is terminating the workers.
   {

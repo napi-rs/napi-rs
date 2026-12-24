@@ -252,8 +252,8 @@ ${calls}
  * TypeScript's verdict on such a consumer, as a list of diagnostic codes. The
  * default lib still comes off disk through the real host; the generated
  * typedef, the binding it imports, and the consumer are served from memory, so
- * the check needs no temporary directory. Mirrors the semantic-check host in
- * `build.spec.ts`.
+ * the check needs no temporary directory. Mirrors `semanticCheckHost` in
+ * `build-binding-target-type-def.spec.ts`.
  */
 const deferredConsumerDiagnostics = (calls: string) => {
   const root = `${__dirname.replaceAll('\\', '/')}/__deferred_typecheck__`
@@ -417,7 +417,7 @@ return __createInstance
     return { result, normalizeCalls, receivedModules, normalizedMarker, memory }
   }
 
-  // Case 1: beta.4 accepts foreign module directly -> zero normalize calls!
+  // Case 1: beta.4 accepts the foreign module, so nothing is normalized.
   const foreignModule = { foreign: true }
   {
     const { normalizeCalls, receivedModules } = await runCreateInstance({
@@ -434,7 +434,7 @@ return __createInstance
 
   // Case 2: pre-beta.4 `@emnapi/core` throws TypeError('Invalid wasm source')
   // synchronously inside load() before WebAssembly.instantiate -> lazily
-  // normalizes and retries once!
+  // normalizes and retries once.
   {
     const { normalizeCalls, receivedModules, normalizedMarker } =
       await runCreateInstance({

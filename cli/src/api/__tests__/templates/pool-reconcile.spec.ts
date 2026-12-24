@@ -19,7 +19,7 @@ interface PoolWorkerStub {
   id: number
   onmessage?: unknown
   terminate: () => unknown
-  // Resolves every pending \`terminate()\`, as Node does at the Worker's exit.
+  // Resolves every pending `terminate()`, as Node does at the Worker's exit.
   exit: () => void
   terminateCalls: number
 }
@@ -27,11 +27,11 @@ interface PoolWorkerStub {
 /**
  * emnapi's ThreadManager, reduced to what the reconcile touches.
  * `terminateRemoves` models an emnapi whose `terminateWorker` takes the Worker
- * out of the pool itself; 2.1.0 leaves it there. \`asyncExit\` models Node's
- * \`worker.terminate()\`, whose promise settles only at the exit; without it
- * \`terminate()\` returns nothing, as a browser Worker's does.
- * \`returnsPromise\` models @emnapi/wasi-threads 2.3.0, whose \`terminateWorker\`
- * returns \`Promise.resolve(worker.terminate())\`; older ones return nothing.
+ * out of the pool itself; 2.1.0 leaves it there. `asyncExit` models Node's
+ * `worker.terminate()`, whose promise settles only at the exit; without it
+ * `terminate()` returns nothing, as a browser Worker's does.
+ * `returnsPromise` models @emnapi/wasi-threads 2.3.0, whose `terminateWorker`
+ * returns `Promise.resolve(worker.terminate())`; older ones return nothing.
  */
 function createPoolManagerStub(
   options: {
