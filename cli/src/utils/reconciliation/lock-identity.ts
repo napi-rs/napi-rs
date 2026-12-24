@@ -293,3 +293,10 @@ export function isReconciliationPathCollisionError(error: unknown) {
     true
   )
 }
+
+export function isPermanentReconciliationCleanupError(error: unknown) {
+  return (
+    isReconciliationAnchorChangedError(error) ||
+    isReconciliationPathCollisionError(error)
+  )
+}

@@ -18,7 +18,7 @@ import {
   assertReconciliationLockRootUnchanged,
   assertReconciliationRequestedPathUnchanged,
   isReconciliationAnchorChangedError,
-  isReconciliationPathCollisionError,
+  isPermanentReconciliationCleanupError,
   reconciliationCandidatePath,
   type ReconciliationLockIdentity,
   reconciliationLockPath,
@@ -55,6 +55,13 @@ import {
   type ProcessExecutionIdentityResolution,
   resolveProcessExecutionIdentityForLocking,
 } from './process-identity.js'
+
+interface OwnedReconciliationLock {
+  identity: ReconciliationLockIdentity
+  lockPath: string
+  lockStats: BigIntStats
+  token: string
+}
 
 export async function acquireReconciliationLock(
   identity: ReconciliationLockIdentity,
@@ -205,6 +212,12 @@ export async function acquireReconciliationLock(
       continue
     }
 
+    const lock: OwnedReconciliationLock = {
+      identity,
+      lockPath,
+      lockStats,
+      token,
+    }
     try {
       await waitForReconciliationReclaim(identity, acquisitionDeadline)
       if (
@@ -221,139 +234,75 @@ export async function acquireReconciliationLock(
         )
       }
       return {
-        release: maintainReconciliationLock(
-          identity,
-          lockPath,
-          lockStats,
-          token,
-        ),
+        release: maintainReconciliationLock(lock),
         degraded: false,
       }
     } catch (error) {
-      await cleanupFailedReconciliationLock(
-        identity,
-        lockPath,
-        lockStats,
-        token,
-      )
+      await cleanupFailedReconciliationLock(lock)
       throw error
     }
   }
 }
 
-async function cleanupFailedReconciliationLock(
-  identity: ReconciliationLockIdentity,
-  lockPath: string,
-  lockStats: BigIntStats,
-  token: string,
-) {
+async function cleanupFailedReconciliationLock(lock: OwnedReconciliationLock) {
   try {
     await waitForReconciliationReclaim(
-      identity,
+      lock.identity,
       createReconciliationLockDeadline(reconciliationLockCleanupTimeout),
     )
   } catch (cleanupError) {
     debug.warn(
       `Failed to wait for filesystem reconciliation reclaim during acquisition cleanup: ${errorMessage(cleanupError)}`,
     )
-    if (
-      isReconciliationAnchorChangedError(cleanupError) ||
-      isReconciliationPathCollisionError(cleanupError)
-    ) {
-      return
-    }
-    scheduleFailedReconciliationLockCleanup(
-      identity,
-      lockPath,
-      lockStats,
-      token,
-    )
+    scheduleCleanupUnlessPermanent(lock, cleanupError)
     return
   }
 
   try {
-    if (
-      (await removeOwnedReconciliationLock(
-        identity,
-        lockPath,
-        lockStats,
-        token,
-      )) === 'blocked'
-    ) {
-      scheduleFailedReconciliationLockCleanup(
-        identity,
-        lockPath,
-        lockStats,
-        token,
-      )
+    if ((await removeOwnedReconciliationLock(lock)) === 'blocked') {
+      scheduleFailedReconciliationLockCleanup(lock)
     }
   } catch (cleanupError) {
     debug.warn(
       `Failed to clean up filesystem reconciliation lock after acquisition failure: ${errorMessage(cleanupError)}`,
     )
-    if (
-      !isReconciliationAnchorChangedError(cleanupError) &&
-      !isReconciliationPathCollisionError(cleanupError)
-    ) {
-      scheduleFailedReconciliationLockCleanup(
-        identity,
-        lockPath,
-        lockStats,
-        token,
-      )
-    }
+    scheduleCleanupUnlessPermanent(lock, cleanupError)
+  }
+}
+
+function scheduleCleanupUnlessPermanent(
+  lock: OwnedReconciliationLock,
+  error: unknown,
+) {
+  if (!isPermanentReconciliationCleanupError(error)) {
+    scheduleFailedReconciliationLockCleanup(lock)
   }
 }
 
 function scheduleFailedReconciliationLockCleanup(
-  identity: ReconciliationLockIdentity,
-  lockPath: string,
-  lockStats: BigIntStats,
-  token: string,
+  lock: OwnedReconciliationLock,
 ) {
   const timer = scheduleTimeout(() => {
-    void retryFailedReconciliationLockCleanup(
-      identity,
-      lockPath,
-      lockStats,
-      token,
-    )
+    void retryFailedReconciliationLockCleanup(lock)
       .then((complete) => {
         if (!complete) {
-          scheduleFailedReconciliationLockCleanup(
-            identity,
-            lockPath,
-            lockStats,
-            token,
-          )
+          scheduleFailedReconciliationLockCleanup(lock)
         }
       })
       .catch((cleanupError) => {
         debug.warn(
           `Failed to retry filesystem reconciliation lock cleanup: ${errorMessage(cleanupError)}`,
         )
-        if (
-          !isReconciliationAnchorChangedError(cleanupError) &&
-          !isReconciliationPathCollisionError(cleanupError)
-        ) {
-          scheduleFailedReconciliationLockCleanup(
-            identity,
-            lockPath,
-            lockStats,
-            token,
-          )
-        }
+        scheduleCleanupUnlessPermanent(lock, cleanupError)
       })
   }, reconciliationLockCleanupRetryInterval)
   timer.unref()
 }
 
 async function retryFailedReconciliationLockCleanup(
-  identity: ReconciliationLockIdentity,
-  lockPath: string,
-  lockStats: BigIntStats,
-  token: string,
+  lock: OwnedReconciliationLock,
 ) {
+  const { identity } = lock
   await assertReconciliationLockRootUnchanged(identity)
   if (await pathExistsAsync(reconciliationReclaimPath(identity))) {
     await removeStaleReconciliationReclaim(identity)
@@ -361,23 +310,11 @@ async function retryFailedReconciliationLockCleanup(
       return false
     }
   }
-  return (
-    (await removeOwnedReconciliationLock(
-      identity,
-      lockPath,
-      lockStats,
-      token,
-    )) !== 'blocked'
-  )
+  return (await removeOwnedReconciliationLock(lock)) !== 'blocked'
 }
 
-function maintainReconciliationLock(
-  identity: ReconciliationLockIdentity,
-  lockPath: string,
-  lockStats: BigIntStats,
-  token: string,
-) {
-  const { key } = identity
+function maintainReconciliationLock(lock: OwnedReconciliationLock) {
+  const { identity } = lock
   return async () => {
     let anchorError: unknown
     if (identity.reportTopologyChange) {
@@ -395,50 +332,20 @@ function maintainReconciliationLock(
         createReconciliationLockDeadline(reconciliationLockCleanupTimeout),
       )
     } catch (error) {
-      if (
-        !isReconciliationAnchorChangedError(error) &&
-        !isReconciliationPathCollisionError(error)
-      ) {
-        scheduleFailedReconciliationLockCleanup(
-          identity,
-          lockPath,
-          lockStats,
-          token,
-        )
-      }
+      scheduleCleanupUnlessPermanent(lock, error)
       throw error
     }
     let cleanupResult: 'blocked' | 'not-owned' | 'removed'
     try {
-      cleanupResult = await removeOwnedReconciliationLock(
-        identity,
-        lockPath,
-        lockStats,
-        token,
-      )
+      cleanupResult = await removeOwnedReconciliationLock(lock)
     } catch (error) {
-      if (
-        !isReconciliationAnchorChangedError(error) &&
-        !isReconciliationPathCollisionError(error)
-      ) {
-        scheduleFailedReconciliationLockCleanup(
-          identity,
-          lockPath,
-          lockStats,
-          token,
-        )
-      }
+      scheduleCleanupUnlessPermanent(lock, error)
       throw error
     }
     if (cleanupResult === 'blocked') {
-      scheduleFailedReconciliationLockCleanup(
-        identity,
-        lockPath,
-        lockStats,
-        token,
-      )
+      scheduleFailedReconciliationLockCleanup(lock)
       throw errnoError(
-        `Filesystem reconciliation lock cleanup was blocked by a reclaimer: ${key}`,
+        `Filesystem reconciliation lock cleanup was blocked by a reclaimer: ${identity.key}`,
         { code: 'EBUSY' },
       )
     }
@@ -448,12 +355,12 @@ function maintainReconciliationLock(
   }
 }
 
-async function removeOwnedReconciliationLock(
-  identity: ReconciliationLockIdentity,
-  lockPath: string,
-  lockStats: BigIntStats,
-  token: string,
-): Promise<'blocked' | 'not-owned' | 'removed'> {
+async function removeOwnedReconciliationLock({
+  identity,
+  lockPath,
+  lockStats,
+  token,
+}: OwnedReconciliationLock): Promise<'blocked' | 'not-owned' | 'removed'> {
   const ownsLock = () =>
     reconciliationMetadataIsOwnedBy(
       identity,

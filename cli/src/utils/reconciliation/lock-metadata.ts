@@ -15,7 +15,7 @@ import { debug } from '../log.js'
 import {
   assertReconciliationLockRootUnchanged,
   isReconciliationAnchorChangedError,
-  isReconciliationPathCollisionError,
+  isPermanentReconciliationCleanupError,
   reconciliationCandidateName,
   reconciliationCandidatePath,
   type ReconciliationLockIdentity,
@@ -470,10 +470,7 @@ function scheduleRetiredReconciliationPathCleanup(
         throw error
       }
     })().catch((error) => {
-      if (
-        !isReconciliationAnchorChangedError(error) &&
-        !isReconciliationPathCollisionError(error)
-      ) {
+      if (!isPermanentReconciliationCleanupError(error)) {
         debug.warn(
           `Failed to clean up retired filesystem reconciliation metadata: ${errorMessage(error)}`,
         )
