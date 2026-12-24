@@ -151,6 +151,20 @@ test('the root CommonJS loader stamps before it aliases the addon', (t) => {
   )
   // the guard still stamps the object the loader hands out
   t.false(cjs.includes('__napiStampBindingTarget(module.exports,'))
+  // The loader's own comment has to say the same: that assignment always
+  // succeeds, and the alias on the next line is what discards it.
+  t.false(
+    cjs.includes('is a silent no-op'),
+    'the assignment is not a no-op; its target is extensible',
+  )
+  t.true(
+    cjs.includes('The assignment itself always succeeds'),
+    'the root CommonJS loader must not call its own assignment a no-op',
+  )
+  t.true(
+    cjs.includes('own, still extensible `module.exports`'),
+    'the root CommonJS loader must name its real assignment target',
+  )
 })
 
 test('native loaders export the artifact that actually loaded', (t) => {

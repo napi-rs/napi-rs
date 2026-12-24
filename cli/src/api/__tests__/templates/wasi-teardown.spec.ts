@@ -14,38 +14,51 @@ import {
   generatedFunction,
 } from './helpers.js'
 
-const wasiLoaderCases: Array<{ name: string; code: string }> = [
-  { name: 'node cjs', code: createWasiBinding('test', '@scope/test') },
+const wasiLoaderCases: Array<{
+  name: string
+  code: string
+  kind: 'eager' | 'deferred'
+}> = [
+  {
+    name: 'node cjs',
+    code: createWasiBinding('test', '@scope/test'),
+    kind: 'eager',
+  },
   {
     name: 'node cjs threadless',
     code: createWasiBinding('test', '@scope/test', { threads: false }),
+    kind: 'eager',
   },
-  { name: 'browser esm', code: createWasiBrowserBinding('test') },
-  { name: 'deferred/workerd', code: createWasiDeferredBrowserBinding('test') },
+  {
+    name: 'browser esm',
+    code: createWasiBrowserBinding('test'),
+    kind: 'eager',
+  },
+  {
+    name: 'deferred/workerd',
+    code: createWasiDeferredBrowserBinding('test'),
+    kind: 'deferred',
+  },
   ...asyncRuntimeLoaderCases.map(({ name, code }) => ({
     name: `${name} + asyncRuntime`,
     code,
+    kind: 'eager' as const,
   })),
   {
     name: 'deferred/workerd + asyncRuntime',
     code: asyncRuntimeDeferredCode,
+    kind: 'deferred',
   },
 ]
 
-// The flag is off by default, so every existing generated loader keeps its
-// current bytes when a project bumps the CLI. The six template snapshots are
-// the byte-level proof; this is the cheap named regression net.
-for (const { name, code } of [
-  { name: 'node cjs', code: createWasiBinding('test', '@scope/test') },
-  { name: 'browser esm', code: createWasiBrowserBinding('test') },
-  { name: 'deferred/workerd', code: createWasiDeferredBrowserBinding('test') },
-]) {
-  test(`asyncRuntime is off by default: ${name}`, (t) => {
-    t.false(code.includes('@napi-rs/async-runtime'))
-    t.false(code.includes('__disposeCurrentThreadHosts'))
-    t.false(code.includes('installCurrentThreadHosts'))
-  })
-}
+// The default snapshots cover this for the browser and deferred loaders; the
+// node loader has no snapshot.
+test('asyncRuntime is off by default: node cjs', (t) => {
+  const code = createWasiBinding('test', '@scope/test')
+  t.false(code.includes('@napi-rs/async-runtime'))
+  t.false(code.includes('__disposeCurrentThreadHosts'))
+  t.false(code.includes('installCurrentThreadHosts'))
+})
 
 for (const { name, code, install } of asyncRuntimeLoaderCases) {
   test(`asyncRuntime loader installs and tears down the hosts: ${name}`, (t) => {
@@ -204,7 +217,7 @@ for (const { name, code } of [
 // emitted flavors it builds (node cjs threadless, deferred/workerd)
 // behaviorally; the other flavors are never instantiated by any test, so assert
 // the shape here as well.
-for (const { name, code } of wasiLoaderCases) {
+for (const { name, code, kind } of wasiLoaderCases) {
   test(`WASI loader waits for queued settlements before destroy: ${name}`, (t) => {
     t.true(
       code.includes('napi_prepare_wasm_env_cleanup'),
@@ -229,9 +242,7 @@ for (const { name, code } of wasiLoaderCases) {
     // discards it — stranding a promise that already escaped into JavaScript.
     t.true(
       initializationRollbackBody(code).includes(
-        DRAIN_CALL_BY_ROLLBACK_FLAVOR[
-          code.includes(EAGER_ROLLBACK_SIGNATURE) ? 'eager' : 'deferred'
-        ],
+        DRAIN_CALL_BY_ROLLBACK_FLAVOR[kind],
       ),
       'initialization rollback must drain queued settlements before destroying the context',
     )
@@ -283,20 +294,12 @@ const DISPOSAL_START_SIGNATURE = 'function __startWasiDisposal() {'
  * deferred/workerd loader carries its own per-instance lifecycle and drains it
  * there, so both are asserted — just against different function names.
  */
-const eagerWasiLoaderCases = wasiLoaderCases.filter(({ code }) =>
-  code.includes(EAGER_ROLLBACK_SIGNATURE),
+const eagerWasiLoaderCases = wasiLoaderCases.filter(
+  ({ kind }) => kind === 'eager',
 )
 const deferredWasiLoaderCases = wasiLoaderCases.filter(
-  ({ code }) => !code.includes(EAGER_ROLLBACK_SIGNATURE),
+  ({ kind }) => kind === 'deferred',
 )
-
-test('every WASI loader case is either eager or deferred', (t) => {
-  t.is(
-    eagerWasiLoaderCases.length + deferredWasiLoaderCases.length,
-    wasiLoaderCases.length,
-  )
-  t.true(deferredWasiLoaderCases.length >= 2)
-})
 
 for (const { name, code } of deferredWasiLoaderCases) {
   test(`deferred WASI loader drains outstanding async work before teardown: ${name}`, (t) => {
@@ -334,12 +337,6 @@ for (const { name, code } of deferredWasiLoaderCases) {
     )
   })
 }
-
-test('the eager loader cases are the ones that share the disposal prelude', (t) => {
-  // Guards the filter above: a prelude change that stopped emitting the eager
-  // rollback would silently empty the loop below instead of failing.
-  t.true(eagerWasiLoaderCases.length >= 4)
-})
 
 for (const { name, code } of eagerWasiLoaderCases) {
   test(`WASI loader drains outstanding async work before teardown: ${name}`, (t) => {
@@ -422,11 +419,8 @@ const TWO_PHASE_BARRIER_BY_FLAVOR = {
   },
 } as const
 
-for (const { name, code } of wasiLoaderCases) {
-  const barrier =
-    TWO_PHASE_BARRIER_BY_FLAVOR[
-      code.includes(EAGER_ROLLBACK_SIGNATURE) ? 'eager' : 'deferred'
-    ]
+for (const { name, code, kind } of wasiLoaderCases) {
+  const barrier = TWO_PHASE_BARRIER_BY_FLAVOR[kind]
   test(`WASI loader polls the two-phase wasm env cleanup: ${name}`, (t) => {
     t.true(
       code.includes('napi_prepare_wasm_env_cleanup_begin'),
@@ -606,7 +600,7 @@ for (const { name, code } of wasiLoaderCases) {
     // And the single call is where it is reached: every teardown path runs the
     // barrier through it before destroying, so closing a parked handshake there
     // covers all of them at once.
-    const isEager = barrier.parked === '__finishParkedWasmEnvCleanup'
+    const isEager = kind === 'eager'
     const prepareStart = code.indexOf(
       isEager
         ? `function ${barrier.fallback.replace('()', '')}() {`
