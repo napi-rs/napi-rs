@@ -341,7 +341,7 @@ fn cancelling_non_earliest_timers_keeps_the_deadline_heap_bounded() {
   executor.timers.join();
 }
 
-#[cfg(all(napi_runtime_os_threads, panic = "unwind"))]
+#[cfg(panic = "unwind")]
 #[test]
 fn timer_registration_is_transactional_when_timekeeper_start_fails() {
   let executor = multi_thread_executor("timer-start-failure", 2, 2);

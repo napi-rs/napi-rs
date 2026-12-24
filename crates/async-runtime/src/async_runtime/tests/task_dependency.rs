@@ -591,7 +591,7 @@ fn deep_dependency_liveness_chain_is_iterative() {
   }
 }
 
-#[cfg(all(napi_runtime_os_threads, panic = "unwind"))]
+#[cfg(panic = "unwind")]
 fn assert_contains_panicking_waiter<T>(
   dependency: &TaskDependency,
   what: &str,
@@ -611,7 +611,7 @@ fn assert_contains_panicking_waiter<T>(
   );
 }
 
-#[cfg(all(napi_runtime_os_threads, panic = "unwind"))]
+#[cfg(panic = "unwind")]
 #[test]
 fn task_dependency_set_contains_panicking_waiter() {
   let dependency = TaskDependency::default();
@@ -627,7 +627,7 @@ fn task_dependency_set_contains_panicking_waiter() {
   );
 }
 
-#[cfg(all(napi_runtime_os_threads, panic = "unwind"))]
+#[cfg(panic = "unwind")]
 #[test]
 fn task_dependency_clear_contains_panicking_waiter() {
   let dependency = TaskDependency::default();
@@ -643,7 +643,7 @@ fn task_dependency_clear_contains_panicking_waiter() {
   );
 }
 
-#[cfg(all(napi_runtime_os_threads, panic = "unwind"))]
+#[cfg(panic = "unwind")]
 #[test]
 fn task_dependency_clear_if_contains_panicking_waiter() {
   let dependency = TaskDependency::default();
@@ -660,12 +660,12 @@ fn task_dependency_clear_if_contains_panicking_waiter() {
   );
 }
 
-#[cfg(all(napi_runtime_os_threads, panic = "unwind"))]
+#[cfg(panic = "unwind")]
 struct PanicOnDropWake {
   dropped: std::sync::mpsc::Sender<Option<u64>>,
 }
 
-#[cfg(all(napi_runtime_os_threads, panic = "unwind"))]
+#[cfg(panic = "unwind")]
 #[expect(
   clippy::manual_noop_waker,
   reason = "the test observes the waker payload's Drop"
@@ -674,7 +674,7 @@ impl std::task::Wake for PanicOnDropWake {
   fn wake(self: Arc<Self>) {}
 }
 
-#[cfg(all(napi_runtime_os_threads, panic = "unwind"))]
+#[cfg(panic = "unwind")]
 impl Drop for PanicOnDropWake {
   fn drop(&mut self) {
     self
@@ -685,7 +685,7 @@ impl Drop for PanicOnDropWake {
   }
 }
 
-#[cfg(all(napi_runtime_os_threads, panic = "unwind"))]
+#[cfg(panic = "unwind")]
 #[test]
 fn task_dependency_waiter_replacement_contains_panicking_drop() {
   use std::sync::mpsc;
@@ -715,7 +715,7 @@ fn task_dependency_waiter_replacement_contains_panicking_drop() {
   );
 }
 
-#[cfg(all(napi_runtime_os_threads, panic = "unwind"))]
+#[cfg(panic = "unwind")]
 #[test]
 fn task_dependency_retirement_contains_stored_waiter_drop() {
   use std::sync::mpsc;

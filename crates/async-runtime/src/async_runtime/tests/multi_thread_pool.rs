@@ -300,7 +300,7 @@ fn multi_thread_drain_budget_completes_large_runnable_batch() {
   .expect("drain-budget test did not complete");
 }
 
-#[cfg(all(napi_runtime_os_threads, panic = "unwind"))]
+#[cfg(panic = "unwind")]
 #[test]
 fn multi_thread_spawned_panic_surfaces_as_join_error() {
   // `JoinError` keeps the `&str` payload, so the message round-trips as "x".

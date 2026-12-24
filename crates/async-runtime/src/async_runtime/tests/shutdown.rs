@@ -840,7 +840,7 @@ fn current_thread_shutdown_publishes_stop_before_queued_destructor_cleanup() {
   shutdown.join().unwrap();
 }
 
-#[cfg(all(napi_runtime_os_threads, panic = "unwind"))]
+#[cfg(panic = "unwind")]
 #[test]
 fn shutdown_cancels_nested_block_on_within_deadline() {
   use std::sync::mpsc;
@@ -868,7 +868,7 @@ fn shutdown_cancels_nested_block_on_within_deadline() {
   );
 }
 
-#[cfg(all(napi_runtime_os_threads, panic = "unwind"))]
+#[cfg(panic = "unwind")]
 #[test]
 fn stopped_public_block_on_drops_future_before_generation_retirement() {
   use std::sync::mpsc;
@@ -1346,7 +1346,7 @@ fn rejected_destructor_holds_stopping_generation_until_drop_finishes() {
   controller.shutdown().unwrap();
 }
 
-#[cfg(all(napi_runtime_os_threads, panic = "unwind"))]
+#[cfg(panic = "unwind")]
 #[test]
 fn shutdown_contains_hostile_caught_panic_payload() {
   use std::sync::mpsc;
@@ -1467,7 +1467,7 @@ fn multi_thread_shutdown_drops_queued_blocking_and_waits_for_running_blocking() 
   );
 }
 
-#[cfg(all(napi_runtime_os_threads, panic = "unwind"))]
+#[cfg(panic = "unwind")]
 #[test]
 fn multi_thread_shutdown_contains_panicking_queued_blocking_destructor_and_restarts() {
   use std::sync::mpsc;
@@ -1529,7 +1529,7 @@ fn multi_thread_shutdown_contains_panicking_queued_blocking_destructor_and_resta
   controller.shutdown().unwrap();
 }
 
-#[cfg(all(napi_runtime_os_threads, panic = "unwind"))]
+#[cfg(panic = "unwind")]
 #[test]
 fn multi_thread_dropped_blocking_result_panic_does_not_strand_shutdown() {
   use std::sync::mpsc;
@@ -1587,7 +1587,7 @@ fn multi_thread_dropped_blocking_result_panic_does_not_strand_shutdown() {
   controller.shutdown().unwrap();
 }
 
-#[cfg(all(napi_runtime_os_threads, panic = "unwind"))]
+#[cfg(panic = "unwind")]
 #[test]
 fn multi_thread_completed_blocking_result_drop_panic_is_contained() {
   use std::sync::mpsc;
@@ -1629,7 +1629,7 @@ fn multi_thread_completed_blocking_result_drop_panic_is_contained() {
     .expect("dropping the receiver must reclaim the buffered result");
 }
 
-#[cfg(all(napi_runtime_os_threads, panic = "unwind"))]
+#[cfg(panic = "unwind")]
 #[test]
 fn multi_thread_closed_queue_contains_panicking_blocking_destructor() {
   use std::sync::mpsc;
@@ -1660,7 +1660,7 @@ fn multi_thread_closed_queue_contains_panicking_blocking_destructor() {
   );
 }
 
-#[cfg(all(napi_runtime_os_threads, panic = "unwind"))]
+#[cfg(panic = "unwind")]
 #[test]
 fn multi_thread_shutdown_contains_panicking_timer_waker_and_restarts() {
   struct PanicWake;

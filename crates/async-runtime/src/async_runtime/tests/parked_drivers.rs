@@ -672,7 +672,7 @@ fn direct_future_wake_cannot_overtake_owner_handoff_publication() {
   );
 }
 
-#[cfg(all(napi_runtime_os_threads, panic = "unwind"))]
+#[cfg(panic = "unwind")]
 #[test]
 fn cooperative_panic_forwards_pending_owner_handoff() {
   use std::sync::mpsc;
@@ -756,7 +756,7 @@ fn cooperative_panic_forwards_pending_owner_handoff() {
   );
 }
 
-#[cfg(all(napi_runtime_os_threads, panic = "unwind"))]
+#[cfg(panic = "unwind")]
 #[test]
 fn cooperative_panic_flushes_lifo_slot() {
   struct ScheduleThenPanic {
@@ -812,7 +812,7 @@ fn cooperative_panic_flushes_lifo_slot() {
   executor.active_drainers.store(0, Ordering::SeqCst);
 }
 
-#[cfg(all(napi_runtime_os_threads, panic = "unwind"))]
+#[cfg(panic = "unwind")]
 #[test]
 fn cooperative_panic_compensates_absorbed_queue_wake() {
   use std::sync::mpsc;
