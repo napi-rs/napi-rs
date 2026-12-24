@@ -91,6 +91,7 @@ mod host {
   use std::ptr;
   use std::sync::OnceLock;
 
+  use self::default_loop::{host_symbols, may_call_default_loop};
   use crate::raw::{named_property, take_pending_exception};
   use crate::sys;
 
@@ -251,12 +252,6 @@ mod host {
       && event_loop as usize == host.default_loop
   }
 
-  /// Whether `uv_default_loop()` may be called: only in a Node-based host. Bun before 1.4.4
-  /// exports it as a stub that aborts the process, and nothing native tells 1.4.4 apart.
-  /// `process.versions.bun` is the only sign of Bun, and a script can delete it, so a missing
-  /// `versions.bun` does not prove the host is not Bun. A host that is not Node-based (a Bun
-  /// whose `versions.bun` was removed, Deno, any other) never has it called and takes the
-  /// thenable path.
   #[cfg(any(
     target_vendor = "apple",
     target_os = "linux",
@@ -267,114 +262,113 @@ mod host {
     target_os = "solaris",
     target_os = "illumos"
   ))]
-  fn may_call_default_loop() -> bool {
-    node_host()
-  }
+  mod default_loop {
+    use std::ffi::c_void;
+    use std::sync::OnceLock;
 
-  /// Whether the host exports `node::Buffer::Data(v8::Local<v8::Value>)` (Itanium-mangled),
-  /// declared `NODE_EXTERN` in `node_buffer.h` since Node 0.x. Exported by Node and Electron;
-  /// not by Bun (which exports some other `node::` functions) nor Deno. Looked up once.
-  #[cfg(any(
-    target_vendor = "apple",
-    target_os = "linux",
-    target_os = "android",
-    target_os = "freebsd",
-    target_os = "dragonfly",
-    target_os = "netbsd",
-    target_os = "solaris",
-    target_os = "illumos"
-  ))]
-  fn node_host() -> bool {
-    static NODE_HOST: OnceLock<bool> = OnceLock::new();
-    *NODE_HOST.get_or_init(|| {
+    use super::{GetUvEventLoop, UvDefaultLoop};
+
+    /// Whether `uv_default_loop()` may be called: only in a Node-based host. Bun before 1.4.4
+    /// exports it as a stub that aborts the process, and nothing native tells 1.4.4 apart.
+    /// `process.versions.bun` is the only sign of Bun, and a script can delete it, so a missing
+    /// `versions.bun` does not prove the host is not Bun. A host that is not Node-based (a Bun
+    /// whose `versions.bun` was removed, Deno, any other) never has it called and takes the
+    /// thenable path.
+    pub(super) fn may_call_default_loop() -> bool {
+      node_host()
+    }
+
+    /// Whether the host exports `node::Buffer::Data(v8::Local<v8::Value>)` (Itanium-mangled),
+    /// declared `NODE_EXTERN` in `node_buffer.h` since Node 0.x. Exported by Node and Electron;
+    /// not by Bun (which exports some other `node::` functions) nor Deno. Looked up once.
+    fn node_host() -> bool {
+      static NODE_HOST: OnceLock<bool> = OnceLock::new();
+      *NODE_HOST.get_or_init(|| {
+        // glibc before 2.34 keeps `dlsym` in a separate library.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[link(name = "dl")]
+        unsafe extern "C" {}
+
+        // `dlsym` adds the leading `_` of Mach-O names itself.
+        !unsafe {
+          libc::dlsym(
+            libc::RTLD_DEFAULT,
+            c"_ZN4node6Buffer4DataEN2v85LocalINS1_5ValueEEE".as_ptr(),
+          )
+        }
+        .is_null()
+      })
+    }
+
+    /// `uv_default_loop` and `napi_get_uv_event_loop` from the global scope, the same scope
+    /// napi-sys loads every Node-API function from. Found at run time, not linked: a link-time
+    /// import of `uv_default_loop` fails to load on Deno, which does not export it. Also finds
+    /// them in a `libnode.so` the executable depends on, so a distro `node` built against it is
+    /// placed correctly, and an embedder that links it is not told apart (see
+    /// [`SettleMode::Deferred`]). Windows checks the executable only; this difference between the
+    /// platforms is accepted.
+    pub(super) fn host_symbols() -> Option<(UvDefaultLoop, GetUvEventLoop)> {
       // glibc before 2.34 keeps `dlsym` in a separate library.
       #[cfg(any(target_os = "linux", target_os = "android"))]
       #[link(name = "dl")]
       unsafe extern "C" {}
 
-      // `dlsym` adds the leading `_` of Mach-O names itself.
-      !unsafe {
-        libc::dlsym(
-          libc::RTLD_DEFAULT,
-          c"_ZN4node6Buffer4DataEN2v85LocalINS1_5ValueEEE".as_ptr(),
-        )
+      let uv_default_loop = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"uv_default_loop".as_ptr()) };
+      let get_uv_event_loop =
+        unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"napi_get_uv_event_loop".as_ptr()) };
+      if uv_default_loop.is_null() || get_uv_event_loop.is_null() {
+        return None;
       }
-      .is_null()
-    })
-  }
-
-  /// `uv_default_loop` and `napi_get_uv_event_loop` from the global scope, the same scope
-  /// napi-sys loads every Node-API function from. Found at run time, not linked: a link-time
-  /// import of `uv_default_loop` fails to load on Deno, which does not export it. Also finds
-  /// them in a `libnode.so` the executable depends on, so a distro `node` built against it is
-  /// placed correctly, and an embedder that links it is not told apart (see
-  /// [`SettleMode::Deferred`]). Windows checks the executable only; this difference between the
-  /// platforms is accepted.
-  #[cfg(any(
-    target_vendor = "apple",
-    target_os = "linux",
-    target_os = "android",
-    target_os = "freebsd",
-    target_os = "dragonfly",
-    target_os = "netbsd",
-    target_os = "solaris",
-    target_os = "illumos"
-  ))]
-  fn host_symbols() -> Option<(UvDefaultLoop, GetUvEventLoop)> {
-    // glibc before 2.34 keeps `dlsym` in a separate library.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    #[link(name = "dl")]
-    unsafe extern "C" {}
-
-    let uv_default_loop = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"uv_default_loop".as_ptr()) };
-    let get_uv_event_loop =
-      unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"napi_get_uv_event_loop".as_ptr()) };
-    if uv_default_loop.is_null() || get_uv_event_loop.is_null() {
-      return None;
+      // SAFETY: both are the host's exported C functions with these signatures.
+      Some(unsafe {
+        (
+          std::mem::transmute::<*mut c_void, UvDefaultLoop>(uv_default_loop),
+          std::mem::transmute::<*mut c_void, GetUvEventLoop>(get_uv_event_loop),
+        )
+      })
     }
-    // SAFETY: both are the host's exported C functions with these signatures.
-    Some(unsafe {
-      (
-        std::mem::transmute::<*mut c_void, UvDefaultLoop>(uv_default_loop),
-        std::mem::transmute::<*mut c_void, GetUvEventLoop>(get_uv_event_loop),
-      )
-    })
   }
 
-  /// Windows: always, as before. Node, Electron and Bun all have a real libuv there, so the
-  /// call cannot abort, and Deno does not export `uv_default_loop`.
   #[cfg(windows)]
-  fn may_call_default_loop() -> bool {
-    true
-  }
+  mod default_loop {
+    use std::ffi::c_void;
+    use std::ptr;
 
-  /// Windows: the process executable only, not `libnode.dll` / `node.dll`. A host that keeps
-  /// Node in a DLL is an embedder, which may create and free several envs on the default loop.
-  #[cfg(windows)]
-  fn host_symbols() -> Option<(UvDefaultLoop, GetUvEventLoop)> {
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-      fn GetModuleHandleW(module_name: *const u16) -> *mut c_void;
-      fn GetProcAddress(module: *mut c_void, proc_name: *const std::ffi::c_char) -> *mut c_void;
+    use super::{GetUvEventLoop, UvDefaultLoop};
+
+    /// Windows: always, as before. Node, Electron and Bun all have a real libuv there, so the
+    /// call cannot abort, and Deno does not export `uv_default_loop`.
+    pub(super) fn may_call_default_loop() -> bool {
+      true
     }
-    // Takes no reference, so nothing is freed.
-    let exe = unsafe { GetModuleHandleW(ptr::null()) };
-    if exe.is_null() {
-      return None;
+
+    /// Windows: the process executable only, not `libnode.dll` / `node.dll`. A host that keeps
+    /// Node in a DLL is an embedder, which may create and free several envs on the default loop.
+    pub(super) fn host_symbols() -> Option<(UvDefaultLoop, GetUvEventLoop)> {
+      #[link(name = "kernel32")]
+      unsafe extern "system" {
+        fn GetModuleHandleW(module_name: *const u16) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, proc_name: *const std::ffi::c_char) -> *mut c_void;
+      }
+      // Takes no reference, so nothing is freed.
+      let exe = unsafe { GetModuleHandleW(ptr::null()) };
+      if exe.is_null() {
+        return None;
+      }
+      let uv_default_loop = unsafe { GetProcAddress(exe, c"uv_default_loop".as_ptr()) };
+      let get_uv_event_loop = unsafe { GetProcAddress(exe, c"napi_get_uv_event_loop".as_ptr()) };
+      if uv_default_loop.is_null() || get_uv_event_loop.is_null() {
+        return None;
+      }
+      // SAFETY: both are the host's exported C functions with these signatures (cdecl, as
+      // `NAPI_CDECL` / `UV_EXTERN` declare them, also on i686).
+      Some(unsafe {
+        (
+          std::mem::transmute::<*mut c_void, UvDefaultLoop>(uv_default_loop),
+          std::mem::transmute::<*mut c_void, GetUvEventLoop>(get_uv_event_loop),
+        )
+      })
     }
-    let uv_default_loop = unsafe { GetProcAddress(exe, c"uv_default_loop".as_ptr()) };
-    let get_uv_event_loop = unsafe { GetProcAddress(exe, c"napi_get_uv_event_loop".as_ptr()) };
-    if uv_default_loop.is_null() || get_uv_event_loop.is_null() {
-      return None;
-    }
-    // SAFETY: both are the host's exported C functions with these signatures (cdecl, as
-    // `NAPI_CDECL` / `UV_EXTERN` declare them, also on i686).
-    Some(unsafe {
-      (
-        std::mem::transmute::<*mut c_void, UvDefaultLoop>(uv_default_loop),
-        std::mem::transmute::<*mut c_void, GetUvEventLoop>(get_uv_event_loop),
-      )
-    })
   }
 
   /// No portable way to find the symbols: the thenable path.
@@ -389,23 +383,15 @@ mod host {
     target_os = "solaris",
     target_os = "illumos"
   )))]
-  fn may_call_default_loop() -> bool {
-    false
-  }
+  mod default_loop {
+    use super::{GetUvEventLoop, UvDefaultLoop};
 
-  /// No portable way to find the symbols: the thenable path.
-  #[cfg(not(any(
-    windows,
-    target_vendor = "apple",
-    target_os = "linux",
-    target_os = "android",
-    target_os = "freebsd",
-    target_os = "dragonfly",
-    target_os = "netbsd",
-    target_os = "solaris",
-    target_os = "illumos"
-  )))]
-  fn host_symbols() -> Option<(UvDefaultLoop, GetUvEventLoop)> {
-    None
+    pub(super) fn may_call_default_loop() -> bool {
+      false
+    }
+
+    pub(super) fn host_symbols() -> Option<(UvDefaultLoop, GetUvEventLoop)> {
+      None
+    }
   }
 }
