@@ -37,14 +37,15 @@ return an object with `addonModule`. With such a core, the result of
 
 The v2 peer range stays narrow on purpose. With an open range, npm can hoist a
 binding's 2.0.0 alpha core next to this package, and then v1 bindings that
-load through the ESM entry, or through tools that skip the CommonJS copy
-lookup below, get a v2 core. With the narrow range, npm installs a v1 core for
-this package when a binding pins another v2 prerelease. The binding's own
-emnapi copy still runs it, as described below.
+load through an ESM entry, or through tools that skip the copy lookup below,
+get a v2 core. With the narrow range, npm installs a v1 core for this package
+when a binding pins another v2 prerelease. The binding's own emnapi copy still
+runs it, as described below.
 
-The CommonJS entry keeps emnapi copies apart when this package's peers resolve
-to a different copy than a binding's own `@emnapi/core` and `@emnapi/runtime`
-(two bindings pinning different emnapi versions, say):
+The Node entries, `runtime.cjs` and `runtime-node.js`, keep emnapi copies apart
+when this package's peers resolve to a different copy than a binding's own
+`@emnapi/core` and `@emnapi/runtime` (two bindings pinning different emnapi
+versions, say):
 
 - `instantiateNapiModule(Sync)` runs the core of the copy whose runtime created
   `options.context`. It finds that runtime in `require.cache` and resolves the
@@ -52,14 +53,15 @@ to a different copy than a binding's own `@emnapi/core` and `@emnapi/runtime`
 - `getDefaultContext`, `createContext`, `MessageHandler`, and instantiation
   without a context use the copy of the calling package when it declares both
   emnapi packages as dependencies: the CommonJS module that is still loading
-  and required this package, or, in a worker thread, the worker's entry file.
+  and required this package (`runtime.cjs` only), or, in a worker thread, the
+  worker's entry file.
 - When the selected core is v2, the bundled plugins are replaced by that core's
   own `@emnapi/core/plugins`.
 - Anything else uses this package's peers. A context of the other emnapi
   generation from no known copy throws a `TypeError` that says so.
 
-The ESM entry is resolved by bundlers and cannot do this. It uses the bundled
-plugins with the `addonModule` alias.
+`runtime.js`, the ESM entry outside Node.js, cannot do this. It uses this
+package's peers and the bundled plugins.
 
 For raw `instantiateNapiModule` / `instantiateNapiModuleSync` calls loading a
 single-threaded napi-rs addon, pass
