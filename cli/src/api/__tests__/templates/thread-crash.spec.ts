@@ -4,13 +4,80 @@ import {
   createWasiBinding,
   createWasiBrowserBinding,
 } from '../../templates/load-wasi-template.js'
-import { createWasiBrowserWorkerBinding } from '../../templates/wasi-worker-template.js'
 import {
   assertValidJS,
   asyncRuntimeLoaderCases,
   CRASH_DISPOSAL_MESSAGE,
+  CRASH_ERROR_FUNCTIONS,
+  crashLatchState,
   generatedFunction,
+  generatedFunctions,
+  installBrowserWorkerCrashHook,
+  sliceThrough,
 } from './helpers.js'
+
+// The generated functions a harness below declares, by what they do together.
+// Each harness stubs the other functions that its group calls.
+const CRASH_DISPOSAL_FUNCTIONS = [
+  '__createCleanupError',
+  '__attachCleanupErrors',
+  '__hasWasiThreadCrashed',
+  ...CRASH_ERROR_FUNCTIONS,
+  '__releaseEmnapiWaitingRequestHandle',
+  '__abortEmnapiContextAfterThreadCrash',
+  '__disposeWasiBindingAfterThreadCrash',
+]
+const DISPOSAL_CHAIN_FUNCTIONS = [
+  '__isThenable',
+  '__abortWasiDisposalIfThreadCrashed',
+  '__settleWasiDisposalAfterThreadCrash',
+  '__finishWasiDisposal',
+  '__continueWasiDisposal',
+  '__drainWasmEnvForWasiDisposal',
+  '__cleanUpWasmEnvForWasiDisposal',
+  '__startWasiDisposal',
+  '__disposeWasiBinding',
+]
+const ROLLBACK_FUNCTIONS = [
+  '__finishWasiInitializationRollback',
+  '__destroyContextForWasiRollback',
+  '__retainFailedWasiRollback',
+  '__runWasiInitializationRollbackSteps',
+  '__rollbackWasiInitialization',
+  '__rollbackWasiInitializationAfterThreadCrash',
+]
+const HOST_TIMER_FUNCTIONS = [
+  '__isThenable',
+  '__scheduleCurrentThreadHostTimer',
+  '__trackCurrentThreadHostTimers',
+  '__releaseCurrentThreadHostTimers',
+]
+
+/** The variables `HOST_TIMER_FUNCTIONS` close over. */
+const hostTimerState = (code: string) =>
+  sliceThrough(
+    code,
+    'const __currentThreadHostTimerCancels = ',
+    'let __currentThreadHostTimersReleased = false\n',
+  )
+
+// Each of these alone latches the crash: the flag the worker sets before it
+// reports, the worker's 'error' event, and emnapi's fatal error.
+const CRASH_SIGNALS = [
+  { flag: true },
+  { errorEvent: true },
+  { fatalError: true },
+]
+
+/** emnapi's waiting-request port. Records its calls in `steps`. */
+const createPortStub = (steps: string[]) => ({
+  ref() {
+    steps.push('port ref')
+  },
+  unref() {
+    steps.push('port unref')
+  },
+})
 
 /**
  * Runs the node loader's 'exit' listener against stubbed teardown steps, with
@@ -20,27 +87,18 @@ function runWasiExitListener(
   code: string,
   crash: { flag?: boolean; errorEvent?: boolean; fatalError?: boolean },
 ): string[] {
-  const latchStart = code.indexOf('const __wasiThreadCrashFlag = ')
-  const latchState = code.slice(
-    latchStart,
-    code.indexOf('let __wasiThreadCrashed = false\n', latchStart) +
-      'let __wasiThreadCrashed = false\n'.length,
-  )
   const steps: string[] = []
   const run = new Function(
     'steps',
     'crash',
     `
 let __wasiExitListenerRegistered = true
-${latchState}
+${crashLatchState(code)}
 function __getWasiThreadManager() {
   return {
     terminateWorker() {},
     _fatalError: crash.fatalError ? new Error('worker died') : undefined,
   }
-}
-function __isThenable(value) {
-  return value !== null && typeof value === 'object' && typeof value.then === 'function'
 }
 function __destroyEmnapiContext() {
   steps.push('destroy')
@@ -52,9 +110,12 @@ function __terminateWasiWorkers() {
 function __releaseCurrentThreadHostTimers() {
   steps.push('release host timers')
 }
-${generatedFunction(code, '__hasWasiThreadCrashed')}
-${generatedFunction(code, '__getWasiThreadManagerFatalError')}
-${generatedFunction(code, '__disposeWasiBindingAtExit')}
+${generatedFunctions(code, [
+  '__isThenable',
+  '__hasWasiThreadCrashed',
+  '__getWasiThreadManagerFatalError',
+  '__disposeWasiBindingAtExit',
+])}
 if (crash.flag) Atomics.store(__wasiThreadCrashFlag, 0, 1)
 if (crash.errorEvent) __wasiThreadCrashed = true
 __disposeWasiBindingAtExit()
@@ -78,13 +139,7 @@ test('node WASI loader skips the wasm teardown at exit after a thread crash', (t
   // No crash: the teardown is exactly what it was.
   t.deepEqual(runWasiExitListener(code, {}), ['destroy', 'terminate'])
 
-  // Each of the three signals is enough on its own: the flag the worker sets
-  // before it reports, the worker's 'error' event, and emnapi's fatal error.
-  for (const crash of [
-    { flag: true },
-    { errorEvent: true },
-    { fatalError: true },
-  ]) {
+  for (const crash of CRASH_SIGNALS) {
     t.deepEqual(
       runWasiExitListener(code, crash),
       ['terminate'],
@@ -102,13 +157,7 @@ test('threaded WASI crash latch reads ThreadManager.fatalError, else _fatalError
     ['node cjs', createWasiBinding('test', '@scope/test')],
     ['browser esm', createWasiBrowserBinding('test')],
   ] as const) {
-    const latchStart = code.indexOf('const __wasiThreadCrashFlag = ')
-    const latchState = code.slice(
-      latchStart,
-      code.indexOf('let __wasiThreadCrashed = false\n', latchStart) +
-        'let __wasiThreadCrashed = false\n'.length,
-    )
-    t.true(latchStart > 0, label)
+    t.true(crashLatchState(code).length > 0, label)
     t.false(
       generatedFunction(code, '__hasWasiThreadCrashed').includes('_fatalError'),
       label,
@@ -116,15 +165,11 @@ test('threaded WASI crash latch reads ThreadManager.fatalError, else _fatalError
     const check = new Function(
       'manager',
       `
-${latchState}
+${crashLatchState(code)}
 function __getWasiThreadManager() {
   return manager
 }
-${generatedFunction(code, '__hasWasiThreadCrashed')}
-${generatedFunction(code, '__getWasiThreadManagerFatalError')}
-${generatedFunction(code, '__readWasiThreadCrashReport')}
-${generatedFunction(code, '__getWasiThreadCrashError')}
-${generatedFunction(code, '__fillWasiThreadCrashError')}
+${generatedFunctions(code, ['__hasWasiThreadCrashed', ...CRASH_ERROR_FUNCTIONS])}
 const crashed = __hasWasiThreadCrashed()
 return { crashed, cause: crashed ? __getWasiThreadCrashError().cause : undefined }
 `,
@@ -201,26 +246,10 @@ async function runWasiPublicDisposer(
   exitError?: unknown
   count?: number
 }> {
-  const latchStart = code.indexOf('const __wasiThreadCrashFlag = ')
-  const latchState = code.slice(
-    latchStart,
-    code.indexOf('let __wasiThreadCrashed = false\n', latchStart) +
-      'let __wasiThreadCrashed = false\n'.length,
-  )
   const steps: string[] = []
   const fatalError = new Error('worker died')
   // Two requests still in flight on the dead thread.
-  const refCounter = {
-    count: 2,
-    refHandle: {
-      ref() {
-        steps.push('port ref')
-      },
-      unref() {
-        steps.push('port unref')
-      },
-    },
-  }
+  const refCounter = { count: 2, refHandle: createPortStub(steps) }
   let context: object | undefined
   if (crash.context === 'no counter') {
     context = {}
@@ -278,15 +307,12 @@ let __completeWasiDisposal = function () {
   steps.push('complete')
   __wasiExitListenerRegistered = false
 }
-${latchState}
+${crashLatchState(code)}
 function __getWasiThreadManager() {
   return {
     terminateWorker() {},
     _fatalError: crash.fatalError ? fatalError : undefined,
   }
-}
-function __isThenable(value) {
-  return value !== null && typeof value === 'object' && typeof value.then === 'function'
 }
 function __drainWasiAsyncWork() {
   steps.push('async work')
@@ -309,26 +335,11 @@ function __terminateWasiWorkers() {
 function __releaseCurrentThreadHostTimers() {
   steps.push('release host timers')
 }
-${generatedFunction(code, '__createCleanupError')}
-${generatedFunction(code, '__attachCleanupErrors')}
-${generatedFunction(code, '__hasWasiThreadCrashed')}
-${generatedFunction(code, '__getWasiThreadManagerFatalError')}
-${generatedFunction(code, '__readWasiThreadCrashReport')}
-${generatedFunction(code, '__recordWasiThreadCrashError')}
-${generatedFunction(code, '__getWasiThreadCrashError')}
-${generatedFunction(code, '__fillWasiThreadCrashError')}
-${generatedFunction(code, '__releaseEmnapiWaitingRequestHandle')}
-${generatedFunction(code, '__abortEmnapiContextAfterThreadCrash')}
-${generatedFunction(code, '__disposeWasiBindingAfterThreadCrash')}
-${generatedFunction(code, '__abortWasiDisposalIfThreadCrashed')}
-${generatedFunction(code, '__settleWasiDisposalAfterThreadCrash')}
-${generatedFunction(code, '__finishWasiDisposal')}
-${generatedFunction(code, '__continueWasiDisposal')}
-${generatedFunction(code, '__drainWasmEnvForWasiDisposal')}
-${generatedFunction(code, '__cleanUpWasmEnvForWasiDisposal')}
-${generatedFunction(code, '__startWasiDisposal')}
-${generatedFunction(code, '__disposeWasiBinding')}
-${generatedFunction(code, '__disposeWasiBindingAtExit')}
+${generatedFunctions(code, [
+  ...CRASH_DISPOSAL_FUNCTIONS,
+  ...DISPOSAL_CHAIN_FUNCTIONS,
+  '__disposeWasiBindingAtExit',
+])}
 if (crash.flag) Atomics.store(__wasiThreadCrashFlag, 0, 1)
 if (crash.errorEvent) __wasiThreadCrashed = true
 return (async () => {
@@ -389,11 +400,7 @@ test('node WASI public disposer skips the wasm teardown after a thread crash', a
   ])
   t.deepEqual(clean.results, [{ value: undefined }])
 
-  for (const crash of [
-    { flag: true },
-    { errorEvent: true },
-    { fatalError: true },
-  ]) {
+  for (const crash of CRASH_SIGNALS) {
     const label = JSON.stringify(crash)
     // Three calls: every one settles the same way, and the workers are
     // terminated once by the disposer and once more by the 'exit' listener,
@@ -549,31 +556,17 @@ test('threaded WASI crash disposal aborts a real @emnapi/runtime context', async
   const ran: string[] = []
   context.scheduleImmediate(() => ran.push('deferred task'))
   t.true(context.hasPendingWork())
-  const latchStart = code.indexOf('const __wasiThreadCrashFlag = ')
-  const latchState = code.slice(
-    latchStart,
-    code.indexOf('let __wasiThreadCrashed = false\n', latchStart) +
-      'let __wasiThreadCrashed = false\n'.length,
-  )
   const dispose = new Function(
     '__emnapiContext',
     `
 let __wasiThreadCrashDisposePromise
 let __wasiReentryClosed = false
-${latchState}
+${crashLatchState(code)}
 function __getWasiThreadManager() {
   return undefined
 }
 function __terminateWasiWorkers() {}
-${generatedFunction(code, '__createCleanupError')}
-${generatedFunction(code, '__attachCleanupErrors')}
-${generatedFunction(code, '__readWasiThreadCrashReport')}
-${generatedFunction(code, '__getWasiThreadCrashError')}
-${generatedFunction(code, '__fillWasiThreadCrashError')}
-${generatedFunction(code, '__getWasiThreadManagerFatalError')}
-${generatedFunction(code, '__releaseEmnapiWaitingRequestHandle')}
-${generatedFunction(code, '__abortEmnapiContextAfterThreadCrash')}
-${generatedFunction(code, '__disposeWasiBindingAfterThreadCrash')}
+${generatedFunctions(code, CRASH_DISPOSAL_FUNCTIONS)}
 return __disposeWasiBindingAfterThreadCrash
 `,
   )(context) as () => Promise<unknown>
@@ -689,12 +682,6 @@ test('node WASI crash disposal drops emnapi deferred calls into wasm', async (t)
     ['node cjs', createWasiBinding('test', '@scope/test')],
     ['node cjs + asyncRuntime', threadedAsyncRuntimeCode],
   ] as const) {
-    const latchStart = code.indexOf('const __wasiThreadCrashFlag = ')
-    const latchState = code.slice(
-      latchStart,
-      code.indexOf('let __wasiThreadCrashed = false\n', latchStart) +
-        'let __wasiThreadCrashed = false\n'.length,
-    )
     const gate = generatedFunction(code, '__wasiSetImmediate')
     t.true(gate.length > 0, label)
     const steps: string[] = []
@@ -711,7 +698,7 @@ test('node WASI crash disposal drops emnapi deferred calls into wasm', async (t)
 let __emnapiContext
 let __wasiThreadCrashDisposePromise
 let __wasiReentryClosed = false
-${latchState}
+${crashLatchState(code)}
 function __getWasiThreadManager() {
   return undefined
 }
@@ -720,17 +707,7 @@ function __terminateWasiWorkers() {
   return Promise.resolve()
 }
 function __releaseCurrentThreadHostTimers() {}
-${generatedFunction(code, '__createCleanupError')}
-${generatedFunction(code, '__attachCleanupErrors')}
-${generatedFunction(code, '__hasWasiThreadCrashed')}
-${generatedFunction(code, '__getWasiThreadManagerFatalError')}
-${generatedFunction(code, '__readWasiThreadCrashReport')}
-${generatedFunction(code, '__recordWasiThreadCrashError')}
-${generatedFunction(code, '__getWasiThreadCrashError')}
-${generatedFunction(code, '__fillWasiThreadCrashError')}
-${generatedFunction(code, '__releaseEmnapiWaitingRequestHandle')}
-${generatedFunction(code, '__abortEmnapiContextAfterThreadCrash')}
-${generatedFunction(code, '__disposeWasiBindingAfterThreadCrash')}
+${generatedFunctions(code, CRASH_DISPOSAL_FUNCTIONS)}
 ${gate}
 return {
   setImmediate: __wasiSetImmediate,
@@ -789,25 +766,14 @@ return {
 
 test('node WASI crash release clears the host timeouts without settling them', async (t) => {
   const code = threadedAsyncRuntimeCode
-  const stateStart = code.indexOf('const __currentThreadHostTimerCancels = ')
-  const state = code.slice(
-    stateStart,
-    code.indexOf(
-      'let __currentThreadHostTimersReleased = false\n',
-      stateStart,
-    ) + 'let __currentThreadHostTimersReleased = false\n'.length,
-  )
-  t.true(stateStart > 0)
+  t.true(hostTimerState(code).length > 0)
   const { track, release } = new Function(`
-${state}
+${hostTimerState(code)}
 // No thread died in this test: see the crash-before-dispose test below.
 function __hasWasiThreadCrashed() {
   return false
 }
-${generatedFunction(code, '__isThenable')}
-${generatedFunction(code, '__scheduleCurrentThreadHostTimer')}
-${generatedFunction(code, '__trackCurrentThreadHostTimers')}
-${generatedFunction(code, '__releaseCurrentThreadHostTimers')}
+${generatedFunctions(code, HOST_TIMER_FUNCTIONS)}
 return {
   track: __trackCurrentThreadHostTimers,
   release: __releaseCurrentThreadHostTimers,
@@ -929,44 +895,26 @@ test('threaded WASI loaders drop CurrentThread host timers once a thread crashed
     ['node cjs + asyncRuntime', threadedAsyncRuntimeCode],
     ['browser esm + asyncRuntime', browserAsyncRuntime!.code],
   ] as const) {
-    for (const crash of [
-      { flag: true },
-      { errorEvent: true },
-      { fatalError: true },
-    ]) {
+    for (const crash of CRASH_SIGNALS) {
       const name = `${label} ${JSON.stringify(crash)}`
-      const latchStart = code.indexOf('const __wasiThreadCrashFlag = ')
-      const latchState = code.slice(
-        latchStart,
-        code.indexOf('let __wasiThreadCrashed = false\n', latchStart) +
-          'let __wasiThreadCrashed = false\n'.length,
+      t.true(
+        crashLatchState(code).length > 0 && hostTimerState(code).length > 0,
+        name,
       )
-      const stateStart = code.indexOf(
-        'const __currentThreadHostTimerCancels = ',
-      )
-      const timerState = code.slice(
-        stateStart,
-        code.indexOf(
-          'let __currentThreadHostTimersReleased = false\n',
-          stateStart,
-        ) + 'let __currentThreadHostTimersReleased = false\n'.length,
-      )
-      t.true(latchStart > 0 && stateStart > 0, name)
       const sandbox = new Function(
         'crash',
         `
-${latchState}
-${timerState}
+${crashLatchState(code)}
+${hostTimerState(code)}
 const manager = { terminateWorker() {}, _fatalError: undefined }
 function __getWasiThreadManager() {
   return manager
 }
-${generatedFunction(code, '__isThenable')}
-${generatedFunction(code, '__hasWasiThreadCrashed')}
-${generatedFunction(code, '__getWasiThreadManagerFatalError')}
-${generatedFunction(code, '__scheduleCurrentThreadHostTimer')}
-${generatedFunction(code, '__trackCurrentThreadHostTimers')}
-${generatedFunction(code, '__releaseCurrentThreadHostTimers')}
+${generatedFunctions(code, [
+  '__hasWasiThreadCrashed',
+  '__getWasiThreadManagerFatalError',
+  ...HOST_TIMER_FUNCTIONS,
+])}
 return {
   track: __trackCurrentThreadHostTimers,
   release: __releaseCurrentThreadHostTimers,
@@ -1043,20 +991,12 @@ return {
  * land while a poll is waiting. The stubs record every wasm entry and every
  * keep-alive interval, and the counters report how often each poll read.
  */
-function createInflightWasiDisposal(
-  code: string,
-  addon: {
-    asyncWorkPending: number
-    runtimeWorkPending: number
-    onRuntimeWorkRead?: () => void
-  },
-) {
-  const latchStart = code.indexOf('const __wasiThreadCrashFlag = ')
-  const latchState = code.slice(
-    latchStart,
-    code.indexOf('let __wasiThreadCrashed = false\n', latchStart) +
-      'let __wasiThreadCrashed = false\n'.length,
-  )
+function createInflightWasiDisposal(addon: {
+  asyncWorkPending: number
+  runtimeWorkPending: number
+  onRuntimeWorkRead?: () => void
+}) {
+  const code = createWasiBinding('test', '@scope/test')
   const steps: string[] = []
   const reads = { asyncWork: 0, runtimeWork: 0 }
   const intervals = new Set<ReturnType<typeof setInterval>>()
@@ -1100,18 +1040,7 @@ function createInflightWasiDisposal(
       return addon.runtimeWorkPending
     },
   }
-  const context = {
-    refCounter: {
-      refHandle: {
-        ref() {
-          steps.push('port ref')
-        },
-        unref() {
-          steps.push('port unref')
-        },
-      },
-    },
-  }
+  const context = { refCounter: { refHandle: createPortStub(steps) } }
   const loader = new Function(
     'globalThis',
     'steps',
@@ -1136,13 +1065,10 @@ let __retainWasiRollbackForRetry = function () {
 }
 const __wasiRollbackRegistry = new Map()
 const __wasiRollbackRegistryKey = 'test.cjs'
-${latchState}
+${crashLatchState(code)}
 const __WASI_ASYNC_WORK_POLL_INTERVAL_MS = 1
 function __getWasiThreadManager() {
   return { terminateWorker() {} }
-}
-function __isThenable(value) {
-  return value !== null && typeof value === 'object' && typeof value.then === 'function'
 }
 function __scheduleMacrotask(callback) {
   setImmediate(callback)
@@ -1166,37 +1092,17 @@ function __terminateWasiWorkers() {
   steps.push('terminate')
   return Promise.resolve()
 }
-${generatedFunction(code, '__createCleanupError')}
-${generatedFunction(code, '__attachCleanupErrors')}
-${generatedFunction(code, '__hasWasiThreadCrashed')}
-${generatedFunction(code, '__getWasiThreadManagerFatalError')}
-${generatedFunction(code, '__readWasiThreadCrashReport')}
-${generatedFunction(code, '__recordWasiThreadCrashError')}
-${generatedFunction(code, '__getWasiThreadCrashError')}
-${generatedFunction(code, '__fillWasiThreadCrashError')}
-${generatedFunction(code, '__releaseEmnapiWaitingRequestHandle')}
-${generatedFunction(code, '__abortEmnapiContextAfterThreadCrash')}
-${generatedFunction(code, '__disposeWasiBindingAfterThreadCrash')}
-${generatedFunction(code, '__abortWasiDisposalIfThreadCrashed')}
-${generatedFunction(code, '__settleWasiDisposalAfterThreadCrash')}
-${generatedFunction(code, '__scheduleTimer')}
-${generatedFunction(code, '__keepEventLoopAliveUntil')}
-${generatedFunction(code, '__drainWasiAsyncWork')}
-${generatedFunction(code, '__prepareWasmEnvCleanupWithTurns')}
-${generatedFunction(code, '__finishWasiDisposal')}
-${generatedFunction(code, '__continueWasiDisposal')}
-${generatedFunction(code, '__drainWasmEnvForWasiDisposal')}
-${generatedFunction(code, '__cleanUpWasmEnvForWasiDisposal')}
-${generatedFunction(code, '__startWasiDisposal')}
-${generatedFunction(code, '__disposeWasiBinding')}
-${generatedFunction(code, '__finishWasiInitializationRollback')}
-${generatedFunction(code, '__destroyContextForWasiRollback')}
-${generatedFunction(code, '__retainFailedWasiRollback')}
-${generatedFunction(code, '__runWasiInitializationRollbackSteps')}
-${generatedFunction(code, '__rollbackWasiInitialization')}
-${generatedFunction(code, '__rollbackWasiInitializationAfterThreadCrash')}
-${generatedFunction(code, '__completeWasiInitializationRollback')}
-${generatedFunction(code, '__runWasiInitializationRollback')}
+${generatedFunctions(code, [
+  ...CRASH_DISPOSAL_FUNCTIONS,
+  ...DISPOSAL_CHAIN_FUNCTIONS,
+  ...ROLLBACK_FUNCTIONS,
+  '__scheduleTimer',
+  '__keepEventLoopAliveUntil',
+  '__drainWasiAsyncWork',
+  '__prepareWasmEnvCleanupWithTurns',
+  '__completeWasiInitializationRollback',
+  '__runWasiInitializationRollback',
+])}
 return {
   dispose: __disposeWasiBinding,
   drainAsyncWork: __drainWasiAsyncWork,
@@ -1286,8 +1192,7 @@ async function settleWithin(promise: Promise<unknown>, ms = 2000) {
 // held the process open for good with the promise pending. The drain now stops
 // on the next turn and the disposer rejects through the crash disposal.
 test('node WASI disposal stops the async-work drain when a worker crashes mid-flight', async (t) => {
-  const code = createWasiBinding('test', '@scope/test')
-  const binding = createInflightWasiDisposal(code, {
+  const binding = createInflightWasiDisposal({
     asyncWorkPending: 1,
     runtimeWorkPending: 0,
   })
@@ -1327,14 +1232,13 @@ test('node WASI disposal stops the async-work drain when a worker crashes mid-fl
 // `…_finish` would join that work and block this thread for good, so the
 // barrier is left parked and never finished.
 test('node WASI disposal stops the barrier poll when a worker crashes mid-flight', async (t) => {
-  const code = createWasiBinding('test', '@scope/test')
   for (const workDrainsWithCrash of [false, true]) {
     const label = `work drains in the crash turn: ${workDrainsWithCrash}`
-    const addon: Parameters<typeof createInflightWasiDisposal>[1] = {
+    const addon: Parameters<typeof createInflightWasiDisposal>[0] = {
       asyncWorkPending: 0,
       runtimeWorkPending: 1,
     }
-    const binding = createInflightWasiDisposal(code, addon)
+    const binding = createInflightWasiDisposal(addon)
     const first = binding.dispose()
     await waitUntil(() => binding.reads.runtimeWork >= 5, 'the barrier to poll')
     t.true(binding.parked(), label)
@@ -1369,9 +1273,8 @@ test('node WASI disposal stops the barrier poll when a worker crashes mid-flight
 // Without a crash the same chain runs every step exactly as before and
 // resolves; the keep-alive interval lives only as long as the drain.
 test('node WASI disposal without a crash runs the whole chain on real timers', async (t) => {
-  const code = createWasiBinding('test', '@scope/test')
   const addon = { asyncWorkPending: 1, runtimeWorkPending: 1 }
-  const binding = createInflightWasiDisposal(code, addon)
+  const binding = createInflightWasiDisposal(addon)
   const first = binding.dispose()
   await waitUntil(() => binding.reads.asyncWork >= 3, 'the drain to poll')
   addon.asyncWorkPending = 0
@@ -1395,9 +1298,8 @@ test('node WASI disposal without a crash runs the whole chain on real timers', a
 // The crash check fires only while a public disposal or the initialization
 // rollback is in flight. A poll started by neither keeps polling.
 test('node WASI crash abort leaves a poll outside disposal and rollback alone', async (t) => {
-  const code = createWasiBinding('test', '@scope/test')
   const addon = { asyncWorkPending: 1, runtimeWorkPending: 0 }
-  const binding = createInflightWasiDisposal(code, addon)
+  const binding = createInflightWasiDisposal(addon)
   const drain = binding.drainAsyncWork()
   t.truthy(drain)
   binding.crash()
@@ -1418,8 +1320,7 @@ test('node WASI crash abort leaves a poll outside disposal and rollback alone', 
 // barrier and the destroy, and lets the initialization error through with the
 // crash attached.
 test('node WASI initialization rollback stops its async-work drain when a worker crashes', async (t) => {
-  const code = createWasiBinding('test', '@scope/test')
-  const binding = createInflightWasiDisposal(code, {
+  const binding = createInflightWasiDisposal({
     asyncWorkPending: 1,
     runtimeWorkPending: 0,
   })
@@ -1468,8 +1369,7 @@ test('node WASI initialization rollback stops its async-work drain when a worker
 // work the dead thread still counts. `…_finish` would join that work, so the
 // barrier stays parked and is never finished.
 test('node WASI initialization rollback stops the barrier poll when a worker crashes', async (t) => {
-  const code = createWasiBinding('test', '@scope/test')
-  const binding = createInflightWasiDisposal(code, {
+  const binding = createInflightWasiDisposal({
     asyncWorkPending: 0,
     runtimeWorkPending: 1,
   })
@@ -1494,8 +1394,7 @@ test('node WASI initialization rollback stops the barrier poll when a worker cra
 // wasm at all, and it stays synchronous, so the error the loader throws right
 // away already carries the crash.
 test('node WASI initialization rollback after an earlier crash skips wasm', (t) => {
-  const code = createWasiBinding('test', '@scope/test')
-  const binding = createInflightWasiDisposal(code, {
+  const binding = createInflightWasiDisposal({
     asyncWorkPending: 1,
     runtimeWorkPending: 1,
   })
@@ -1525,9 +1424,8 @@ test('node WASI initialization rollback after an earlier crash skips wasm', (t) 
 // Without a crash the rollback runs every step exactly as before, resolves
 // with no cleanup errors and leaves the initialization error untouched.
 test('node WASI initialization rollback without a crash is unchanged', async (t) => {
-  const code = createWasiBinding('test', '@scope/test')
   const addon = { asyncWorkPending: 1, runtimeWorkPending: 1 }
-  const binding = createInflightWasiDisposal(code, addon)
+  const binding = createInflightWasiDisposal(addon)
   const initError = new Error('instantiate failed')
   const record = binding.failInitialization(initError)
   const rollback = record.promise
@@ -1560,11 +1458,9 @@ test('node WASI initialization rollback without a crash is unchanged', async (t)
 // the cause was lost. The loader's own listener keeps the first error, and the
 // crash error picks it up whenever it arrives.
 test('node WASI crash error takes its cause from the worker error listener', async (t) => {
-  const code = createWasiBinding('test', '@scope/test')
-
   // The event lands while the crash disposal is terminating the workers.
   {
-    const binding = createInflightWasiDisposal(code, {
+    const binding = createInflightWasiDisposal({
       asyncWorkPending: 1,
       runtimeWorkPending: 0,
     })
@@ -1584,7 +1480,7 @@ test('node WASI crash error takes its cause from the worker error listener', asy
   // The event lands after the disposal already rejected: the one shared crash
   // error is completed in place, so every holder of it sees the cause.
   {
-    const binding = createInflightWasiDisposal(code, {
+    const binding = createInflightWasiDisposal({
       asyncWorkPending: 1,
       runtimeWorkPending: 0,
     })
@@ -1754,12 +1650,6 @@ test('threaded browser WASI loader supports crash-latch disposal, rollback, macr
 
   // 1. In-flight disposal crash abort during async-work drain
   {
-    const latchStart = code.indexOf('const __wasiThreadCrashFlag = ')
-    const latchState = code.slice(
-      latchStart,
-      code.indexOf('let __wasiThreadCrashed = false\n', latchStart) +
-        'let __wasiThreadCrashed = false\n'.length,
-    )
     const steps: string[] = []
     const reads = { asyncWork: 0 }
     const addon = { asyncWorkPending: 1 }
@@ -1787,10 +1677,9 @@ const __napiInstance = {
   },
 }
 let __emnapiContext
-${latchState}
+${crashLatchState(code)}
 const __WASI_ASYNC_WORK_POLL_INTERVAL_MS = 1
 function __getWasiThreadManager() { return { terminateWorker() {} } }
-function __isThenable(v) { return v !== null && typeof v === 'object' && typeof v.then === 'function' }
 function __scheduleMacrotask(cb) { setTimeout(cb, 0) }
 function __scheduleTimer(cb, ms) { setTimeout(cb, ms) }
 function __keepEventLoopAliveUntil(p) { return p }
@@ -1799,32 +1688,12 @@ function __drainWasmEnvCleanup() { steps.push('drain') }
 function __destroyEmnapiContext() { steps.push('destroy') }
 function __releaseCurrentThreadHostTimers() { steps.push('release host timers') }
 function __terminateWasiWorkers() { steps.push('terminate'); return Promise.resolve() }
-${generatedFunction(code, '__createCleanupError')}
-${generatedFunction(code, '__attachCleanupErrors')}
-${generatedFunction(code, '__hasWasiThreadCrashed')}
-${generatedFunction(code, '__getWasiThreadManagerFatalError')}
-${generatedFunction(code, '__readWasiThreadCrashReport')}
-${generatedFunction(code, '__recordWasiThreadCrashError')}
-${generatedFunction(code, '__getWasiThreadCrashError')}
-${generatedFunction(code, '__fillWasiThreadCrashError')}
-${generatedFunction(code, '__releaseEmnapiWaitingRequestHandle')}
-${generatedFunction(code, '__abortEmnapiContextAfterThreadCrash')}
-${generatedFunction(code, '__disposeWasiBindingAfterThreadCrash')}
-${generatedFunction(code, '__abortWasiDisposalIfThreadCrashed')}
-${generatedFunction(code, '__settleWasiDisposalAfterThreadCrash')}
-${generatedFunction(code, '__drainWasiAsyncWork')}
-${generatedFunction(code, '__finishWasiDisposal')}
-${generatedFunction(code, '__continueWasiDisposal')}
-${generatedFunction(code, '__drainWasmEnvForWasiDisposal')}
-${generatedFunction(code, '__cleanUpWasmEnvForWasiDisposal')}
-${generatedFunction(code, '__startWasiDisposal')}
-${generatedFunction(code, '__disposeWasiBinding')}
-${generatedFunction(code, '__finishWasiInitializationRollback')}
-${generatedFunction(code, '__destroyContextForWasiRollback')}
-${generatedFunction(code, '__retainFailedWasiRollback')}
-${generatedFunction(code, '__runWasiInitializationRollbackSteps')}
-${generatedFunction(code, '__rollbackWasiInitialization')}
-${generatedFunction(code, '__rollbackWasiInitializationAfterThreadCrash')}
+${generatedFunctions(code, [
+  ...CRASH_DISPOSAL_FUNCTIONS,
+  ...DISPOSAL_CHAIN_FUNCTIONS,
+  ...ROLLBACK_FUNCTIONS,
+  '__drainWasiAsyncWork',
+])}
 return {
   dispose: __disposeWasiBinding,
   rollback: __rollbackWasiInitialization,
@@ -1836,24 +1705,14 @@ return {
     )(steps, reads, addon)
 
     // Wire real browser worker crash hook to the browser loader's crashFlag & crashReport.
-    const workerCode = createWasiBrowserWorkerBinding(false, false)
-    const workerBridge = workerCode.slice(
-      workerCode.indexOf('let __crashFlag\n'),
-    )
-    const workerGlobals: { onmessage?: (e: { data: unknown }) => void } = {}
     const workerHandler = {
       beforeReportError() {},
       handle() {},
     }
-    new Function('handler', 'globalThis', workerBridge)(
-      workerHandler,
-      workerGlobals,
-    )
-    workerGlobals.onmessage!({
-      data: {
-        __napiRsCrashFlag: browserBinding.crashFlag,
-        __napiRsCrashReport: browserBinding.crashReport,
-      },
+    const postToWorker = installBrowserWorkerCrashHook(workerHandler)
+    postToWorker({
+      __napiRsCrashFlag: browserBinding.crashFlag,
+      __napiRsCrashReport: browserBinding.crashReport,
     })
 
     const disposePromise = browserBinding.dispose()
@@ -1879,12 +1738,6 @@ return {
 
   // 2. Browser __wasiSetImmediate runs via __scheduleMacrotask when setImmediate is undefined
   {
-    const scheduleDeclStart = code.indexOf('const __scheduleMacrotask = ')
-    const scheduleDecl = code.slice(
-      scheduleDeclStart,
-      code.indexOf('\n})()\n', scheduleDeclStart) + '\n})()\n'.length,
-    )
-    const gate = generatedFunction(code, '__wasiSetImmediate')
     const ran: string[] = []
     const runGate = new Function(
       'setImmediate',
@@ -1894,8 +1747,8 @@ return {
 let __wasiReentryClosed = false
 let __crashed = false
 function __hasWasiThreadCrashed() { return __crashed }
-${scheduleDecl}
-${gate}
+${sliceThrough(code, 'const __scheduleMacrotask = ', '\n})()\n')}
+${generatedFunction(code, '__wasiSetImmediate')}
 return {
   schedule: __wasiSetImmediate,
   crash() { __crashed = true },

@@ -6,6 +6,7 @@ import {
   createWasiBrowserBinding,
   createWasiDeferredBrowserBinding,
 } from '../../templates/load-wasi-template.js'
+import { createWasiBrowserWorkerBinding } from '../../templates/wasi-worker-template.js'
 
 export function assertValidJS(
   t: ExecutionContext,
@@ -82,6 +83,61 @@ export function generatedFunction(code: string, name: string): string {
     return ''
   }
   return code.slice(start, code.indexOf('\n}\n', start) + 2)
+}
+
+/** The same for a list of functions. Throws on a name the code does not have. */
+export function generatedFunctions(code: string, names: string[]): string {
+  return names
+    .map((name) => {
+      const source = generatedFunction(code, name)
+      if (source === '') {
+        throw new Error(`the generated code has no function ${name}`)
+      }
+      return source
+    })
+    .join('\n')
+}
+
+/** The text from `start` through the next `end`, or '' without a `start`. */
+export function sliceThrough(code: string, start: string, end: string): string {
+  const from = code.indexOf(start)
+  return from === -1
+    ? ''
+    : code.slice(from, code.indexOf(end, from) + end.length)
+}
+
+/** The crash latch's variables, which its functions close over. */
+export const crashLatchState = (code: string) =>
+  sliceThrough(
+    code,
+    'const __wasiThreadCrashFlag = ',
+    'let __wasiThreadCrashed = false\n',
+  )
+
+/** The generated functions that build the crash error. */
+export const CRASH_ERROR_FUNCTIONS = [
+  '__getWasiThreadManagerFatalError',
+  '__readWasiThreadCrashReport',
+  '__recordWasiThreadCrashError',
+  '__getWasiThreadCrashError',
+  '__fillWasiThreadCrashError',
+]
+
+/**
+ * Installs the crash hook of a generated browser worker on `handler`. Returns
+ * the worker's `onmessage`, taking the message data.
+ */
+export function installBrowserWorkerCrashHook(
+  handler: object,
+  workerCode = createWasiBrowserWorkerBinding(false, false),
+): (data: unknown) => void {
+  const globals: { onmessage?: (event: { data: unknown }) => void } = {}
+  new Function(
+    'handler',
+    'globalThis',
+    workerCode.slice(workerCode.indexOf('let __crashFlag\n')),
+  )(handler, globals)
+  return (data) => globals.onmessage!({ data })
 }
 
 export const CRASH_DISPOSAL_MESSAGE =
