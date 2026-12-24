@@ -1302,7 +1302,7 @@ jobs:
   # `wasm-ld` report `function signature mismatch` and emit an invalid wasm
   # module. Both lanes below use wasi-sdk 34, so they check that the CLI picks
   # the wasi-sdk 34 archives. The pre-34 selection is covered by the
-  # `selectEmnapiLinkDir` unit tests in cli/src/api/__tests__/build.spec.ts.
+  # `selectEmnapiLinkDir` unit tests in cli/src/api/__tests__/build-wasm.spec.ts.
   wasi-sdk:
     runs-on: ubuntu-latest
     name: WASI via wasi-sdk ${{ matrix.wasi-sdk }} on ${{ matrix.toolchain }} Rust
