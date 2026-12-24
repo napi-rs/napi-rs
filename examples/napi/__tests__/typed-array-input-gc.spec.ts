@@ -1,6 +1,7 @@
 import test from 'ava'
 
 import { convertU32Array, eitherUint16OrFloat64Array } from '../index.cjs'
+import { getGc } from './gc-helpers.js'
 
 // Pins that a typed array argument which fails conversion (wrong element
 // type, or not a typed array at all) is not kept alive by the native side.
@@ -9,15 +10,6 @@ import { convertU32Array, eitherUint16OrFloat64Array } from '../index.cjs'
 // deleting it, so the value was never collected (and on wasm emnapi's copy of
 // its buffer was never freed). Through `Either<Uint16Array, Float64Array>`
 // that happened on calls that succeed.
-
-async function getGc(): Promise<(() => void) | undefined> {
-  const { setFlagsFromString } = await import('node:v8')
-  const { runInNewContext } = await import('node:vm')
-  // setFlagsFromString does not update the current context's global; the
-  // exposed gc must be pulled out of a freshly created context.
-  setFlagsFromString('--expose-gc')
-  return runInNewContext('gc') as undefined | (() => void)
-}
 
 async function collect(gc: () => void, collected: Set<string>, count: number) {
   for (let i = 0; i < 50 && collected.size < count; i++) {

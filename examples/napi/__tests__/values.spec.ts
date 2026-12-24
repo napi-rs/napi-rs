@@ -393,6 +393,7 @@ import {
 // import other stuff in `#[napi(module_exports)]`
 import nativeAddon from '../index.cjs'
 
+import { getGc } from './gc-helpers.js'
 import { isEmscripten, noTokioAsync } from './test-env.js'
 import { test } from './test.framework.js'
 
@@ -1515,12 +1516,7 @@ test('PromiseRaw callbacks survive a double-invoking thenable', (t) => {
 // from `then` has been garbage collected. The boxed callback must live as
 // long as the callback function itself is reachable.
 test('PromiseRaw callback survives GC of the thenable return value', async (t) => {
-  const { setFlagsFromString } = await import('node:v8')
-  const { runInNewContext } = await import('node:vm')
-  // setFlagsFromString does not update the current context's global; the
-  // exposed gc must be pulled out of a freshly created context.
-  setFlagsFromString('--expose-gc')
-  const gc = runInNewContext('gc') as undefined | (() => void)
+  const gc = await getGc()
   if (!gc) {
     t.pass('gc not exposed; skipping')
     return
