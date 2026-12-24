@@ -239,9 +239,9 @@ impl RuntimeController {
   /// runtime is Running, the caller's generation is current, and registration
   /// succeeds -- all without taking the outer `state` lock. Returns None (fall
   /// to the locked slow path) for any miss: no current backend, retired
-  /// generation, or a closed generation. Staleness is safe: see the safety
-  /// invariant -- try_register_* re-checks `closed`, and wait_until_idle already
-  /// gates on any registration that slips in during shutdown.
+  /// generation, or a closed generation. A stale backend is safe:
+  /// `try_register_*` re-checks `closed`, and `wait_until_idle` waits for any
+  /// registration that slips in during shutdown.
   #[inline]
   fn fast_register<R>(
     &self,
@@ -470,10 +470,6 @@ impl RuntimeController {
         // until the first async binding call.
         RuntimeLifecycle::Initial => {
           if state.rejected_drops == 0 {
-            // A started runtime owes nothing to a handoff parked against an
-            // earlier generation. The stop that handoff announced still
-            // happened, so `phase_ever_opened` stays set and a phase 2 that
-            // arrives afterwards is a no-op instead of an error.
             state.forget_shutdown_handoff();
             return Ok(());
           }
