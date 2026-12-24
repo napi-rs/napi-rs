@@ -4,8 +4,7 @@ use super::*;
 fn blocking_dependency_propagates_through_async_join_lineage() {
   use std::sync::mpsc;
 
-  let (done_tx, done_rx) = mpsc::channel();
-  let runner = std::thread::spawn(move || {
+  run_within(Duration::from_secs(5), move || {
     let controller = Arc::new(multi_thread_controller("blocking-lineage", 2, 1));
     let owner_controller = Arc::clone(&controller);
     let (child_tx, child_rx) = mpsc::channel();
@@ -40,12 +39,8 @@ fn blocking_dependency_propagates_through_async_join_lineage() {
       .expect("the async descendant's exact blocking dependency must inherit the owner lane");
     assert_eq!(futures::executor::block_on(outer).unwrap(), 23);
     controller.shutdown().unwrap();
-    done_tx.send(()).unwrap();
-  });
-  done_rx
-    .recv_timeout(Duration::from_secs(5))
-    .expect("blocking dependency lineage deadlocked");
-  runner.join().unwrap();
+  })
+  .expect("blocking dependency lineage deadlocked");
 }
 
 #[test]

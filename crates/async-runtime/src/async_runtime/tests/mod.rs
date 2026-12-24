@@ -198,6 +198,34 @@ fn join_within(what: &str, handle: std::thread::JoinHandle<()>, timeout: Duratio
   handle.join().unwrap();
 }
 
+/// Runs a test body on a thread of its own, so that a lost wake fails the test
+/// after `limit` and does not hang the suite. A panic in `body` goes through.
+#[cfg(napi_runtime_os_threads)]
+fn run_within<T: Send + 'static>(
+  limit: Duration,
+  body: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, std::sync::mpsc::RecvTimeoutError> {
+  let (done_tx, done_rx) = std::sync::mpsc::channel();
+  let runner = std::thread::spawn(move || {
+    let _ = done_tx.send(body());
+  });
+  match done_rx.recv_timeout(limit) {
+    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+      std::panic::resume_unwind(runner.join().expect_err("only a panic skips the send"))
+    }
+    result => {
+      if result.is_ok() {
+        join_within(
+          "a finished test body's thread exits",
+          runner,
+          Duration::from_secs(30),
+        );
+      }
+      result
+    }
+  }
+}
+
 fn current_thread_options(thread_name_prefix: &str) -> RuntimeOptions {
   RuntimeOptions {
     flavor: RuntimeFlavor::CurrentThread,

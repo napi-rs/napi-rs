@@ -79,11 +79,9 @@ fn lifo_slot_drain_runs_slot_before_older_fifo_work() {
   // Drain integration: with one worker, task P scheduling
   // child C mid-drain must see C run IMMEDIATELY after P (via the slot),
   // jumping ahead of the older queued T1/T2.
-  use std::sync::mpsc;
   use std::time::Duration;
 
-  let (done_tx, done_rx) = mpsc::channel();
-  let runner = std::thread::spawn(move || {
+  run_within(Duration::from_secs(10), move || {
     let executor = multi_thread_executor("lifo-drain", 1, 1);
     let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
 
@@ -129,13 +127,8 @@ fn lifo_slot_drain_runs_slot_before_older_fifo_work() {
       vec!["P", "C", "T1", "T2"],
       "the slot child C must run right after its scheduler P, ahead of older FIFO work"
     );
-    let _ = done_tx.send(());
-  });
-
-  match done_rx.recv_timeout(Duration::from_secs(10)) {
-    Ok(()) => runner.join().unwrap(),
-    Err(error) => panic!("LIFO drain-order test did not complete ({error})"),
-  }
+  })
+  .expect("LIFO drain-order test did not complete");
 }
 
 #[test]
@@ -272,8 +265,7 @@ fn lifo_slot_flushed_on_budget_exhaustion_completes_long_chains() {
     task.detach();
   }
 
-  let (done_tx, done_rx) = mpsc::channel();
-  let runner = std::thread::spawn(move || {
+  run_within(Duration::from_secs(15), move || {
     let executor = multi_thread_executor("lifo-budget", 1, 1);
     let metrics = Arc::clone(&executor.metrics);
 
@@ -293,13 +285,8 @@ fn lifo_slot_flushed_on_budget_exhaustion_completes_long_chains() {
       metrics.queued_runnables.load(Ordering::Relaxed) == 0
         && metrics.active_runnables.load(Ordering::Relaxed) == 0
     });
-    let _ = done_tx.send(());
-  });
-
-  match done_rx.recv_timeout(Duration::from_secs(15)) {
-    Ok(()) => runner.join().unwrap(),
-    Err(error) => panic!("LIFO budget-flush chain test did not complete ({error})"),
-  }
+  })
+  .expect("LIFO budget-flush chain test did not complete");
 }
 
 #[test]
@@ -455,8 +442,7 @@ fn lifo_slot_ping_pong_does_not_starve_queued_fifo_task() {
   use std::sync::mpsc;
   use std::time::Duration;
 
-  let (done_tx, done_rx) = mpsc::channel();
-  let runner = std::thread::spawn(move || {
+  run_within(Duration::from_secs(15), move || {
     let executor = multi_thread_executor("lifo-streak", 1, 0);
 
     let shared = Arc::new(PingPongShared {
@@ -497,13 +483,8 @@ fn lifo_slot_ping_pong_does_not_starve_queued_fifo_task() {
       futures::executor::block_on(task);
     }
     futures::executor::block_on(t3_task);
-    let _ = done_tx.send(());
-  });
-
-  match done_rx.recv_timeout(Duration::from_secs(15)) {
-    Ok(()) => runner.join().unwrap(),
-    Err(error) => panic!("LIFO streak-cap test did not complete ({error})"),
-  }
+  })
+  .expect("LIFO streak-cap test did not complete");
 }
 
 #[test]
@@ -514,13 +495,11 @@ fn multi_thread_hot_lifo_pair_does_not_wedge_queued_blocking_job() {
   // flush keeps the drain exiting, `finish_draining` keeps re-checking the
   // blocking queue, and the queued blocking job completes once the pair
   // finishes its (long) run on the SOLE worker.
-  use std::sync::mpsc;
   use std::time::Duration;
 
   const BOUNCES: u64 = 2_000; // ~31 budget windows on one worker
 
-  let (done_tx, done_rx) = mpsc::channel();
-  let runner = std::thread::spawn(move || {
+  run_within(Duration::from_secs(15), move || {
     let executor = multi_thread_executor("lifo-blocking", 1, 1);
 
     let shared = Arc::new(PingPongShared {
@@ -546,13 +525,8 @@ fn multi_thread_hot_lifo_pair_does_not_wedge_queued_blocking_job() {
       shared.count.load(Ordering::SeqCst) >= BOUNCES,
       "the pair must have actually run its full bounce quota"
     );
-    let _ = done_tx.send(());
-  });
-
-  match done_rx.recv_timeout(Duration::from_secs(15)) {
-    Ok(()) => runner.join().unwrap(),
-    Err(error) => panic!("LIFO blocking-fairness test did not complete ({error})"),
-  }
+  })
+  .expect("LIFO blocking-fairness test did not complete");
 }
 
 #[test]
@@ -638,8 +612,7 @@ fn cooperative_exit_flushes_slot_work_spawned_by_final_poll() {
     }
   }
 
-  let (done_tx, done_rx) = mpsc::channel();
-  let runner = std::thread::spawn(move || {
+  run_within(Duration::from_secs(10), move || {
     let executor = multi_thread_executor("exit-flush", 2, 2);
 
     let (child_tx, child_rx) = mpsc::channel::<u64>();
@@ -661,13 +634,8 @@ fn cooperative_exit_flushes_slot_work_spawned_by_final_poll() {
       .recv_timeout(Duration::from_secs(5))
       .expect("the child scheduled by the final poll was stranded in the LIFO slot");
     assert_eq!(value, 21);
-    let _ = done_tx.send(());
-  });
-
-  match done_rx.recv_timeout(Duration::from_secs(10)) {
-    Ok(()) => runner.join().unwrap(),
-    Err(error) => panic!("cooperative-exit slot-flush test did not complete ({error})"),
-  }
+  })
+  .expect("cooperative-exit slot-flush test did not complete");
 }
 
 /// Perpetual same-executor chain: each link schedules its successor from
@@ -700,11 +668,9 @@ fn cooperative_block_on_budget_prevents_slot_chain_starving_fifo() {
   // completes the awaited future then never runs: deadlock. The budgeted
   // loop must flush the slot every RUNNABLE_BUDGET runs so the FIFO task
   // gets its turn.
-  use std::sync::mpsc;
   use std::time::Duration;
 
-  let (done_tx, done_rx) = mpsc::channel();
-  let runner = std::thread::spawn(move || {
+  run_within(Duration::from_secs(10), move || {
     let executor = multi_thread_executor("coop-budget", 1, 0);
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -744,21 +710,12 @@ fn cooperative_block_on_budget_prevents_slot_chain_starving_fifo() {
       hops.load(Ordering::SeqCst) >= 64,
       "the chain must have been genuinely hot (>= one budget window) before F ran"
     );
-    let _ = done_tx.send(());
-  });
-
-  match done_rx.recv_timeout(Duration::from_secs(10)) {
-    Ok(()) => runner.join().unwrap(),
-    Err(error) => panic!(
-      "cooperative block_on starved the FIFO behind a hot slot chain ({error}): the loop needs the RUNNABLE_BUDGET streak cap"
-    ),
-  }
+  })
+  .expect("cooperative block_on starved the FIFO behind a hot slot chain: the loop needs the RUNNABLE_BUDGET streak cap");
 }
 
 #[test]
 fn cooperative_budget_forces_fifo_after_future_refills_lifo_slot() {
-  use std::sync::mpsc;
-
   struct RefillLifo {
     executor: Arc<MultiThreadExecutor>,
     fifo_ran: Arc<AtomicBool>,
@@ -777,8 +734,7 @@ fn cooperative_budget_forces_fifo_after_future_refills_lifo_slot() {
     }
   }
 
-  let (done_tx, done_rx) = mpsc::channel();
-  let runner = std::thread::spawn(move || {
+  run_within(Duration::from_secs(3), move || {
     let executor = multi_thread_executor("forced-fifo", 1, 0);
     executor
       .active_drainers
@@ -804,12 +760,8 @@ fn cooperative_budget_forces_fifo_after_future_refills_lifo_slot() {
     }
     executor.active_drainers.store(0, Ordering::SeqCst);
     assert!(fifo_ran.load(Ordering::SeqCst));
-    done_tx.send(()).unwrap();
-  });
-  done_rx
-    .recv_timeout(Duration::from_secs(3))
-    .expect("a refilled LIFO slot starved the forced shared-FIFO turn");
-  runner.join().unwrap();
+  })
+  .expect("a refilled LIFO slot starved the forced shared-FIFO turn");
 }
 
 #[test]
@@ -823,8 +775,7 @@ fn blocking_closure_spawn_is_not_stranded_in_slot() {
   use std::sync::mpsc;
   use std::time::Duration;
 
-  let (done_tx, done_rx) = mpsc::channel();
-  let runner = std::thread::spawn(move || {
+  run_within(Duration::from_secs(15), move || {
     let executor = multi_thread_executor("blk-spawn-wait", 2, 2);
 
     // Closure spawns a child and BLOCKS on the channel the child must fill.
@@ -859,11 +810,6 @@ fn blocking_closure_spawn_is_not_stranded_in_slot() {
         .expect("fire-and-forget child must complete"),
       42
     );
-    let _ = done_tx.send(());
-  });
-
-  match done_rx.recv_timeout(Duration::from_secs(15)) {
-    Ok(()) => runner.join().unwrap(),
-    Err(error) => panic!("blocking-closure spawn test did not complete ({error})"),
-  }
+  })
+  .expect("blocking-closure spawn test did not complete");
 }

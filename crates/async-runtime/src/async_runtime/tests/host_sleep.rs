@@ -949,10 +949,8 @@ fn registry_sweep_wakes_sleeps_pending_on_the_swept_driver() {
 fn current_thread_sleep_fires_through_stub_host_driver() {
   // CT delegation: a registered host driver's fire must complete a sleep
   // awaited through the CT `block_on` drive loop.
-  use std::sync::mpsc;
 
-  let (done_tx, done_rx) = mpsc::channel();
-  let runner = std::thread::spawn(move || {
+  run_within(Duration::from_secs(10), move || {
     let metrics = Arc::new(RuntimeMetrics::default());
     let executor = Arc::new(CurrentThreadExecutor::with_detection(metrics, false, None));
     let backend =
@@ -974,13 +972,8 @@ fn current_thread_sleep_fires_through_stub_host_driver() {
       !executor.host_timers.has_pending(),
       "a completed sleep must retire its pending-registry entry"
     );
-    let _ = done_tx.send(());
-  });
-
-  match done_rx.recv_timeout(Duration::from_secs(10)) {
-    Ok(()) => runner.join().unwrap(),
-    Err(error) => panic!("a CT sleep through the host driver never fired ({error})"),
-  }
+  })
+  .expect("a CT sleep through the host driver never fired");
 }
 
 #[test]
@@ -1070,10 +1063,8 @@ fn current_thread_threadless_park_with_pending_host_timer_is_still_certain_deadl
   // "condvar wait not supported" abort. A native helper thread can fire the
   // timer in this test harness, but that concurrency cannot exist on the
   // threadless target and must not rescue the park.
-  use std::sync::mpsc;
 
-  let (done_tx, done_rx) = mpsc::channel();
-  let runner = std::thread::spawn(move || {
+  run_within(Duration::from_secs(10), move || {
     let metrics = Arc::new(RuntimeMetrics::default());
     // Native stand-in for the threadless wasm build; the stub driver would
     // play the host loop from a helper thread, but the panic must land at
@@ -1111,15 +1102,8 @@ fn current_thread_threadless_park_with_pending_host_timer_is_still_certain_deadl
       message.contains("host timer") && message.contains("block_on") && message.contains("JS"),
       "the diagnostic must name the pending host timer and the block_on-awaiting-JS hazard, got: {message}"
     );
-    let _ = done_tx.send(());
-  });
-
-  match done_rx.recv_timeout(Duration::from_secs(10)) {
-    Ok(()) => runner.join().unwrap(),
-    Err(error) => panic!(
-      "a pending host timer suppressed the threadless certain-deadlock diagnostic -- block_on parked (or completed via a helper-thread fire that cannot exist on the real target) instead of panicking ({error})"
-    ),
-  }
+  })
+  .expect("a pending host timer suppressed the threadless certain-deadlock diagnostic -- block_on parked (or completed via a helper-thread fire that cannot exist on the real target) instead of panicking");
 }
 
 #[cfg(panic = "unwind")]
@@ -1133,10 +1117,8 @@ fn current_thread_threadless_certain_check_ignores_unpolled_sleep() {
   // mislabel the certain diagnostic as timer-backed. (The armed twin above
   // pins the polled side: a POLLED pending timer still certain-panics, just
   // with the timer-backed kind.)
-  use std::sync::mpsc;
 
-  let (done_tx, done_rx) = mpsc::channel();
-  let runner = std::thread::spawn(move || {
+  run_within(Duration::from_secs(10), move || {
     let metrics = Arc::new(RuntimeMetrics::default());
     let executor = Arc::new(CurrentThreadExecutor::with_detection(metrics, true, None));
     let backend =
@@ -1160,15 +1142,8 @@ fn current_thread_threadless_certain_check_ignores_unpolled_sleep() {
       .downcast_ref::<BlockOnDeadlock>()
       .expect("the panic payload must be the typed BlockOnDeadlock diagnostic");
     assert_eq!(diagnostic.kind, BlockOnDeadlockKind::CurrentThreadCertain);
-    let _ = done_tx.send(());
-  });
-
-  match done_rx.recv_timeout(Duration::from_secs(10)) {
-    Ok(()) => runner.join().unwrap(),
-    Err(error) => panic!(
-      "an unpolled Sleep suppressed the threadless certain-deadlock diagnostic -- block_on parked forever instead of panicking (the silent-hang class) ({error})"
-    ),
-  }
+  })
+  .expect("an unpolled Sleep suppressed the threadless certain-deadlock diagnostic -- block_on parked forever instead of panicking (the silent-hang class)");
 }
 
 #[cfg(napi_runtime_os_threads)]
@@ -1178,10 +1153,8 @@ fn current_thread_park_deadline_with_live_host_timer_does_not_panic() {
   // host timer (200ms). Waiting out a LIVE host timer with zero progress is
   // legitimate (the wake is scheduled on the host loop); the deadline
   // verdict must not fire. Once the timer fires, the sleep completes.
-  use std::sync::mpsc;
 
-  let (done_tx, done_rx) = mpsc::channel();
-  let runner = std::thread::spawn(move || {
+  run_within(Duration::from_secs(30), move || {
     let metrics = Arc::new(RuntimeMetrics::default());
     // Deadline/grace ratio: the armed park deadline doubles as the
     // `has_live_wait` GRACE -- once the host timer is past due by more
@@ -1214,15 +1187,8 @@ fn current_thread_park_deadline_with_live_host_timer_does_not_panic() {
     });
     executor.block_on(future.as_mut());
     assert!(started.elapsed() >= Duration::from_millis(200));
-    let _ = done_tx.send(());
-  });
-
-  match done_rx.recv_timeout(Duration::from_secs(30)) {
-    Ok(()) => runner.join().unwrap(),
-    Err(error) => {
-      panic!("a CT park waiting out a live host timer fired the armed deadline or hung ({error})")
-    }
-  }
+  })
+  .expect("a CT park waiting out a live host timer fired the armed deadline or hung");
 }
 
 #[test]

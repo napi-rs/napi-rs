@@ -105,12 +105,9 @@ fn current_thread_blocking_work_obeys_single_lane_across_callers() {
 #[cfg(napi_runtime_os_threads)]
 #[test]
 fn current_thread_nested_blocking_reuses_the_active_lane() {
-  use std::sync::mpsc;
-
   let controller = Arc::new(current_thread_controller("current-thread-nested-blocking"));
-  let (done_tx, done_rx) = mpsc::channel();
   let runner_controller = Arc::clone(&controller);
-  let runner = std::thread::spawn(move || {
+  let value = run_within(Duration::from_secs(2), move || {
     let nested_controller = Arc::clone(&runner_controller);
     let outer = runner_controller
       .try_spawn_blocking(move || {
@@ -120,18 +117,10 @@ fn current_thread_nested_blocking_reuses_the_active_lane() {
         futures::executor::block_on(inner).unwrap() + 1
       })
       .unwrap_or_else(|_| panic!("the outer blocking call must be accepted"));
-    done_tx
-      .send(futures::executor::block_on(outer).unwrap())
-      .unwrap();
-  });
-
-  assert_eq!(
-    done_rx
-      .recv_timeout(Duration::from_secs(2))
-      .expect("a nested CurrentThread blocking call must not wait on its own lane"),
-    42
-  );
-  runner.join().unwrap();
+    futures::executor::block_on(outer).unwrap()
+  })
+  .expect("a nested CurrentThread blocking call must not wait on its own lane");
+  assert_eq!(value, 42);
   assert_eq!(
     controller
       .metrics

@@ -41,10 +41,8 @@ fn current_thread_threadless_park_with_no_pending_wake_panics_with_typed_diagnos
   // `BlockOnDeadlock` diagnostic instead of parking forever. The workload
   // runs on a child thread bounded by recv_timeout so a missing detection
   // (a hang) fails the test rather than wedging the suite.
-  use std::sync::mpsc;
 
-  let (done_tx, done_rx) = mpsc::channel();
-  let runner = std::thread::spawn(move || {
+  run_within(Duration::from_secs(10), move || {
     let metrics = Arc::new(RuntimeMetrics::default());
     // Native stand-in for the threadless wasm build; no deadline because the
     // certain case is not timing-based.
@@ -68,15 +66,8 @@ fn current_thread_threadless_park_with_no_pending_wake_panics_with_typed_diagnos
       message.contains("block_on") && message.contains("JS"),
       "the diagnostic must name the block_on-awaiting-JS hazard, got: {message}"
     );
-    let _ = done_tx.send(());
-  });
-
-  match done_rx.recv_timeout(Duration::from_secs(10)) {
-    Ok(()) => runner.join().unwrap(),
-    Err(error) => panic!(
-      "threadless CurrentThread park did not self-detect ({error}): block_on parked (or failed) instead of panicking with the diagnostic"
-    ),
-  }
+  })
+  .expect("threadless CurrentThread park did not self-detect: block_on parked (or failed) instead of panicking with the diagnostic");
 }
 
 #[cfg(napi_runtime_os_threads)]
@@ -87,7 +78,6 @@ fn current_thread_threadless_self_waking_pending_future_does_not_panic() {
   // a wake token pending, so the loop must consume the token and re-poll --
   // NOT panic -- even on a threadless build. "Pending returned" alone is
   // never a deadlock.
-  use std::sync::mpsc;
 
   struct PendThenReady {
     polls: usize,
@@ -105,8 +95,7 @@ fn current_thread_threadless_self_waking_pending_future_does_not_panic() {
     }
   }
 
-  let (done_tx, done_rx) = mpsc::channel();
-  let runner = std::thread::spawn(move || {
+  run_within(Duration::from_secs(10), move || {
     let metrics = Arc::new(RuntimeMetrics::default());
     let executor = Arc::new(CurrentThreadExecutor::with_detection(metrics, true, None));
     let mut future = std::pin::pin!(PendThenReady { polls: 0 });
@@ -115,15 +104,8 @@ fn current_thread_threadless_self_waking_pending_future_does_not_panic() {
       future.polls, 2,
       "the self-woken future must have been re-polled to completion"
     );
-    let _ = done_tx.send(());
-  });
-
-  match done_rx.recv_timeout(Duration::from_secs(10)) {
-    Ok(()) => runner.join().unwrap(),
-    Err(error) => panic!(
-      "a self-waking Pending future must complete without panicking on a threadless build ({error})"
-    ),
-  }
+  })
+  .expect("a self-waking Pending future must complete without panicking on a threadless build");
 }
 
 #[cfg(all(napi_runtime_os_threads, panic = "unwind"))]
@@ -133,10 +115,8 @@ fn current_thread_native_park_deadline_fires_with_typed_diagnostic() {
   // could deliver a wake later), so detection there is deadline-based and
   // opt-in. A park that outlives the armed deadline with ZERO runtime
   // progress must panic with the typed diagnostic.
-  use std::sync::mpsc;
 
-  let (done_tx, done_rx) = mpsc::channel();
-  let runner = std::thread::spawn(move || {
+  run_within(Duration::from_secs(10), move || {
     let metrics = Arc::new(RuntimeMetrics::default());
     let executor = Arc::new(CurrentThreadExecutor::with_detection(
       metrics,
@@ -157,17 +137,8 @@ fn current_thread_native_park_deadline_fires_with_typed_diagnostic() {
     // Teardown inside the bounded window: a wedged executor drop must fail
     // the recv below loudly, not hang the final join silently.
     drop(executor);
-    let _ = done_tx.send(());
-  });
-
-  match done_rx.recv_timeout(Duration::from_secs(10)) {
-    Ok(()) => join_within(
-      "the CT deadline-fire runner exits after teardown",
-      runner,
-      Duration::from_secs(30),
-    ),
-    Err(error) => panic!("native CurrentThread park deadline did not fire ({error})"),
-  }
+  })
+  .expect("native CurrentThread park deadline did not fire");
 }
 
 #[cfg(napi_runtime_os_threads)]
@@ -246,10 +217,8 @@ fn multi_thread_cooperative_park_past_deadline_with_no_progress_panics_with_type
   // `cooperative_block_on`. Run the cooperative branch directly on this
   // thread with the test-only on-pool marker so the panic is observable as
   // a typed payload without rayon in between.
-  use std::sync::mpsc;
 
-  let (done_tx, done_rx) = mpsc::channel();
-  let runner = std::thread::spawn(move || {
+  run_within(Duration::from_secs(10), move || {
     let executor = park_deadline_executor("deadline-fire", 1, 1, Duration::from_millis(50));
 
     let payload = {
@@ -280,17 +249,8 @@ fn multi_thread_cooperative_park_past_deadline_with_no_progress_panics_with_type
     );
     // Teardown inside the bounded window (see `join_within`).
     drop(executor);
-    let _ = done_tx.send(());
-  });
-
-  match done_rx.recv_timeout(Duration::from_secs(10)) {
-    Ok(()) => join_within(
-      "the MT deadline-fire runner exits after executor teardown",
-      runner,
-      Duration::from_secs(30),
-    ),
-    Err(error) => panic!("MT cooperative park deadline did not fire ({error})"),
-  }
+  })
+  .expect("MT cooperative park deadline did not fire");
 }
 
 #[cfg(napi_runtime_os_threads)]
@@ -311,10 +271,8 @@ fn multi_thread_cooperative_park_deadline_resets_on_executor_progress() {
   // Ticks every ~25ms against a 1s window tolerate a ~975ms stall while
   // still holding the park across multiple full windows, proving the
   // repeated RE-ARM rather than a single lucky first window.
-  use std::sync::mpsc;
 
-  let (done_tx, done_rx) = mpsc::channel();
-  let runner = std::thread::spawn(move || {
+  run_within(Duration::from_secs(30), move || {
     let deadline = Duration::from_millis(1000);
     let executor = park_deadline_executor("deadline-reset", 1, 1, deadline);
     let metrics = Arc::clone(&executor.metrics);
@@ -359,19 +317,10 @@ fn multi_thread_cooperative_park_deadline_resets_on_executor_progress() {
     );
     // Teardown inside the bounded window (see `join_within`).
     drop(executor);
-    let _ = done_tx.send(());
-  });
-
-  match done_rx.recv_timeout(Duration::from_secs(30)) {
-    Ok(()) => join_within(
-      "the MT deadline-reset runner exits after executor teardown",
-      runner,
-      Duration::from_secs(30),
-    ),
-    Err(error) => panic!(
-      "an MT cooperative park with ongoing executor progress fired its deadline or lost its wake ({error})"
-    ),
-  }
+  })
+  .expect(
+    "an MT cooperative park with ongoing executor progress fired its deadline or lost its wake",
+  );
 }
 
 #[cfg(napi_runtime_os_threads)]
@@ -381,10 +330,8 @@ fn multi_thread_foreign_block_on_long_park_is_excluded_from_deadline() {
   // `futures::executor::block_on` for the ENTIRE build -- the normal
   // production shape. Even with an aggressively short deadline armed and
   // ZERO executor progress for many windows, that park must never fire.
-  use std::sync::mpsc;
 
-  let (done_tx, done_rx) = mpsc::channel();
-  let runner = std::thread::spawn(move || {
+  run_within(Duration::from_secs(10), move || {
     let executor = park_deadline_executor("foreign-exempt", 2, 2, Duration::from_millis(40));
 
     let (value_tx, value_rx) = oneshot::channel::<usize>();
@@ -414,19 +361,8 @@ fn multi_thread_foreign_block_on_long_park_is_excluded_from_deadline() {
     // passed, so the hang lived in the unbounded residue (executor drop /
     // thread teardown). Keep that phase inside the loud bounds.
     drop(executor);
-    let _ = done_tx.send(());
-  });
-
-  match done_rx.recv_timeout(Duration::from_secs(10)) {
-    Ok(()) => join_within(
-      "the exempt foreign-park runner exits after executor teardown",
-      runner,
-      Duration::from_secs(30),
-    ),
-    Err(error) => {
-      panic!("the exempt foreign-thread whole-build park fired or lost its wake ({error})")
-    }
-  }
+  })
+  .expect("the exempt foreign-thread whole-build park fired or lost its wake");
 }
 
 #[cfg(napi_runtime_os_threads)]
@@ -448,8 +384,7 @@ fn multi_thread_wake_delivered_at_deadline_expiry_edge_is_not_reported_as_deadlo
   //       instead of reporting `BlockOnDeadlock`.
   use std::sync::mpsc;
 
-  let (done_tx, done_rx) = mpsc::channel();
-  let runner = std::thread::spawn(move || {
+  run_within(Duration::from_secs(10), move || {
     let executor = park_deadline_executor("edge-wake", 1, 1, Duration::from_millis(40));
 
     // Until the racing job sends this gate, the awaited future is Pending.
@@ -504,19 +439,8 @@ fn multi_thread_wake_delivered_at_deadline_expiry_edge_is_not_reported_as_deadlo
     );
     // Teardown inside the bounded window (see `join_within`).
     drop(executor);
-    let _ = done_tx.send(());
-  });
-
-  match done_rx.recv_timeout(Duration::from_secs(10)) {
-    Ok(()) => join_within(
-      "the expiry-edge-wake runner exits after executor teardown",
-      runner,
-      Duration::from_secs(30),
-    ),
-    Err(error) => panic!(
-      "a wake delivered at the deadline-expiry edge was reported as a deadlock or lost ({error})"
-    ),
-  }
+  })
+  .expect("a wake delivered at the deadline-expiry edge was reported as a deadlock or lost");
 }
 
 #[cfg(napi_runtime_os_threads)]
@@ -535,8 +459,7 @@ fn multi_thread_blocking_enqueue_between_queue_recheck_and_verdict_is_not_report
   //   * the enqueue counter must therefore save the healthy park.
   use std::sync::mpsc;
 
-  let (done_tx, done_rx) = mpsc::channel();
-  let runner = std::thread::spawn(move || {
+  run_within(Duration::from_secs(10), move || {
     let executor = park_deadline_executor("verdict-blocking", 1, 1, Duration::from_millis(40));
     executor
       .active_drainers
@@ -584,15 +507,8 @@ fn multi_thread_blocking_enqueue_between_queue_recheck_and_verdict_is_not_report
       "the hook fires post-deregister: no permit can be delivered, only the fingerprint's          enqueue counter can catch this submission"
     );
     executor.active_drainers.store(0, Ordering::SeqCst);
-    let _ = done_tx.send(());
-  });
-
-  match done_rx.recv_timeout(Duration::from_secs(10)) {
-    Ok(()) => runner.join().unwrap(),
-    Err(error) => panic!(
-      "a blocking enqueue landing between the queue re-check and the verdict was reported as a deadlock or lost ({error})"
-    ),
-  }
+  })
+  .expect("a blocking enqueue landing between the queue re-check and the verdict was reported as a deadlock or lost");
 }
 
 #[cfg(napi_runtime_os_threads)]
@@ -619,8 +535,7 @@ fn multi_thread_cross_thread_publication_epoch_at_final_verdict_prevents_deadloc
     }
   }
 
-  let (done_tx, done_rx) = mpsc::channel();
-  let runner = std::thread::spawn(move || {
+  run_within(Duration::from_secs(10), move || {
     let executor =
       park_deadline_executor("final-verdict-publication", 1, 1, Duration::from_millis(40));
 
@@ -697,15 +612,8 @@ fn multi_thread_cross_thread_publication_epoch_at_final_verdict_prevents_deadloc
       parked_drivers, 0,
       "the publication must land after the cooperative parker was deregistered"
     );
-    let _ = done_tx.send(());
-  });
-
-  match done_rx.recv_timeout(Duration::from_secs(10)) {
-    Ok(()) => runner.join().unwrap(),
-    Err(error) => panic!(
-      "a publication-only cross-thread admission was not observed by the final verdict ({error})"
-    ),
-  }
+  })
+  .expect("a publication-only cross-thread admission was not observed by the final verdict");
 }
 
 #[cfg(napi_runtime_os_threads)]

@@ -201,15 +201,11 @@ fn multi_thread_blocking_active_never_exceeds_max_blocking() {
   use std::sync::{Barrier, mpsc};
   use std::time::Duration;
 
-  let (done_tx, done_rx) = mpsc::channel();
-  let peak_out = Arc::new(Mutex::new(None));
-  let peak_slot = Arc::clone(&peak_out);
-  let runner = std::thread::spawn(move || {
-    let metrics = Arc::new(RuntimeMetrics::default());
-    let options = multi_thread_options("rd9-blk-cap", 4, 2);
-    let executor = Arc::new(MultiThreadExecutor::new(&options, Arc::clone(&metrics)).unwrap());
+  let peak = run_within(Duration::from_secs(10), move || {
+    let executor = multi_thread_executor("rd9-blk-cap", 4, 2);
+    let metrics = Arc::clone(&executor.metrics);
 
-    let holder_count = options.max_blocking_tasks; // saturates the cap exactly
+    let holder_count = 2usize; // saturates the cap exactly
     let extra_count = 4usize; // beyond-cap jobs that must NOT run while held
 
     // Holders: signal once they hold a counted slot, then park until released.
@@ -267,15 +263,9 @@ fn multi_thread_blocking_active_never_exceeds_max_blocking() {
       (holder_count + extra_count) as u64
     );
 
-    *peak_slot.lock_unpoisoned() = Some(metrics.max_active_blocking_tasks.load(Ordering::Relaxed));
-    let _ = done_tx.send(());
-  });
-
-  match done_rx.recv_timeout(Duration::from_secs(10)) {
-    Ok(()) => runner.join().unwrap(),
-    Err(error) => panic!("blocking-cap test did not complete ({error})"),
-  }
-  let peak = peak_out.lock_unpoisoned().expect("peak captured");
+    metrics.max_active_blocking_tasks.load(Ordering::Relaxed)
+  })
+  .expect("blocking-cap test did not complete");
   assert!(
     peak >= 1,
     "at least one blocking job must have run (peak {peak})"
@@ -292,11 +282,9 @@ fn multi_thread_drain_budget_completes_large_runnable_batch() {
   // yields and re-drains via `finish_draining` -> `ensure_drainer`. A batch of
   // MORE than 64 runnables must therefore exercise the budget yield/re-drain and
   // still complete every task, with the runnable counters settling back to 0.
-  use std::sync::mpsc;
   use std::time::{Duration, Instant};
 
-  let (done_tx, done_rx) = mpsc::channel();
-  let runner = std::thread::spawn(move || {
+  run_within(Duration::from_secs(15), move || {
     let executor = multi_thread_executor("rd9-budget", 2, 2);
     let metrics = Arc::clone(&executor.metrics);
 
@@ -338,38 +326,24 @@ fn multi_thread_drain_budget_completes_large_runnable_batch() {
       );
       std::thread::yield_now();
     }
-    let _ = done_tx.send(());
-  });
-
-  match done_rx.recv_timeout(Duration::from_secs(15)) {
-    Ok(()) => runner.join().unwrap(),
-    Err(error) => panic!("drain-budget test did not complete ({error})"),
-  }
+  })
+  .expect("drain-budget test did not complete");
 }
 
 #[cfg(all(napi_runtime_os_threads, panic = "unwind"))]
 #[test]
 fn multi_thread_spawned_panic_surfaces_as_join_error() {
   // `JoinError` keeps the `&str` payload, so the message round-trips as "x".
-  use std::sync::mpsc;
   use std::time::Duration;
 
-  let (done_tx, done_rx) = mpsc::channel();
-  let runner = std::thread::spawn(move || {
+  let result = run_within(Duration::from_secs(10), move || {
     let controller = multi_thread_controller("rd9-panic", 2, 2);
     let result: Result<(), JoinError> =
       futures::executor::block_on(controller.spawn(async { panic!("x") }));
     controller.shutdown().expect("the runtime must stop");
-    let _ = done_tx.send(result);
-  });
-
-  let result = match done_rx.recv_timeout(Duration::from_secs(10)) {
-    Ok(result) => {
-      runner.join().unwrap();
-      result
-    }
-    Err(error) => panic!("panic-to-JoinError test did not complete ({error})"),
-  };
+    result
+  })
+  .expect("panic-to-JoinError test did not complete");
   let error = result.expect_err("a panicking spawned future must surface as Err(JoinError)");
   assert_eq!(error.to_string(), "x");
 }

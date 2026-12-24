@@ -6,11 +6,10 @@ fn multi_thread_block_on_does_not_park_pool_worker() {
   // future depending on pool-scheduled blocking work must not park its worker.
   // If every worker parks this way, no worker remains to pick up the blocking
   // jobs they await.
-  use std::sync::{Barrier, mpsc};
+  use std::sync::Barrier;
   use std::time::Duration;
 
-  let (done_tx, done_rx) = mpsc::channel();
-  let runner = std::thread::spawn(move || {
+  run_within(Duration::from_secs(10), move || {
     let executor = multi_thread_executor("rd1-test", 2, 2);
 
     let task_count = 2usize;
@@ -39,15 +38,8 @@ fn multi_thread_block_on_does_not_park_pool_worker() {
     for task in tasks {
       futures::executor::block_on(task);
     }
-    let _ = done_tx.send(());
-  });
-
-  match done_rx.recv_timeout(Duration::from_secs(10)) {
-    Ok(()) => runner.join().unwrap(),
-    Err(error) => panic!(
-      "MultiThread block_on deadlocked ({error}): pool workers parked waiting on pool-scheduled work"
-    ),
-  }
+  })
+  .expect("MultiThread block_on deadlocked: pool workers parked waiting on pool-scheduled work");
 }
 
 #[test]
@@ -100,8 +92,7 @@ fn multi_thread_block_on_from_caller_thread_receives_pool_produced_value() {
     }
   }
 
-  let (done_tx, done_rx) = mpsc::channel();
-  let runner = std::thread::spawn(move || {
+  run_within(Duration::from_secs(10), move || {
     let executor = multi_thread_executor("rd10-caller", 2, 2);
 
     // The pool task's inner future is GATED on a oneshot: its first poll on a pool
@@ -145,15 +136,10 @@ fn multi_thread_block_on_from_caller_thread_receives_pool_produced_value() {
       Some(42usize),
       "block_on must return the pool-computed value"
     );
-    let _ = done_tx.send(());
-  });
-
-  match done_rx.recv_timeout(Duration::from_secs(10)) {
-    Ok(()) => runner.join().unwrap(),
-    Err(error) => panic!(
-      "non-pool block_on did not receive the pool-produced value ({error}): the cross-thread wake path stalled"
-    ),
-  }
+  })
+  .expect(
+    "non-pool block_on did not receive the pool-produced value: the cross-thread wake path stalled",
+  );
 }
 
 #[test]
@@ -163,11 +149,10 @@ fn multi_thread_block_on_wakes_parked_driver_after_workers_park() {
   // is parked this way, `ensure_drainer` cannot spawn a replacement because
   // the parked workers are still counted as active drainers. A later
   // `schedule()` must wake a parked driver directly so the runnable can run.
-  use std::sync::{Barrier, mpsc};
+  use std::sync::Barrier;
   use std::time::Duration;
 
-  let (done_tx, done_rx) = mpsc::channel();
-  let runner = std::thread::spawn(move || {
+  run_within(Duration::from_secs(10), move || {
     let executor = multi_thread_executor("rd1-park", 2, 2);
 
     let task_count = 2usize;
@@ -204,13 +189,8 @@ fn multi_thread_block_on_wakes_parked_driver_after_workers_park() {
     for task in tasks {
       futures::executor::block_on(task);
     }
-    let _ = done_tx.send(());
-  });
-
-  match done_rx.recv_timeout(Duration::from_secs(10)) {
-    Ok(()) => runner.join().unwrap(),
-    Err(error) => panic!("parked pool drivers missed a post-park schedule wake ({error})"),
-  }
+  })
+  .expect("parked pool drivers missed a post-park schedule wake");
 }
 
 #[test]
@@ -222,11 +202,9 @@ fn multi_thread_future_wake_targets_its_own_parked_driver() {
   // registry (which pops most-recently-parked) would wake D2, leave D1
   // parked forever, and trip the bounded timeout. The old notify_all
   // broadcast never distinguished drivers, so this pins the new obligation.
-  use std::sync::mpsc;
   use std::time::Duration;
 
-  let (done_tx, done_rx) = mpsc::channel();
-  let runner = std::thread::spawn(move || {
+  run_within(Duration::from_secs(10), move || {
     let executor = multi_thread_executor("wake-target", 2, 2);
 
     let (tx1, rx1) = oneshot::channel::<usize>();
@@ -317,15 +295,8 @@ fn multi_thread_future_wake_targets_its_own_parked_driver() {
     tx2.send(9usize).unwrap();
     futures::executor::block_on(task2);
     assert!(t2_done.load(Ordering::SeqCst));
-    let _ = done_tx.send(());
-  });
-
-  match done_rx.recv_timeout(Duration::from_secs(10)) {
-    Ok(()) => runner.join().unwrap(),
-    Err(error) => panic!(
-      "future-wake did not reach its own parked driver ({error}): the wake was misdirected or lost"
-    ),
-  }
+  })
+  .expect("future-wake did not reach its own parked driver: the wake was misdirected or lost");
 }
 
 #[test]
@@ -340,8 +311,7 @@ fn multi_thread_cooperative_exit_hands_absorbed_wake_to_parked_driver() {
   use std::sync::mpsc;
   use std::time::Duration;
 
-  let (done_tx, done_rx) = mpsc::channel();
-  let runner = std::thread::spawn(move || {
+  run_within(Duration::from_secs(10), move || {
     let executor = multi_thread_executor("wake-compensate", 1, 1);
 
     // Park the sole worker as a cooperative driver awaiting a gate.
@@ -385,13 +355,8 @@ fn multi_thread_cooperative_exit_hands_absorbed_wake_to_parked_driver() {
     // Teardown: release the parked driver.
     gate_tx.send(()).unwrap();
     futures::executor::block_on(td_task);
-    let _ = done_tx.send(());
-  });
-
-  match done_rx.recv_timeout(Duration::from_secs(10)) {
-    Ok(()) => runner.join().unwrap(),
-    Err(error) => panic!("cooperative-exit miss compensation failed ({error})"),
-  }
+  })
+  .expect("cooperative-exit miss compensation failed");
 }
 
 #[test]

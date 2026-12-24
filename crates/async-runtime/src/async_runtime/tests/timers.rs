@@ -191,10 +191,8 @@ fn multi_thread_sleep_fires_from_foreign_block_on() {
   // `futures::executor::block_on` awaiting a sleep. Nothing else runs on
   // the executor, so ONLY the dedicated timekeeper can fire the timer --
   // this is the timekeeper's existence test.
-  use std::sync::mpsc;
 
-  let (done_tx, done_rx) = mpsc::channel();
-  let runner = std::thread::spawn(move || {
+  run_within(Duration::from_secs(10), move || {
     let executor = multi_thread_executor("timer-foreign", 2, 2);
     let started = Instant::now();
     let mut future = std::pin::pin!(async {
@@ -205,25 +203,16 @@ fn multi_thread_sleep_fires_from_foreign_block_on() {
       started.elapsed() >= Duration::from_millis(80),
       "the sleep must not resolve before its deadline"
     );
-    let _ = done_tx.send(());
-  });
-
-  match done_rx.recv_timeout(Duration::from_secs(10)) {
-    Ok(()) => runner.join().unwrap(),
-    Err(error) => {
-      panic!("a sleep awaited from a foreign block_on never fired ({error}): no timekeeper")
-    }
-  }
+  })
+  .expect("a sleep awaited from a foreign block_on never fired: no timekeeper");
 }
 
 #[test]
 fn pending_timer_does_not_reduce_single_worker_scheduler_capacity() {
   // A long timer waits on the dedicated timer thread, leaving the sole
   // low-level test worker available for ordinary scheduler work.
-  use std::sync::mpsc;
 
-  let (done_tx, done_rx) = mpsc::channel();
-  let runner = std::thread::spawn(move || {
+  run_within(Duration::from_secs(15), move || {
     let executor = multi_thread_executor("timer-drainer", 1, 1);
 
     // Arm a long timer through a real spawned task so the sole worker
@@ -266,15 +255,8 @@ fn pending_timer_does_not_reduce_single_worker_scheduler_capacity() {
     // Cancel the long sleep so the executor tears down promptly.
     executor.shutdown_timers();
     futures::executor::block_on(sleep_task);
-    let _ = done_tx.send(());
-  });
-
-  match done_rx.recv_timeout(Duration::from_secs(15)) {
-    Ok(()) => runner.join().unwrap(),
-    Err(error) => {
-      panic!("queued work lost the only Rayon worker while a timer was pending ({error})")
-    }
-  }
+  })
+  .expect("queued work lost the only Rayon worker while a timer was pending");
 }
 
 #[test]
@@ -633,10 +615,8 @@ fn multi_thread_rearming_to_earlier_deadline_rewakes_timekeeper() {
   // Task requirement: a NEW earliest deadline (heap peek changes) must
   // re-arm the already-parked timekeeper. The 60s sentinel timer parks the
   // timekeeper far in the future; the 60ms timer must still fire on time.
-  use std::sync::mpsc;
 
-  let (done_tx, done_rx) = mpsc::channel();
-  let runner = std::thread::spawn(move || {
+  run_within(Duration::from_secs(15), move || {
     let executor = multi_thread_executor("timer-rearm", 2, 2);
 
     let long_exec = Arc::clone(&executor);
@@ -673,15 +653,8 @@ fn multi_thread_rearming_to_earlier_deadline_rewakes_timekeeper() {
     );
     executor.shutdown_timers();
     futures::executor::block_on(long_task);
-    let _ = done_tx.send(());
-  });
-
-  match done_rx.recv_timeout(Duration::from_secs(15)) {
-    Ok(()) => runner.join().unwrap(),
-    Err(error) => panic!(
-      "a timer earlier than the parked timekeeper's deadline never fired ({error}): re-arm-to-earlier is broken"
-    ),
-  }
+  })
+  .expect("a timer earlier than the parked timekeeper's deadline never fired: re-arm-to-earlier is broken");
 }
 
 #[test]
@@ -765,8 +738,6 @@ fn cancelling_last_timer_rearms_timekeeper_to_idle_immediately() {
 
 #[test]
 fn timer_waker_replacement_drops_outside_heap_lock() {
-  use std::sync::mpsc;
-
   struct DropOtherTimer(Mutex<Option<Sleep>>);
 
   #[expect(
@@ -783,8 +754,9 @@ fn timer_waker_replacement_drops_outside_heap_lock() {
     }
   }
 
-  let (done_tx, done_rx) = mpsc::channel();
-  let runner = std::thread::spawn(move || {
+  // Hang detector on a freshly spawned runner thread -- generous for
+  // starved CI runners (a real regression deadlocks forever).
+  run_within(Duration::from_secs(10), move || {
     let executor = multi_thread_executor("timer-waker-drop-lock", 1, 1);
     let deadline = Instant::now() + Duration::from_secs(120);
     let mut other = heap_sleep(&executor, deadline);
@@ -807,14 +779,8 @@ fn timer_waker_replacement_drops_outside_heap_lock() {
     );
     drop(primary);
     executor.shutdown_timers();
-    done_tx.send(()).unwrap();
-  });
-  // Hang detector on a freshly spawned runner thread -- generous for
-  // starved CI runners (a real regression deadlocks forever).
-  done_rx
-    .recv_timeout(Duration::from_secs(10))
-    .expect("RawWaker destruction re-entered cancellation while the heap lock was held");
-  runner.join().unwrap();
+  })
+  .expect("RawWaker destruction re-entered cancellation while the heap lock was held");
 }
 
 #[test]
@@ -907,8 +873,7 @@ fn multi_thread_shutdown_with_pending_timers_drain_fires() {
   // a Sleep polled after shutdown.
   use std::sync::mpsc;
 
-  let (done_tx, done_rx) = mpsc::channel();
-  let runner = std::thread::spawn(move || {
+  run_within(Duration::from_secs(10), move || {
     let controller = Arc::new(RuntimeController::new());
     // Default options: MultiThread on native.
     let backend = controller.backend();
@@ -962,15 +927,8 @@ fn multi_thread_shutdown_with_pending_timers_drain_fires() {
       Pin::new(&mut late).poll(&mut cx).is_ready(),
       "a Sleep polled after shutdown must fire early, never park a closing runtime"
     );
-    let _ = done_tx.send(());
-  });
-
-  match done_rx.recv_timeout(Duration::from_secs(10)) {
-    Ok(()) => runner.join().unwrap(),
-    Err(error) => {
-      panic!("shutdown with pending timers hung a blocked close ({error}): drain-fire missing")
-    }
-  }
+  })
+  .expect("shutdown with pending timers hung a blocked close: drain-fire missing");
 }
 
 #[test]
@@ -983,10 +941,8 @@ fn multi_thread_pending_timer_longer_than_park_deadline_does_not_panic() {
   // declared a BlockOnDeadlock; the timer must still fire. worker_threads=1
   // also allows the parked driver to race the dedicated timekeeper and fire
   // the timer itself, pinning the cooperative timer-bounded park.
-  use std::sync::mpsc;
 
-  let (done_tx, done_rx) = mpsc::channel();
-  let runner = std::thread::spawn(move || {
+  run_within(Duration::from_secs(10), move || {
     let executor = park_deadline_executor("timer-vs-deadline", 1, 1, Duration::from_millis(40));
 
     let task_exec = Arc::clone(&executor);
@@ -1011,19 +967,8 @@ fn multi_thread_pending_timer_longer_than_park_deadline_does_not_panic() {
     // (a timer was polled, so the timekeeper thread is live) -- exactly
     // the kind of phase that must fail loudly rather than hang.
     drop(executor);
-    let _ = done_tx.send(());
-  });
-
-  match done_rx.recv_timeout(Duration::from_secs(10)) {
-    Ok(()) => join_within(
-      "the timer-vs-deadline runner exits after executor (and timekeeper) teardown",
-      runner,
-      Duration::from_secs(30),
-    ),
-    Err(error) => {
-      panic!("the deadline-armed timer wait neither completed nor failed cleanly ({error})")
-    }
-  }
+  })
+  .expect("the deadline-armed timer wait neither completed nor failed cleanly");
 }
 
 #[test]
@@ -1034,7 +979,6 @@ fn multi_thread_timer_registered_at_verdict_edge_is_not_reported_as_deadlock() {
   // is invisible to the fingerprint. The heap re-check must recognize that
   // guaranteed future wake, veto the panic, and let the driver re-park
   // timer-bounded until the fire's task-wake completes the future.
-  use std::sync::mpsc;
 
   // A raw Sleep the hook registers is woken by this waker, which releases
   // the awaited future's gate.
@@ -1050,8 +994,7 @@ fn multi_thread_timer_registered_at_verdict_edge_is_not_reported_as_deadlock() {
     }
   }
 
-  let (done_tx, done_rx) = mpsc::channel();
-  let runner = std::thread::spawn(move || {
+  run_within(Duration::from_secs(10), move || {
     let executor = park_deadline_executor("timer-verdict", 1, 1, Duration::from_millis(40));
     // Saturate drainer accounting so `wake_one` fallbacks cannot start a
     // replacement drainer behind our back; only the verdict's heap re-check
@@ -1104,17 +1047,6 @@ fn multi_thread_timer_registered_at_verdict_edge_is_not_reported_as_deadlock() {
     // Teardown inside the bounded window; includes the timekeeper join
     // (a timer was polled). See `join_within`.
     drop(executor);
-    let _ = done_tx.send(());
-  });
-
-  match done_rx.recv_timeout(Duration::from_secs(10)) {
-    Ok(()) => join_within(
-      "the timer-verdict-edge runner exits after executor (and timekeeper) teardown",
-      runner,
-      Duration::from_secs(30),
-    ),
-    Err(error) => panic!(
-      "a timer registered between the queued-work re-check and the verdict was reported as a deadlock or its fire was lost ({error})"
-    ),
-  }
+  })
+  .expect("a timer registered between the queued-work re-check and the verdict was reported as a deadlock or its fire was lost");
 }

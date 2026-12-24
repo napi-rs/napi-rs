@@ -263,11 +263,10 @@ fn multi_thread_nested_spawn_blocking_does_not_deadlock_when_saturated() {
   // `max_blocking_tasks` is already saturated by the outer blocking jobs.
   // The driver must not park while still holding its blocking slot, because
   // the inner job would then have no capacity to run.
-  use std::sync::{Barrier, mpsc};
+  use std::sync::Barrier;
   use std::time::Duration;
 
-  let (done_tx, done_rx) = mpsc::channel();
-  let runner = std::thread::spawn(move || {
+  run_within(Duration::from_secs(10), move || {
     let executor = multi_thread_executor("rd1-nested-blk", 2, 2);
 
     let outer_count = 2usize; // saturates max_blocking_tasks
@@ -296,13 +295,8 @@ fn multi_thread_nested_spawn_blocking_does_not_deadlock_when_saturated() {
     for handle in handles {
       assert_eq!(futures::executor::block_on(handle).unwrap(), 5usize);
     }
-    let _ = done_tx.send(());
-  });
-
-  match done_rx.recv_timeout(Duration::from_secs(10)) {
-    Ok(()) => runner.join().unwrap(),
-    Err(error) => panic!("nested spawn_blocking deadlocked at blocking capacity ({error})"),
-  }
+  })
+  .expect("nested spawn_blocking deadlocked at blocking capacity");
 }
 
 #[test]
@@ -987,8 +981,7 @@ fn dependency_lending_keeps_public_blocking_metrics_within_cap() {
 fn nested_blocking_runs_exact_awaited_job_before_same_owner_sibling() {
   use std::sync::mpsc;
 
-  let (done_tx, done_rx) = mpsc::channel();
-  let runner = std::thread::spawn(move || {
+  run_within(Duration::from_secs(5), move || {
     let executor = multi_thread_executor("exact-blocking-job", 2, 1);
     let outer_exec = Arc::clone(&executor);
     let (sibling_started_tx, sibling_started_rx) = mpsc::channel();
@@ -1023,12 +1016,8 @@ fn nested_blocking_runs_exact_awaited_job_before_same_owner_sibling() {
       .expect("the sibling must run after the owner releases its counted slot");
     release_sibling_tx.send(()).unwrap();
     futures::executor::block_on(sibling).unwrap();
-    done_tx.send(()).unwrap();
-  });
-  done_rx
-    .recv_timeout(Duration::from_secs(5))
-    .expect("same-owner sibling selection deadlocked the exact awaited job");
-  runner.join().unwrap();
+  })
+  .expect("same-owner sibling selection deadlocked the exact awaited job");
 }
 
 #[test]
@@ -1044,10 +1033,7 @@ fn multi_thread_block_on_respects_blocking_cap_for_non_owner_driver() {
   use std::sync::{Barrier, mpsc};
   use std::time::Duration;
 
-  let (done_tx, done_rx) = mpsc::channel();
-  let peak_out = Arc::new(Mutex::new(None));
-  let peak_slot = Arc::clone(&peak_out);
-  let runner = std::thread::spawn(move || {
+  let peak = run_within(Duration::from_secs(10), move || {
     let executor = multi_thread_executor("rd1-cap", 4, 2);
     let metrics = Arc::clone(&executor.metrics);
 
@@ -1105,15 +1091,9 @@ fn multi_thread_block_on_respects_blocking_cap_for_non_owner_driver() {
       assert_eq!(futures::executor::block_on(handle).unwrap(), 0usize);
     }
 
-    *peak_slot.lock().unwrap() = Some(metrics.max_active_blocking_tasks.load(Ordering::Relaxed));
-    let _ = done_tx.send(());
-  });
-
-  match done_rx.recv_timeout(Duration::from_secs(10)) {
-    Ok(()) => runner.join().unwrap(),
-    Err(error) => panic!("non-owner block_on blocking-cap test deadlocked ({error})"),
-  }
-  let peak = peak_out.lock().unwrap().expect("peak captured");
+    metrics.max_active_blocking_tasks.load(Ordering::Relaxed)
+  })
+  .expect("non-owner block_on blocking-cap test deadlocked");
   assert!(
     peak <= 2,
     "peak active blocking tasks {peak} exceeded max_blocking_tasks 2"
@@ -1137,13 +1117,10 @@ fn multi_thread_block_on_runnable_driven_by_owner_respects_cap() {
   // R must not inherit O's slot flag: it parks until H2 frees a slot, so J
   // runs within the cap and the peak remains 2. Everything must still
   // complete.
-  use std::sync::{Barrier, mpsc};
+  use std::sync::Barrier;
   use std::time::Duration;
 
-  let (done_tx, done_rx) = mpsc::channel();
-  let peak_out = Arc::new(Mutex::new(None));
-  let peak_slot = Arc::clone(&peak_out);
-  let runner = std::thread::spawn(move || {
+  let peak = run_within(Duration::from_secs(10), move || {
     let executor = multi_thread_executor("rd1-owner-runnable", 2, 2);
     let metrics = Arc::clone(&executor.metrics);
 
@@ -1193,15 +1170,9 @@ fn multi_thread_block_on_runnable_driven_by_owner_respects_cap() {
     assert_eq!(futures::executor::block_on(o).unwrap(), 1usize);
     assert_eq!(futures::executor::block_on(h2).unwrap(), 0usize);
 
-    *peak_slot.lock().unwrap() = Some(metrics.max_active_blocking_tasks.load(Ordering::Relaxed));
-    let _ = done_tx.send(());
-  });
-
-  match done_rx.recv_timeout(Duration::from_secs(10)) {
-    Ok(()) => runner.join().unwrap(),
-    Err(error) => panic!("owner-driven runnable blocking-cap test deadlocked ({error})"),
-  }
-  let peak = peak_out.lock().unwrap().expect("peak captured");
+    metrics.max_active_blocking_tasks.load(Ordering::Relaxed)
+  })
+  .expect("owner-driven runnable blocking-cap test deadlocked");
   assert!(
     peak <= 2,
     "peak active blocking tasks {peak} exceeded max_blocking_tasks 2"
@@ -1220,10 +1191,9 @@ fn multi_thread_over_cap_escape_runs_only_owner_job_not_unrelated() {
   // a real slot frees after O completes, D must STRICTLY precede U.
   use std::sync::{Barrier, mpsc};
 
-  let (done_tx, done_rx) = mpsc::channel();
-  let order_out = Arc::new(Mutex::new(Vec::<&'static str>::new()));
-  let order_read = Arc::clone(&order_out);
-  let runner = std::thread::spawn(move || {
+  let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+  let order_out = Arc::clone(&order);
+  run_within(std::time::Duration::from_secs(10), move || {
     let executor = multi_thread_executor("rd1-unrelated", 2, 2);
 
     // O and H signal once they each hold a counted slot (cap saturated), then
@@ -1286,17 +1256,10 @@ fn multi_thread_over_cap_escape_runs_only_owner_job_not_unrelated() {
     // Release H and finish.
     h_release.wait();
     assert_eq!(futures::executor::block_on(h).unwrap(), 0usize);
-
-    let _ = done_tx.send(());
-  });
-
-  match done_rx.recv_timeout(std::time::Duration::from_secs(10)) {
-    Ok(()) => runner.join().unwrap(),
-    Err(error) => panic!("owner-scoped over-cap escape test deadlocked ({error})"),
-  }
-  let order = order_read.lock().unwrap().clone();
+  })
+  .expect("owner-scoped over-cap escape test deadlocked");
   assert_eq!(
-    order,
+    *order.lock().unwrap(),
     vec!["D", "U"],
     "owner must run its OWN descendant D over cap; unrelated U must wait for a real slot"
   );
@@ -1785,8 +1748,7 @@ fn multi_thread_rd2_long_lived_blocking_consumer_does_not_starve_async_producers
   }
 
   let expected_sum: usize = (0..PRODUCER_COUNT).sum();
-  let (done_tx, done_rx) = mpsc::sync_channel(1);
-  let runner = std::thread::spawn(move || {
+  let sum = run_within(Duration::from_secs(10), move || {
     let options = multi_thread_options("rd2-pre-fix", 1, 1)
       .validate()
       .expect("production MultiThread options must provide a reserve lane");
@@ -1808,16 +1770,8 @@ fn multi_thread_rd2_long_lived_blocking_consumer_does_not_starve_async_producers
     started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
     schedule_pool_workload(&executor, &tx, PRODUCER_COUNT);
     let sum = futures::executor::block_on(handle).unwrap();
-    done_tx.send(sum).unwrap();
-  });
-
-  match done_rx.recv_timeout(Duration::from_secs(10)) {
-    Ok(sum) => {
-      runner.join().unwrap();
-      assert_eq!(sum, expected_sum);
-    }
-    Err(error) => {
-      panic!("a saturated blocking lane starved the async producers that feed it ({error})")
-    }
-  }
+    sum
+  })
+  .expect("a saturated blocking lane starved the async producers that feed it");
+  assert_eq!(sum, expected_sum);
 }
