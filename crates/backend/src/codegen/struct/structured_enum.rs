@@ -1,11 +1,7 @@
 use proc_macro2::{Ident, Span, TokenStream};
 
-use super::{
-  object_fields::{
-    gen_field_name_c_string, gen_named_property_descriptor, gen_optional_conditional_setter,
-    gen_raw_field_getter, is_option_type,
-  },
-  remove_lifetime_in_type,
+use super::object_fields::{
+  gen_field_name_c_string, gen_named_property_descriptor, ObjectFieldsCodegen,
 };
 use crate::{util::to_case, NapiStruct, NapiStructuredEnum};
 
@@ -29,145 +25,31 @@ impl NapiStruct {
         variant_name_str = to_case(variant_name_str, case);
       }
 
-      let mut obj_field_getters = vec![];
-      let mut field_destructions = vec![];
-
-      // For optimized object creation
-      let mut value_conversions = vec![];
-      let mut property_descriptors = vec![];
-      let mut conditional_setters = vec![];
+      let ObjectFieldsCodegen {
+        destructions,
+        mut value_conversions,
+        mut property_descriptors,
+        conditional_setters,
+        getters,
+      } = self.gen_object_fields(&variant.fields, "variant");
 
       // First property is always the discriminant
       let discriminant_value_var = Ident::new("__discriminant_value", Span::call_site());
-      value_conversions.push(quote! {
+      value_conversions.insert(0, quote! {
         let #discriminant_value_var = napi::bindgen_prelude::ToNapiValue::to_napi_value(env, #variant_name_str)?;
       });
-      property_descriptors.push(gen_named_property_descriptor(
-        &discriminant_c_string,
-        &discriminant_value_var,
-      ));
-
-      for (idx, field) in variant.fields.iter().enumerate() {
-        let field_js_name = &field.js_name;
-        let field_name_c_string = gen_field_name_c_string(field_js_name);
-        let mut ty = field.ty.clone();
-        remove_lifetime_in_type(&mut ty);
-        let is_optional_field = is_option_type(&ty);
-
-        // Determine if this field is always set or conditionally set
-        let is_always_set = !is_optional_field || self.use_nullable;
-
-        match &field.name {
-          syn::Member::Named(ident) => {
-            let alias_ident = format_ident!("{}_", ident);
-            field_destructions.push(quote! { #ident: #alias_ident });
-
-            if is_always_set {
-              // This field is always set - use batched approach
-              let value_var = Ident::new(&format!("__variant_value_{}", idx), Span::call_site());
-
-              if is_optional_field {
-                // Optional with use_nullable=true: set to value or null
-                value_conversions.push(quote! {
-                  let #value_var = if let Some(inner) = #alias_ident {
-                    napi::bindgen_prelude::ToNapiValue::to_napi_value(env, inner)?
-                  } else {
-                    napi::bindgen_prelude::ToNapiValue::to_napi_value(env, napi::bindgen_prelude::Null)?
-                  };
-                });
-              } else {
-                // Non-optional: always set
-                value_conversions.push(quote! {
-                  let #value_var = napi::bindgen_prelude::ToNapiValue::to_napi_value(env, #alias_ident)?;
-                });
-              }
-
-              property_descriptors.push(gen_named_property_descriptor(
-                &field_name_c_string,
-                &value_var,
-              ));
-            } else {
-              // Optional with use_nullable=false: conditionally set
-              conditional_setters.push(gen_optional_conditional_setter(
-                &alias_ident,
-                &field_name_c_string,
-                quote! { obj_ptr },
-              ));
-            }
-
-            let raw_ident = Ident::new(&format!("__variant_field_raw_{}", idx), Span::call_site());
-            obj_field_getters.push(gen_raw_field_getter(
-              &alias_ident,
-              &raw_ident,
-              &ty,
-              field_js_name,
-              &field_name_c_string,
-              &name_str,
-              is_optional_field,
-              self.use_nullable,
-              quote! { napi::bindgen_prelude::JsValue::raw(&obj) },
-            ));
-          }
-          syn::Member::Unnamed(i) => {
-            let arg_name = format_ident!("arg{}", i);
-            field_destructions.push(quote! { #arg_name });
-
-            if is_always_set {
-              // This field is always set - use batched approach
-              let value_var = Ident::new(&format!("__variant_value_{}", idx), Span::call_site());
-
-              if is_optional_field {
-                // Optional with use_nullable=true: set to value or null
-                value_conversions.push(quote! {
-                  let #value_var = if let Some(inner) = #arg_name {
-                    napi::bindgen_prelude::ToNapiValue::to_napi_value(env, inner)?
-                  } else {
-                    napi::bindgen_prelude::ToNapiValue::to_napi_value(env, napi::bindgen_prelude::Null)?
-                  };
-                });
-              } else {
-                // Non-optional: always set
-                value_conversions.push(quote! {
-                  let #value_var = napi::bindgen_prelude::ToNapiValue::to_napi_value(env, #arg_name)?;
-                });
-              }
-
-              property_descriptors.push(gen_named_property_descriptor(
-                &field_name_c_string,
-                &value_var,
-              ));
-            } else {
-              // Optional with use_nullable=false: conditionally set
-              conditional_setters.push(gen_optional_conditional_setter(
-                &arg_name,
-                &field_name_c_string,
-                quote! { obj_ptr },
-              ));
-            }
-
-            let raw_ident = Ident::new(&format!("__variant_field_raw_{}", idx), Span::call_site());
-            obj_field_getters.push(gen_raw_field_getter(
-              &arg_name,
-              &raw_ident,
-              &ty,
-              field_js_name,
-              &field_name_c_string,
-              "",
-              is_optional_field,
-              self.use_nullable,
-              quote! { napi::bindgen_prelude::JsValue::raw(&obj) },
-            ));
-          }
-        }
-      }
+      property_descriptors.insert(
+        0,
+        gen_named_property_descriptor(&discriminant_c_string, &discriminant_value_var),
+      );
 
       let destructed_fields = if variant.is_tuple {
         quote! {
-          Self::#variant_name (#(#field_destructions),*)
+          Self::#variant_name (#(#destructions),*)
         }
       } else {
         quote! {
-          Self::#variant_name {#(#field_destructions),*}
+          Self::#variant_name {#(#destructions),*}
         }
       };
 
@@ -208,7 +90,7 @@ impl NapiStruct {
 
       variant_arm_getters.push(quote! {
         #variant_name_str => {
-          #(#obj_field_getters)*
+          #(#getters)*
           #destructed_fields
         },
       })
