@@ -212,6 +212,44 @@ test('spaced and commented constructor declarations count as constructors', asyn
   t.false(dts.includes('protected constructor()'))
 })
 
+test('a constructor after a nested template return type counts as a constructor', async (t) => {
+  const { dts } = await processInlineTypeDef([
+    {
+      kind: 'struct',
+      name: 'NestedTemplateConstructor',
+      def: 'method(): `${`{`}`\nconstructor()',
+    },
+  ])
+  t.true(dts.includes('method(): `${`{`}`'))
+  t.true(dts.includes('constructor()'))
+  t.false(dts.includes('protected constructor()'))
+})
+
+test('a constructor after template interpolation braces counts as a constructor', async (t) => {
+  const { dts } = await processInlineTypeDef([
+    {
+      kind: 'struct',
+      name: 'TemplateInterpolationConstructor',
+      def: 'method(): `${ {a: 1}.a }`\nconstructor()',
+    },
+  ])
+  t.true(dts.includes('method(): `${ {a: 1}.a }`'))
+  t.true(dts.includes('constructor()'))
+  t.false(dts.includes('protected constructor()'))
+})
+
+test('a nested template return type does not create a constructor', async (t) => {
+  const { dts } = await processInlineTypeDef([
+    {
+      kind: 'struct',
+      name: 'NestedTemplateOnly',
+      def: 'method(): `${`{`}`',
+    },
+  ])
+  t.true(dts.includes('method(): `${`{`}`'))
+  t.true(dts.includes('protected constructor()'))
+})
+
 test('constructor mentions in comments do not count as constructors', async (t) => {
   const { dts } = await processInlineTypeDef([
     {

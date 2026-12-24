@@ -2589,9 +2589,12 @@ function hasConstructorMember(def: string): boolean {
   let braceDepth = 0
   let inBlockComment = false
   let inLineComment = false
-  let quote: "'" | '"' | '`' | undefined
+  let quote: "'" | '"' | undefined
   let escaped = false
   let atLineStart = true
+  const templateStack: Array<
+    { kind: 'template' } | { kind: 'interpolation'; braceDepth: number }
+  > = []
 
   for (let index = 0; index < def.length; index += 1) {
     const character = def[index]
@@ -2626,6 +2629,21 @@ function hasConstructorMember(def: string): boolean {
       continue
     }
 
+    const templateContext = templateStack.at(-1)
+    if (templateContext?.kind === 'template') {
+      if (escaped) {
+        escaped = false
+      } else if (character === '\\') {
+        escaped = true
+      } else if (character === '`') {
+        templateStack.pop()
+      } else if (character === '$' && nextCharacter === '{') {
+        templateStack.push({ kind: 'interpolation', braceDepth: 0 })
+        index += 1
+      }
+      continue
+    }
+
     if (character === '/' && nextCharacter === '/') {
       inLineComment = true
       index += 1
@@ -2636,8 +2654,13 @@ function hasConstructorMember(def: string): boolean {
       index += 1
       continue
     }
-    if (character === "'" || character === '"' || character === '`') {
+    if (character === "'" || character === '"') {
       quote = character
+      atLineStart = false
+      continue
+    }
+    if (character === '`') {
+      templateStack.push({ kind: 'template' })
       atLineStart = false
       continue
     }
@@ -2652,13 +2675,22 @@ function hasConstructorMember(def: string): boolean {
     if (
       atLineStart &&
       braceDepth === 0 &&
+      templateStack.length === 0 &&
       /^constructor(?:\s|\/\*[\s\S]*?\*\/)*\(/.test(def.slice(index))
     ) {
       return true
     }
 
     atLineStart = false
-    if (character === '{') {
+    if (templateContext?.kind === 'interpolation') {
+      if (character === '{') {
+        templateContext.braceDepth += 1
+      } else if (character === '}' && templateContext.braceDepth === 0) {
+        templateStack.pop()
+      } else if (character === '}') {
+        templateContext.braceDepth -= 1
+      }
+    } else if (character === '{') {
       braceDepth += 1
     } else if (character === '}') {
       braceDepth = Math.max(0, braceDepth - 1)
