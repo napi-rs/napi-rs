@@ -168,7 +168,7 @@ pub(crate) fn drain_wasm_cancel_mailbox() {
 ///
 /// A parked entry is a callback *and* an [`Error`], and neither is inert. `Error` carries
 /// `maybe_ref: Option<Arc<ErrorRef>>`, whose `Drop` calls `napi_delete_reference` on the owning
-/// thread (`error.rs`) — this thread — against exactly the environment that must not be touched.
+/// thread (`error/reference.rs`) — this thread — against exactly the environment that must not be touched.
 /// The callback owns the task's `JsDeferred`. On native its `Drop` cleans the promise up or
 /// rejects it (see `JsDeferred`); on wasm, the only target of this function, it has no `Drop`, so
 /// dropping it would not settle or release anything anyway. The `mem::forget` stays load-bearing
