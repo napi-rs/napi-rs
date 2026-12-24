@@ -96,6 +96,41 @@ impl DriverParker {
       .is_ok()
   }
 
+  /// Commit to sleeping: take `lock` and publish PARKER_SLEEPING. `None` means
+  /// a permit was pending instead, and is now consumed.
+  fn begin_sleep(&self) -> Option<MutexGuard<'_, ()>> {
+    let guard = self.lock.lock_unpoisoned();
+    match self.state.compare_exchange(
+      PARKER_EMPTY,
+      PARKER_SLEEPING,
+      Ordering::SeqCst,
+      Ordering::SeqCst,
+    ) {
+      Ok(_) => Some(guard),
+      // The permit arrived between the fast path and here: consume it. (Only
+      // this thread stores PARKER_SLEEPING, so the observed value can only be
+      // PARKER_NOTIFIED.)
+      Err(_) => {
+        self.state.store(PARKER_EMPTY, Ordering::SeqCst);
+        None
+      }
+    }
+  }
+
+  /// Sleep, after [`Self::begin_sleep`], until a permit is granted; consume it.
+  fn wait_for_permit(&self, mut guard: MutexGuard<'_, ()>) {
+    loop {
+      guard = self
+        .condvar
+        .wait(guard)
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      if self.consume_permit() {
+        return;
+      }
+      // Spurious wakeup (state still PARKER_SLEEPING): keep waiting.
+    }
+  }
+
   /// Block until the permit is granted, consuming it. Returns immediately if
   /// a permit is already stored. Only the owning driver calls `park`, so at
   /// most one thread ever sleeps here.
@@ -104,40 +139,8 @@ impl DriverParker {
     if self.consume_permit() {
       return;
     }
-    let mut guard = self.lock.lock_unpoisoned();
-    match self.state.compare_exchange(
-      PARKER_EMPTY,
-      PARKER_SLEEPING,
-      Ordering::SeqCst,
-      Ordering::SeqCst,
-    ) {
-      Ok(_) => {}
-      // The permit arrived between the fast path and here: consume it. (Only
-      // this thread stores PARKER_SLEEPING, so the observed value can only be
-      // PARKER_NOTIFIED.)
-      Err(_) => {
-        self.state.store(PARKER_EMPTY, Ordering::SeqCst);
-        return;
-      }
-    }
-    loop {
-      guard = self
-        .condvar
-        .wait(guard)
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-      if self
-        .state
-        .compare_exchange(
-          PARKER_NOTIFIED,
-          PARKER_EMPTY,
-          Ordering::SeqCst,
-          Ordering::SeqCst,
-        )
-        .is_ok()
-      {
-        return;
-      }
-      // Spurious wakeup (state still PARKER_SLEEPING): keep waiting.
+    if let Some(guard) = self.begin_sleep() {
+      self.wait_for_permit(guard);
     }
   }
 
@@ -150,56 +153,18 @@ impl DriverParker {
     if self.consume_permit() {
       return true;
     }
-    let mut guard = self.lock.lock_unpoisoned();
-    match self.state.compare_exchange(
-      PARKER_EMPTY,
-      PARKER_SLEEPING,
-      Ordering::SeqCst,
-      Ordering::SeqCst,
-    ) {
-      Ok(_) => {}
-      // The permit arrived between the fast path and here: consume it. (Only
-      // this thread stores PARKER_SLEEPING, so the observed value can only be
-      // PARKER_NOTIFIED.)
-      Err(_) => {
-        self.state.store(PARKER_EMPTY, Ordering::SeqCst);
-        return true;
-      }
-    }
+    let Some(mut guard) = self.begin_sleep() else {
+      return true;
+    };
     let Some(deadline) = Instant::now().checked_add(timeout) else {
       // An unrepresentable deadline is farther away than this platform can
       // observe. Treat it as an unbounded wait instead of panicking on a
       // user-provided deadlock-detection duration.
-      loop {
-        guard = self
-          .condvar
-          .wait(guard)
-          .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self
-          .state
-          .compare_exchange(
-            PARKER_NOTIFIED,
-            PARKER_EMPTY,
-            Ordering::SeqCst,
-            Ordering::SeqCst,
-          )
-          .is_ok()
-        {
-          return true;
-        }
-      }
+      self.wait_for_permit(guard);
+      return true;
     };
     loop {
-      if self
-        .state
-        .compare_exchange(
-          PARKER_NOTIFIED,
-          PARKER_EMPTY,
-          Ordering::SeqCst,
-          Ordering::SeqCst,
-        )
-        .is_ok()
-      {
+      if self.consume_permit() {
         return true;
       }
       let now = Instant::now();
