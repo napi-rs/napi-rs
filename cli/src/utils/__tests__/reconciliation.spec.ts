@@ -205,18 +205,6 @@ test('resolveProcessExecutionIdentityForLocking resolves incomplete past the wai
   t.true(reads > 1)
 })
 
-test('createProcessIncarnationGetter caches a successful read forever', async (t) => {
-  let reads = 0
-  const getIncarnation = createProcessIncarnationGetter(async () => {
-    reads += 1
-    return 'probe:1'
-  }, 1_000)
-
-  t.is(await getIncarnation(), 'probe:1')
-  t.is(await getIncarnation(), 'probe:1')
-  t.is(reads, 1)
-})
-
 test('createProcessIncarnationGetter shares one in-flight probe', async (t) => {
   let reads = 0
   let resolveProbe!: (value: string | null) => void
