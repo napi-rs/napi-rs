@@ -199,32 +199,6 @@ fn multi_thread_shutdown_does_not_drop_in_flight_rejected_runnable_inline() {
     .expect("shutdown deadlocked: inline runnable drop re-entered a waker lock");
 }
 
-/// Whether this toolchain's std runs `thread_local!` destructors when a
-/// thread exits, before `join()` returns. Rust 1.99.0 stopped doing that
-/// on `wasm32-wasip1-threads`: rust-lang/rust#160868 moved the target into
-/// the "leak everything" TLS guard (`sys/thread_local/mod.rs`), so no
-/// destructor runs at all and there is no destructor completion for the
-/// worker-join barrier to include. Rust 1.98 and earlier ran them through a
-/// pthread key, which `pthread_join` waits for.
-#[cfg(napi_runtime_wasi_threads)]
-fn std_runs_tls_destructors_before_join() -> bool {
-  struct Probe(Arc<AtomicBool>);
-  impl Drop for Probe {
-    fn drop(&mut self) {
-      self.0.store(true, Ordering::SeqCst);
-    }
-  }
-  thread_local! {
-    static PROBE: std::cell::RefCell<Option<Probe>> = const { std::cell::RefCell::new(None) };
-  }
-  let ran = Arc::new(AtomicBool::new(false));
-  let probe = Probe(Arc::clone(&ran));
-  std::thread::spawn(move || PROBE.with(|slot| *slot.borrow_mut() = Some(probe)))
-    .join()
-    .unwrap();
-  ran.load(Ordering::SeqCst)
-}
-
 #[test]
 fn accepted_current_thread_submission_destruction_blocks_shutdown_and_restart() {
   use std::sync::mpsc;
@@ -486,14 +460,8 @@ fn multi_thread_shutdown_waits_for_worker_tls_destructors() {
   // the very instant `shutdown()` returns: a barrier that excluded the
   // destructors would race that sample and fail loudly.
   //
-  // The destructor must never do more than record. The previous shape
-  // parked it on a condvar until the harness released it -- on Windows TLS
-  // destructors run under the process loader lock, so the first parked
-  // worker blocked the second from even ENTERING its destructor, the
-  // release condition (both entered) became unsatisfiable, and the parked
-  // destructor froze every thread spawn/exit in the process: the
-  // whole-suite silent CI wedge (see the LOADER-LOCK RULE at
-  // `WorkerTlsDropAction`).
+  // The destructor must never do more than record: see the LOADER-LOCK RULE
+  // at `WorkerTlsDropAction`.
   use std::sync::mpsc;
 
   if !platform_runs_thread_local_destructors() {
@@ -548,19 +516,11 @@ fn multi_thread_shutdown_waits_for_worker_tls_destructors() {
     .recv_timeout(Duration::from_secs(10))
     .expect("shutdown must finish once worker TLS destructors have run");
   shutdown_result.unwrap();
-  // On a std that never runs TLS destructors at thread exit there is no
-  // completion to order; see `std_runs_tls_destructors_before_join`.
-  #[cfg(not(napi_runtime_wasi_threads))]
-  let destructors_run = true;
-  #[cfg(napi_runtime_wasi_threads)]
-  let destructors_run = std_runs_tls_destructors_before_join();
-  if destructors_run {
-    assert_eq!(
-      seen_at_return, worker_count,
-      "every worker TLS destructor must have completed before shutdown() returned: \
-       the worker-join barrier must include TLS-destructor completion"
-    );
-  }
+  assert_eq!(
+    seen_at_return, worker_count,
+    "every worker TLS destructor must have completed before shutdown() returned: \
+     the worker-join barrier must include TLS-destructor completion"
+  );
   join_within(
     "the shutdown thread exits after teardown",
     shutdown,
