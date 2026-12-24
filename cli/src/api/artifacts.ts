@@ -37,7 +37,6 @@ import {
   artifactName,
   artifactPlatformArchABI,
   collectArtifactIdentities,
-  collectNodeBinaries,
   collectRegularFiles,
   isPathAtOrBelow,
   isStrictDescendant,
@@ -102,9 +101,8 @@ async function collectArtifactsUnlocked(
     : resolve(outputDir) === resolve(npmDir)
       ? managedTargetDirs
       : []
-  const protectedSourcePaths = new Set(
-    await collectRegularFiles(outputDir, excludedSourceRoots),
-  )
+  const sourceFiles = await collectRegularFiles(outputDir, excludedSourceRoots)
+  const protectedSourcePaths = new Set(sourceFiles)
 
   const universalSourceBins = new Set(
     targets
@@ -117,7 +115,9 @@ async function collectArtifactsUnlocked(
       .filter(Boolean) as string[],
   )
 
-  const artifacts = await collectNodeBinaries(outputDir, excludedSourceRoots)
+  const artifacts = sourceFiles
+    .filter((file) => file.endsWith('.node') || file.endsWith('.wasm'))
+    .sort()
   const artifactsByIdentity = collectArtifactIdentities(artifacts, binaryName)
   rejectDuplicateArtifactIdentities(artifactsByIdentity)
 

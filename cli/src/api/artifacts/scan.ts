@@ -54,38 +54,6 @@ export function rejectDuplicateArtifactIdentities(
   }
 }
 
-export async function collectNodeBinaries(
-  root: string,
-  excludedRoots: string[] = [],
-) {
-  const resolvedRoot = resolve(root)
-  if (
-    excludedRoots.some((excludedRoot) =>
-      isPathAtOrBelow(resolvedRoot, excludedRoot),
-    )
-  ) {
-    return []
-  }
-  const files = await readdirAsync(root, { withFileTypes: true })
-  const nodeBinaries = files
-    .filter(
-      (file) =>
-        file.isFile() &&
-        (file.name.endsWith('.node') || file.name.endsWith('.wasm')),
-    )
-    .map((file) => join(root, file.name))
-
-  const dirs = files.filter((file) => file.isDirectory())
-  for (const dir of dirs) {
-    if (dir.name !== 'node_modules') {
-      nodeBinaries.push(
-        ...(await collectNodeBinaries(join(root, dir.name), excludedRoots)),
-      )
-    }
-  }
-  return nodeBinaries.sort()
-}
-
 export async function collectRegularFiles(
   root: string,
   excludedRoots: string[] = [],

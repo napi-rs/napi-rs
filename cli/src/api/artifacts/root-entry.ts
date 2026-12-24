@@ -515,10 +515,10 @@ function packageRootEntryCandidates(packageMain: string | undefined) {
 // file exists. Every other candidate is shared only when it is the first
 // existing file in Node's order; an earlier match shadows the later
 // spellings, so they must not suppress a WASI-declared root entry of the
-// same name. With no `main`, the implicit default is `index.js`.
+// same name.
 async function packageMainResolutionPaths(
   packageRoot: string,
-  packageMain: string | undefined,
+  packageMain: string,
   additionalDirs: string[] = [],
   excludedPaths: ReadonlySet<string> = new Set(),
 ) {
@@ -554,10 +554,6 @@ async function packageMainResolutionPaths(
     }
     return false
   }
-  if (packageMain === undefined) {
-    enqueue('index.js')
-    return paths
-  }
   // LOAD_AS_FILE: the specifier itself, then the extension variants.
   const visitAsFile = async (specifier: string): Promise<boolean> => {
     for (const candidate of [
@@ -588,15 +584,8 @@ async function packageMainResolutionPaths(
     // importers resolve `main` literally, so it still names the package
     // entry.
     enqueue(specifier)
-    if (await candidateExists(specifier)) {
+    if (await visitAsFile(specifier)) {
       return true
-    }
-    for (const extension of ['.js', '.json', '.node']) {
-      const candidate = `${specifier}${extension}`
-      if (await candidateExists(candidate)) {
-        enqueue(candidate)
-        return true
-      }
     }
     // LOAD_AS_DIRECTORY: a nested package.json main is tried as a file and
     // as an index-bearing directory once — Node does not recurse into
