@@ -280,8 +280,7 @@ export async function validateReleasePackageContents({
     packageName: expectedPackageName,
     packageFiles,
   })
-  const updateManifest = declarationClosure.files.length > packageFiles.length
-  if (updateManifest) {
+  if (declarationClosure.files.length > packageFiles.length) {
     packageFiles.splice(0, packageFiles.length, ...declarationClosure.files)
     packageJson.files = packageFiles
     await writeFileAtomic(packageJsonPath, serializeJson(packageJson))
@@ -307,8 +306,6 @@ export async function validateReleasePackageContents({
     )
   }
   return {
-    packageFiles,
     declarationDependencies: declarationClosure.materializedFiles,
-    updateManifest,
   }
 }

@@ -43,9 +43,7 @@ export interface ReleasePackageMaterializationPlan {
   pkgDir: string
   rootDir: string
   stagedPkgDir?: string
-  packageFiles: string[]
   declarationDependencies: string[]
-  updateManifest: boolean
 }
 
 export interface ReleasePackageManifest {

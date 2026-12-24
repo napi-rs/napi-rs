@@ -22,17 +22,20 @@ function parseTag(tag: string) {
   }
 }
 
+const NO_REPOSITORY = {
+  owner: null,
+  repo: null,
+  pkgInfo: { name: null, version: null, tag: null },
+  octokit: undefined,
+}
+
 export async function createGhRelease(
   options: ResolvedPrePublishOptions,
   packageName: string,
   version: string,
 ) {
   if (!options.ghRelease) {
-    return {
-      owner: null,
-      repo: null,
-      pkgInfo: { name: null, version: null, tag: null },
-    }
+    return NO_REPOSITORY
   }
   const { repo, owner, pkgInfo, octokit } = getRepoInfo(
     options,
@@ -41,11 +44,7 @@ export async function createGhRelease(
   )
 
   if (!repo || !owner) {
-    return {
-      owner: null,
-      repo: null,
-      pkgInfo: { name: null, version: null, tag: null },
-    }
+    return NO_REPOSITORY
   }
 
   if (!options.dryRun) {
@@ -86,11 +85,7 @@ export function getRepoInfo(
 
   const { GITHUB_REPOSITORY } = process.env
   if (!GITHUB_REPOSITORY) {
-    return {
-      owner: null,
-      repo: null,
-      pkgInfo: { name: null, version: null, tag: null },
-    }
+    return NO_REPOSITORY
   }
   debug(`Github repository: ${GITHUB_REPOSITORY}`)
   const [owner, repo] = GITHUB_REPOSITORY.split('/')
