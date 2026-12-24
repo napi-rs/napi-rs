@@ -1,6 +1,6 @@
 use super::*;
 #[cfg(not(target_family = "wasm"))]
-use crate::test_support::run_in_subprocess;
+use crate::test_support::{run_in_subprocess, start_current_thread_runtime};
 
 fn native_task_host_with_raw_owner(raw: usize) -> NativeCurrentThreadTaskHostInner {
   NativeCurrentThreadTaskHostInner {
@@ -91,35 +91,9 @@ fn native_task_host_null_env_retires_payload_and_recovers_exact_delivery() {
     use std::sync::{Arc, mpsc};
     use std::time::Duration;
 
-    use crate::async_runtime::{
-      CurrentThreadTaskDelivery, CurrentThreadTaskDriver, RuntimeFlavor, RuntimeOptions, configure,
-      register_current_thread_task_driver, shutdown, spawn_detached, start,
-      unregister_current_thread_task_driver,
-    };
+    use crate::async_runtime::{shutdown, spawn_detached, unregister_current_thread_task_driver};
 
-    struct RecordingTaskDriver {
-      dispatches: mpsc::Sender<CurrentThreadTaskDelivery>,
-    }
-
-    impl CurrentThreadTaskDriver for RecordingTaskDriver {
-      fn dispatch(&self, delivery: CurrentThreadTaskDelivery) -> bool {
-        self.dispatches.send(delivery).is_ok()
-      }
-    }
-
-    configure(RuntimeOptions {
-      flavor: RuntimeFlavor::CurrentThread,
-      worker_threads: 1,
-      max_blocking_tasks: 1,
-      ..RuntimeOptions::default()
-    })
-    .expect("the isolated runtime must accept CurrentThread configuration");
-    start().expect("the isolated CurrentThread runtime must start");
-
-    let (dispatch_tx, dispatch_rx) = mpsc::channel();
-    let driver_id = register_current_thread_task_driver(Arc::new(RecordingTaskDriver {
-      dispatches: dispatch_tx,
-    }));
+    let (driver_id, dispatch_rx) = start_current_thread_runtime();
     let (completed_tx, completed_rx) = mpsc::channel();
     spawn_detached(async move {
       completed_tx
@@ -207,34 +181,10 @@ fn native_task_host_callback_lease_covers_ack_payload_and_restart() {
     use std::time::{Duration, Instant};
 
     use crate::async_runtime::{
-      CurrentThreadTaskDelivery, CurrentThreadTaskDriver, RuntimeFlavor, RuntimeOptions, configure,
-      register_current_thread_task_driver, shutdown, spawn_detached, start, try_spawn_detached,
-      unregister_current_thread_task_driver,
+      shutdown, spawn_detached, start, try_spawn_detached, unregister_current_thread_task_driver,
     };
 
-    struct RecordingTaskDriver {
-      dispatches: mpsc::Sender<CurrentThreadTaskDelivery>,
-    }
-
-    impl CurrentThreadTaskDriver for RecordingTaskDriver {
-      fn dispatch(&self, delivery: CurrentThreadTaskDelivery) -> bool {
-        self.dispatches.send(delivery).is_ok()
-      }
-    }
-
-    configure(RuntimeOptions {
-      flavor: RuntimeFlavor::CurrentThread,
-      worker_threads: 1,
-      max_blocking_tasks: 1,
-      ..RuntimeOptions::default()
-    })
-    .expect("the isolated runtime must accept CurrentThread configuration");
-    start().expect("the isolated CurrentThread runtime must start");
-
-    let (dispatch_tx, dispatch_rx) = mpsc::channel();
-    let driver_id = register_current_thread_task_driver(Arc::new(RecordingTaskDriver {
-      dispatches: dispatch_tx,
-    }));
+    let (driver_id, dispatch_rx) = start_current_thread_runtime();
     let (task_completed_tx, task_completed_rx) = mpsc::channel();
     spawn_detached(async move {
       task_completed_tx

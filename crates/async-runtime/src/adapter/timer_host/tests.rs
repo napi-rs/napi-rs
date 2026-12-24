@@ -1,6 +1,8 @@
 use super::*;
 #[cfg(not(target_family = "wasm"))]
-use crate::test_support::{run_cases_in_subprocesses, run_in_subprocess};
+use crate::test_support::{
+  run_cases_in_subprocesses, run_in_subprocess, start_current_thread_runtime,
+};
 
 #[derive(Default)]
 struct TestPendingRelayState {
@@ -10,6 +12,25 @@ struct TestPendingRelayState {
   panic_on_cancel: std::sync::atomic::AtomicBool,
 }
 
+impl TestPendingRelayState {
+  fn lock_pending(
+    &self,
+  ) -> std::sync::MutexGuard<'_, rustc_hash::FxHashMap<TimerId, PendingHostTimer>> {
+    self
+      .pending
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+  }
+
+  fn cancelled_relays(&self) -> Vec<u32> {
+    self
+      .cancelled_relays
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .clone()
+  }
+}
+
 impl PendingRelayState for TestPendingRelayState {
   fn take_pending_relay(
     &self,
@@ -17,30 +38,11 @@ impl PendingRelayState for TestPendingRelayState {
     relay_id: u32,
     accounting: RelayCancellationAccounting,
   ) -> Option<PendingHostTimer> {
-    let mut pending = self
-      .pending
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if pending
-      .get(&id)
-      .is_some_and(|slot| slot.relay_id == relay_id)
-    {
-      pending
-        .get(&id)
-        .expect("the matching test relay must remain present")
-        .relay_health
-        .set_cancellation_accounting(accounting);
-      pending.remove(&id)
-    } else {
-      None
-    }
+    take_pending_host_timer(&self.pending, id, relay_id, accounting)
   }
 
   fn mark_relay_callback_complete(&self, id: crate::async_runtime::TimerId, relay_id: u32) -> bool {
-    let mut pending = self
-      .pending
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut pending = self.lock_pending();
     match pending.get_mut(&id) {
       Some(slot) if slot.relay_id == relay_id => {
         slot.schedule_state = RelayScheduleState::CallbackComplete;
@@ -69,6 +71,21 @@ impl PendingRelayState for TestPendingRelayState {
   }
 }
 
+/// A waker that counts its wakes in `wakes`.
+fn counting_waker(wakes: &std::sync::Arc<std::sync::atomic::AtomicUsize>) -> std::task::Waker {
+  struct CountingWake(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+  impl std::task::Wake for CountingWake {
+    fn wake(self: std::sync::Arc<Self>) {
+      self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+  }
+
+  std::task::Waker::from(std::sync::Arc::new(CountingWake(std::sync::Arc::clone(
+    wakes,
+  ))))
+}
+
 fn test_pending_relay_guard(
   state: &std::sync::Arc<TestPendingRelayState>,
   id: crate::async_runtime::TimerId,
@@ -84,20 +101,16 @@ fn test_pending_relay_guard(
     .reserve()
     .expect("the test relay id must be available");
   let relay_health = std::sync::Arc::new(HostTimerRelayHealth::default());
-  let replaced = state
-    .pending
-    .lock()
-    .unwrap_or_else(std::sync::PoisonError::into_inner)
-    .insert(
-      id,
-      PendingHostTimer {
-        cancellation: None,
-        relay_health: std::sync::Arc::clone(&relay_health),
-        relay_id,
-        waker,
-        schedule_state,
-      },
-    );
+  let replaced = state.lock_pending().insert(
+    id,
+    PendingHostTimer {
+      cancellation: None,
+      relay_health: std::sync::Arc::clone(&relay_health),
+      relay_id,
+      waker,
+      schedule_state,
+    },
+  );
   assert!(replaced.is_none(), "the test timer id must be vacant");
   (
     relay_id,
@@ -202,38 +215,19 @@ fn host_timer_wake_and_drop_panics_are_contained_separately() {
 
 #[test]
 fn relay_drop_guard_cleans_only_its_matching_pending_relay() {
-  struct CountingWake(std::sync::Arc<std::sync::atomic::AtomicUsize>);
-
-  impl std::task::Wake for CountingWake {
-    fn wake(self: std::sync::Arc<Self>) {
-      self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    }
-  }
-
   let state = std::sync::Arc::new(TestPendingRelayState::default());
   let wakes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
   let (relay_id, _, guard) = test_pending_relay_guard(
     &state,
     1,
-    std::task::Waker::from(std::sync::Arc::new(CountingWake(std::sync::Arc::clone(
-      &wakes,
-    )))),
+    counting_waker(&wakes),
     RelayScheduleState::CallbackComplete,
   );
   drop(guard);
 
-  assert!(
-    state
-      .pending
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .is_empty()
-  );
+  assert!(state.lock_pending().is_empty());
   assert_eq!(
-    *state
-      .cancelled_relays
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner),
+    state.cancelled_relays(),
     [relay_id],
     "an armed relay must be cancelled before its waiter is woken"
   );
@@ -247,9 +241,7 @@ fn relay_drop_guard_cleans_only_its_matching_pending_relay() {
   let (stale_relay_id, _, stale_guard) = test_pending_relay_guard(
     &state,
     2,
-    std::task::Waker::from(std::sync::Arc::new(CountingWake(std::sync::Arc::clone(
-      &stale_wakes,
-    )))),
+    counting_waker(&stale_wakes),
     RelayScheduleState::AwaitingCallback,
   );
   let replacement_relay_id = state
@@ -261,9 +253,7 @@ fn relay_drop_guard_cleans_only_its_matching_pending_relay() {
     "relay ids must never be reused within one host"
   );
   let replaced = state
-    .pending
-    .lock()
-    .unwrap_or_else(std::sync::PoisonError::into_inner)
+    .lock_pending()
     .insert(
       2,
       PendingHostTimer {
@@ -279,18 +269,13 @@ fn relay_drop_guard_cleans_only_its_matching_pending_relay() {
   drop(stale_guard);
 
   let replacement = state
-    .pending
-    .lock()
-    .unwrap_or_else(std::sync::PoisonError::into_inner)
+    .lock_pending()
     .remove(&2)
     .expect("a stale guard must preserve the replacement relay");
   assert_eq!(replacement.relay_id, replacement_relay_id);
   assert_eq!(stale_wakes.load(std::sync::atomic::Ordering::SeqCst), 0);
   assert_eq!(
-    *state
-      .cancelled_relays
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner),
+    state.cancelled_relays(),
     [relay_id],
     "a stale guard must not cancel a replacement relay"
   );
@@ -300,26 +285,19 @@ fn relay_drop_guard_cleans_only_its_matching_pending_relay() {
   let (disarmed_relay_id, _, mut disarmed_guard) = test_pending_relay_guard(
     &state,
     3,
-    std::task::Waker::from(std::sync::Arc::new(CountingWake(std::sync::Arc::clone(
-      &disarmed_wakes,
-    )))),
+    counting_waker(&disarmed_wakes),
     RelayScheduleState::CallbackComplete,
   );
   disarmed_guard.disarm();
   drop(disarmed_guard);
   let disarmed_pending = state
-    .pending
-    .lock()
-    .unwrap_or_else(std::sync::PoisonError::into_inner)
+    .lock_pending()
     .remove(&3)
     .expect("normal relay completion must retain ownership of pending cleanup");
   assert_eq!(disarmed_pending.relay_id, disarmed_relay_id);
   assert_eq!(disarmed_wakes.load(std::sync::atomic::Ordering::SeqCst), 0);
   assert_eq!(
-    *state
-      .cancelled_relays
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner),
+    state.cancelled_relays(),
     [relay_id],
     "a disarmed guard must not change normal relay cleanup semantics"
   );
@@ -328,22 +306,12 @@ fn relay_drop_guard_cleans_only_its_matching_pending_relay() {
 
 #[test]
 fn relay_callback_completion_precedes_delivery_and_closes_terminal_drop_window() {
-  struct CountingWake(std::sync::Arc<std::sync::atomic::AtomicUsize>);
-
-  impl std::task::Wake for CountingWake {
-    fn wake(self: std::sync::Arc<Self>) {
-      self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    }
-  }
-
   let state = std::sync::Arc::new(TestPendingRelayState::default());
   let wakes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
   let (relay_id, relay_health, guard) = test_pending_relay_guard(
     &state,
     1,
-    std::task::Waker::from(std::sync::Arc::new(CountingWake(std::sync::Arc::clone(
-      &wakes,
-    )))),
+    counting_waker(&wakes),
     RelayScheduleState::AwaitingCallback,
   );
 
@@ -351,18 +319,9 @@ fn relay_callback_completion_precedes_delivery_and_closes_terminal_drop_window()
   // its timeout, but before result delivery can re-poll the Rust relay.
   complete_relay_schedule_callback(&state, 1, relay_id, &relay_health, guard, drop);
 
-  assert!(
-    state
-      .pending
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .is_empty()
-  );
+  assert!(state.lock_pending().is_empty());
   assert_eq!(
-    *state
-      .cancelled_relays
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner),
+    state.cancelled_relays(),
     [relay_id],
     "terminal drop during return-value delivery must cancel the synchronously armed timeout"
   );
@@ -371,41 +330,24 @@ fn relay_callback_completion_precedes_delivery_and_closes_terminal_drop_window()
 
 #[test]
 fn relay_callback_completion_finishes_cleanup_that_won_before_js_returned() {
-  struct CountingWake(std::sync::Arc<std::sync::atomic::AtomicUsize>);
-
-  impl std::task::Wake for CountingWake {
-    fn wake(self: std::sync::Arc<Self>) {
-      self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    }
-  }
-
   let state = std::sync::Arc::new(TestPendingRelayState::default());
   let wakes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
   let (relay_id, relay_health, guard) = test_pending_relay_guard(
     &state,
     1,
-    std::task::Waker::from(std::sync::Arc::new(CountingWake(std::sync::Arc::clone(
-      &wakes,
-    )))),
+    counting_waker(&wakes),
     RelayScheduleState::AwaitingCallback,
   );
 
   drop(guard);
   assert!(
-    state
-      .cancelled_relays
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .is_empty(),
+    state.cancelled_relays().is_empty(),
     "cancellation must not overtake a schedule callback that has not returned"
   );
 
   complete_relay_schedule_callback(&state, 1, relay_id, &relay_health, (), drop);
   assert_eq!(
-    *state
-      .cancelled_relays
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner),
+    state.cancelled_relays(),
     [relay_id],
     "the callback return handshake must finish exact cancellation after timer creation"
   );
@@ -414,14 +356,6 @@ fn relay_callback_completion_finishes_cleanup_that_won_before_js_returned() {
 
 #[test]
 fn relay_terminal_cleanup_contains_cancel_panics_and_still_wakes() {
-  struct CountingWake(std::sync::Arc<std::sync::atomic::AtomicUsize>);
-
-  impl std::task::Wake for CountingWake {
-    fn wake(self: std::sync::Arc<Self>) {
-      self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    }
-  }
-
   let state = std::sync::Arc::new(TestPendingRelayState::default());
   state
     .panic_on_cancel
@@ -430,21 +364,13 @@ fn relay_terminal_cleanup_contains_cancel_panics_and_still_wakes() {
   let (relay_id, _, guard) = test_pending_relay_guard(
     &state,
     1,
-    std::task::Waker::from(std::sync::Arc::new(CountingWake(std::sync::Arc::clone(
-      &wakes,
-    )))),
+    counting_waker(&wakes),
     RelayScheduleState::CallbackComplete,
   );
 
   drop(guard);
 
-  assert_eq!(
-    *state
-      .cancelled_relays
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner),
-    [relay_id]
-  );
+  assert_eq!(state.cancelled_relays(), [relay_id]);
   assert_eq!(
     wakes.load(std::sync::atomic::Ordering::SeqCst),
     1,
@@ -473,9 +399,7 @@ fn relay_native_cancellation_settles_before_fallible_host_cancellation() {
     }
   };
   let mut pending = state
-    .pending
-    .lock()
-    .unwrap_or_else(std::sync::PoisonError::into_inner)
+    .lock_pending()
     .remove(&1)
     .expect("the registered timer must remain pending");
   pending.schedule_state = RelayScheduleState::CallbackComplete;
@@ -490,14 +414,6 @@ fn relay_native_cancellation_settles_before_fallible_host_cancellation() {
 
 #[test]
 fn relay_bulk_eviction_contains_each_cancel_panic_and_wakes_every_timer() {
-  struct CountingWake(std::sync::Arc<std::sync::atomic::AtomicUsize>);
-
-  impl std::task::Wake for CountingWake {
-    fn wake(self: std::sync::Arc<Self>) {
-      self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    }
-  }
-
   let state = std::sync::Arc::new(TestPendingRelayState::default());
   state
     .panic_on_cancel
@@ -510,9 +426,7 @@ fn relay_bulk_eviction_contains_each_cancel_panic_and_wakes_every_timer() {
         cancellation: None,
         relay_health: std::sync::Arc::new(HostTimerRelayHealth::default()),
         relay_id,
-        waker: std::task::Waker::from(std::sync::Arc::new(CountingWake(std::sync::Arc::clone(
-          &wakes,
-        )))),
+        waker: counting_waker(&wakes),
         schedule_state: RelayScheduleState::CallbackComplete,
       },
     )
@@ -520,11 +434,7 @@ fn relay_bulk_eviction_contains_each_cancel_panic_and_wakes_every_timer() {
 
   retire_pending_relays(&state, pending);
 
-  let mut cancelled = state
-    .cancelled_relays
-    .lock()
-    .unwrap_or_else(std::sync::PoisonError::into_inner)
-    .clone();
+  let mut cancelled = state.cancelled_relays();
   cancelled.sort_unstable();
   assert_eq!(cancelled, [7, 8]);
   assert_eq!(
@@ -536,14 +446,6 @@ fn relay_bulk_eviction_contains_each_cancel_panic_and_wakes_every_timer() {
 
 #[test]
 fn failed_relay_retirement_cancels_only_after_the_schedule_callback_returns() {
-  struct CountingWake(std::sync::Arc<std::sync::atomic::AtomicUsize>);
-
-  impl std::task::Wake for CountingWake {
-    fn wake(self: std::sync::Arc<Self>) {
-      self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    }
-  }
-
   let state = std::sync::Arc::new(TestPendingRelayState::default());
   let wakes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
   retire_pending_relay(
@@ -552,9 +454,7 @@ fn failed_relay_retirement_cancels_only_after_the_schedule_callback_returns() {
       cancellation: None,
       relay_health: std::sync::Arc::new(HostTimerRelayHealth::default()),
       relay_id: 7,
-      waker: std::task::Waker::from(std::sync::Arc::new(CountingWake(std::sync::Arc::clone(
-        &wakes,
-      )))),
+      waker: counting_waker(&wakes),
       schedule_state: RelayScheduleState::CallbackComplete,
     },
   );
@@ -564,18 +464,13 @@ fn failed_relay_retirement_cancels_only_after_the_schedule_callback_returns() {
       cancellation: None,
       relay_health: std::sync::Arc::new(HostTimerRelayHealth::default()),
       relay_id: 8,
-      waker: std::task::Waker::from(std::sync::Arc::new(CountingWake(std::sync::Arc::clone(
-        &wakes,
-      )))),
+      waker: counting_waker(&wakes),
       schedule_state: RelayScheduleState::AwaitingCallback,
     },
   );
 
   assert_eq!(
-    *state
-      .cancelled_relays
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner),
+    state.cancelled_relays(),
     [7],
     "a callback-complete failure may have armed a timeout, while a failed TSFN submission did not"
   );
@@ -828,22 +723,11 @@ fn timer_relay_terminal_drop_at_host_turn_budget_settles_without_later_work() {
     use std::time::Duration;
 
     use crate::async_runtime::{
-      CurrentThreadTaskDelivery, CurrentThreadTaskDriver, RuntimeFlavor, RuntimeOptions,
-      acknowledge_current_thread_task_delivery, cancel_current_thread_task_dispatch, configure,
-      drive_current_thread_tasks, metrics, register_current_thread_task_driver, reset_metrics,
-      shutdown, spawn, spawn_detached, start, unregister_current_thread_task_driver,
+      acknowledge_current_thread_task_delivery, cancel_current_thread_task_dispatch,
+      drive_current_thread_tasks, metrics, reset_metrics, shutdown, spawn, spawn_detached,
+      unregister_current_thread_task_driver,
     };
     use futures::FutureExt as _;
-
-    struct RecordingTaskDriver {
-      dispatches: mpsc::Sender<CurrentThreadTaskDelivery>,
-    }
-
-    impl CurrentThreadTaskDriver for RecordingTaskDriver {
-      fn dispatch(&self, delivery: CurrentThreadTaskDelivery) -> bool {
-        self.dispatches.send(delivery).is_ok()
-      }
-    }
 
     let schedule_state = if relay_state == "complete" {
       RelayScheduleState::CallbackComplete
@@ -851,20 +735,8 @@ fn timer_relay_terminal_drop_at_host_turn_budget_settles_without_later_work() {
       RelayScheduleState::AwaitingCallback
     };
 
-    let options = RuntimeOptions {
-      flavor: RuntimeFlavor::CurrentThread,
-      worker_threads: 1,
-      max_blocking_tasks: 1,
-      ..RuntimeOptions::default()
-    };
-    configure(options).expect("the isolated runtime must accept CurrentThread configuration");
-    start().expect("the isolated CurrentThread runtime must start");
+    let (driver_id, dispatch_rx) = start_current_thread_runtime();
     reset_metrics();
-
-    let (dispatch_tx, dispatch_rx) = mpsc::channel();
-    let driver_id = register_current_thread_task_driver(Arc::new(RecordingTaskDriver {
-      dispatches: dispatch_tx,
-    }));
 
     for _ in 0..HOST_TURN_RUNNABLE_BUDGET - 1 {
       spawn_detached(async {});
@@ -894,11 +766,7 @@ fn timer_relay_terminal_drop_at_host_turn_budget_settles_without_later_work() {
       "the timer operation must occupy the last poll in the host-turn budget"
     );
     assert_eq!(
-      state
-        .pending
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .len(),
+      state.lock_pending().len(),
       1,
       "the timer poll must register its pending relay"
     );
@@ -919,17 +787,10 @@ fn timer_relay_terminal_drop_at_host_turn_budget_settles_without_later_work() {
     cancel_current_thread_task_dispatch(replacement_dispatch.capability());
 
     assert!(
-      state
-        .pending
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .is_empty(),
+      state.lock_pending().is_empty(),
       "terminal queue destruction must retire the matching pending relay"
     );
-    let cancelled_relays = state
-      .cancelled_relays
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let cancelled_relays = state.cancelled_relays();
     if schedule_state == RelayScheduleState::CallbackComplete {
       assert_eq!(
         cancelled_relays.len(),
@@ -942,7 +803,6 @@ fn timer_relay_terminal_drop_at_host_turn_budget_settles_without_later_work() {
         "cleanup must not overtake a schedule callback that has not returned"
       );
     }
-    drop(cancelled_relays);
     assert_eq!(metrics().queued_runnables, 0);
     assert!(
       matches!(dispatch_rx.try_recv(), Err(mpsc::TryRecvError::Empty)),

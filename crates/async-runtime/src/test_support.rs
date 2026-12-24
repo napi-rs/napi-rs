@@ -105,3 +105,42 @@ fn drain(mut pipe: impl Read + Send + 'static) -> thread::JoinHandle<String> {
     String::from_utf8_lossy(&output).into_owned()
   })
 }
+
+/// Starts the process-wide runtime as CurrentThread, with a host driver that only
+/// passes each delivery to the returned receiver. The configuration cannot be
+/// undone, so call it from a [`run_in_subprocess`] child only.
+#[cfg(feature = "napi-task-host")]
+pub(crate) fn start_current_thread_runtime() -> (
+  crate::async_runtime::CurrentThreadTaskDriverId,
+  std::sync::mpsc::Receiver<crate::async_runtime::CurrentThreadTaskDelivery>,
+) {
+  use std::sync::{Arc, mpsc};
+
+  use crate::async_runtime::{
+    CurrentThreadTaskDelivery, CurrentThreadTaskDriver, RuntimeFlavor, RuntimeOptions, configure,
+    register_current_thread_task_driver, start,
+  };
+
+  struct RecordingTaskDriver {
+    dispatches: mpsc::Sender<CurrentThreadTaskDelivery>,
+  }
+
+  impl CurrentThreadTaskDriver for RecordingTaskDriver {
+    fn dispatch(&self, delivery: CurrentThreadTaskDelivery) -> bool {
+      self.dispatches.send(delivery).is_ok()
+    }
+  }
+
+  configure(RuntimeOptions {
+    flavor: RuntimeFlavor::CurrentThread,
+    worker_threads: 1,
+    max_blocking_tasks: 1,
+    ..RuntimeOptions::default()
+  })
+  .expect("the isolated runtime must accept CurrentThread configuration");
+  start().expect("the isolated CurrentThread runtime must start");
+
+  let (dispatches, deliveries) = mpsc::channel();
+  let driver = register_current_thread_task_driver(Arc::new(RecordingTaskDriver { dispatches }));
+  (driver, deliveries)
+}
