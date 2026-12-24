@@ -1,10 +1,9 @@
-use std::mem;
 use std::ops::Deref;
 use std::ptr;
 
 use crate::{
   bindgen_prelude::{FromNapiValue, JsObjectValue, JsValue, TypeName},
-  check_status, sys, Env, Error, Result, Status, Value, ValueType,
+  check_status, sys, Env, Result, Value, ValueType,
 };
 
 mod owned;
@@ -16,7 +15,7 @@ pub use owned::*;
 #[cfg(target_family = "wasm")]
 pub(crate) use raw::emnapi_sync_memory;
 pub(crate) use raw::view_data_ptr;
-use raw::{create_arraybuffer_copy, finalize_slice};
+use raw::{create_arraybuffer_copy, external_arraybuffer_from_raw, external_arraybuffer_from_vec};
 pub use slice::*;
 pub use typed_array::*;
 
@@ -79,50 +78,21 @@ impl Deref for ArrayBuffer<'_> {
 impl<'env> ArrayBuffer<'env> {
   /// Create a new `ArrayBuffer` from a `Vec<u8>`.
   pub fn from_data<D: Into<Vec<u8>>>(env: &Env, data: D) -> Result<Self> {
-    let mut buf = ptr::null_mut();
-    let mut data = data.into();
-    let mut inner_ptr = data.as_mut_ptr();
+    let data = data.into();
     let len = data.len();
-    let cap = data.capacity();
-    let finalize_hint = Box::into_raw(Box::new((len, cap)));
-    let mut status = unsafe {
-      sys::napi_create_external_arraybuffer(
-        env.0,
-        inner_ptr.cast(),
-        data.len(),
-        Some(finalize_slice::<u8>),
-        finalize_hint.cast(),
-        &mut buf,
-      )
-    };
-    if status == napi_sys::Status::napi_no_external_buffers_allowed {
-      unsafe {
-        let _ = Box::from_raw(finalize_hint);
-      }
-      let mut underlying_data = ptr::null_mut();
-      status =
-        unsafe { sys::napi_create_arraybuffer(env.0, data.len(), &mut underlying_data, &mut buf) };
-      check_status!(status, "Failed to create arraybuffer")?;
-      if len > 0 {
-        let underlying_slice: &mut [u8] =
-          unsafe { std::slice::from_raw_parts_mut(underlying_data.cast(), len) };
-        underlying_slice.copy_from_slice(data.as_slice());
-      }
-      inner_ptr = underlying_data.cast();
-    } else {
-      check_status!(status, "Failed to create arraybuffer")?;
-      mem::forget(data);
-    }
+    let (arraybuffer_value, data_ptr) =
+      external_arraybuffer_from_vec(env.0, data, "Failed to create arraybuffer")?;
+
     Ok(Self {
       value: Value {
         env: env.0,
-        value: buf,
+        value: arraybuffer_value,
         value_type: ValueType::Object,
       },
       data: if len == 0 {
         &[]
       } else {
-        unsafe { std::slice::from_raw_parts(inner_ptr.cast(), len) }
+        unsafe { std::slice::from_raw_parts(data_ptr, len) }
       },
     })
   }
@@ -153,44 +123,8 @@ impl<'env> ArrayBuffer<'env> {
     finalize_hint: T,
     finalize_callback: F,
   ) -> Result<Self> {
-    if data.is_null() || std::ptr::eq(data, crate::EMPTY_VEC.as_ptr()) {
-      return Err(Error::new(
-        Status::InvalidArg,
-        "Borrowed data should not be null".to_owned(),
-      ));
-    }
-    let hint_ptr = Box::into_raw(Box::new((finalize_hint, finalize_callback)));
-    let mut arraybuffer_value = ptr::null_mut();
-    let mut status = unsafe {
-      sys::napi_create_external_arraybuffer(
-        env.0,
-        data.cast(),
-        len,
-        Some(crate::env::raw_finalize_with_custom_callback::<T, F>),
-        hint_ptr.cast(),
-        &mut arraybuffer_value,
-      )
-    };
-    // `finalize` below reclaims `data`; on the copy fallback the slice must
-    // point at the engine-owned copy instead.
-    let mut data_ptr = data;
-    if status == sys::Status::napi_no_external_buffers_allowed {
-      let (hint, finalize) = *Box::from_raw(hint_ptr);
-      let mut underlying_data = ptr::null_mut();
-      status = unsafe {
-        sys::napi_create_arraybuffer(env.0, len, &mut underlying_data, &mut arraybuffer_value)
-      };
-      // Copy data before calling finalize, since finalize may free the source data
-      if status == sys::Status::napi_ok && len > 0 {
-        unsafe { std::ptr::copy_nonoverlapping(data.cast(), underlying_data, len) };
-      }
-      // Always call finalize to clean up caller's resources, even on error
-      finalize(*env, hint);
-      check_status!(status, "Failed to create arraybuffer from data")?;
-      data_ptr = underlying_data.cast();
-    } else {
-      check_status!(status, "Failed to create arraybuffer from data")?;
-    }
+    let (arraybuffer_value, data_ptr) =
+      external_arraybuffer_from_raw(env, data, len, finalize_hint, finalize_callback)?;
 
     Ok(Self {
       value: Value {

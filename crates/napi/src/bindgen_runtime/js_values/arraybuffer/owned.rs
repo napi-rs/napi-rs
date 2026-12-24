@@ -5,19 +5,16 @@ use std::ptr;
 
 #[cfg(target_family = "wasm")]
 use super::emnapi_sync_memory;
-use super::TypedArrayType;
+use super::{
+  raw::{create_typedarray, validate_typed_array},
+  TypedArrayType,
+};
 #[cfg(all(feature = "napi4", not(feature = "noop")))]
 use crate::bindgen_prelude::{custom_gc_handle_for_env, CustomGcHandle};
 use crate::{
   bindgen_prelude::{FromNapiValue, ToNapiValue, TypeName, ValidateNapiValue},
   check_status, sys, Error, Result, Status,
 };
-
-trait Finalizer {
-  type RustType;
-
-  fn finalizer_notify(&self) -> *mut dyn FnOnce(*mut Self::RustType, usize);
-}
 
 macro_rules! impl_typed_array {
   ($name:ident, $rust_type:ident, $typed_array_type:expr) => {
@@ -37,14 +34,6 @@ macro_rules! impl_typed_array {
     /// without synchronization. Also see the docs for the `DerfMut` impl.
     unsafe impl Send for $name {}
     unsafe impl Sync for $name {}
-
-    impl Finalizer for $name {
-      type RustType = $rust_type;
-
-      fn finalizer_notify(&self) -> *mut dyn FnOnce(*mut Self::RustType, usize) {
-        self.finalizer_notify
-      }
-    }
 
     impl Drop for $name {
       fn drop(&mut self) {
@@ -101,7 +90,7 @@ macro_rules! impl_typed_array {
           return;
         }
         // If the `finalizer_notify` is not null, it means the data is external, and we call the finalizer instead of the `Vec::from_raw_parts`
-        if !self.finalizer_notify().is_null() {
+        if !self.finalizer_notify.is_null() {
           let finalizer = unsafe { Box::from_raw(self.finalizer_notify) };
           (finalizer)(self.data, self.length);
           return;
@@ -272,18 +261,7 @@ macro_rules! impl_typed_array {
         env: sys::napi_env,
         napi_val: sys::napi_value,
       ) -> Result<crate::sys::napi_value> {
-        let mut is_typed_array = false;
-        check_status!(
-          unsafe { sys::napi_is_typedarray(env, napi_val, &mut is_typed_array) },
-          "Failed to check if value is typed array"
-        )?;
-        if !is_typed_array {
-          return Err(Error::new(
-            Status::InvalidArg,
-            "Expected a TypedArray value".to_owned(),
-          ));
-        }
-        Ok(ptr::null_mut())
+        validate_typed_array(env, napi_val, "Failed to check if value is typed array")
       }
     }
 
@@ -373,7 +351,7 @@ macro_rules! impl_typed_array {
               env,
               val_data.cast(),
               length,
-              Some(finalizer::<$rust_type, $name>),
+              Some(finalizer::<$name>),
               hint_ptr.cast(),
               &mut arraybuffer_value,
             )
@@ -397,21 +375,7 @@ macro_rules! impl_typed_array {
             check_status!(status, "Create external arraybuffer failed")?;
           }
         }
-        let mut napi_val = ptr::null_mut();
-        check_status!(
-          unsafe {
-            sys::napi_create_typedarray(
-              env,
-              $typed_array_type as i32,
-              val_length,
-              arraybuffer_value,
-              0,
-              &mut napi_val,
-            )
-          },
-          "Create TypedArray failed"
-        )?;
-        Ok(napi_val)
+        create_typedarray(env, $typed_array_type, val_length, arraybuffer_value)
       }
     }
 
@@ -462,7 +426,7 @@ macro_rules! impl_typed_array {
               env,
               val_data.cast(),
               length,
-              Some(finalizer::<$rust_type, $name>),
+              Some(finalizer::<$name>),
               hint_ptr.cast(),
               &mut arraybuffer_value,
             )
@@ -497,20 +461,7 @@ macro_rules! impl_typed_array {
             check_status!(status, "Create external arraybuffer failed")?;
           }
         }
-        let mut napi_val = ptr::null_mut();
-        check_status!(
-          unsafe {
-            sys::napi_create_typedarray(
-              env,
-              $typed_array_type as i32,
-              val_length,
-              arraybuffer_value,
-              0,
-              &mut napi_val,
-            )
-          },
-          "Create TypedArray failed"
-        )?;
+        let napi_val = create_typedarray(env, $typed_array_type, val_length, arraybuffer_value)?;
         let mut ref_ = ptr::null_mut();
         check_status!(
           unsafe { sys::napi_create_reference(env, napi_val, 1, &mut ref_) },
@@ -534,7 +485,7 @@ macro_rules! impl_typed_array {
   };
 }
 
-unsafe extern "C" fn finalizer<Data, T: Finalizer<RustType = Data> + AsRef<[Data]>>(
+unsafe extern "C" fn finalizer<T>(
   _env: sys::napi_env,
   _finalize_data: *mut c_void,
   finalize_hint: *mut c_void,

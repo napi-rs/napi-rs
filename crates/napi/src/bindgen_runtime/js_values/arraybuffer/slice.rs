@@ -5,8 +5,12 @@ use std::ops::Deref;
 use std::ptr::{self, NonNull};
 
 use super::{
-  create_arraybuffer_copy, finalize_slice, view_data_ptr, ArrayBuffer, Float32Array, Float64Array,
-  Int16Array, Int32Array, Int8Array, TypedArrayType, Uint16Array, Uint32Array, Uint8Array,
+  raw::{
+    create_arraybuffer_copy, create_typedarray, external_arraybuffer_from_raw,
+    external_arraybuffer_from_vec, typed_array_view, validate_typed_array,
+  },
+  ArrayBuffer, Float32Array, Float64Array, Int16Array, Int32Array, Int8Array, TypedArrayType,
+  Uint16Array, Uint32Array, Uint8Array,
 };
 #[cfg(feature = "napi6")]
 use super::{BigInt64Array, BigUint64Array};
@@ -14,7 +18,7 @@ use crate::{
   bindgen_prelude::{
     FromNapiValue, JsObjectValue, JsValue, This, ToNapiValue, TypeName, ValidateNapiValue,
   },
-  check_status, sys, Env, Error, Result, Status, Value, ValueType,
+  check_status, sys, Env, Result, Value, ValueType,
 };
 
 macro_rules! impl_from_slice {
@@ -29,80 +33,38 @@ macro_rules! impl_from_slice {
     }
 
     impl <'env> $slice_type<'env> {
+      /// `data` is the address of the first of the `length` elements of `arraybuffer`.
+      fn over_arraybuffer(
+        env: sys::napi_env,
+        arraybuffer: sys::napi_value,
+        data: *mut $rust_type,
+        length: usize,
+      ) -> Result<Self> {
+        let raw_value = create_typedarray(env, $typed_array_type, length, arraybuffer)?;
+        Ok(Self {
+          inner: if length == 0 {
+            NonNull::dangling()
+          } else {
+            unsafe { NonNull::new_unchecked(data) }
+          },
+          length,
+          raw_value,
+          env,
+          _marker: PhantomData,
+        })
+      }
+
       #[doc = " Create a new `"]
       #[doc = stringify!($slice_type)]
       #[doc = "` from a `Vec<"]
       #[doc = stringify!($rust_type)]
       #[doc = ">`."]
       pub fn from_data<D: Into<Vec<$rust_type>>>(env: &Env, data: D) -> Result<Self> {
-        let mut buf = ptr::null_mut();
-        let mut data = data.into();
-        let mut inner_ptr = data.as_mut_ptr();
+        let data = data.into();
         let len = data.len();
-        let array_buffer_len = len * mem::size_of::<$rust_type>();
-        let cap = data.capacity();
-        let finalize_hint = Box::into_raw(Box::new((len, cap)));
-        let mut status = unsafe {
-          sys::napi_create_external_arraybuffer(
-            env.0,
-            inner_ptr.cast(),
-            array_buffer_len,
-            Some(finalize_slice::<$rust_type>),
-            finalize_hint.cast(),
-            &mut buf,
-          )
-        };
-        if status == napi_sys::Status::napi_no_external_buffers_allowed {
-          unsafe {
-            let _ = Box::from_raw(finalize_hint);
-          }
-          let mut underlying_data = ptr::null_mut();
-          status = unsafe {
-            sys::napi_create_arraybuffer(
-              env.0,
-              array_buffer_len,
-              &mut underlying_data,
-              &mut buf,
-            )
-          };
-          check_status!(status, "Failed to create buffer slice from data")?;
-          if array_buffer_len > 0 {
-            let underlying_slice: &mut [u8] =
-              unsafe { std::slice::from_raw_parts_mut(underlying_data.cast(), array_buffer_len) };
-            underlying_slice.copy_from_slice(unsafe { core::slice::from_raw_parts(inner_ptr.cast(), array_buffer_len) });
-          }
-          inner_ptr = underlying_data.cast();
-        } else {
-          check_status!(status, "Failed to create buffer slice from data")?;
-          mem::forget(data);
-        }
-
-        let mut napi_val = ptr::null_mut();
-        check_status!(
-          unsafe {
-            sys::napi_create_typedarray(
-              env.0,
-              $typed_array_type as i32,
-              len,
-              buf,
-              0,
-              &mut napi_val,
-            )
-          },
-          "Create TypedArray failed"
-        )?;
-
-        Ok(Self {
-          inner: if len == 0 {
-            NonNull::dangling()
-          } else {
-            unsafe { NonNull::new_unchecked(inner_ptr.cast()) }
-          },
-          length: len,
-          raw_value: napi_val,
-          env: env.0,
-          _marker: PhantomData,
-        })
+        let (arraybuffer, data) =
+          external_arraybuffer_from_vec(env.0, data, "Failed to create buffer slice from data")?;
+        Self::over_arraybuffer(env.0, arraybuffer, data, len)
       }
 
       #[doc = "Mostly the same with `from_data`"]
@@ -133,79 +95,9 @@ macro_rules! impl_from_slice {
         finalize_hint: T,
         finalize_callback: F,
       ) -> Result<Self> {
-        if data.is_null() || data as *const u8 == crate::EMPTY_VEC.as_ptr() {
-          return Err(Error::new(
-            Status::InvalidArg,
-            "Borrowed data should not be null".to_owned(),
-          ));
-        }
-        let hint_ptr = Box::into_raw(Box::new((finalize_hint, finalize_callback)));
-        let mut arraybuffer_value = ptr::null_mut();
-        let array_buffer_len = data_len * mem::size_of::<$rust_type>();
-        let mut status = unsafe {
-          sys::napi_create_external_arraybuffer(
-            env.0,
-            data.cast(),
-            array_buffer_len,
-            Some(crate::env::raw_finalize_with_custom_callback::<T, F>),
-            hint_ptr.cast(),
-            &mut arraybuffer_value,
-          )
-        };
-        // `finalize` below reclaims `data`; on the copy fallback `inner` must
-        // point at the engine-owned copy instead.
-        let mut inner_ptr: *mut $rust_type = data;
-        if status == sys::Status::napi_no_external_buffers_allowed {
-          let (hint, finalize) = *Box::from_raw(hint_ptr);
-          let mut underlying_data = ptr::null_mut();
-          status = unsafe {
-            sys::napi_create_arraybuffer(
-              env.0,
-              array_buffer_len,
-              &mut underlying_data,
-              &mut arraybuffer_value,
-            )
-          };
-          // Copy data before calling finalize, since finalize may free the source data
-          if status == sys::Status::napi_ok && array_buffer_len > 0 {
-            let underlying_slice: &mut [u8] =
-              unsafe { std::slice::from_raw_parts_mut(underlying_data.cast(), array_buffer_len) };
-            underlying_slice.copy_from_slice(unsafe { std::slice::from_raw_parts(data.cast(), array_buffer_len) });
-          }
-          // Always call finalize to clean up caller's resources, even on error
-          finalize(*env, hint);
-          check_status!(status, "Failed to create arraybuffer from data")?;
-          inner_ptr = underlying_data.cast();
-        } else {
-          check_status!(status, "Failed to create arraybuffer from data")?;
-        }
-
-        let mut napi_val = ptr::null_mut();
-        check_status!(
-          unsafe {
-            sys::napi_create_typedarray(
-              env.0,
-              $typed_array_type as i32,
-              data_len,
-              arraybuffer_value,
-              0,
-              &mut napi_val,
-            )
-          },
-          "Create TypedArray failed"
-        )?;
-
-        Ok(Self {
-          inner: if data_len == 0 {
-            NonNull::dangling()
-          } else {
-            unsafe { NonNull::new_unchecked(inner_ptr) }
-          },
-          length: data_len,
-          raw_value: napi_val,
-          env: env.0,
-          _marker: PhantomData,
-        })
+        let (arraybuffer, data) =
+          external_arraybuffer_from_raw(env, data, data_len, finalize_hint, finalize_callback)?;
+        Self::over_arraybuffer(env.0, arraybuffer, data, data_len)
       }
 
       #[doc = "Copy data from a `&["]
@@ -220,34 +112,8 @@ macro_rules! impl_from_slice {
         let bytes = unsafe {
           std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), mem::size_of_val(data))
         };
-        let (arraybuffer_value, underlying_data) = create_arraybuffer_copy(env.0, bytes)?;
-
-        let mut napi_val = ptr::null_mut();
-        check_status!(
-          unsafe {
-            sys::napi_create_typedarray(
-              env.0,
-              $typed_array_type as i32,
-              len,
-              arraybuffer_value,
-              0,
-              &mut napi_val,
-            )
-          },
-          "Create TypedArray failed"
-        )?;
-
-        Ok(Self {
-          inner: if len == 0 {
-            NonNull::dangling()
-          } else {
-            unsafe { NonNull::new_unchecked(underlying_data.cast()) }
-          },
-          length: len,
-          raw_value: napi_val,
-          env: env.0,
-          _marker: PhantomData,
-        })
+        let (arraybuffer, data) = create_arraybuffer_copy(env.0, bytes)?;
+        Self::over_arraybuffer(env.0, arraybuffer, data.cast(), len)
       }
 
       /// Create from `ArrayBuffer`
@@ -328,40 +194,10 @@ macro_rules! impl_from_slice {
 
     impl FromNapiValue for $slice_type<'_> {
       unsafe fn from_napi_value(env: sys::napi_env, napi_val: sys::napi_value) -> Result<Self> {
-        let mut typed_array_type = 0;
-        let mut length = 0;
-        let mut data = ptr::null_mut();
-        let mut array_buffer = ptr::null_mut();
-        let mut byte_offset = 0;
-        check_status!(
-          unsafe {
-            sys::napi_get_typedarray_info(
-              env,
-              napi_val,
-              &mut typed_array_type,
-              &mut length,
-              &mut data,
-              &mut array_buffer,
-              &mut byte_offset,
-            )
-          },
-          "Get TypedArray info failed"
-        )?;
-        if typed_array_type != $typed_array_type as i32 {
-          return Err(Error::new(
-            Status::InvalidArg,
-            format!("Expected $name, got {}", typed_array_type),
-          ));
-        }
-        // From the docs of `napi_get_typedarray_info`:
-        // > [out] data: The underlying data buffer of the node::Buffer. If length is 0, this may be
-        // > NULL or any other pointer value.
-        //
-        // In order to guarantee that `slice::from_raw_parts` is sound, the pointer must be non-null, so
-        // let's make sure it always is, even in the case of `napi_get_typedarray_info` returning a null
-        // ptr. A non-empty view with a null pointer is an error, see `view_data_ptr`.
+        let (inner, length) =
+          typed_array_view(env, napi_val, $typed_array_type, stringify!($name))?;
         Ok(Self {
-          inner: view_data_ptr(data, length, stringify!($name))?,
+          inner,
           length,
           raw_value: napi_val,
           env,
@@ -382,18 +218,7 @@ macro_rules! impl_from_slice {
 
     impl ValidateNapiValue for $slice_type<'_> {
       unsafe fn validate(env: sys::napi_env, napi_val: sys::napi_value) -> Result<sys::napi_value> {
-        let mut is_typed_array = false;
-        check_status!(
-          unsafe { sys::napi_is_typedarray(env, napi_val, &mut is_typed_array) },
-          "Failed to validate napi typed array"
-        )?;
-        if !is_typed_array {
-          return Err(Error::new(
-            Status::InvalidArg,
-            "Expected a TypedArray value".to_owned(),
-          ));
-        }
-        Ok(ptr::null_mut())
+        validate_typed_array(env, napi_val, "Failed to validate napi typed array")
       }
     }
 
@@ -413,64 +238,16 @@ macro_rules! impl_from_slice {
 
     impl FromNapiValue for &mut [$rust_type] {
       unsafe fn from_napi_value(env: sys::napi_env, napi_val: sys::napi_value) -> Result<Self> {
-        let mut typed_array_type = 0;
-        let mut length = 0;
-        let mut data = ptr::null_mut();
-        let mut array_buffer = ptr::null_mut();
-        let mut byte_offset = 0;
-        check_status!(
-          unsafe {
-            sys::napi_get_typedarray_info(
-              env,
-              napi_val,
-              &mut typed_array_type,
-              &mut length,
-              &mut data,
-              &mut array_buffer,
-              &mut byte_offset,
-            )
-          },
-          "Get TypedArray info failed"
-        )?;
-        if typed_array_type != $typed_array_type as i32 {
-          return Err(Error::new(
-            Status::InvalidArg,
-            format!("Expected $name, got {}", typed_array_type),
-          ));
-        }
-        let data = view_data_ptr::<$rust_type>(data, length, stringify!($name))?;
+        let (data, length) =
+          typed_array_view::<$rust_type>(env, napi_val, $typed_array_type, stringify!($name))?;
         Ok(unsafe { core::slice::from_raw_parts_mut(data.as_ptr(), length) })
       }
     }
 
     impl FromNapiValue for &[$rust_type] {
       unsafe fn from_napi_value(env: sys::napi_env, napi_val: sys::napi_value) -> Result<Self> {
-        let mut typed_array_type = 0;
-        let mut length = 0;
-        let mut data = ptr::null_mut();
-        let mut array_buffer = ptr::null_mut();
-        let mut byte_offset = 0;
-        check_status!(
-          unsafe {
-            sys::napi_get_typedarray_info(
-              env,
-              napi_val,
-              &mut typed_array_type,
-              &mut length,
-              &mut data,
-              &mut array_buffer,
-              &mut byte_offset,
-            )
-          },
-          "Get TypedArray info failed"
-        )?;
-        if typed_array_type != $typed_array_type as i32 {
-          return Err(Error::new(
-            Status::InvalidArg,
-            format!("Expected $name, got {}", typed_array_type),
-          ));
-        }
-        let data = view_data_ptr::<$rust_type>(data, length, stringify!($name))?;
+        let (data, length) =
+          typed_array_view::<$rust_type>(env, napi_val, $typed_array_type, stringify!($name))?;
         Ok(unsafe { core::slice::from_raw_parts(data.as_ptr(), length) })
       }
     }
@@ -497,35 +274,13 @@ macro_rules! impl_from_slice {
 
     impl ValidateNapiValue for &[$rust_type] {
       unsafe fn validate(env: sys::napi_env, napi_val: sys::napi_value) -> Result<sys::napi_value> {
-        let mut is_typed_array = false;
-        check_status!(
-          unsafe { sys::napi_is_typedarray(env, napi_val, &mut is_typed_array) },
-          "Failed to validate napi typed array"
-        )?;
-        if !is_typed_array {
-          return Err(Error::new(
-            Status::InvalidArg,
-            "Expected a TypedArray value".to_owned(),
-          ));
-        }
-        Ok(ptr::null_mut())
+        validate_typed_array(env, napi_val, "Failed to validate napi typed array")
       }
     }
 
     impl ValidateNapiValue for &mut [$rust_type] {
       unsafe fn validate(env: sys::napi_env, napi_val: sys::napi_value) -> Result<sys::napi_value> {
-        let mut is_typed_array = false;
-        check_status!(
-          unsafe { sys::napi_is_typedarray(env, napi_val, &mut is_typed_array) },
-          "Failed to validate napi typed array"
-        )?;
-        if !is_typed_array {
-          return Err(Error::new(
-            Status::InvalidArg,
-            "Expected a TypedArray value".to_owned(),
-          ));
-        }
-        Ok(ptr::null_mut())
+        validate_typed_array(env, napi_val, "Failed to validate napi typed array")
       }
     }
   };
@@ -578,33 +333,14 @@ pub struct Uint8ClampedSlice<'scope> {
 
 impl FromNapiValue for Uint8ClampedSlice<'_> {
   unsafe fn from_napi_value(env: sys::napi_env, napi_val: sys::napi_value) -> Result<Self> {
-    let mut typed_array_type = 0;
-    let mut length = 0;
-    let mut data = ptr::null_mut();
-    let mut array_buffer = ptr::null_mut();
-    let mut byte_offset = 0;
-    check_status!(
-      unsafe {
-        sys::napi_get_typedarray_info(
-          env,
-          napi_val,
-          &mut typed_array_type,
-          &mut length,
-          &mut data,
-          &mut array_buffer,
-          &mut byte_offset,
-        )
-      },
-      "Get TypedArray info failed"
+    let (inner, length) = typed_array_view(
+      env,
+      napi_val,
+      TypedArrayType::Uint8Clamped,
+      "Uint8ClampedArray",
     )?;
-    if typed_array_type != TypedArrayType::Uint8Clamped as i32 {
-      return Err(Error::new(
-        Status::InvalidArg,
-        format!("Expected $name, got {typed_array_type}"),
-      ));
-    }
     Ok(Self {
-      inner: view_data_ptr(data, length, "Uint8ClampedArray")?,
+      inner,
       length,
       raw_value: napi_val,
       env,
@@ -637,18 +373,7 @@ impl TypeName for Uint8ClampedSlice<'_> {
 
 impl ValidateNapiValue for Uint8ClampedSlice<'_> {
   unsafe fn validate(env: sys::napi_env, napi_val: sys::napi_value) -> Result<sys::napi_value> {
-    let mut is_typedarray = false;
-    check_status!(
-      unsafe { sys::napi_is_typedarray(env, napi_val, &mut is_typedarray) },
-      "Failed to validate typed buffer"
-    )?;
-    if !is_typedarray {
-      return Err(Error::new(
-        Status::InvalidArg,
-        "Expected a TypedArray value".to_owned(),
-      ));
-    }
-    Ok(ptr::null_mut())
+    validate_typed_array(env, napi_val, "Failed to validate typed buffer")
   }
 }
 
@@ -667,68 +392,34 @@ impl Deref for Uint8ClampedSlice<'_> {
 }
 
 impl<'env> Uint8ClampedSlice<'env> {
-  /// Create a new `Uint8ClampedSlice` from Vec<u8>
-  pub fn from_data<D: Into<Vec<u8>>>(env: &Env, data: D) -> Result<Self> {
-    let mut buf = ptr::null_mut();
-    let mut data: Vec<u8> = data.into();
-    let mut inner_ptr = data.as_mut_ptr();
-    let len = data.len();
-    let cap = data.capacity();
-    let finalize_hint = Box::into_raw(Box::new((len, cap)));
-    let mut status = unsafe {
-      sys::napi_create_external_arraybuffer(
-        env.0,
-        inner_ptr.cast(),
-        data.len(),
-        Some(finalize_slice::<u8>),
-        finalize_hint.cast(),
-        &mut buf,
-      )
-    };
-    if status == napi_sys::Status::napi_no_external_buffers_allowed {
-      unsafe {
-        let _ = Box::from_raw(finalize_hint);
-      }
-      let mut underlying_data = ptr::null_mut();
-      status = unsafe { sys::napi_create_arraybuffer(env.0, len, &mut underlying_data, &mut buf) };
-      check_status!(status, "Failed to create arraybuffer")?;
-      if len > 0 {
-        let underlying_slice: &mut [u8] =
-          unsafe { std::slice::from_raw_parts_mut(underlying_data.cast(), len) };
-        underlying_slice.copy_from_slice(data.as_slice());
-      }
-      inner_ptr = underlying_data.cast();
-    } else {
-      check_status!(status, "Failed to create arraybuffer")?;
-      mem::forget(data);
-    }
-
-    let mut napi_val = ptr::null_mut();
-    check_status!(
-      unsafe {
-        sys::napi_create_typedarray(
-          env.0,
-          TypedArrayType::Uint8Clamped as i32,
-          len,
-          buf,
-          0,
-          &mut napi_val,
-        )
-      },
-      "Create TypedArray failed"
-    )?;
-
+  /// `data` is the address of the first of the `length` elements of `arraybuffer`.
+  fn over_arraybuffer(
+    env: sys::napi_env,
+    arraybuffer: sys::napi_value,
+    data: *mut u8,
+    length: usize,
+  ) -> Result<Self> {
+    let raw_value = create_typedarray(env, TypedArrayType::Uint8Clamped, length, arraybuffer)?;
     Ok(Self {
-      inner: if len == 0 {
+      inner: if length == 0 {
         NonNull::dangling()
       } else {
-        unsafe { NonNull::new_unchecked(inner_ptr.cast()) }
+        unsafe { NonNull::new_unchecked(data) }
       },
-      length: len,
-      raw_value: napi_val,
-      env: env.0,
+      length,
+      raw_value,
+      env,
       _marker: PhantomData,
     })
+  }
+
+  /// Create a new `Uint8ClampedSlice` from Vec<u8>
+  pub fn from_data<D: Into<Vec<u8>>>(env: &Env, data: D) -> Result<Self> {
+    let data = data.into();
+    let len = data.len();
+    let (arraybuffer, data) =
+      external_arraybuffer_from_vec(env.0, data, "Failed to create arraybuffer")?;
+    Self::over_arraybuffer(env.0, arraybuffer, data, len)
   }
 
   /// Mostly the same with `from_data`
@@ -757,107 +448,17 @@ impl<'env> Uint8ClampedSlice<'env> {
     finalize_hint: T,
     finalize_callback: F,
   ) -> Result<Self> {
-    if data.is_null() || std::ptr::eq(data, crate::EMPTY_VEC.as_ptr()) {
-      return Err(Error::new(
-        Status::InvalidArg,
-        "Borrowed data should not be null".to_owned(),
-      ));
-    }
-    let hint_ptr = Box::into_raw(Box::new((finalize_hint, finalize_callback)));
-    let mut arraybuffer_value = ptr::null_mut();
-    let mut status = unsafe {
-      sys::napi_create_external_arraybuffer(
-        env.0,
-        data.cast(),
-        len,
-        Some(crate::env::raw_finalize_with_custom_callback::<T, F>),
-        hint_ptr.cast(),
-        &mut arraybuffer_value,
-      )
-    };
-    // `finalize` below reclaims `data`; on the copy fallback `inner` must
-    // point at the engine-owned copy instead.
-    let mut inner_ptr: *mut u8 = data;
-    if status == sys::Status::napi_no_external_buffers_allowed {
-      let (hint, finalize) = *Box::from_raw(hint_ptr);
-      let mut underlying_data = ptr::null_mut();
-      status = unsafe {
-        sys::napi_create_arraybuffer(env.0, len, &mut underlying_data, &mut arraybuffer_value)
-      };
-      // Copy data before calling finalize, since finalize may free the source data
-      if status == sys::Status::napi_ok && len > 0 {
-        let underlying_slice: &mut [u8] =
-          unsafe { std::slice::from_raw_parts_mut(underlying_data.cast(), len) };
-        underlying_slice.copy_from_slice(unsafe { std::slice::from_raw_parts(data, len) });
-      }
-      // Always call finalize to clean up caller's resources, even on error
-      finalize(*env, hint);
-      check_status!(status, "Failed to create arraybuffer from data")?;
-      inner_ptr = underlying_data.cast();
-    } else {
-      check_status!(status, "Failed to create arraybuffer from data")?;
-    }
-
-    let mut napi_val = ptr::null_mut();
-    check_status!(
-      unsafe {
-        sys::napi_create_typedarray(
-          env.0,
-          TypedArrayType::Uint8Clamped as i32,
-          len,
-          arraybuffer_value,
-          0,
-          &mut napi_val,
-        )
-      },
-      "Create TypedArray failed"
-    )?;
-
-    Ok(Self {
-      inner: if len == 0 {
-        NonNull::dangling()
-      } else {
-        unsafe { NonNull::new_unchecked(inner_ptr) }
-      },
-      length: len,
-      raw_value: napi_val,
-      env: env.0,
-      _marker: PhantomData,
-    })
+    let (arraybuffer, data) =
+      external_arraybuffer_from_raw(env, data, len, finalize_hint, finalize_callback)?;
+    Self::over_arraybuffer(env.0, arraybuffer, data, len)
   }
 
   /// Copy data from a `&[u8]` and create a `Uint8ClampedSlice` from it.
   pub fn copy_from<D: AsRef<[u8]>>(env: &Env, data: D) -> Result<Self> {
     let data = data.as_ref();
     let len = data.len();
-    let (arraybuffer_value, underlying_data) = create_arraybuffer_copy(env.0, data)?;
-
-    let mut napi_val = ptr::null_mut();
-    check_status!(
-      unsafe {
-        sys::napi_create_typedarray(
-          env.0,
-          TypedArrayType::Uint8Clamped as i32,
-          len,
-          arraybuffer_value,
-          0,
-          &mut napi_val,
-        )
-      },
-      "Create TypedArray failed"
-    )?;
-
-    Ok(Self {
-      inner: if len == 0 {
-        NonNull::dangling()
-      } else {
-        unsafe { NonNull::new_unchecked(underlying_data.cast()) }
-      },
-      length: len,
-      raw_value: napi_val,
-      env: env.0,
-      _marker: PhantomData,
-    })
+    let (arraybuffer, data) = create_arraybuffer_copy(env.0, data)?;
+    Self::over_arraybuffer(env.0, arraybuffer, data.cast(), len)
   }
 
   /// Create from `ArrayBuffer`
