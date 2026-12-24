@@ -6,8 +6,10 @@ import { fileURLToPath } from 'node:url'
 import test from 'ava'
 
 import {
+  type CargoResolveNode,
   type CargoWorkspaceMetadata,
   collectRequestedFeatures,
+  type Crate,
   createCargoMetadataInvocation,
   getNapiDeriveDependentCrates,
   parseMetadata,
@@ -93,6 +95,59 @@ test('should fall back to declared dependencies when the resolve graph is unavai
   t.deepEqual(dependentCrates, ['main-crate', 'with-optional-derive'])
 })
 
+const libTargets = (name: string): Crate['targets'] => [
+  { name, kind: ['lib'], crate_types: ['lib'] },
+]
+
+const depDecl = (
+  name: string,
+  overrides: Partial<Crate['dependencies'][number]> = {},
+): Crate['dependencies'][number] => ({
+  name,
+  source: null,
+  req: '*',
+  kind: null,
+  rename: null,
+  optional: false,
+  uses_default_features: true,
+  features: [],
+  target: null,
+  registry: null,
+  ...overrides,
+})
+
+const pkg = (
+  id: string,
+  name: string,
+  overrides: Partial<Crate> = {},
+): Crate => ({
+  id,
+  name,
+  src_path: `/ws/${name}/src/lib.rs`,
+  version: '0.1.0',
+  edition: '2021',
+  targets: libTargets(name),
+  features: {},
+  manifest_path: `/ws/${name}/Cargo.toml`,
+  dependencies: [],
+  ...overrides,
+})
+
+const resolveNode = (
+  id: string,
+  deps: Array<{ name: string; pkg: string; kind?: 'dev' | 'build' }>,
+  features: string[] = [],
+): CargoResolveNode => ({
+  id,
+  dependencies: deps.map((dep) => dep.pkg),
+  deps: deps.map((dep) => ({
+    name: dep.name,
+    pkg: dep.pkg,
+    dep_kinds: [{ kind: dep.kind ?? null, target: null }],
+  })),
+  features,
+})
+
 function makeSyntheticMetadata(options: {
   napiDeriveFeatures?: Record<string, string[]>
   resolvedNapiDeriveFeatures?: string[]
@@ -107,42 +162,6 @@ function makeSyntheticMetadata(options: {
   const transitiveParentId = 'path+file:///ws/parent#parent@0.1.0'
   const devParentId = 'path+file:///ws/dev-parent#dev-parent@0.1.0'
   const noTypeDefId = 'path+file:///ws/no-type-def#no-type-def@0.1.0'
-
-  const depDecl = (
-    name: string,
-    overrides: Partial<
-      CargoWorkspaceMetadata['packages'][number]['dependencies'][number]
-    > = {},
-  ) => ({
-    name,
-    source: null,
-    req: '*',
-    kind: null,
-    rename: null,
-    optional: false,
-    uses_default_features: true,
-    features: [],
-    target: null,
-    registry: null,
-    ...overrides,
-  })
-
-  const pkg = (
-    id: string,
-    name: string,
-    dependencies: CargoWorkspaceMetadata['packages'][number]['dependencies'] = [],
-    features: Record<string, string[]> = {},
-  ): CargoWorkspaceMetadata['packages'][number] => ({
-    id,
-    name,
-    src_path: `/ws/${name}/src/lib.rs`,
-    version: '0.1.0',
-    edition: '2021',
-    targets: [{ name, kind: ['lib'], crate_types: ['lib'] }],
-    features,
-    manifest_path: `/ws/${name}/Cargo.toml`,
-    dependencies,
-  })
 
   return {
     version: 1,
@@ -159,27 +178,33 @@ function makeSyntheticMetadata(options: {
       noTypeDefId,
     ],
     packages: [
-      pkg(
-        deriveId,
-        'napi-derive',
-        [],
-        options.napiDeriveFeatures ?? {
+      pkg(deriveId, 'napi-derive', {
+        features: options.napiDeriveFeatures ?? {
           default: ['type-def'],
           'type-def': [],
         },
-      ),
-      pkg(addonId, 'addon', [depDecl('napi-derive')]),
-      pkg(helperId, 'helper', [depDecl('napi-derive')]),
-      pkg(otherAddonId, 'other', [depDecl('napi-derive')]),
-      pkg(devOnlyId, 'dev-only', [depDecl('napi-derive', { kind: 'dev' })]),
-      pkg(buildOnlyId, 'build-only', [
-        depDecl('napi-derive', { kind: 'build' }),
-      ]),
-      pkg(transitiveParentId, 'parent', [depDecl('helper')]),
-      pkg(devParentId, 'dev-parent', [depDecl('helper', { kind: 'dev' })]),
-      pkg(noTypeDefId, 'no-type-def', [
-        depDecl('napi-derive', { uses_default_features: false, features: [] }),
-      ]),
+      }),
+      pkg(addonId, 'addon', { dependencies: [depDecl('napi-derive')] }),
+      pkg(helperId, 'helper', { dependencies: [depDecl('napi-derive')] }),
+      pkg(otherAddonId, 'other', { dependencies: [depDecl('napi-derive')] }),
+      pkg(devOnlyId, 'dev-only', {
+        dependencies: [depDecl('napi-derive', { kind: 'dev' })],
+      }),
+      pkg(buildOnlyId, 'build-only', {
+        dependencies: [depDecl('napi-derive', { kind: 'build' })],
+      }),
+      pkg(transitiveParentId, 'parent', { dependencies: [depDecl('helper')] }),
+      pkg(devParentId, 'dev-parent', {
+        dependencies: [depDecl('helper', { kind: 'dev' })],
+      }),
+      pkg(noTypeDefId, 'no-type-def', {
+        dependencies: [
+          depDecl('napi-derive', {
+            uses_default_features: false,
+            features: [],
+          }),
+        ],
+      }),
     ],
     resolve:
       options.includeResolve === false
@@ -187,111 +212,31 @@ function makeSyntheticMetadata(options: {
         : {
             root: null,
             nodes: [
-              {
-                id: deriveId,
-                dependencies: [],
-                deps: [],
-                features: options.resolvedNapiDeriveFeatures ?? [
-                  'default',
-                  'type-def',
-                ],
-              },
-              {
-                id: addonId,
-                dependencies: [deriveId],
-                deps: [
-                  {
-                    name: 'napi_derive',
-                    pkg: deriveId,
-                    dep_kinds: [{ kind: null, target: null }],
-                  },
-                ],
-                features: [],
-              },
-              {
-                id: helperId,
-                dependencies: [deriveId],
-                deps: [
-                  {
-                    name: 'napi_derive',
-                    pkg: deriveId,
-                    dep_kinds: [{ kind: null, target: null }],
-                  },
-                ],
-                features: [],
-              },
-              {
-                id: otherAddonId,
-                dependencies: [deriveId],
-                deps: [
-                  {
-                    name: 'napi_derive',
-                    pkg: deriveId,
-                    dep_kinds: [{ kind: null, target: null }],
-                  },
-                ],
-                features: [],
-              },
-              {
-                id: devOnlyId,
-                dependencies: [deriveId],
-                deps: [
-                  {
-                    name: 'napi_derive',
-                    pkg: deriveId,
-                    dep_kinds: [{ kind: 'dev', target: null }],
-                  },
-                ],
-                features: [],
-              },
-              {
-                id: buildOnlyId,
-                dependencies: [deriveId],
-                deps: [
-                  {
-                    name: 'napi_derive',
-                    pkg: deriveId,
-                    dep_kinds: [{ kind: 'build', target: null }],
-                  },
-                ],
-                features: [],
-              },
-              {
-                id: transitiveParentId,
-                dependencies: [helperId],
-                deps: [
-                  {
-                    name: 'helper',
-                    pkg: helperId,
-                    dep_kinds: [{ kind: null, target: null }],
-                  },
-                ],
-                features: [],
-              },
-              {
-                id: devParentId,
-                dependencies: [helperId],
-                deps: [
-                  {
-                    name: 'helper',
-                    pkg: helperId,
-                    dep_kinds: [{ kind: 'dev', target: null }],
-                  },
-                ],
-                features: [],
-              },
-              {
-                id: noTypeDefId,
-                dependencies: [deriveId],
-                deps: [
-                  {
-                    name: 'napi_derive',
-                    pkg: deriveId,
-                    dep_kinds: [{ kind: null, target: null }],
-                  },
-                ],
-                features: [],
-              },
+              resolveNode(
+                deriveId,
+                [],
+                options.resolvedNapiDeriveFeatures ?? ['default', 'type-def'],
+              ),
+              resolveNode(addonId, [{ name: 'napi_derive', pkg: deriveId }]),
+              resolveNode(helperId, [{ name: 'napi_derive', pkg: deriveId }]),
+              resolveNode(otherAddonId, [
+                { name: 'napi_derive', pkg: deriveId },
+              ]),
+              resolveNode(devOnlyId, [
+                { name: 'napi_derive', pkg: deriveId, kind: 'dev' },
+              ]),
+              resolveNode(buildOnlyId, [
+                { name: 'napi_derive', pkg: deriveId, kind: 'build' },
+              ]),
+              resolveNode(transitiveParentId, [
+                { name: 'helper', pkg: helperId },
+              ]),
+              resolveNode(devParentId, [
+                { name: 'helper', pkg: helperId, kind: 'dev' },
+              ]),
+              resolveNode(noTypeDefId, [
+                { name: 'napi_derive', pkg: deriveId },
+              ]),
             ],
           },
   }
@@ -408,121 +353,38 @@ test('getNapiDeriveDependentCrates ignores optional transitive napi-derive enabl
   const plainAddonId = 'path+file:///ws/plain#plain@0.1.0'
   const typedAddonId = 'path+file:///ws/typed#typed@0.1.0'
 
-  const dep = (
-    name: string,
-    overrides: Partial<
-      CargoWorkspaceMetadata['packages'][number]['dependencies'][number]
-    > = {},
-  ) => ({
-    name,
-    source: null,
-    req: '*',
-    kind: null,
-    rename: null,
-    optional: false,
-    uses_default_features: true,
-    features: [],
-    target: null,
-    registry: null,
-    ...overrides,
-  })
-
   const metadata: CargoWorkspaceMetadata = {
     version: 1,
     workspace_root: '/ws',
     target_directory: '/ws/target',
     workspace_members: [sharedHelperId, plainAddonId, typedAddonId],
     packages: [
-      {
-        id: deriveId,
-        name: 'napi-derive',
-        src_path: '/cargo/napi-derive/src/lib.rs',
-        version: '3.0.0',
-        edition: '2021',
-        targets: [{ name: 'napi_derive', kind: ['lib'], crate_types: ['lib'] }],
+      pkg(deriveId, 'napi-derive', {
+        targets: libTargets('napi_derive'),
         features: { default: ['type-def'], 'type-def': [] },
-        manifest_path: '/cargo/napi-derive/Cargo.toml',
-        dependencies: [],
-      },
-      {
-        id: sharedHelperId,
-        name: 'shared',
-        src_path: '/ws/shared/src/lib.rs',
-        version: '0.1.0',
-        edition: '2021',
-        targets: [{ name: 'shared', kind: ['lib'], crate_types: ['lib'] }],
+      }),
+      pkg(sharedHelperId, 'shared', {
         features: { napi: ['dep:napi-derive'] },
-        manifest_path: '/ws/shared/Cargo.toml',
-        dependencies: [dep('napi-derive', { optional: true })],
-      },
-      {
-        id: plainAddonId,
-        name: 'plain',
-        src_path: '/ws/plain/src/lib.rs',
-        version: '0.1.0',
-        edition: '2021',
-        targets: [{ name: 'plain', kind: ['cdylib'], crate_types: ['cdylib'] }],
-        features: {},
-        manifest_path: '/ws/plain/Cargo.toml',
-        dependencies: [dep('shared', { uses_default_features: false })],
-      },
-      {
-        id: typedAddonId,
-        name: 'typed',
-        src_path: '/ws/typed/src/lib.rs',
-        version: '0.1.0',
-        edition: '2021',
-        targets: [{ name: 'typed', kind: ['cdylib'], crate_types: ['cdylib'] }],
-        features: {},
-        manifest_path: '/ws/typed/Cargo.toml',
-        dependencies: [dep('shared', { features: ['napi'] })],
-      },
+        dependencies: [depDecl('napi-derive', { optional: true })],
+      }),
+      pkg(plainAddonId, 'plain', {
+        dependencies: [depDecl('shared', { uses_default_features: false })],
+      }),
+      pkg(typedAddonId, 'typed', {
+        dependencies: [depDecl('shared', { features: ['napi'] })],
+      }),
     ],
     resolve: {
       root: null,
       nodes: [
-        {
-          id: deriveId,
-          dependencies: [],
-          deps: [],
-          features: ['default', 'type-def'],
-        },
-        {
-          id: sharedHelperId,
-          dependencies: [deriveId],
-          deps: [
-            {
-              name: 'napi_derive',
-              pkg: deriveId,
-              dep_kinds: [{ kind: null, target: null }],
-            },
-          ],
-          features: ['napi'],
-        },
-        {
-          id: plainAddonId,
-          dependencies: [sharedHelperId],
-          deps: [
-            {
-              name: 'shared',
-              pkg: sharedHelperId,
-              dep_kinds: [{ kind: null, target: null }],
-            },
-          ],
-          features: [],
-        },
-        {
-          id: typedAddonId,
-          dependencies: [sharedHelperId],
-          deps: [
-            {
-              name: 'shared',
-              pkg: sharedHelperId,
-              dep_kinds: [{ kind: null, target: null }],
-            },
-          ],
-          features: [],
-        },
+        resolveNode(deriveId, [], ['default', 'type-def']),
+        resolveNode(
+          sharedHelperId,
+          [{ name: 'napi_derive', pkg: deriveId }],
+          ['napi'],
+        ),
+        resolveNode(plainAddonId, [{ name: 'shared', pkg: sharedHelperId }]),
+        resolveNode(typedAddonId, [{ name: 'shared', pkg: sharedHelperId }]),
       ],
     },
   }
@@ -567,111 +429,35 @@ test('getNapiDeriveDependentCrates seeds root features from selected build, igno
   // `napi-derive/noop`. Workspace-wide `cargo metadata` therefore reports
   // `docs` in `addon`'s resolve node even when building `addon` alone.
   const metadata: CargoWorkspaceMetadata = {
-    packages: [
-      {
-        id: deriveId,
-        name: 'napi-derive',
-        src_path: '/cargo/napi-derive/src/lib.rs',
-        version: '3.0.0',
-        edition: '2021',
-        manifest_path: '/cargo/napi-derive/Cargo.toml',
-        targets: [],
-        dependencies: [],
-        features: {
-          default: ['type-def'],
-          'type-def': [],
-          noop: [],
-        },
-      },
-      {
-        id: addonId,
-        name: 'addon',
-        src_path: '/ws/addon/src/lib.rs',
-        version: '0.1.0',
-        edition: '2021',
-        manifest_path: '/ws/addon/Cargo.toml',
-        targets: [],
-        dependencies: [
-          {
-            name: 'napi-derive',
-            source: 'registry+https://crates.io',
-            req: '^3.0.0',
-            kind: null,
-            rename: null,
-            optional: false,
-            uses_default_features: true,
-            features: [],
-            target: null,
-            registry: null,
-          },
-        ],
-        features: {
-          default: [],
-          docs: ['napi-derive/noop'],
-        },
-      },
-      {
-        id: docToolId,
-        name: 'doc-tool',
-        src_path: '/ws/doc-tool/src/lib.rs',
-        version: '0.1.0',
-        edition: '2021',
-        manifest_path: '/ws/doc-tool/Cargo.toml',
-        targets: [],
-        dependencies: [
-          {
-            name: 'addon',
-            source: null,
-            req: '^0.1.0',
-            kind: null,
-            rename: null,
-            optional: false,
-            uses_default_features: true,
-            features: ['docs'],
-            target: null,
-            registry: null,
-          },
-        ],
-        features: {},
-      },
-    ],
-    workspace_members: [addonId, docToolId],
+    version: 1,
     workspace_root: '/ws',
     target_directory: '/ws/target',
-    version: 1,
+    workspace_members: [addonId, docToolId],
+    packages: [
+      pkg(deriveId, 'napi-derive', {
+        targets: [],
+        features: { default: ['type-def'], 'type-def': [], noop: [] },
+      }),
+      pkg(addonId, 'addon', {
+        targets: [],
+        features: { default: [], docs: ['napi-derive/noop'] },
+        dependencies: [depDecl('napi-derive')],
+      }),
+      pkg(docToolId, 'doc-tool', {
+        targets: [],
+        dependencies: [depDecl('addon', { features: ['docs'] })],
+      }),
+    ],
     resolve: {
       root: null,
       nodes: [
-        {
-          id: deriveId,
-          dependencies: [],
-          deps: [],
-          features: ['default', 'type-def', 'noop'],
-        },
-        {
-          id: addonId,
-          dependencies: [deriveId],
-          deps: [
-            {
-              name: 'napi_derive',
-              pkg: deriveId,
-              dep_kinds: [{ kind: null, target: null }],
-            },
-          ],
-          features: ['default', 'docs'],
-        },
-        {
-          id: docToolId,
-          dependencies: [addonId],
-          deps: [
-            {
-              name: 'addon',
-              pkg: addonId,
-              dep_kinds: [{ kind: null, target: null }],
-            },
-          ],
-          features: [],
-        },
+        resolveNode(deriveId, [], ['default', 'type-def', 'noop']),
+        resolveNode(
+          addonId,
+          [{ name: 'napi_derive', pkg: deriveId }],
+          ['default', 'docs'],
+        ),
+        resolveNode(docToolId, [{ name: 'addon', pkg: addonId }]),
       ],
     },
   }
@@ -715,153 +501,45 @@ test('getNapiDeriveDependentCrates matches unrenamed dependencies by Cargo libra
   // `resolveDep.name === "helper_impl"`. `sibling` enables `helper-package/noop`
   // which must NOT leak into `addon` when `addon` builds without it.
   const metadata: CargoWorkspaceMetadata = {
-    packages: [
-      {
-        id: deriveId,
-        name: 'napi-derive',
-        src_path: '/cargo/napi-derive/src/lib.rs',
-        version: '3.0.0',
-        edition: '2021',
-        manifest_path: '/cargo/napi-derive/Cargo.toml',
-        targets: [],
-        dependencies: [],
-        features: {
-          default: ['type-def'],
-          'type-def': [],
-          noop: [],
-        },
-      },
-      {
-        id: helperId,
-        name: 'helper-package',
-        src_path: '/ws/helper-package/src/lib.rs',
-        version: '0.1.0',
-        edition: '2021',
-        manifest_path: '/ws/helper-package/Cargo.toml',
-        targets: [
-          {
-            kind: ['lib'],
-            crate_types: ['lib'],
-            name: 'helper_impl',
-          },
-        ],
-        dependencies: [
-          {
-            name: 'napi-derive',
-            source: 'registry+https://crates.io',
-            req: '^3.0.0',
-            kind: null,
-            rename: null,
-            optional: false,
-            uses_default_features: true,
-            features: [],
-            target: null,
-            registry: null,
-          },
-        ],
-        features: {
-          default: [],
-          noop: ['napi-derive/noop'],
-        },
-      },
-      {
-        id: addonId,
-        name: 'addon',
-        src_path: '/ws/addon/src/lib.rs',
-        version: '0.1.0',
-        edition: '2021',
-        manifest_path: '/ws/addon/Cargo.toml',
-        targets: [],
-        dependencies: [
-          {
-            name: 'helper-package',
-            source: null,
-            req: '^0.1.0',
-            kind: null,
-            rename: null,
-            optional: false,
-            uses_default_features: true,
-            features: [],
-            target: null,
-            registry: null,
-          },
-        ],
-        features: { default: [] },
-      },
-      {
-        id: siblingId,
-        name: 'sibling',
-        src_path: '/ws/sibling/src/lib.rs',
-        version: '0.1.0',
-        edition: '2021',
-        manifest_path: '/ws/sibling/Cargo.toml',
-        targets: [],
-        dependencies: [
-          {
-            name: 'helper-package',
-            source: null,
-            req: '^0.1.0',
-            kind: null,
-            rename: null,
-            optional: false,
-            uses_default_features: true,
-            features: ['noop'],
-            target: null,
-            registry: null,
-          },
-        ],
-        features: {},
-      },
-    ],
-    workspace_members: [helperId, addonId, siblingId],
+    version: 1,
     workspace_root: '/ws',
     target_directory: '/ws/target',
-    version: 1,
+    workspace_members: [helperId, addonId, siblingId],
+    packages: [
+      pkg(deriveId, 'napi-derive', {
+        targets: [],
+        features: { default: ['type-def'], 'type-def': [], noop: [] },
+      }),
+      pkg(helperId, 'helper-package', {
+        targets: libTargets('helper_impl'),
+        features: { default: [], noop: ['napi-derive/noop'] },
+        dependencies: [depDecl('napi-derive')],
+      }),
+      pkg(addonId, 'addon', {
+        targets: [],
+        features: { default: [] },
+        dependencies: [depDecl('helper-package')],
+      }),
+      pkg(siblingId, 'sibling', {
+        targets: [],
+        dependencies: [depDecl('helper-package', { features: ['noop'] })],
+      }),
+    ],
     resolve: {
       root: null,
       nodes: [
-        {
-          id: deriveId,
-          dependencies: [],
-          deps: [],
-          features: ['default', 'type-def', 'noop'],
-        },
-        {
-          id: helperId,
-          dependencies: [deriveId],
-          deps: [
-            {
-              name: 'napi_derive',
-              pkg: deriveId,
-              dep_kinds: [{ kind: null, target: null }],
-            },
-          ],
-          features: ['default', 'noop'],
-        },
-        {
-          id: addonId,
-          dependencies: [helperId],
-          deps: [
-            {
-              name: 'helper_impl',
-              pkg: helperId,
-              dep_kinds: [{ kind: null, target: null }],
-            },
-          ],
-          features: ['default'],
-        },
-        {
-          id: siblingId,
-          dependencies: [helperId],
-          deps: [
-            {
-              name: 'helper_impl',
-              pkg: helperId,
-              dep_kinds: [{ kind: null, target: null }],
-            },
-          ],
-          features: [],
-        },
+        resolveNode(deriveId, [], ['default', 'type-def', 'noop']),
+        resolveNode(
+          helperId,
+          [{ name: 'napi_derive', pkg: deriveId }],
+          ['default', 'noop'],
+        ),
+        resolveNode(
+          addonId,
+          [{ name: 'helper_impl', pkg: helperId }],
+          ['default'],
+        ),
+        resolveNode(siblingId, [{ name: 'helper_impl', pkg: helperId }]),
       ],
     },
   }
