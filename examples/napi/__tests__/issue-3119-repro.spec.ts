@@ -20,11 +20,6 @@ test('CounterRepro should complete without crashing (issue #3119)', async (t) =>
     t.pass()
     return
   }
-  if (typeof CounterRepro === 'undefined') {
-    t.pass('CounterRepro not available, skipping test')
-    return
-  }
-
   const n = 5000
   let count = 0
 
@@ -45,11 +40,6 @@ test('CounterRepro should survive forced GC (issue #3119)', async (t) => {
     t.pass()
     return
   }
-  if (typeof CounterRepro === 'undefined') {
-    t.pass('CounterRepro not available, skipping test')
-    return
-  }
-
   if (typeof global.gc !== 'function') {
     t.pass('GC not exposed (run with --expose-gc), skipping test')
     return
@@ -79,11 +69,6 @@ test('CounterRepro iterator should maintain reference to instance', async (t) =>
     t.pass()
     return
   }
-  if (typeof CounterRepro === 'undefined') {
-    t.pass('CounterRepro not available, skipping test')
-    return
-  }
-
   if (typeof global.gc !== 'function') {
     t.pass('GC not exposed (run with --expose-gc), skipping test')
     return

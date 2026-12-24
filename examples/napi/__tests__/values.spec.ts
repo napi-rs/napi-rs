@@ -397,8 +397,6 @@ import { test } from './test.framework.js'
 
 const __dirname = join(fileURLToPath(import.meta.url), '..')
 
-const Napi4Test = Number(process.versions.napi) >= 4 ? test : test.skip
-
 // wasm32-unknown-emscripten has no threads, and a built-in Tokio `async fn`
 // rejects there without the hosted event loop.
 const isEmscripten = Boolean(process.env.EMSCRIPTEN_TEST)
@@ -1441,7 +1439,7 @@ test('callback', (t) => {
   )
 })
 
-Napi4Test('callback function return Promise', async (t) => {
+test('callback function return Promise', async (t) => {
   if (noTokioAsync) {
     t.pass()
     return
@@ -1460,7 +1458,7 @@ Napi4Test('callback function return Promise', async (t) => {
   t.deepEqual(cbSpy.args, [['42']])
 })
 
-Napi4Test('callback function return Promise and spawn', async (t) => {
+test('callback function return Promise and spawn', async (t) => {
   if (noTokioAsync) {
     t.pass()
     return
@@ -2713,16 +2711,13 @@ test('should be able to return object from shared crate', (t) => {
   })
 })
 
-const AbortSignalTest =
-  typeof AbortController !== 'undefined' ? test : test.skip
-
 test('async task without abort controller', async (t) => {
   t.is(await withoutAbortController(1, 2), 3)
 })
 
 // GHSA-qr54-xrr9-7575: a #[napi] class instance must be rejected as the
 // signal, not type-confused with the AbortSignal stack.
-AbortSignalTest('class instance is rejected as AbortSignal', (t) => {
+test('class instance is rejected as AbortSignal', (t) => {
   const notASignal = new Animal(Kind.Dog, 'rex')
   t.throws(() => withAbortController(1, 2, notASignal as any), {
     message: 'Value is not an AbortSignal',
@@ -2734,21 +2729,16 @@ AbortSignalTest('class instance is rejected as AbortSignal', (t) => {
 // The abort listener is an extractable function value; calling it with a
 // foreign receiver must be rejected instead of casting the receiver's wrap
 // payload to the AbortSignal stack.
-AbortSignalTest(
-  'stolen abort listener rejects a foreign receiver',
-  async (t) => {
-    const ctrl = new AbortController()
-    await withAbortController(1, 2, ctrl.signal)
-    const [stolen] = getEventListeners(ctrl.signal, 'abort') as Array<
-      () => void
-    >
-    t.throws(() => stolen.call(new Animal(Kind.Cat, 'felix')), {
-      message: 'Value is not an AbortSignal',
-    })
-  },
-)
+test('stolen abort listener rejects a foreign receiver', async (t) => {
+  const ctrl = new AbortController()
+  await withAbortController(1, 2, ctrl.signal)
+  const [stolen] = getEventListeners(ctrl.signal, 'abort') as Array<() => void>
+  t.throws(() => stolen.call(new Animal(Kind.Cat, 'felix')), {
+    message: 'Value is not an AbortSignal',
+  })
+})
 
-AbortSignalTest('two tasks can share one AbortSignal', async (t) => {
+test('two tasks can share one AbortSignal', async (t) => {
   const ctrl = new AbortController()
   const [a, b] = await Promise.all([
     withAbortController(1, 2, ctrl.signal),
@@ -2771,7 +2761,7 @@ test.skip('async task with abort controller', async (t) => {
   }
 })
 
-AbortSignalTest('async task with an already aborted signal', async (t) => {
+test('async task with an already aborted signal', async (t) => {
   const ctrl = new AbortController()
   ctrl.abort()
   await t.throwsAsync(withAbortController(1, 2, ctrl.signal), {
@@ -2815,7 +2805,7 @@ test('async task with ArrayBuffer', async (t) => {
   t.is(largeView[999], 42)
 })
 
-AbortSignalTest('with abort signal handle', async (t) => {
+test('with abort signal handle', async (t) => {
   const ctrl = new AbortController()
   const promise = withAbortSignalHandle(ctrl.signal)
   try {
@@ -2829,7 +2819,7 @@ AbortSignalTest('with abort signal handle', async (t) => {
   }
 })
 
-AbortSignalTest('abort resolved task', async (t) => {
+test('abort resolved task', async (t) => {
   const ctrl = new AbortController()
   await withAbortController(1, 2, ctrl.signal).then(() => ctrl.abort())
   t.pass('should not throw')
@@ -2864,25 +2854,23 @@ test('async task finally must be called', async (t) => {
   t.is(obj.resolve, true)
 })
 
-const BigIntTest = typeof BigInt !== 'undefined' ? test : test.skip
-
-BigIntTest('BigInt add', (t) => {
+test('BigInt add', (t) => {
   t.is(bigintAdd(BigInt(1), BigInt(2)), BigInt(3))
 })
 
-BigIntTest('create BigInt', (t) => {
+test('create BigInt', (t) => {
   t.is(createBigInt(), BigInt('-3689348814741910323300'))
 })
 
-BigIntTest('create BigInt i64', (t) => {
+test('create BigInt i64', (t) => {
   t.is(createBigIntI64(), BigInt(100))
 })
 
-BigIntTest('BigInt get_u64', (t) => {
+test('BigInt get_u64', (t) => {
   t.is(bigintGetU64AsString(BigInt(0)), '0')
 })
 
-BigIntTest('js mod test', (t) => {
+test('js mod test', (t) => {
   t.is(xxh64Alias(Buffer.from('hello world')), BigInt('1116'))
   t.is(xxh3.xxh3_64(Buffer.from('hello world')), BigInt('1116'))
   t.is(xxh3.xxh128(Buffer.from('hello world')), BigInt('1116'))
@@ -2908,12 +2896,12 @@ test('nested namespaces', (t) => {
   t.is(deep.right.DeepRight.describe(), 'DeepRight')
 })
 
-BigIntTest('from i128 i64', (t) => {
+test('from i128 i64', (t) => {
   t.is(bigintFromI64(), BigInt('100'))
   t.is(bigintFromI128(), BigInt('-100'))
 })
 
-Napi4Test('call ThreadsafeFunction', (t) => {
+test('call ThreadsafeFunction', (t) => {
   if (process.env.WASI_TEST) {
     t.pass()
     return
@@ -2936,7 +2924,7 @@ Napi4Test('call ThreadsafeFunction', (t) => {
   })
 })
 
-Napi4Test('throw error from ThreadsafeFunction', async (t) => {
+test('throw error from ThreadsafeFunction', async (t) => {
   if (isEmscripten) {
     t.pass()
     return
@@ -2948,7 +2936,7 @@ Napi4Test('throw error from ThreadsafeFunction', async (t) => {
   t.is(err?.message, 'ThrowFromNative')
 })
 
-Napi4Test('throw error from ThreadsafeFunction with status', async (t) => {
+test('throw error from ThreadsafeFunction with status', async (t) => {
   if (isEmscripten) {
     t.pass()
     return
@@ -2960,22 +2948,19 @@ Napi4Test('throw error from ThreadsafeFunction with status', async (t) => {
   t.is((err as Error & { code?: string })?.code, 'CustomErrorStatus')
 })
 
-Napi4Test(
-  'throw error from ThreadsafeFunction with builder and status',
-  async (t) => {
-    if (isEmscripten) {
-      t.pass()
-      return
-    }
-    const throwPromise = new Promise((_, reject) => {
-      threadsafeFunctionBuildThrowErrorWithStatus(reject)
-    })
-    const err = await t.throwsAsync(throwPromise)
-    t.is((err as Error & { code?: string })?.code, 'CustomErrorStatus')
-  },
-)
+test('throw error from ThreadsafeFunction with builder and status', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
+  const throwPromise = new Promise((_, reject) => {
+    threadsafeFunctionBuildThrowErrorWithStatus(reject)
+  })
+  const err = await t.throwsAsync(throwPromise)
+  t.is((err as Error & { code?: string })?.code, 'CustomErrorStatus')
+})
 
-Napi4Test('ThreadsafeFunction closure capture data', (t) => {
+test('ThreadsafeFunction closure capture data', (t) => {
   return new Promise((resolve) => {
     const defaultValue = new Animal(Kind.Dog, '旺财')
     threadsafeFunctionClosureCapture(defaultValue, (value) => {
@@ -2985,7 +2970,7 @@ Napi4Test('ThreadsafeFunction closure capture data', (t) => {
   })
 })
 
-Napi4Test('resolve value from thread safe function fatal mode', async (t) => {
+test('resolve value from thread safe function fatal mode', async (t) => {
   if (isEmscripten) {
     t.pass()
     return
@@ -2996,7 +2981,7 @@ Napi4Test('resolve value from thread safe function fatal mode', async (t) => {
   t.true(await tsfnFatalMode)
 })
 
-Napi4Test('throw error from thread safe function fatal mode', (t) => {
+test('throw error from thread safe function fatal mode', (t) => {
   if (isEmscripten) {
     t.pass()
     return
@@ -3019,7 +3004,7 @@ Napi4Test('throw error from thread safe function fatal mode', (t) => {
   })
 })
 
-Napi4Test('await Promise in rust', async (t) => {
+test('await Promise in rust', async (t) => {
   if (noTokioAsync) {
     t.pass()
     return
@@ -3033,7 +3018,7 @@ Napi4Test('await Promise in rust', async (t) => {
   t.is(result, fx + 100)
 })
 
-Napi4Test('Promise should reject raw error in rust', async (t) => {
+test('Promise should reject raw error in rust', async (t) => {
   if (noTokioAsync) {
     t.pass()
     return
@@ -3044,7 +3029,7 @@ Napi4Test('Promise should reject raw error in rust', async (t) => {
   })
 })
 
-Napi4Test('Promise rejection is captured without coercion', async (t) => {
+test('Promise rejection is captured without coercion', async (t) => {
   if (noTokioAsync) {
     t.pass()
     return
@@ -3079,7 +3064,7 @@ Napi4Test('Promise rejection is captured without coercion', async (t) => {
   )
 })
 
-Napi4Test('a `message` accessor is never invoked', async (t) => {
+test('a `message` accessor is never invoked', async (t) => {
   if (noTokioAsync) {
     t.pass()
     return
@@ -3154,7 +3139,7 @@ Napi4Test('a `message` accessor is never invoked', async (t) => {
   )
 })
 
-Napi4Test('the `cause` chain survives the capture', async (t) => {
+test('the `cause` chain survives the capture', async (t) => {
   if (noTokioAsync) {
     t.pass()
     return
@@ -3310,39 +3295,36 @@ test('capture reads lone surrogates without re-validating UTF-8', (t) => {
   }
 })
 
-Napi4Test(
-  'a rejected promise settles JavaScript with the identical value',
-  async (t) => {
-    if (noTokioAsync) {
-      t.pass()
-      return
-    }
-    // The central claim: the value is retained, not coerced, so it comes back as
-    // *itself*. Asserting the message is not enough — a synthesized `Error`
-    // carrying the same message would pass that and fail this.
-    const rejections: [string, unknown][] = [
-      ['string', 'boom'],
-      ['number', 42],
-      ['null', null],
-      ['undefined', undefined],
-      ['boolean', false],
-      ['bigint', 7n],
-      ['symbol', Symbol('marker')],
-      ['plain object', { tag: 'marker' }],
-      ['array', [1, 2, 3]],
-      ['function', function marker() {}],
-      ['Error', new TypeError('a real error')],
-    ]
-    for (const [label, value] of rejections) {
-      const settled = await asyncPlus100(Promise.reject(value)).then(
-        (resolved) => ({ rejected: false, value: resolved as unknown }),
-        (reason: unknown) => ({ rejected: true, value: reason }),
-      )
-      t.true(settled.rejected, `${label} should reject`)
-      t.is(settled.value, value, `${label} should reject with the same value`)
-    }
-  },
-)
+test('a rejected promise settles JavaScript with the identical value', async (t) => {
+  if (noTokioAsync) {
+    t.pass()
+    return
+  }
+  // The central claim: the value is retained, not coerced, so it comes back as
+  // *itself*. Asserting the message is not enough — a synthesized `Error`
+  // carrying the same message would pass that and fail this.
+  const rejections: [string, unknown][] = [
+    ['string', 'boom'],
+    ['number', 42],
+    ['null', null],
+    ['undefined', undefined],
+    ['boolean', false],
+    ['bigint', 7n],
+    ['symbol', Symbol('marker')],
+    ['plain object', { tag: 'marker' }],
+    ['array', [1, 2, 3]],
+    ['function', function marker() {}],
+    ['Error', new TypeError('a real error')],
+  ]
+  for (const [label, value] of rejections) {
+    const settled = await asyncPlus100(Promise.reject(value)).then(
+      (resolved) => ({ rejected: false, value: resolved as unknown }),
+      (reason: unknown) => ({ rejected: true, value: reason }),
+    )
+    t.true(settled.rejected, `${label} should reject`)
+    t.is(settled.value, value, `${label} should reject with the same value`)
+  }
+})
 
 test('an AsyncTask rejecting with a captured value settles with the identical value', async (t) => {
   // Same contract as the deferred/promise settlement paths, on the
@@ -3376,7 +3358,7 @@ test('an AsyncTask rejecting with a captured value settles with the identical va
   }
 })
 
-Napi4Test('call ThreadsafeFunction with callback', async (t) => {
+test('call ThreadsafeFunction with callback', async (t) => {
   await t.notThrowsAsync(
     () =>
       new Promise<void>((resolve) => {
@@ -3388,7 +3370,7 @@ Napi4Test('call ThreadsafeFunction with callback', async (t) => {
   )
 })
 
-Napi4Test('async call ThreadsafeFunction', async (t) => {
+test('async call ThreadsafeFunction', async (t) => {
   if (noTokioAsync) {
     t.pass()
     return
@@ -3689,30 +3671,25 @@ test('a JS exception keeps its subclass, cause and own properties', async (t) =>
   t.deepEqual(err?.detail, { nested: [1, 2, 3] })
 })
 
-Napi4Test(
-  'a rejected promise keeps its subclass, cause and own properties',
-  async (t) => {
-    if (noTokioAsync) {
-      t.pass()
-      return
-    }
-    // Same identity requirement on the other capture path: `Promise` rejection,
-    // which reaches Rust through `Error::from_unknown_without_coercion`.
-    const cause = new RangeError('the cause')
-    const rejection = new TypeError('the message', { cause })
-    // @ts-expect-error custom property on Error
-    rejection.code = 'E_CUSTOM'
+test('a rejected promise keeps its subclass, cause and own properties', async (t) => {
+  if (noTokioAsync) {
+    t.pass()
+    return
+  }
+  // Same identity requirement on the other capture path: `Promise` rejection,
+  // which reaches Rust through `Error::from_unknown_without_coercion`.
+  const cause = new RangeError('the cause')
+  const rejection = new TypeError('the message', { cause })
+  // @ts-expect-error custom property on Error
+  rejection.code = 'E_CUSTOM'
 
-    const err = await t.throwsAsync(() =>
-      asyncPlus100(Promise.reject(rejection)),
-    )
-    t.is(err, rejection)
-    t.true(err instanceof TypeError)
-    t.is(err?.cause, cause)
-    // @ts-expect-error reading custom property on Error
-    t.is(err?.code, 'E_CUSTOM')
-  },
-)
+  const err = await t.throwsAsync(() => asyncPlus100(Promise.reject(rejection)))
+  t.is(err, rejection)
+  t.true(err instanceof TypeError)
+  t.is(err?.cause, cause)
+  // @ts-expect-error reading custom property on Error
+  t.is(err?.code, 'E_CUSTOM')
+})
 
 test('napi::Error from a JS sync throw can be dropped on another thread', async (t) => {
   if (isEmscripten) {
@@ -3728,7 +3705,7 @@ test('napi::Error from a JS sync throw can be dropped on another thread', async 
   t.true(reason.includes('foo'))
 })
 
-Napi4Test('accept ThreadsafeFunction', async (t) => {
+test('accept ThreadsafeFunction', async (t) => {
   if (isEmscripten) {
     t.pass()
     return
@@ -3745,7 +3722,7 @@ Napi4Test('accept ThreadsafeFunction', async (t) => {
   })
 })
 
-Napi4Test('ThreadsafeFunction creation pins the addon image', (t) => {
+test('ThreadsafeFunction creation pins the addon image', (t) => {
   // napi-rs#3423. Node unloads an addon once the environment that loaded it
   // goes away and no other environment holds it; on Windows that unmaps the
   // image. A ThreadsafeFunction handle's destructor is code in that image and
@@ -3800,7 +3777,7 @@ test('capturing a JS value into an Error pins the addon image', (t) => {
   t.truthy(captured)
 })
 
-Napi4Test('accept ThreadsafeFunction Fatal', async (t) => {
+test('accept ThreadsafeFunction Fatal', async (t) => {
   if (isEmscripten) {
     t.pass()
     return
@@ -3813,7 +3790,7 @@ Napi4Test('accept ThreadsafeFunction Fatal', async (t) => {
   })
 })
 
-Napi4Test('accept ThreadsafeFunction tuple args', async (t) => {
+test('accept ThreadsafeFunction tuple args', async (t) => {
   if (isEmscripten) {
     t.pass()
     return
@@ -3831,7 +3808,7 @@ Napi4Test('accept ThreadsafeFunction tuple args', async (t) => {
   })
 })
 
-Napi4Test('threadsafe function return Promise and await in Rust', async (t) => {
+test('threadsafe function return Promise and await in Rust', async (t) => {
   if (noTokioAsync) {
     t.pass()
     return
@@ -3863,7 +3840,7 @@ Napi4Test('threadsafe function return Promise and await in Rust', async (t) => {
   await new Promise((resolve) => setTimeout(resolve, 400))
 })
 
-Napi4Test('call async with unknown return value', async (t) => {
+test('call async with unknown return value', async (t) => {
   if (noTokioAsync) {
     t.pass()
     return
@@ -3883,7 +3860,7 @@ Napi4Test('call async with unknown return value', async (t) => {
   })
 })
 
-Napi4Test('object only from js', (t) => {
+test('object only from js', (t) => {
   if (isEmscripten) {
     t.pass()
     return
@@ -3903,7 +3880,7 @@ Napi4Test('object only from js', (t) => {
   })
 })
 
-Napi4Test('build ThreadsafeFunction from Function', (t) => {
+test('build ThreadsafeFunction from Function', (t) => {
   if (isEmscripten) {
     t.pass()
     return
@@ -3925,7 +3902,7 @@ Napi4Test('build ThreadsafeFunction from Function', (t) => {
   return subject.pipe(take(3))
 })
 
-Napi4Test('promise in either', async (t) => {
+test('promise in either', async (t) => {
   if (noTokioAsync) {
     t.pass()
     return
@@ -3938,14 +3915,12 @@ Napi4Test('promise in either', async (t) => {
   t.throws(() => promiseInEither('1'))
 })
 
-const Napi5Test = Number(process.versions.napi) >= 5 ? test : test.skip
-
-Napi5Test('Date test', (t) => {
+test('Date test', (t) => {
   const fixture = new Date('2016-12-24')
   t.is(dateToNumber(fixture), fixture.valueOf())
 })
 
-Napi5Test('Date to chrono test', (t) => {
+test('Date to chrono test', (t) => {
   const fixture = new Date('2022-02-09T19:31:55.396Z')
   t.is(chronoUtcDateToMillis(fixture), fixture.getTime())
   t.is(chronoLocalDateToMillis(fixture), fixture.getTime())
@@ -3956,14 +3931,14 @@ Napi5Test('Date to chrono test', (t) => {
   )
 })
 
-Napi5Test('Get date', (t) => {
+test('Get date', (t) => {
   const fixture1 = new Date('2024-02-07T18:28:18-0800')
   t.deepEqual(chronoDateFixtureReturn1(), fixture1)
   const fixture2 = new Date('2024-02-07T18:28:18+0530')
   t.deepEqual(chronoDateFixtureReturn2(), fixture2)
 })
 
-Napi5Test('Class with getter setter closures', (t) => {
+test('Class with getter setter closures', (t) => {
   const instance = new GetterSetterWithClosures()
   // @ts-expect-error
   instance.name = 'Allie'
@@ -3976,24 +3951,22 @@ Napi5Test('Class with getter setter closures', (t) => {
   t.is(instance[instance.ageSymbol], 0.3)
 })
 
-Napi5Test('Date to chrono::NativeDateTime test', (t) => {
+test('Date to chrono::NativeDateTime test', (t) => {
   const fixture = new Date()
   t.is(chronoNativeDateTime(fixture), fixture.valueOf())
 })
 
-Napi5Test('Date from chrono::NativeDateTime test', (t) => {
+test('Date from chrono::NativeDateTime test', (t) => {
   const fixture = chronoNativeDateTimeReturn()
   t.true(fixture instanceof Date)
   t.is(fixture?.toISOString(), '2016-12-23T15:25:59.325Z')
 })
 
-const Napi9Test = Number(process.versions.napi) >= 9 ? test : test.skip
-
-Napi9Test('create symbol for', (t) => {
+test('create symbol for', (t) => {
   t.is(createSymbolFor('foo'), Symbol.for('foo'))
 })
 
-Napi9Test('get module file name', (t) => {
+test('get module file name', (t) => {
   if (process.env.WASI_TEST) {
     t.pass()
     return

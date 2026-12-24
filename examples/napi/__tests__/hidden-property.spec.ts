@@ -16,11 +16,6 @@ test('[[InstanceRef]] should be hidden from enumeration', async (t) => {
     t.pass()
     return
   }
-  if (typeof CounterRepro === 'undefined') {
-    t.pass('CounterRepro not available, skipping test')
-    return
-  }
-
   const counter = new CounterRepro(10)
   const iterator = counter[Symbol.asyncIterator]()
 
@@ -67,11 +62,6 @@ test('[[InstanceRef]] should be non-writable and non-configurable', async (t) =>
     t.pass()
     return
   }
-  if (typeof CounterRepro === 'undefined') {
-    t.pass('CounterRepro not available, skipping test')
-    return
-  }
-
   const counter = new CounterRepro(10)
   const iterator = counter[Symbol.asyncIterator]()
 
@@ -117,11 +107,6 @@ test('[[InstanceRef]] should be non-writable and non-configurable', async (t) =>
 })
 
 test('visible properties should still be accessible', async (t) => {
-  if (typeof CounterRepro === 'undefined') {
-    t.pass('CounterRepro not available, skipping test')
-    return
-  }
-
   const counter = new CounterRepro(10)
   const iterator = counter[Symbol.asyncIterator]()
 

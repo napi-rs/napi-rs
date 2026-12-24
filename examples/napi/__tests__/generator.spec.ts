@@ -150,12 +150,6 @@ test('async generator should work with for-await-of', async (t) => {
     t.pass()
     return
   }
-  if (typeof AsyncFib === 'undefined') {
-    t.pass(
-      'AsyncFib is not available (tokio_rt feature not enabled), skipping test',
-    )
-    return
-  }
   const fib = new AsyncFib()
   const results: number[] = []
   let count = 0
@@ -171,12 +165,6 @@ test('async generator should support next()', async (t) => {
     t.pass()
     return
   }
-  if (typeof AsyncFib === 'undefined') {
-    t.pass(
-      'AsyncFib is not available (tokio_rt feature not enabled), skipping test',
-    )
-    return
-  }
   const fib = new AsyncFib()
   const iter = fib[Symbol.asyncIterator]()
   t.deepEqual(await iter.next(), { value: 1, done: false })
@@ -187,12 +175,6 @@ test('async generator should support next()', async (t) => {
 test('async generator should support return()', async (t) => {
   if (noTokioAsync) {
     t.pass()
-    return
-  }
-  if (typeof AsyncFib === 'undefined') {
-    t.pass(
-      'AsyncFib is not available (tokio_rt feature not enabled), skipping test',
-    )
     return
   }
   const fib = new AsyncFib()
@@ -206,12 +188,6 @@ test('async generator should support throw()', async (t) => {
     t.pass()
     return
   }
-  if (typeof AsyncFib === 'undefined') {
-    t.pass(
-      'AsyncFib is not available (tokio_rt feature not enabled), skipping test',
-    )
-    return
-  }
   const fib = new AsyncFib()
   const iter = fib[Symbol.asyncIterator]()
   t.deepEqual(await iter.next(), { value: 1, done: false })
@@ -222,12 +198,6 @@ test('async generator should support throw()', async (t) => {
 test('async generator throw() rejects with the identical value', async (t) => {
   if (noTokioAsync) {
     t.pass()
-    return
-  }
-  if (typeof AsyncFib === 'undefined') {
-    t.pass(
-      'AsyncFib is not available (tokio_rt feature not enabled), skipping test',
-    )
     return
   }
   // `throw()` accepts any value. Capturing it used to go through
@@ -265,13 +235,6 @@ test('DelayedCounter should yield values with real async delays', async (t) => {
     t.pass()
     return
   }
-  if (typeof DelayedCounter === 'undefined') {
-    t.pass(
-      'DelayedCounter is not available (tokio_rt feature not enabled), skipping test',
-    )
-    return
-  }
-
   const counter = new DelayedCounter(3, 10) // 3 values, 10ms delay each
   const results: number[] = []
   const startTime = Date.now()
@@ -293,13 +256,6 @@ test('DelayedCounter should complete and return done:true', async (t) => {
     t.pass()
     return
   }
-  if (typeof DelayedCounter === 'undefined') {
-    t.pass(
-      'DelayedCounter is not available (tokio_rt feature not enabled), skipping test',
-    )
-    return
-  }
-
   const counter = new DelayedCounter(2, 5)
   const iter = counter[Symbol.asyncIterator]()
 
@@ -316,13 +272,6 @@ test('AsyncDataSource should yield string items with async delays', async (t) =>
     t.pass()
     return
   }
-  if (typeof AsyncDataSource === 'undefined') {
-    t.pass(
-      'AsyncDataSource is not available (tokio_rt feature not enabled), skipping test',
-    )
-    return
-  }
-
   const data = ['hello', 'async', 'world']
   const source = AsyncDataSource.fromData(data, 10) // 10ms delay per item
   const results: string[] = []
@@ -344,13 +293,6 @@ test('AsyncDataSource factory pattern should work', async (t) => {
     t.pass()
     return
   }
-  if (typeof AsyncDataSource === 'undefined') {
-    t.pass(
-      'AsyncDataSource is not available (tokio_rt feature not enabled), skipping test',
-    )
-    return
-  }
-
   const source = AsyncDataSource.fromData(['a', 'b'], 5)
   const iter = source[Symbol.asyncIterator]()
 
@@ -384,13 +326,6 @@ test('async generators should run concurrently', async (t) => {
     t.pass()
     return
   }
-  if (typeof DelayedCounter === 'undefined') {
-    t.pass(
-      'DelayedCounter is not available (tokio_rt feature not enabled), skipping test',
-    )
-    return
-  }
-
   // Wall-clock budgets cannot express "these ran concurrently": one runner
   // stall during the concurrent run eats the whole saving. So each counter
   // reports its sleeps to a probe, and the test asserts on how many sleeps were
@@ -558,13 +493,6 @@ test('async generator argument conversion errors throw bounded JS errors without
     t.pass()
     return
   }
-  if (typeof AsyncFib === 'undefined') {
-    t.pass(
-      'AsyncFib is not available (tokio_rt feature not enabled), skipping test',
-    )
-    return
-  }
-
   const fib = new AsyncFib()
   const iter = fib[Symbol.asyncIterator]()
   t.deepEqual(await iter.next(), { value: 1, done: false })

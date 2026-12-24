@@ -18,13 +18,6 @@ ava.after(() => {
 // This test reproduces the use-after-free bug reported in issue #3119
 // The bug occurs when GC runs while an async generator is still being iterated
 test('async generator should survive garbage collection', async (t) => {
-  if (typeof DelayedCounter === 'undefined') {
-    t.pass(
-      'DelayedCounter is not available (tokio_rt feature not enabled), skipping test',
-    )
-    return
-  }
-
   // Use a large iteration count to trigger GC
   // The bug typically manifests around iteration 559
   const totalIterations = 2000
@@ -63,13 +56,6 @@ test('async generator should survive garbage collection', async (t) => {
 
 // Test with forced GC at specific points
 test('async generator should handle GC during iteration', async (t) => {
-  if (typeof DelayedCounter === 'undefined') {
-    t.pass(
-      'DelayedCounter is not available (tokio_rt feature not enabled), skipping test',
-    )
-    return
-  }
-
   if (typeof global.gc !== 'function') {
     t.pass('GC not exposed (run with --expose-gc), skipping test')
     return
@@ -92,13 +78,6 @@ test('async generator should handle GC during iteration', async (t) => {
 
 // Test that the instance doesn't get collected while iterator is in use
 test('async generator instance should stay alive during iteration', async (t) => {
-  if (typeof DelayedCounter === 'undefined') {
-    t.pass(
-      'DelayedCounter is not available (tokio_rt feature not enabled), skipping test',
-    )
-    return
-  }
-
   if (typeof global.gc !== 'function') {
     t.pass('GC not exposed (run with --expose-gc), skipping test')
     return

@@ -74,17 +74,13 @@ test('should validate arraybuffer', (t) => {
 })
 
 test('should validate BigInt', (t) => {
-  if (typeof BigInt === 'undefined') {
-    t.pass('BigInt is not supported')
-  } else {
-    const fx = BigInt(1024 * 1024 * 1024 * 1024)
-    t.is(validateBigint(fx), fx)
-    // @ts-expect-error
-    t.throws(() => validateBigint(1), {
-      code: 'InvalidArg',
-      message: 'Expect value to be BigInt, but received Number',
-    })
-  }
+  const fx = BigInt(1024 * 1024 * 1024 * 1024)
+  t.is(validateBigint(fx), fx)
+  // @ts-expect-error
+  t.throws(() => validateBigint(1), {
+    code: 'InvalidArg',
+    message: 'Expect value to be BigInt, but received Number',
+  })
 })
 
 test('should validate buffer', (t) => {
@@ -107,9 +103,6 @@ test('should validate boolean value', (t) => {
 })
 
 test('should validate date', (t) => {
-  if (Number(process.versions.napi) < 5) {
-    return t.pass()
-  }
   const fx = new Date('2016-12-24')
   t.is(validateDate(fx), fx.valueOf())
   t.is(validateDateTime(fx), 1)
