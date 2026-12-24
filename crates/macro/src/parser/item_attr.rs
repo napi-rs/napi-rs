@@ -4,17 +4,9 @@ use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
 use syn::{Attribute, Meta, PatType, Token};
 
-/// This function does a few things:
-/// - parses the tokens for the given argument `p` to find the `#[napi(ts_arg_type = "MyType")]`
-///   attribute and return the manually overridden type.
-/// - If both the `ts_args_type` override and the `ts_arg_type` override are present, bail
-///   since it should only allow one at a time.
-/// - Bails if it finds the `#[napi...]` attribute but it has the wrong data.
-/// - Removes the attribute from the output token stream so this
-///   `pub fn add(u: u32, #[napi(ts_arg_type = "MyType")] f: String)`
-///   `  `turns into
-///   `pub fn add(u: u32, f: String)`
-///   `  `otherwise it won't compile
+/// Takes the type out of `#[napi(ts_arg_type = "MyType")]` on the argument `p`. The attribute
+/// is removed, because a function does not compile with it. Bails if the attribute has the
+/// wrong data, or if the function also has `ts_args_type`: only one of the two can be used.
 pub(super) fn find_ts_arg_type_and_remove_attribute(
   p: &mut PatType,
   ts_args_type: Option<&(&str, Span)>,

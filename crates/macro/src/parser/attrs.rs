@@ -36,7 +36,6 @@ pub struct BindgenAttrs {
 }
 
 // NOTE: borrowed from wasm-bindgen
-// some of them may useless in #[napi] macro
 macro_rules! attrgen {
   ($mac:ident) => {
     $mac! {

@@ -36,12 +36,8 @@ pub trait ToTypeDef {
 /// complex Unicode identifier rules). This approach allows Unicode letters and
 /// maintains backward compatibility.
 pub fn format_js_property_name(js_name: &str) -> String {
-  // Check if first character is a digit
   let starts_with_digit = js_name.chars().next().is_some_and(|c| c.is_ascii_digit());
 
-  // Check for specific characters that are known to be invalid in JS identifiers
-  // We explicitly check for invalid characters rather than trying to enumerate all
-  // valid ones, which allows Unicode letters while catching common problematic chars.
   let has_invalid_chars = js_name.chars().any(|c| {
     matches!(
       c,

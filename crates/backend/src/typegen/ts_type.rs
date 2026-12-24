@@ -239,28 +239,26 @@ fn process_generic_arguments(
       .enumerate()
       .filter_map(|(index, arg)| match arg {
         syn::GenericArgument::Type(generic_ty) => {
-          // Which slot of a callback this argument occupies. This still decides
+          // Which slot of a callback this argument occupies. It decides
           // `()` → `void` versus an empty parameter list, and `arg: T` wrapping.
           let mut is_return_type = false;
           if index == 1 && is_fn_like {
             is_return_type = true;
           }
-          // if Type is Function, first argument is lifetime and second is params, third is return type
-          // so we need to judge is_function_with_lifetime and set is_return_type
-          // if not and just keep the origin's logic
+          // `Function<'a, Args, Return>`: the lifetime is argument 0.
           if is_function_with_lifetime {
             is_return_type = index != 1;
           }
           // Only `OsString` and `PathBuf` change shape between an argument and
           // a return. Other generics, including `Option` nested in `Promise`,
-          // keep the argument form they had before path inputs.
+          // keep the argument form, so that existing declarations do not change.
           if !is_fn_like && parent_is_return && is_os_string_or_path_buf(generic_ty) {
             is_return_type = true;
           }
           let current_path_form = PATH_JS_FORM.with(|form_slot| form_slot.get());
           // A function JavaScript receives from Rust (a return, or inside a
-          // value sent to JavaScript) keeps `string` in both slots, as before
-          // path inputs, so code typed against it still compiles.
+          // value sent to JavaScript) keeps `string` in both slots, so that
+          // code typed against it still compiles.
           let is_output_fn = is_fn_like && path_renders_as_js_string(parent_is_return);
           // A map key is a property name (`K: From<String>`), and `Record`
           // only takes `string | number | symbol` keys.

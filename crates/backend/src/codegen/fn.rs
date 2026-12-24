@@ -35,21 +35,19 @@ impl TryToTokens for NapiFn {
     let receiver_ret_name = Ident::new("_ret", Span::call_site());
     let ret = self.gen_fn_return(&receiver_ret_name)?;
     let register = self.gen_fn_register();
-    // The zero-argument fast path below skips `CallbackInfo` — and the borrow scope
-    // binding — entirely. Such callbacks register no borrows, so there is nothing to
-    // defer; emitting the defer there would reference a binding that does not exist.
+    // The zero-argument fast path below has no `CallbackInfo` and no borrow scope binding,
+    // so the defer must not be emitted there. Such callbacks register no borrows.
     let zero_arg_shortcut = args_len == 0
       && self.fn_self.is_none()
       && self.kind != FnKind::Constructor
       && self.kind != FnKind::Factory
       && !self.is_async;
-    // The scope kind every borrow-collecting path (function call and class accessor) uses.
-    // Async callbacks root eagerly: their scope leaves this thread inside the generated
-    // future's finalize closure. Synchronous callbacks never know whether the value they
-    // return carries queued async work — `Option<AsyncTask>`, a type alias, a tuple member
-    // — so their scope only records the borrowed values and the defer below hands it to
-    // whichever async sink claims it during return conversion; that claim is what creates
-    // the `napi_ref` roots, and a scope nobody claims costs nothing but a TLS push/pop.
+    // An async callback roots its borrowed values at once: its scope leaves this thread
+    // inside the generated future's finalize closure. For a synchronous callback the macro
+    // cannot tell whether the returned value carries queued async work (`Option<AsyncTask>`,
+    // a type alias, a tuple member), so its scope only records the values. The defer below
+    // offers the scope to the async sinks, and the one that claims it during the return
+    // conversion creates the `napi_ref` roots. An unclaimed scope costs a TLS push and pop.
     let create_native_borrow_scope = if self.is_async {
       quote! {
         napi::bindgen_prelude::NativeBorrowScope::new_async()
@@ -59,13 +57,11 @@ impl TryToTokens for NapiFn {
         napi::bindgen_prelude::NativeBorrowScope::new()
       }
     };
-    // Deferred handoff emitted inside the native-call block, between the call producing
-    // `_ret` and the return value's `ToNapiValue` conversion: only the conversion may see
-    // a deferred scope on this thread, so an async sink (`Env::spawn_future`, a nested
-    // `AsyncBlockBuilder::build`, a reentrant `#[napi]` conversion) invoked inside the
-    // callback body can never claim a scope that is not theirs. The guard releases the
-    // scope if the conversion doesn't (an `Err` return, a throw, or a panic unwinding
-    // out of the callback).
+    // Emitted between the call that produces `_ret` and the conversion of `_ret`. Only the
+    // conversion may see the deferred scope: an async sink that runs inside the callback body
+    // (`Env::spawn_future`, a nested `AsyncBlockBuilder::build`, a reentrant `#[napi]`
+    // conversion) would claim a scope that is not its own. The guard releases the scope when
+    // the conversion does not (an `Err` return, a throw, or a panic out of the callback).
     let defer_native_borrow_scope = if !zero_arg_shortcut {
       quote! {
         let _napi_deferred_scope_guard =
@@ -277,12 +273,9 @@ impl TryToTokens for NapiFn {
     let function_call_inner = quote! {
       napi::bindgen_prelude::CallbackInfo::<#args_len>::new(env, cb, None, #use_after_async).and_then(|#[allow(unused_mut)] mut cb| {
           let __wrapped_env = napi::bindgen_prelude::Env::from(env);
-          // The scope collects the receiver/argument borrow guards; it is declared before the
-          // native call and, for synchronous callbacks, dropped at the end of this block, so the
-          // guards stay held across the native call INCLUDING return-value conversion. That
-          // property is the memory-safety invariant: a reentrant `&mut self` call during
-          // return-value conversion must conflict instead of freeing memory the conversion still
-          // reads. Async callbacks move the scope into their terminal finalize callback instead.
+          // Dropped at the end of this block, after the return-value conversion, for memory
+          // safety: see the accessor path above. An async callback moves the scope into its
+          // terminal finalize callback instead.
           let mut _napi_native_borrow_scope = #create_native_borrow_scope;
           #sync_receiver_anchor
           #(#arg_conversions)*

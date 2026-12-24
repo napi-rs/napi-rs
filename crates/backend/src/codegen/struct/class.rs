@@ -2,13 +2,11 @@ use proc_macro2::{Ident, Literal, TokenStream};
 
 use crate::{NapiClass, NapiStruct};
 
-// Generate trait implementations for given Struct.
+// The trait implementations of a class.
 //
-// `js_name` is the class's registered JS name (`#[napi(js_name = "...")]`, or the
-// Rust ident when not overridden). It is the key constructors are registered under,
-// so it must be the `get_class_constructor_in_env` lookup key in `validate()` below. `name`
-// stays the Rust ident and is used only for cosmetic identifiers (`type_name()`,
-// error text, the content-derived type tag), which are not registry lookups.
+// `js_name` is the key its constructor is registered under, so `validate()` must look
+// the constructor up by it. `name`, the Rust ident, is for the rest: `type_name()`,
+// error text and the type tag.
 pub(super) fn gen_napi_value_map_impl(
   name: &Ident,
   js_name: &str,
@@ -18,40 +16,22 @@ pub(super) fn gen_napi_value_map_impl(
   copy: bool,
 ) -> TokenStream {
   let name_str = name.to_string();
-  // The per-class type tag is content-derived from the class's identity string
-  // (see the `impl TypeTag` body below). By default that string is
-  // `crate@version::module_path::ClassName`. When the class opts in with
-  // `#[napi(type_tag = "SALT")]`, the user's `SALT` REPLACES the
-  // `crate@version` component (module_path + ClassName still apply), giving a
-  // crate-unique salt so the tag cannot collide with an unrelated addon that
-  // happens to share the same crate name@version + module path + class name.
-  // Either way the derivation is a compile-time constant, so the tag stays
-  // stable across process reload / dual-load, while staying per-class unique
-  // because Rust forbids duplicate `module_path::ident` — so two *distinct*
-  // Rust classes always get distinct tags even when they share
-  // `js_name`/namespace/crate/version. The body does not name the class type,
-  // so no `'static`/lifetime form of `#name` is needed for the tag.
+  // The type tag is derived from `crate@version::module_path::ClassName`. This is a
+  // compile-time constant, so the tag is the same when the addon is loaded again, and
+  // Rust forbids a duplicate `module_path::ident`, so no two classes of a crate share
+  // one. `#[napi(type_tag = "SALT")]` replaces `crate@version`, for a class that could
+  // collide with an unrelated addon of the same crate name, version, module and class.
   let type_tag_body = match type_tag {
     Some(salt) => {
       let salt_lit = Literal::string(salt);
       quote! {
-        // Crate-unique salt override via `#[napi(type_tag = "...")]`: `SALT`
-        // replaces the default `crate@version` identity component, giving
-        // crate-level global uniqueness, while `module_path!()::ClassName`
-        // still disambiguates classes so two distinct classes in the same
-        // crate can never share a tag. Compile-time-constant, so the tag is
-        // stable across reload / dual-load.
         napi::bindgen_prelude::type_tag_from_ident(concat!(
           #salt_lit, "::", module_path!(), "::", #name_str
         ))
       }
     }
     None => quote! {
-      // Content-derived, per-class-unique class identity. `env!`/`module_path!`
-      // expand at the CONSUMER crate/module expansion site, so the tag encodes
-      // the class's real owning crate@version and module path. Stable across
-      // reload / dual-load; distinct classes differ because Rust forbids
-      // duplicate `module_path::ident`.
+      // `env!` and `module_path!` expand in the crate and module that own the class.
       napi::bindgen_prelude::type_tag_from_ident(concat!(
         env!("CARGO_PKG_NAME"), "@", env!("CARGO_PKG_VERSION"),
         "::", module_path!(), "::", #name_str
@@ -396,11 +376,8 @@ impl NapiStruct {
     if !class.implement_async_iterator {
       return quote! {};
     }
-    // Note: `create_async_iterator` is NOT unsafe, unlike `create_iterator`.
-    // `create_iterator` is unsafe because `ScopedGenerator<'a>` has a lifetime parameter,
-    // requiring the caller to uphold lifetime invariants. `create_async_iterator` uses
-    // `AsyncGenerator` whose Future must be `Send + 'static`, so all data is owned and
-    // no lifetime invariants need to be upheld by the caller.
+    // Not unsafe, unlike `create_iterator`: the futures of an `AsyncGenerator` are
+    // `Send + 'static`, while the caller must uphold the lifetime of a `ScopedGenerator<'a>`.
     quote! {
       napi::__private::create_async_iterator::<#name>(env, instance_value, wrapped_value);
     }
