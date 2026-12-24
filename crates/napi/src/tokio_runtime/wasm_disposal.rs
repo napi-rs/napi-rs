@@ -105,7 +105,7 @@ pub(super) fn wasm_env_disposing() -> bool {
 ///
 /// Parking the callback and invoking it on the JavaScript thread while the barrier is still
 /// raised turns that queued settle into a synchronous one
-/// (`js_values::deferred::settles_synchronously`), which is exactly how the threadless
+/// (`js_values::deferred::wasm_barrier::settles_synchronously`), which is exactly how the threadless
 /// `wasm32-wasip1` artifact has always behaved.
 ///
 /// Moving the callback across threads is sound by its own bound:
