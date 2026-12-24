@@ -5,6 +5,10 @@ mod state;
 
 pub(super) use state::*;
 
+const STOPPED_ERROR: &str = "the async runtime is stopped; call start before submitting work";
+const RESTART_REJECTED_DROP_ERROR: &str =
+  "cannot restart the async runtime while a rejected submission is being destroyed";
+
 thread_local! {
   static IN_REJECTED_SUBMISSION_DROP: std::cell::Cell<usize> =
     const { std::cell::Cell::new(0) };
@@ -191,9 +195,7 @@ impl RuntimeController {
       | RuntimeLifecycle::Stopping(_)
       | RuntimeLifecycle::StoppingWithoutBackend(_)
       | RuntimeLifecycle::Stopped => {
-        return Err(RuntimeConfigError(
-          "the async runtime is stopped; call start before submitting work".to_string(),
-        ));
+        return Err(RuntimeConfigError(STOPPED_ERROR.to_string()));
       }
       RuntimeLifecycle::Initial => {}
     }
@@ -258,6 +260,29 @@ impl RuntimeController {
     Some((Arc::clone(backend), registration))
   }
 
+  /// The locked path behind [`Self::fast_register`]: start or reuse the backend
+  /// and register with its generation. An `Err` has already counted the
+  /// rejection, so the caller owes a [`RejectedSubmissionGuard`]; it still owns
+  /// the submission, which must never be dropped under the `state` lock.
+  fn register_locked<R>(
+    &self,
+    register: impl FnOnce(&Arc<GenerationWork>) -> Option<R>,
+  ) -> Result<(RuntimeBackend, R), (RuntimeConfigError, Option<u64>)> {
+    let mut state = self.state.lock_unpoisoned();
+    let backend = match self.backend_locked(&mut state) {
+      Ok(backend) => backend,
+      Err(error) => {
+        let generation = Self::begin_rejected_drop(&mut state);
+        return Err((error, generation));
+      }
+    };
+    let Some(registration) = register(&backend.work) else {
+      let generation = Self::begin_rejected_drop(&mut state);
+      return Err((RuntimeConfigError(STOPPED_ERROR.to_string()), generation));
+    };
+    Ok((backend, registration))
+  }
+
   fn try_spawn_tracked<F>(
     &self,
     future: F,
@@ -280,26 +305,9 @@ impl RuntimeController {
       ));
     }
 
-    let (backend, registration) = {
-      let mut state = self.state.lock_unpoisoned();
-      let backend = match self.backend_locked(&mut state) {
-        Ok(backend) => backend,
-        Err(error) => {
-          let generation = Self::begin_rejected_drop(&mut state);
-          return Err((error, future, generation));
-        }
-      };
-      let Some(registration) = backend.work.try_register_async() else {
-        let generation = Self::begin_rejected_drop(&mut state);
-        return Err((
-          RuntimeConfigError(
-            "the async runtime is stopped; call start before submitting work".to_string(),
-          ),
-          future,
-          generation,
-        ));
-      };
-      (backend, registration)
+    let (backend, registration) = match self.register_locked(|w| w.try_register_async()) {
+      Ok(registered) => registered,
+      Err((error, generation)) => return Err((error, future, generation)),
     };
     #[cfg(test)]
     run_after_async_work_registration_test_hook();
@@ -309,6 +317,23 @@ impl RuntimeController {
       future,
       registration,
     ))
+  }
+
+  /// Destroys a rejected submission on the caller's stack and returns a handle
+  /// that is ready with `error`.
+  fn reject_submission<S, T>(
+    &self,
+    error: RuntimeConfigError,
+    submission: S,
+    generation: Option<u64>,
+  ) -> JoinHandle<T> {
+    let _rejection = RejectedSubmissionGuard { controller: self };
+    let _drop_context = RejectedSubmissionDropContext::enter();
+    let _generation = generation.map(RuntimeGenerationGuard::enter);
+    let _ = catch_unwind_contained(|| drop(submission));
+    JoinHandle(JoinHandleInner::Ready(Some(Err(JoinError {
+      message: error.to_string(),
+    }))))
   }
 
   pub(super) fn try_spawn<F>(
@@ -335,15 +360,7 @@ impl RuntimeController {
   {
     match self.try_spawn_tracked(future) {
       Ok(handle) => handle,
-      Err((error, future, generation)) => {
-        let _rejection = RejectedSubmissionGuard { controller: self };
-        let _drop_context = RejectedSubmissionDropContext::enter();
-        let _generation = generation.map(RuntimeGenerationGuard::enter);
-        let _ = catch_unwind_contained(|| drop(future));
-        JoinHandle(JoinHandleInner::Ready(Some(Err(JoinError {
-          message: error.to_string(),
-        }))))
-      }
+      Err((error, future, generation)) => self.reject_submission(error, future, generation),
     }
   }
 
@@ -377,26 +394,9 @@ impl RuntimeController {
       return Ok(backend.spawn_registered_blocking(function, registration));
     }
 
-    let (backend, registration) = {
-      let mut state = self.state.lock_unpoisoned();
-      let backend = match self.backend_locked(&mut state) {
-        Ok(backend) => backend,
-        Err(error) => {
-          let generation = Self::begin_rejected_drop(&mut state);
-          return Err((error, function, generation));
-        }
-      };
-      let Some(registration) = backend.work.try_register_work() else {
-        let generation = Self::begin_rejected_drop(&mut state);
-        return Err((
-          RuntimeConfigError(
-            "the async runtime is stopped; call start before submitting work".to_string(),
-          ),
-          function,
-          generation,
-        ));
-      };
-      (backend, registration)
+    let (backend, registration) = match self.register_locked(|w| w.try_register_work()) {
+      Ok(registered) => registered,
+      Err((error, generation)) => return Err((error, function, generation)),
     };
     #[cfg(test)]
     run_after_blocking_work_registration_test_hook();
@@ -427,15 +427,7 @@ impl RuntimeController {
   {
     match self.try_spawn_blocking_tracked(function) {
       Ok(handle) => handle,
-      Err((error, function, generation)) => {
-        let _rejection = RejectedSubmissionGuard { controller: self };
-        let _drop_context = RejectedSubmissionDropContext::enter();
-        let _generation = generation.map(RuntimeGenerationGuard::enter);
-        let _ = catch_unwind_contained(|| drop(function));
-        JoinHandle(JoinHandleInner::Ready(Some(Err(JoinError {
-          message: error.to_string(),
-        }))))
-      }
+      Err((error, function, generation)) => self.reject_submission(error, function, generation),
     }
   }
 
@@ -449,24 +441,7 @@ impl RuntimeController {
   pub(super) fn try_block_on_scope(
     &self,
   ) -> Result<(RuntimeBackend, GenerationWorkGuard), (RuntimeConfigError, Option<u64>)> {
-    let mut state = self.state.lock_unpoisoned();
-    let backend = match self.backend_locked(&mut state) {
-      Ok(backend) => backend,
-      Err(error) => {
-        let generation = Self::begin_rejected_drop(&mut state);
-        return Err((error, generation));
-      }
-    };
-    let Some(registration) = backend.work.try_register_work() else {
-      let generation = Self::begin_rejected_drop(&mut state);
-      return Err((
-        RuntimeConfigError(
-          "the async runtime is stopped; call start before submitting work".to_string(),
-        ),
-        generation,
-      ));
-    };
-    Ok((backend, registration))
+    self.register_locked(|w| w.try_register_work())
   }
 
   pub(super) fn try_block_on(
@@ -533,10 +508,7 @@ impl RuntimeController {
         }
         RuntimeLifecycle::StoppingWithoutBackend(_) => {
           if RejectedSubmissionDropContext::is_current() {
-            return Err(RuntimeConfigError(
-              "cannot restart the async runtime while a rejected submission is being destroyed"
-                .to_string(),
-            ));
+            return Err(RuntimeConfigError(RESTART_REJECTED_DROP_ERROR.to_string()));
           }
           state = self
             .lifecycle_changed
@@ -553,10 +525,7 @@ impl RuntimeController {
             break;
           }
           if RejectedSubmissionDropContext::is_current() {
-            return Err(RuntimeConfigError(
-              "cannot restart the async runtime while a rejected submission is being destroyed"
-                .to_string(),
-            ));
+            return Err(RuntimeConfigError(RESTART_REJECTED_DROP_ERROR.to_string()));
           }
           state = self
             .lifecycle_changed
@@ -603,34 +572,16 @@ impl RuntimeController {
   }
 
   pub(super) fn cancel_current_thread_dispatch(&self, failure: CurrentThreadTaskDispatchFailure) {
-    let executor = {
-      let state = self.state.lock_unpoisoned();
-      let RuntimeLifecycle::Running(backend) = &state.lifecycle else {
-        return;
-      };
-      match &backend.executor {
-        RuntimeExecutor::CurrentThread(executor) => Arc::clone(executor),
-        #[cfg(napi_runtime_os_threads)]
-        RuntimeExecutor::MultiThread(_) => return,
-      }
-    };
-    executor.cancel_host_dispatch(failure);
+    if let Some(executor) = self.running_current_thread_executor() {
+      executor.cancel_host_dispatch(failure);
+    }
   }
 
   #[cfg(test)]
   pub(super) fn cancel_current_thread_dispatch_for_test(&self, dispatch: u64) {
-    let executor = {
-      let state = self.state.lock_unpoisoned();
-      let RuntimeLifecycle::Running(backend) = &state.lifecycle else {
-        return;
-      };
-      match &backend.executor {
-        RuntimeExecutor::CurrentThread(executor) => Arc::clone(executor),
-        #[cfg(napi_runtime_os_threads)]
-        RuntimeExecutor::MultiThread(_) => return,
-      }
-    };
-    executor.cancel_host_dispatch_for_test(dispatch);
+    if let Some(executor) = self.running_current_thread_executor() {
+      executor.cancel_host_dispatch_for_test(dispatch);
+    }
   }
 
   pub(super) fn drive_current_thread_tasks(

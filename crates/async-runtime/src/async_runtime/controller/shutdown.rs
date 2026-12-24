@@ -1,5 +1,10 @@
 use super::*;
 
+const STOPPING_WAIT_ERROR: &str =
+  "cannot wait for async runtime shutdown from work in the generation being stopped";
+const REJECTED_DROP_ERROR: &str =
+  "cannot shut down the async runtime while a rejected submission is being destroyed";
+
 impl RuntimeController {
   /// Phase 1 of the two-phase shutdown: publish `Stopping`, close admission,
   /// abort registered tasks, drop queued work, drain-fire timers and wake
@@ -66,10 +71,7 @@ impl RuntimeController {
           // can never drive the shutdown of the state it is blocking.
           ShutdownDrain::ZeroBackend(_) => {
             if RejectedSubmissionDropContext::is_current() {
-              return Err(RuntimeConfigError(
-                "cannot shut down the async runtime while a rejected submission is being destroyed"
-                  .to_string(),
-              ));
+              return Err(RuntimeConfigError(REJECTED_DROP_ERROR.to_string()));
             }
             return Ok(state.rejected_drops != 0);
           }
@@ -92,10 +94,7 @@ impl RuntimeController {
         match &state.lifecycle {
           RuntimeLifecycle::Initial => {
             if state.rejected_drops != 0 && RejectedSubmissionDropContext::is_current() {
-              return Err(RuntimeConfigError(
-                "cannot shut down the async runtime while a rejected submission is being destroyed"
-                  .to_string(),
-              ));
+              return Err(RuntimeConfigError(REJECTED_DROP_ERROR.to_string()));
             }
             let target = ZeroBackendShutdownTarget::StoppedBeforeFirstUse;
             state.lifecycle = RuntimeLifecycle::StoppingWithoutBackend(target);
@@ -147,10 +146,7 @@ impl RuntimeController {
           }
           RuntimeLifecycle::Stopping(identity) => {
             if identity.is_current() {
-              return Err(RuntimeConfigError(
-                "cannot wait for async runtime shutdown from work in the generation being stopped"
-                  .to_string(),
-              ));
+              return Err(RuntimeConfigError(STOPPING_WAIT_ERROR.to_string()));
             }
             state = self
               .lifecycle_changed
@@ -159,10 +155,7 @@ impl RuntimeController {
           }
           RuntimeLifecycle::StoppingWithoutBackend(_) => {
             if RejectedSubmissionDropContext::is_current() {
-              return Err(RuntimeConfigError(
-                "cannot shut down the async runtime while a rejected submission is being destroyed"
-                  .to_string(),
-              ));
+              return Err(RuntimeConfigError(REJECTED_DROP_ERROR.to_string()));
             }
             state = self
               .lifecycle_changed
@@ -175,10 +168,7 @@ impl RuntimeController {
               return Ok(false);
             }
             if RejectedSubmissionDropContext::is_current() {
-              return Err(RuntimeConfigError(
-                "cannot shut down the async runtime while a rejected submission is being destroyed"
-                  .to_string(),
-              ));
+              return Err(RuntimeConfigError(REJECTED_DROP_ERROR.to_string()));
             }
             let target = if matches!(&state.lifecycle, RuntimeLifecycle::StoppedBeforeFirstUse) {
               ZeroBackendShutdownTarget::StoppedBeforeFirstUse
@@ -292,10 +282,6 @@ impl RuntimeController {
   /// `crate::sync`.
   pub(in crate::async_runtime) fn finish_shutdown(&self) -> Result<(), RuntimeConfigError> {
     let _bounded_waits = BoundedWaits::enter();
-    const STOPPING_WAIT_ERROR: &str =
-      "cannot wait for async runtime shutdown from work in the generation being stopped";
-    const REJECTED_DROP_ERROR: &str =
-      "cannot shut down the async runtime while a rejected submission is being destroyed";
     const NO_PHASE_ERROR: &str =
       "the async runtime shutdown was not started; call begin_shutdown before finish_shutdown";
 
