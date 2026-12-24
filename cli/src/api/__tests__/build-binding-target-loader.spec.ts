@@ -569,7 +569,7 @@ test('a fallback swapped in front of the load-failure check reports the flavor i
     const named = importBindingTargetInChild(join(projectDir, 'index.js'))
     t.is(named.status, 0, `${shape}: ${named.stdout}\n${named.stderr}`)
     t.is(named.stdout.trim(), JSON.stringify(flavor), shape)
-    // the ESM root never stamps: before the fix it reported 'native' silently
+    // the ESM root never stamps, so a wrong 'native' here raises no error
     const esm = importBindingTargetInChild(join(projectDir, 'index.mjs'))
     t.is(esm.status, 0, `${shape}: ${esm.stdout}\n${esm.stderr}`)
     t.is(esm.stdout.trim(), JSON.stringify(flavor), shape)

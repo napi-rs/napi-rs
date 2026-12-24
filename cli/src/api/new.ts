@@ -37,8 +37,6 @@ import { createWasiBrowserEntry } from './build/wasi-outputs.js'
 import { renameProject } from './rename.js'
 import { createCjsBinding } from './templates/index.js'
 
-// Template imports removed as we're now using external templates
-
 const debug = debugFactory('new')
 
 type NewOptions = Required<RawNewOptions>
@@ -587,7 +585,7 @@ async function filterTargetsInGithubActions(
       jobsToRemove.push('test-linux-binding')
     }
   } else {
-    // Filter the matrix configurations in the test-linux-x64-gnu-binding job
+    // Filter the matrix configurations in the test-linux-binding job
     if (yaml?.jobs?.['test-linux-binding']?.strategy?.matrix?.target) {
       yaml.jobs['test-linux-binding'].strategy.matrix.target = yaml.jobs[
         'test-linux-binding'
