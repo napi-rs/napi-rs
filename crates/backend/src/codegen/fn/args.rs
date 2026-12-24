@@ -259,9 +259,7 @@ impl NapiFn {
           quote! { __napi_phantom_from_napi_mut_ref() },
         ))
       }
-      syn::Type::Reference(syn::TypeReference {
-        mutability, elem, ..
-      }) => {
+      syn::Type::Reference(syn::TypeReference { elem, .. }) => {
         if let syn::Type::Slice(slice) = &*elem {
           if let syn::Type::Path(ele) = &*slice.elem {
             if let Some(syn::PathSegment { ident, .. }) = ele.path.segments.first() {
@@ -281,50 +279,33 @@ impl NapiFn {
             }
           }
         }
-        let q = if mutability.is_some() {
-          quote! {
-            let #arg_name = {
-              #type_check
-              <#elem as napi::bindgen_prelude::FromNapiMutRef>::from_napi_mut_ref(env, cb.get_arg(#index))?
+        // `qself: None` keeps qualified-self paths like `&<T as Trait>::Env`
+        // on the normal `FromNapiRef` extraction path, matching typegen.
+        if let syn::Type::Path(syn::TypePath {
+          qself: None, path, ..
+        }) = &*elem
+        {
+          if let Some(syn::PathSegment { ident, .. }) = path.segments.last() {
+            if ident == "Env" {
+              return Ok((quote! {}, NapiArgType::Env, quote! { &__wrapped_env }));
+            } else if ident == "str" {
+              bail_span!(
+                elem,
+                "JavaScript String is primitive and cannot be passed by reference"
+              );
             }
           }
-        } else {
-          // `qself: None` keeps qualified-self paths like `&<T as Trait>::Env`
-          // on the normal `FromNapiRef` extraction path, matching typegen.
-          if let syn::Type::Path(syn::TypePath {
-            qself: None, path, ..
-          }) = &*elem
-          {
-            if let Some(syn::PathSegment { ident, .. }) = path.segments.last() {
-              if ident == "Env" {
-                return Ok((quote! {}, NapiArgType::Env, quote! { &__wrapped_env }));
-              } else if ident == "str" {
-                bail_span!(
-                  elem,
-                  "JavaScript String is primitive and cannot be passed by reference"
-                );
-              }
-            }
-          }
-          quote! {
-            let #arg_name = {
-              #type_check
-              <#elem as napi::bindgen_prelude::FromNapiRef>::from_napi_ref(env, cb.get_arg(#index))?
-            };
-          }
+        }
+        let q = quote! {
+          let #arg_name = {
+            #type_check
+            <#elem as napi::bindgen_prelude::FromNapiRef>::from_napi_ref(env, cb.get_arg(#index))?
+          };
         };
         Ok((
           q,
-          if mutability.is_some() {
-            NapiArgType::MutRef
-          } else {
-            NapiArgType::Ref
-          },
-          if mutability.is_some() {
-            quote! { __napi_phantom_from_napi_mut_ref() }
-          } else {
-            quote! { __napi_phantom_from_napi_ref() }
-          },
+          NapiArgType::Ref,
+          quote! { __napi_phantom_from_napi_ref() },
         ))
       }
       _ => {
