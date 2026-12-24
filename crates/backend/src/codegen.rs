@@ -1,4 +1,4 @@
-use proc_macro2::{Ident, Span, TokenStream};
+use proc_macro2::{Ident, Literal, Span, TokenStream};
 
 use crate::BindgenResult;
 
@@ -54,4 +54,37 @@ fn js_mod_to_token_stream(js_mod: Option<&String>) -> TokenStream {
       quote! { Some(#i) }
     })
     .unwrap_or_else(|| quote! { None })
+}
+
+fn gen_field_name_c_string(field_js_name: &str) -> TokenStream {
+  if field_js_name.contains('\0') {
+    return quote! {
+      compile_error!("napi object field names and structured enum discriminants cannot contain NUL bytes")
+    };
+  }
+
+  let field_js_name_lit = Literal::string(&format!("{field_js_name}\0"));
+  quote! {
+    std::ffi::CStr::from_bytes_with_nul_unchecked(#field_js_name_lit.as_bytes()).as_ptr()
+  }
+}
+
+fn gen_named_property_descriptor(
+  field_name_c_string: &TokenStream,
+  value_var: &Ident,
+) -> TokenStream {
+  quote! {
+    napi::bindgen_prelude::sys::napi_property_descriptor {
+      utf8name: #field_name_c_string,
+      name: std::ptr::null_mut(),
+      method: None,
+      getter: None,
+      setter: None,
+      value: #value_var,
+      attributes: napi::bindgen_prelude::sys::PropertyAttributes::writable
+        | napi::bindgen_prelude::sys::PropertyAttributes::enumerable
+        | napi::bindgen_prelude::sys::PropertyAttributes::configurable,
+      data: std::ptr::null_mut(),
+    }
+  }
 }

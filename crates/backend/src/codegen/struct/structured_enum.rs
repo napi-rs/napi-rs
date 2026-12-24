@@ -1,9 +1,11 @@
 use proc_macro2::{Ident, Span, TokenStream};
 
-use super::object_fields::{
-  gen_field_name_c_string, gen_named_property_descriptor, ObjectFieldsCodegen,
+use super::object_fields::ObjectFieldsCodegen;
+use crate::{
+  codegen::{gen_field_name_c_string, gen_named_property_descriptor},
+  util::to_case,
+  NapiStruct, NapiStructuredEnum,
 };
-use crate::{util::to_case, NapiStruct, NapiStructuredEnum};
 
 impl NapiStruct {
   pub(super) fn gen_to_napi_value_structured_enum_impl(

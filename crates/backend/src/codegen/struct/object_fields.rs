@@ -1,7 +1,10 @@
-use proc_macro2::{Ident, Literal, Span, TokenStream};
+use proc_macro2::{Ident, Span, TokenStream};
 
 use super::remove_lifetime_in_type;
-use crate::{NapiStruct, NapiStructField};
+use crate::{
+  codegen::{gen_field_name_c_string, gen_named_property_descriptor},
+  NapiStruct, NapiStructField,
+};
 
 pub(super) fn is_option_type(ty: &syn::Type) -> bool {
   if let syn::Type::Path(syn::TypePath {
@@ -12,39 +15,6 @@ pub(super) fn is_option_type(ty: &syn::Type) -> bool {
     matches!(segments.last(), Some(last_path) if last_path.ident == "Option")
   } else {
     false
-  }
-}
-
-pub(super) fn gen_field_name_c_string(field_js_name: &str) -> TokenStream {
-  if field_js_name.contains('\0') {
-    return quote! {
-      compile_error!("napi object field names and structured enum discriminants cannot contain NUL bytes")
-    };
-  }
-
-  let field_js_name_lit = Literal::string(&format!("{field_js_name}\0"));
-  quote! {
-    std::ffi::CStr::from_bytes_with_nul_unchecked(#field_js_name_lit.as_bytes()).as_ptr()
-  }
-}
-
-pub(super) fn gen_named_property_descriptor(
-  field_name_c_string: &TokenStream,
-  value_var: &Ident,
-) -> TokenStream {
-  quote! {
-    napi::bindgen_prelude::sys::napi_property_descriptor {
-      utf8name: #field_name_c_string,
-      name: std::ptr::null_mut(),
-      method: None,
-      getter: None,
-      setter: None,
-      value: #value_var,
-      attributes: napi::bindgen_prelude::sys::PropertyAttributes::writable
-        | napi::bindgen_prelude::sys::PropertyAttributes::enumerable
-        | napi::bindgen_prelude::sys::PropertyAttributes::configurable,
-      data: std::ptr::null_mut(),
-    }
   }
 }
 
