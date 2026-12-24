@@ -10,11 +10,8 @@ use super::*;
 fn multi_thread_timer_registration_holds_deadlock_admission_until_heap_publication() {
   use std::sync::mpsc;
 
-  let executor = multi_thread_executor(
-    1,
-    Some(Duration::from_secs(1)),
-    "timer-registration-admission",
-  );
+  let executor =
+    park_deadline_executor("timer-registration-admission", 1, 1, Duration::from_secs(1));
   let (entered_tx, entered_rx) = mpsc::channel();
   let (release_tx, release_rx) = mpsc::channel();
   let registration_executor = Arc::clone(&executor);
@@ -106,7 +103,7 @@ fn insert_timer_for_fire_admission_test(
 fn assert_timer_fire_path_holds_deadlock_admission(path: TimerFireAdmissionPath) {
   use std::sync::mpsc;
 
-  let executor = multi_thread_executor(1, Some(Duration::from_secs(1)), "timer-fire-admission");
+  let executor = park_deadline_executor("timer-fire-admission", 1, 1, Duration::from_secs(1));
   let (runnable, task) = async_task::spawn(async {}, |_| {});
   task.detach();
   let (entered_tx, entered_rx) = mpsc::channel();
@@ -199,7 +196,7 @@ fn multi_thread_sleep_fires_from_foreign_block_on() {
 
   let (done_tx, done_rx) = mpsc::channel();
   let runner = std::thread::spawn(move || {
-    let executor = multi_thread_executor(2, None, "timer-foreign");
+    let executor = multi_thread_executor("timer-foreign", 2, 2);
     let started = Instant::now();
     let mut future = std::pin::pin!(async {
       heap_sleep(&executor, Instant::now() + Duration::from_millis(80)).await;
@@ -228,7 +225,7 @@ fn pending_timer_does_not_reduce_single_worker_scheduler_capacity() {
 
   let (done_tx, done_rx) = mpsc::channel();
   let runner = std::thread::spawn(move || {
-    let executor = multi_thread_executor(1, None, "timer-drainer");
+    let executor = multi_thread_executor("timer-drainer", 1, 1);
 
     // Arm a long timer through a real spawned task so the sole worker
     // returns to rayon afterwards (the watch-idle Debouncing shape).
@@ -293,7 +290,7 @@ fn pending_timer_does_not_reduce_single_worker_scheduler_capacity() {
 
 #[test]
 fn multi_thread_timekeeper_starts_only_after_a_timer_is_polled() {
-  let executor = multi_thread_executor(2, None, "timer-lazy-start");
+  let executor = multi_thread_executor("timer-lazy-start", 2, 2);
   assert!(
     executor.timers.thread.lock().unwrap().is_none(),
     "constructing a runtime without timers must not create an extra OS thread"
@@ -317,7 +314,7 @@ fn multi_thread_timekeeper_starts_only_after_a_timer_is_polled() {
 fn closed_timer_heap_does_not_wait_for_the_thread_handle_mutex() {
   use std::sync::mpsc;
 
-  let executor = multi_thread_executor(1, None, "timer-closed-start");
+  let executor = multi_thread_executor("timer-closed-start", 1, 1);
   executor.shutdown_timers();
   let handle_guard = executor.timers.thread.lock().unwrap();
   let ensure_executor = Arc::clone(&executor);
@@ -340,7 +337,7 @@ fn closed_timer_heap_does_not_wait_for_the_thread_handle_mutex() {
 fn cancelling_non_earliest_timers_keeps_the_deadline_heap_bounded() {
   const TIMERS: u64 = 4096;
 
-  let executor = multi_thread_executor(1, None, "timer-indexed-cancel");
+  let executor = multi_thread_executor("timer-indexed-cancel", 1, 1);
   let base = Instant::now() + Duration::from_secs(3600);
   for id in 0..TIMERS {
     executor.register_timer(
@@ -381,7 +378,7 @@ fn cancelling_non_earliest_timers_keeps_the_deadline_heap_bounded() {
 #[cfg(all(napi_runtime_os_threads, panic = "unwind"))]
 #[test]
 fn timer_registration_is_transactional_when_timekeeper_start_fails() {
-  let executor = multi_thread_executor(2, None, "timer-start-failure");
+  let executor = multi_thread_executor("timer-start-failure", 2, 2);
   executor
     .timers
     .fail_next_start
@@ -462,7 +459,7 @@ fn timer_registration_is_transactional_when_timekeeper_start_fails() {
 fn pending_timer_preserves_every_configured_rayon_worker() {
   use std::sync::mpsc;
 
-  let executor = multi_thread_executor(2, None, "timer-rayon-capacity");
+  let executor = multi_thread_executor("timer-rayon-capacity", 2, 2);
   let waker = futures::task::noop_waker();
   let mut cx = Context::from_waker(&waker);
   let mut sleep = heap_sleep(&executor, Instant::now() + Duration::from_secs(60));
@@ -528,7 +525,7 @@ fn timekeeper_never_enters_a_blocking_closure() {
     time::Duration,
   };
 
-  let executor = multi_thread_executor(1, None, "timer-blocking-isolation");
+  let executor = multi_thread_executor("timer-blocking-isolation", 1, 1);
   let wake_count = Arc::new(CountingWake(AtomicUsize::new(0)));
   let waker = Waker::from(Arc::clone(&wake_count));
   let mut cx = Context::from_waker(&waker);
@@ -584,16 +581,7 @@ fn nested_block_on_services_timer_wake_while_other_worker_is_blocked() {
     }
   }
 
-  let options = RuntimeOptions {
-    flavor: RuntimeFlavor::MultiThread,
-    worker_threads: 2,
-    max_blocking_tasks: 1,
-    thread_name_prefix: "nested-timer-wake".to_string(),
-    park_deadline: None,
-    drain_linger: DEFAULT_DRAIN_LINGER,
-  };
-  let executor =
-    Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+  let executor = multi_thread_executor("nested-timer-wake", 2, 1);
 
   let timer_exec = Arc::clone(&executor);
   let (timer_tx, timer_rx) = mpsc::channel();
@@ -670,7 +658,7 @@ fn multi_thread_rearming_to_earlier_deadline_rewakes_timekeeper() {
 
   let (done_tx, done_rx) = mpsc::channel();
   let runner = std::thread::spawn(move || {
-    let executor = multi_thread_executor(2, None, "timer-rearm");
+    let executor = multi_thread_executor("timer-rearm", 2, 2);
 
     let long_exec = Arc::clone(&executor);
     let long_done = Arc::new(AtomicBool::new(false));
@@ -726,7 +714,7 @@ fn multi_thread_rearming_to_earlier_deadline_rewakes_timekeeper() {
 fn multi_thread_sleep_cancels_registration_on_drop() {
   // `tokio::select!` losing-arm semantics: dropping the Sleep must retire
   // its heap registration (no waker fired later, heap drains empty).
-  let executor = multi_thread_executor(1, None, "timer-cancel");
+  let executor = multi_thread_executor("timer-cancel", 1, 1);
   let wake_count = Arc::new(CountingWake(AtomicUsize::new(0)));
   let waker = Waker::from(Arc::clone(&wake_count));
   let mut cx = Context::from_waker(&waker);
@@ -766,7 +754,7 @@ fn multi_thread_sleep_cancels_registration_on_drop() {
 
 #[test]
 fn cancelling_last_timer_rearms_timekeeper_to_idle_immediately() {
-  let executor = multi_thread_executor(2, None, "timer-cancel-retire");
+  let executor = multi_thread_executor("timer-cancel-retire", 2, 2);
   let waker = futures::task::noop_waker();
   let mut cx = Context::from_waker(&waker);
   let mut sleep = heap_sleep(&executor, Instant::now() + Duration::from_secs(60));
@@ -823,7 +811,7 @@ fn timer_waker_replacement_drops_outside_heap_lock() {
 
   let (done_tx, done_rx) = mpsc::channel();
   let runner = std::thread::spawn(move || {
-    let executor = multi_thread_executor(1, None, "timer-waker-drop-lock");
+    let executor = multi_thread_executor("timer-waker-drop-lock", 1, 1);
     let deadline = Instant::now() + Duration::from_secs(120);
     let mut other = heap_sleep(&executor, deadline);
     let noop = futures::task::noop_waker();
@@ -884,7 +872,7 @@ fn timer_thread_can_drop_the_final_executor_arc_from_a_waker() {
     }
   }
 
-  let executor = multi_thread_executor(1, None, "timer-final-arc");
+  let executor = multi_thread_executor("timer-final-arc", 1, 1);
   let (completed_tx, completed_rx) = mpsc::channel();
   // The deadline must not pass before this thread has dropped its Arc: a
   // timer that fires first (a starved runner, or a timekeeper that starts
@@ -1025,7 +1013,7 @@ fn multi_thread_pending_timer_longer_than_park_deadline_does_not_panic() {
 
   let (done_tx, done_rx) = mpsc::channel();
   let runner = std::thread::spawn(move || {
-    let executor = multi_thread_executor(1, Some(Duration::from_millis(40)), "timer-vs-deadline");
+    let executor = park_deadline_executor("timer-vs-deadline", 1, 1, Duration::from_millis(40));
 
     let task_exec = Arc::clone(&executor);
     let body = async move {
@@ -1092,7 +1080,7 @@ fn multi_thread_timer_registered_at_verdict_edge_is_not_reported_as_deadlock() {
 
   let (done_tx, done_rx) = mpsc::channel();
   let runner = std::thread::spawn(move || {
-    let executor = multi_thread_executor(1, Some(Duration::from_millis(40)), "timer-verdict");
+    let executor = park_deadline_executor("timer-verdict", 1, 1, Duration::from_millis(40));
     // Saturate drainer accounting so `wake_one` fallbacks cannot start a
     // replacement drainer behind our back; only the verdict's heap re-check
     // can save this park.

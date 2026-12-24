@@ -198,17 +198,38 @@ fn join_within(what: &str, handle: std::thread::JoinHandle<()>, timeout: Duratio
   handle.join().unwrap();
 }
 
+fn current_thread_options(thread_name_prefix: &str) -> RuntimeOptions {
+  RuntimeOptions {
+    flavor: RuntimeFlavor::CurrentThread,
+    worker_threads: 1,
+    max_blocking_tasks: 1,
+    thread_name_prefix: thread_name_prefix.to_string(),
+    park_deadline: None,
+    drain_linger: DEFAULT_DRAIN_LINGER,
+  }
+}
+
+/// Raw options: only `validate()` clamps the two counts, and
+/// `MultiThreadExecutor::new` takes them as they are.
+fn multi_thread_options(
+  thread_name_prefix: &str,
+  worker_threads: usize,
+  max_blocking_tasks: usize,
+) -> RuntimeOptions {
+  RuntimeOptions {
+    flavor: RuntimeFlavor::MultiThread,
+    worker_threads,
+    max_blocking_tasks,
+    thread_name_prefix: thread_name_prefix.to_string(),
+    park_deadline: None,
+    drain_linger: DEFAULT_DRAIN_LINGER,
+  }
+}
+
 fn current_thread_controller(thread_name_prefix: &str) -> RuntimeController {
   let controller = RuntimeController::new();
   controller
-    .configure(RuntimeOptions {
-      flavor: RuntimeFlavor::CurrentThread,
-      worker_threads: 1,
-      max_blocking_tasks: 1,
-      thread_name_prefix: thread_name_prefix.to_string(),
-      park_deadline: None,
-      drain_linger: DEFAULT_DRAIN_LINGER,
-    })
+    .configure(current_thread_options(thread_name_prefix))
     .expect("CurrentThread test configuration must be accepted");
   controller
 }
@@ -221,14 +242,11 @@ fn multi_thread_controller(
 ) -> RuntimeController {
   let controller = RuntimeController::new();
   controller
-    .configure(RuntimeOptions {
-      flavor: RuntimeFlavor::MultiThread,
+    .configure(multi_thread_options(
+      thread_name_prefix,
       worker_threads,
       max_blocking_tasks,
-      thread_name_prefix: thread_name_prefix.to_string(),
-      park_deadline: None,
-      drain_linger: DEFAULT_DRAIN_LINGER,
-    })
+    ))
     .expect("MultiThread test configuration must be accepted");
   controller
 }
@@ -336,21 +354,59 @@ impl Drop for PanickingCancelDropTimerDriver {
   }
 }
 
+type HostDispatch = fn(u64) -> CurrentThreadHostDispatchResult;
+
+fn current_thread_executor(
+  task_dispatch: HostDispatch,
+) -> (Arc<CurrentThreadExecutor>, Arc<RuntimeMetrics>) {
+  let metrics = Arc::new(RuntimeMetrics::default());
+  let executor = CurrentThreadExecutor::with_task_dispatch(Arc::clone(&metrics), task_dispatch);
+  (Arc::new(executor), metrics)
+}
+
+/// `current_thread_executor` with a driver registry of the test's own.
+fn current_thread_executor_on(
+  task_drivers: &'static CurrentThreadTaskDriverRegistry,
+  task_dispatch: HostDispatch,
+) -> (Arc<CurrentThreadExecutor>, Arc<RuntimeMetrics>) {
+  let metrics = Arc::new(RuntimeMetrics::default());
+  let executor = CurrentThreadExecutor::with_task_dispatch_registry(
+    Arc::clone(&metrics),
+    task_dispatch,
+    task_drivers,
+  );
+  (Arc::new(executor), metrics)
+}
+
 #[cfg(napi_runtime_os_threads)]
 fn multi_thread_executor(
-  workers: usize,
-  park_deadline: Option<Duration>,
-  prefix: &str,
+  thread_name_prefix: &str,
+  worker_threads: usize,
+  max_blocking_tasks: usize,
 ) -> Arc<MultiThreadExecutor> {
-  let options = RuntimeOptions {
-    flavor: RuntimeFlavor::MultiThread,
-    worker_threads: workers,
-    max_blocking_tasks: workers,
-    thread_name_prefix: prefix.to_string(),
-    park_deadline,
-    drain_linger: DEFAULT_DRAIN_LINGER,
-  };
-  Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap())
+  multi_thread_executor_with(&multi_thread_options(
+    thread_name_prefix,
+    worker_threads,
+    max_blocking_tasks,
+  ))
+}
+
+#[cfg(napi_runtime_os_threads)]
+fn park_deadline_executor(
+  thread_name_prefix: &str,
+  worker_threads: usize,
+  max_blocking_tasks: usize,
+  park_deadline: Duration,
+) -> Arc<MultiThreadExecutor> {
+  multi_thread_executor_with(&RuntimeOptions {
+    park_deadline: Some(park_deadline),
+    ..multi_thread_options(thread_name_prefix, worker_threads, max_blocking_tasks)
+  })
+}
+
+#[cfg(napi_runtime_os_threads)]
+fn multi_thread_executor_with(options: &RuntimeOptions) -> Arc<MultiThreadExecutor> {
+  Arc::new(MultiThreadExecutor::new(options, Arc::new(RuntimeMetrics::default())).unwrap())
 }
 
 #[cfg(napi_runtime_os_threads)]

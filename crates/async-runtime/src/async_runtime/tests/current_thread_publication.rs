@@ -229,11 +229,7 @@ fn current_thread_dispatch_publication_unwind_releases_owner_and_can_republish()
     CurrentThreadHostDispatchResult::Accepted
   }
 
-  let metrics = Arc::new(RuntimeMetrics::default());
-  let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch(
-    Arc::clone(&metrics),
-    dispatch_to_host,
-  ));
+  let (executor, metrics) = current_thread_executor(dispatch_to_host);
   let scheduler = Arc::clone(&executor);
   let (runnable, task) = async_task::spawn(async { 17usize }, move |runnable| {
     scheduler.schedule(runnable)
@@ -286,11 +282,7 @@ fn current_thread_publication_unwind_services_armed_republish_before_resuming_pa
     CurrentThreadHostDispatchResult::Accepted
   }
 
-  let metrics = Arc::new(RuntimeMetrics::default());
-  let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch(
-    Arc::clone(&metrics),
-    dispatch_to_host,
-  ));
+  let (executor, metrics) = current_thread_executor(dispatch_to_host);
   let scheduler = Arc::clone(&executor);
   let (runnable, task) = async_task::spawn(async { 23usize }, move |runnable| {
     scheduler.schedule(runnable)
@@ -395,12 +387,7 @@ fn current_thread_first_panic_survives_failed_republish_and_nested_recovery_pani
     assert!(state.dispatches.is_empty());
   }
   let failed_registration = TASK_DRIVERS.register(Arc::new(FailDuringPublication(&TASK_DRIVERS)));
-  let metrics = Arc::new(RuntimeMetrics::default());
-  let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch_registry(
-    Arc::clone(&metrics),
-    dispatch_to_host,
-    &TASK_DRIVERS,
-  ));
+  let (executor, metrics) = current_thread_executor_on(&TASK_DRIVERS, dispatch_to_host);
   let scheduler = Arc::clone(&executor);
   let (runnable, task) = async_task::spawn(async { 41usize }, move |runnable| {
     scheduler.schedule(runnable)
@@ -518,14 +505,10 @@ fn current_thread_shutdown_suppresses_queued_republish() {
 
   static HOST_DISPATCHES: AtomicUsize = AtomicUsize::new(0);
 
-  let metrics = Arc::new(RuntimeMetrics::default());
-  let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch(
-    Arc::clone(&metrics),
-    |_dispatch| {
-      HOST_DISPATCHES.fetch_add(1, Ordering::SeqCst);
-      CurrentThreadHostDispatchResult::Accepted
-    },
-  ));
+  let (executor, metrics) = current_thread_executor(|_dispatch| {
+    HOST_DISPATCHES.fetch_add(1, Ordering::SeqCst);
+    CurrentThreadHostDispatchResult::Accepted
+  });
   let scheduler = Arc::clone(&executor);
   let (runnable, task) = async_task::spawn(std::future::pending::<()>(), move |runnable| {
     scheduler.schedule(runnable)
@@ -584,14 +567,10 @@ fn current_thread_republish_bit_rearms_across_successive_broadcasts() {
 
   static DISPATCHES: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
-  let metrics = Arc::new(RuntimeMetrics::default());
-  let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch(
-    Arc::clone(&metrics),
-    |dispatch| {
-      DISPATCHES.lock().unwrap().push(dispatch);
-      CurrentThreadHostDispatchResult::Accepted
-    },
-  ));
+  let (executor, metrics) = current_thread_executor(|dispatch| {
+    DISPATCHES.lock().unwrap().push(dispatch);
+    CurrentThreadHostDispatchResult::Accepted
+  });
   let scheduler = Arc::clone(&executor);
   let (runnable, task) = async_task::spawn(async { 19usize }, move |runnable| {
     scheduler.schedule(runnable)
@@ -687,11 +666,7 @@ fn current_thread_initial_unavailable_cannot_retire_later_accepted_publication()
     }
   }
 
-  let metrics = Arc::new(RuntimeMetrics::default());
-  let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch(
-    Arc::clone(&metrics),
-    dispatch_to_host,
-  ));
+  let (executor, metrics) = current_thread_executor(dispatch_to_host);
   let scheduler = Arc::clone(&executor);
   let (runnable, task) = async_task::spawn(async { 11usize }, move |runnable| {
     scheduler.schedule(runnable)
@@ -754,11 +729,7 @@ fn current_thread_replacement_unavailable_cannot_cancel_later_accepted_publicati
     }
   }
 
-  let metrics = Arc::new(RuntimeMetrics::default());
-  let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch(
-    Arc::clone(&metrics),
-    dispatch_to_host,
-  ));
+  let (executor, metrics) = current_thread_executor(dispatch_to_host);
   let scheduler = Arc::clone(&executor);
   let (runnable, task) = async_task::spawn(async { 13usize }, move |runnable| {
     scheduler.schedule(runnable)
@@ -840,12 +811,7 @@ fn current_thread_replacement_failed_retries_armed_republish_before_cancellation
   let initial = Arc::new(ManualCurrentThreadTaskDriver::default());
   let initial_registration =
     TASK_DRIVERS.register(Arc::clone(&initial) as Arc<dyn CurrentThreadTaskDriver>);
-  let metrics = Arc::new(RuntimeMetrics::default());
-  let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch_registry(
-    Arc::clone(&metrics),
-    dispatch_to_host,
-    &TASK_DRIVERS,
-  ));
+  let (executor, metrics) = current_thread_executor_on(&TASK_DRIVERS, dispatch_to_host);
   let scheduler = Arc::clone(&executor);
   let (runnable, task) = async_task::spawn(async { 29usize }, move |runnable| {
     scheduler.schedule(runnable)
@@ -958,12 +924,8 @@ fn current_thread_delayed_failure_cannot_cancel_successfully_rearmed_epoch() {
   let initial = Arc::new(ManualCurrentThreadTaskDriver::default());
   let initial_registration =
     TASK_DRIVERS.register(Arc::clone(&initial) as Arc<dyn CurrentThreadTaskDriver>);
-  let metrics = Arc::new(RuntimeMetrics::default());
-  let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch_registry(
-    Arc::clone(&metrics),
-    |dispatch| TASK_DRIVERS.dispatch(dispatch),
-    &TASK_DRIVERS,
-  ));
+  let (executor, metrics) =
+    current_thread_executor_on(&TASK_DRIVERS, |dispatch| TASK_DRIVERS.dispatch(dispatch));
   let scheduler = Arc::clone(&executor);
   let (runnable, task) = async_task::spawn(async { 43usize }, move |runnable| {
     scheduler.schedule(runnable)
@@ -1081,12 +1043,8 @@ fn current_thread_failed_replacement_closes_ownerless_registration_gap() {
   }
   let failed_registration = TASK_DRIVERS.register(Arc::new(FailDuringPublication(&TASK_DRIVERS)));
 
-  let metrics = Arc::new(RuntimeMetrics::default());
-  let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch_registry(
-    Arc::clone(&metrics),
-    |dispatch| TASK_DRIVERS.dispatch(dispatch),
-    &TASK_DRIVERS,
-  ));
+  let (executor, metrics) =
+    current_thread_executor_on(&TASK_DRIVERS, |dispatch| TASK_DRIVERS.dispatch(dispatch));
   let scheduler = Arc::clone(&executor);
   let (runnable, task) = async_task::spawn(std::future::pending::<()>(), move |runnable| {
     scheduler.schedule(runnable)
@@ -1208,12 +1166,7 @@ fn current_thread_nested_replacement_unwind_finalizes_old_dispatch_and_retries_s
   TASK_DRIVERS.next_delivery.store(0, Ordering::Relaxed);
   let failed_registration = TASK_DRIVERS.register(Arc::new(FailDuringPublication(&TASK_DRIVERS)));
 
-  let metrics = Arc::new(RuntimeMetrics::default());
-  let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch_registry(
-    Arc::clone(&metrics),
-    dispatch_to_host,
-    &TASK_DRIVERS,
-  ));
+  let (executor, metrics) = current_thread_executor_on(&TASK_DRIVERS, dispatch_to_host);
   let scheduler = Arc::clone(&executor);
   let (runnable, task) = async_task::spawn(async { 37usize }, move |runnable| {
     scheduler.schedule(runnable)

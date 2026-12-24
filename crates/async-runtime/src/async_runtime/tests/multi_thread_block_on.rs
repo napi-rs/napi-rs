@@ -11,16 +11,7 @@ fn multi_thread_block_on_does_not_park_pool_worker() {
 
   let (done_tx, done_rx) = mpsc::channel();
   let runner = std::thread::spawn(move || {
-    let metrics = Arc::new(RuntimeMetrics::default());
-    let options = RuntimeOptions {
-      flavor: RuntimeFlavor::MultiThread,
-      worker_threads: 2,
-      max_blocking_tasks: 2,
-      thread_name_prefix: "rd1-test".to_string(),
-      park_deadline: None,
-      drain_linger: DEFAULT_DRAIN_LINGER,
-    };
-    let executor = Arc::new(MultiThreadExecutor::new(&options, metrics).unwrap());
+    let executor = multi_thread_executor("rd1-test", 2, 2);
 
     let task_count = 2usize;
     // Guarantees every task is being polled on its own pool worker *before*
@@ -113,16 +104,7 @@ fn multi_thread_block_on_from_caller_thread_receives_pool_produced_value() {
 
   let (done_tx, done_rx) = mpsc::channel();
   let runner = std::thread::spawn(move || {
-    let metrics = Arc::new(RuntimeMetrics::default());
-    let options = RuntimeOptions {
-      flavor: RuntimeFlavor::MultiThread,
-      worker_threads: 2,
-      max_blocking_tasks: 2,
-      thread_name_prefix: "rd10-caller".to_string(),
-      park_deadline: None,
-      drain_linger: DEFAULT_DRAIN_LINGER,
-    };
-    let executor = Arc::new(MultiThreadExecutor::new(&options, metrics).unwrap());
+    let executor = multi_thread_executor("rd10-caller", 2, 2);
 
     // The pool task's inner future is GATED on a oneshot: its first poll on a pool
     // worker registers the gate waker and returns `Pending`. When the releaser sends
@@ -193,16 +175,7 @@ fn multi_thread_block_on_wakes_parked_driver_after_workers_park() {
 
   let (done_tx, done_rx) = mpsc::channel();
   let runner = std::thread::spawn(move || {
-    let metrics = Arc::new(RuntimeMetrics::default());
-    let options = RuntimeOptions {
-      flavor: RuntimeFlavor::MultiThread,
-      worker_threads: 2,
-      max_blocking_tasks: 2,
-      thread_name_prefix: "rd1-park".to_string(),
-      park_deadline: None,
-      drain_linger: DEFAULT_DRAIN_LINGER,
-    };
-    let executor = Arc::new(MultiThreadExecutor::new(&options, metrics).unwrap());
+    let executor = multi_thread_executor("rd1-park", 2, 2);
 
     let task_count = 2usize;
     let barrier = Arc::new(Barrier::new(task_count));
@@ -268,16 +241,7 @@ fn multi_thread_future_wake_targets_its_own_parked_driver() {
 
   let (done_tx, done_rx) = mpsc::channel();
   let runner = std::thread::spawn(move || {
-    let metrics = Arc::new(RuntimeMetrics::default());
-    let options = RuntimeOptions {
-      flavor: RuntimeFlavor::MultiThread,
-      worker_threads: 2,
-      max_blocking_tasks: 2,
-      thread_name_prefix: "wake-target".to_string(),
-      park_deadline: None,
-      drain_linger: DEFAULT_DRAIN_LINGER,
-    };
-    let executor = Arc::new(MultiThreadExecutor::new(&options, metrics).unwrap());
+    let executor = multi_thread_executor("wake-target", 2, 2);
 
     let (tx1, rx1) = oneshot::channel::<usize>();
     let (tx2, rx2) = oneshot::channel::<usize>();
@@ -395,16 +359,7 @@ fn multi_thread_cooperative_exit_hands_absorbed_wake_to_parked_driver() {
 
   let (done_tx, done_rx) = mpsc::channel();
   let runner = std::thread::spawn(move || {
-    let metrics = Arc::new(RuntimeMetrics::default());
-    let options = RuntimeOptions {
-      flavor: RuntimeFlavor::MultiThread,
-      worker_threads: 1,
-      max_blocking_tasks: 1,
-      thread_name_prefix: "wake-compensate".to_string(),
-      park_deadline: None,
-      drain_linger: DEFAULT_DRAIN_LINGER,
-    };
-    let executor = Arc::new(MultiThreadExecutor::new(&options, metrics).unwrap());
+    let executor = multi_thread_executor("wake-compensate", 1, 1);
 
     // Park the sole worker as a cooperative driver awaiting a gate.
     let (gate_tx, gate_rx) = oneshot::channel::<()>();
@@ -486,16 +441,7 @@ fn cooperative_exit_compensates_blocking_only_residue() {
     }
   }
 
-  let options = RuntimeOptions {
-    flavor: RuntimeFlavor::MultiThread,
-    worker_threads: 2,
-    max_blocking_tasks: 1,
-    thread_name_prefix: "blocking-exit-compensation".to_string(),
-    park_deadline: None,
-    drain_linger: DEFAULT_DRAIN_LINGER,
-  };
-  let executor =
-    Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+  let executor = multi_thread_executor("blocking-exit-compensation", 2, 1);
   let ready = Arc::new(AtomicBool::new(false));
   let (entered_tx, entered_rx) = mpsc::channel();
   let (returned_tx, returned_rx) = mpsc::channel();
@@ -580,16 +526,7 @@ fn cooperative_exit_compensates_blocking_only_residue() {
 
 #[test]
 fn cooperative_exit_compensation_does_not_start_blocking_after_stop() {
-  let options = RuntimeOptions {
-    flavor: RuntimeFlavor::MultiThread,
-    worker_threads: 2,
-    max_blocking_tasks: 1,
-    thread_name_prefix: "stopped-exit-compensation".to_string(),
-    park_deadline: None,
-    drain_linger: DEFAULT_DRAIN_LINGER,
-  };
-  let executor =
-    Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+  let executor = multi_thread_executor("stopped-exit-compensation", 2, 1);
   let ran = Arc::new(AtomicBool::new(false));
   let blocking_ran = Arc::clone(&ran);
 

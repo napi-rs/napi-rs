@@ -5,16 +5,7 @@ fn lifo_slot_same_worker_schedule_runs_before_older_fifo_work() {
   // LIFO locality invariant: a runnable scheduled from a pool worker of the SAME
   // executor lands in that worker's LIFO slot (no FIFO push, no wake) and is
   // run by the next drain/run_one iteration BEFORE older shared-FIFO work.
-  let options = RuntimeOptions {
-    flavor: RuntimeFlavor::MultiThread,
-    worker_threads: 2,
-    max_blocking_tasks: 2,
-    thread_name_prefix: "lifo-order".to_string(),
-    park_deadline: None,
-    drain_linger: DEFAULT_DRAIN_LINGER,
-  };
-  let executor =
-    Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+  let executor = multi_thread_executor("lifo-order", 2, 2);
   let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
 
   // Older work, pushed RAW onto the FIFO (so no drainer is spawned that
@@ -62,16 +53,7 @@ fn lifo_slot_same_worker_schedule_runs_before_older_fifo_work() {
 
 #[test]
 fn drain_fifo_runnable_does_not_inherit_blocking_owner() {
-  let options = RuntimeOptions {
-    flavor: RuntimeFlavor::MultiThread,
-    worker_threads: 2,
-    max_blocking_tasks: 1,
-    thread_name_prefix: "fifo-owner".to_string(),
-    park_deadline: None,
-    drain_linger: DEFAULT_DRAIN_LINGER,
-  };
-  let executor =
-    Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+  let executor = multi_thread_executor("fifo-owner", 2, 1);
   let observed_owner = Arc::new(Mutex::new(None));
   let observed = Arc::clone(&observed_owner);
   let (runnable, task) = async_task::spawn(
@@ -111,16 +93,7 @@ fn lifo_slot_drain_runs_slot_before_older_fifo_work() {
 
   let (done_tx, done_rx) = mpsc::channel();
   let runner = std::thread::spawn(move || {
-    let options = RuntimeOptions {
-      flavor: RuntimeFlavor::MultiThread,
-      worker_threads: 1,
-      max_blocking_tasks: 1,
-      thread_name_prefix: "lifo-drain".to_string(),
-      park_deadline: None,
-      drain_linger: DEFAULT_DRAIN_LINGER,
-    };
-    let executor =
-      Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+    let executor = multi_thread_executor("lifo-drain", 1, 1);
     let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
 
     let p_exec = Arc::clone(&executor);
@@ -191,16 +164,7 @@ fn lifo_slot_displaced_occupant_falls_back_to_fifo() {
   // FIFO (with a wake), never be dropped. `active_drainers` is saturated so
   // the displacement wake cannot spawn a real drainer racing the manual
   // `run_one` calls.
-  let options = RuntimeOptions {
-    flavor: RuntimeFlavor::MultiThread,
-    worker_threads: 2,
-    max_blocking_tasks: 2,
-    thread_name_prefix: "lifo-displace".to_string(),
-    park_deadline: None,
-    drain_linger: DEFAULT_DRAIN_LINGER,
-  };
-  let executor =
-    Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+  let executor = multi_thread_executor("lifo-displace", 2, 2);
   executor
     .active_drainers
     .store(executor.max_drainers, Ordering::SeqCst);
@@ -245,18 +209,9 @@ fn lifo_slot_is_executor_scoped() {
   // ON_POOL_WORKER / BlockingOwnerToken scoping). A worker of executor A
   // scheduling onto executor B must bypass the slot (B's FIFO); and with
   // A's runnable IN the slot, B must neither pop nor displace it.
-  let options = RuntimeOptions {
-    flavor: RuntimeFlavor::MultiThread,
-    worker_threads: 2,
-    max_blocking_tasks: 2,
-    thread_name_prefix: "lifo-scope".to_string(),
-    park_deadline: None,
-    drain_linger: DEFAULT_DRAIN_LINGER,
-  };
-  let exec1 =
-    Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
-  let exec2 =
-    Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+  let options = multi_thread_options("lifo-scope", 2, 2);
+  let exec1 = multi_thread_executor_with(&options);
+  let exec2 = multi_thread_executor_with(&options);
   assert_ne!(exec1.id, exec2.id, "executors must get distinct ids");
   exec1
     .active_drainers
@@ -355,16 +310,8 @@ fn lifo_slot_flushed_on_budget_exhaustion_completes_long_chains() {
 
   let (done_tx, done_rx) = mpsc::channel();
   let runner = std::thread::spawn(move || {
-    let metrics = Arc::new(RuntimeMetrics::default());
-    let options = RuntimeOptions {
-      flavor: RuntimeFlavor::MultiThread,
-      worker_threads: 1,
-      max_blocking_tasks: 1,
-      thread_name_prefix: "lifo-budget".to_string(),
-      park_deadline: None,
-      drain_linger: DEFAULT_DRAIN_LINGER,
-    };
-    let executor = Arc::new(MultiThreadExecutor::new(&options, Arc::clone(&metrics)).unwrap());
+    let executor = multi_thread_executor("lifo-budget", 1, 1);
+    let metrics = Arc::clone(&executor.metrics);
 
     let counter = Arc::new(AtomicU64::new(0));
     let (chain_tx, chain_rx) = mpsc::channel();
@@ -399,16 +346,7 @@ fn lifo_slot_flush_moves_slot_runnable_to_shared_fifo() {
   // completable, never dropped. (The pre-park call is defensive: `run_one`
   // pops the slot before any park is reachable, so this primitive is its
   // only observable seam.)
-  let options = RuntimeOptions {
-    flavor: RuntimeFlavor::MultiThread,
-    worker_threads: 2,
-    max_blocking_tasks: 2,
-    thread_name_prefix: "lifo-flush".to_string(),
-    park_deadline: None,
-    drain_linger: DEFAULT_DRAIN_LINGER,
-  };
-  let executor =
-    Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+  let executor = multi_thread_executor("lifo-flush", 2, 2);
   executor
     .active_drainers
     .store(executor.max_drainers, Ordering::SeqCst);
@@ -454,16 +392,7 @@ fn lifo_slot_runnable_does_not_inherit_blocking_owner() {
   // popped from the slot runs with BLOCKING_OWNER cleared, so it cannot
   // borrow the driving owner frame's over-cap privilege; the ambient owner
   // is restored afterwards.
-  let options = RuntimeOptions {
-    flavor: RuntimeFlavor::MultiThread,
-    worker_threads: 2,
-    max_blocking_tasks: 2,
-    thread_name_prefix: "lifo-owner".to_string(),
-    park_deadline: None,
-    drain_linger: DEFAULT_DRAIN_LINGER,
-  };
-  let executor =
-    Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+  let executor = multi_thread_executor("lifo-owner", 2, 2);
   let observed = Arc::new(Mutex::new(None::<Option<BlockingOwnerToken>>));
 
   let _on_pool = OnPoolWorkerGuard::enter(executor.id);
@@ -576,16 +505,7 @@ fn lifo_slot_ping_pong_does_not_starve_queued_fifo_task() {
 
   let (done_tx, done_rx) = mpsc::channel();
   let runner = std::thread::spawn(move || {
-    let options = RuntimeOptions {
-      flavor: RuntimeFlavor::MultiThread,
-      worker_threads: 1,
-      max_blocking_tasks: 0,
-      thread_name_prefix: "lifo-streak".to_string(),
-      park_deadline: None,
-      drain_linger: DEFAULT_DRAIN_LINGER,
-    };
-    let executor =
-      Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+    let executor = multi_thread_executor("lifo-streak", 1, 0);
 
     let shared = Arc::new(PingPongShared {
       count: AtomicU64::new(0),
@@ -654,16 +574,7 @@ fn multi_thread_hot_lifo_pair_does_not_wedge_queued_blocking_job() {
 
   let (done_tx, done_rx) = mpsc::channel();
   let runner = std::thread::spawn(move || {
-    let options = RuntimeOptions {
-      flavor: RuntimeFlavor::MultiThread,
-      worker_threads: 1,
-      max_blocking_tasks: 1,
-      thread_name_prefix: "lifo-blocking".to_string(),
-      park_deadline: None,
-      drain_linger: DEFAULT_DRAIN_LINGER,
-    };
-    let executor =
-      Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+    let executor = multi_thread_executor("lifo-blocking", 1, 1);
 
     let shared = Arc::new(PingPongShared {
       count: AtomicU64::new(0),
@@ -718,16 +629,7 @@ fn infinite_hot_runnable_yields_to_blocking_fifo() {
     }
   }
 
-  let options = RuntimeOptions {
-    flavor: RuntimeFlavor::MultiThread,
-    worker_threads: 2,
-    max_blocking_tasks: 1,
-    thread_name_prefix: "blocking-fairness".to_string(),
-    park_deadline: None,
-    drain_linger: DEFAULT_DRAIN_LINGER,
-  };
-  let executor =
-    Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+  let executor = multi_thread_executor("blocking-fairness", 2, 1);
   let stop = Arc::new(AtomicBool::new(false));
   let scheduler = Arc::clone(&executor);
   let (runnable, task) = async_task::spawn(
@@ -797,16 +699,7 @@ fn cooperative_exit_flushes_slot_work_spawned_by_final_poll() {
 
   let (done_tx, done_rx) = mpsc::channel();
   let runner = std::thread::spawn(move || {
-    let options = RuntimeOptions {
-      flavor: RuntimeFlavor::MultiThread,
-      worker_threads: 2,
-      max_blocking_tasks: 2,
-      thread_name_prefix: "exit-flush".to_string(),
-      park_deadline: None,
-      drain_linger: DEFAULT_DRAIN_LINGER,
-    };
-    let executor =
-      Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+    let executor = multi_thread_executor("exit-flush", 2, 2);
 
     let (child_tx, child_rx) = mpsc::channel::<u64>();
     {
@@ -873,18 +766,7 @@ fn cooperative_block_on_budget_prevents_slot_chain_starving_fifo() {
 
   let (done_tx, done_rx) = mpsc::channel();
   let runner = std::thread::spawn(move || {
-    let options = RuntimeOptions {
-      flavor: RuntimeFlavor::MultiThread,
-      worker_threads: 1,
-      // This locality test intentionally bypasses RuntimeOptions::validate
-      // to isolate one physical worker without admitting blocking work.
-      max_blocking_tasks: 0,
-      thread_name_prefix: "coop-budget".to_string(),
-      park_deadline: None,
-      drain_linger: DEFAULT_DRAIN_LINGER,
-    };
-    let executor =
-      Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+    let executor = multi_thread_executor("coop-budget", 1, 0);
 
     let stop = Arc::new(AtomicBool::new(false));
     let hops = Arc::new(AtomicU64::new(0));
@@ -968,16 +850,7 @@ fn cooperative_budget_forces_fifo_after_future_refills_lifo_slot() {
 
   let (done_tx, done_rx) = mpsc::channel();
   let runner = std::thread::spawn(move || {
-    let options = RuntimeOptions {
-      flavor: RuntimeFlavor::MultiThread,
-      worker_threads: 1,
-      max_blocking_tasks: 0,
-      thread_name_prefix: "forced-fifo".to_string(),
-      park_deadline: None,
-      drain_linger: DEFAULT_DRAIN_LINGER,
-    };
-    let executor =
-      Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+    let executor = multi_thread_executor("forced-fifo", 1, 0);
     executor
       .active_drainers
       .store(executor.max_drainers, Ordering::SeqCst);
@@ -1027,16 +900,7 @@ fn blocking_closure_spawn_is_not_stranded_in_slot() {
 
   let (done_tx, done_rx) = mpsc::channel();
   let runner = std::thread::spawn(move || {
-    let options = RuntimeOptions {
-      flavor: RuntimeFlavor::MultiThread,
-      worker_threads: 2,
-      max_blocking_tasks: 2,
-      thread_name_prefix: "blk-spawn-wait".to_string(),
-      park_deadline: None,
-      drain_linger: DEFAULT_DRAIN_LINGER,
-    };
-    let executor =
-      Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+    let executor = multi_thread_executor("blk-spawn-wait", 2, 2);
 
     // Closure spawns a child and BLOCKS on the channel the child must fill.
     // A spare worker exists; only a real FIFO push + wake can reach it.

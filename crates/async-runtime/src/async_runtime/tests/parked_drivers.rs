@@ -73,7 +73,7 @@ fn run_claim_with_deadlock_gate_assertion<T: Send + 'static>(
 
 #[test]
 fn multi_thread_runnable_claims_hold_deadlock_admission_until_start() {
-  let executor = multi_thread_executor(1, Some(Duration::from_secs(1)), "runnable-claim-admission");
+  let executor = park_deadline_executor("runnable-claim-admission", 1, 1, Duration::from_secs(1));
 
   let fifo_ran = Arc::new(AtomicBool::new(false));
   let fifo_task_ran = Arc::clone(&fifo_ran);
@@ -161,7 +161,7 @@ fn multi_thread_runnable_claims_hold_deadlock_admission_until_start() {
 
 #[test]
 fn multi_thread_blocking_claims_hold_deadlock_admission_until_start() {
-  let executor = multi_thread_executor(1, Some(Duration::from_secs(1)), "blocking-claim-admission");
+  let executor = park_deadline_executor("blocking-claim-admission", 1, 1, Duration::from_secs(1));
 
   let fifo_ran = Arc::new(AtomicBool::new(false));
   let fifo_job_ran = Arc::clone(&fifo_ran);
@@ -559,7 +559,7 @@ fn owner_handoff_skips_newer_untagged_dependency() {
 
 #[test]
 fn withdrawn_owner_handoff_rearms_next_same_owner_dependency() {
-  let executor = multi_thread_executor(2, None, "withdrawn-owner-handoff");
+  let executor = multi_thread_executor("withdrawn-owner-handoff", 2, 2);
   let owner = executor.fresh_owner_token();
   let valid_dependency = Arc::new(TaskDependency::default());
   valid_dependency.set_owned(BlockingDependency {
@@ -605,7 +605,7 @@ fn withdrawn_owner_handoff_rearms_next_same_owner_dependency() {
 fn direct_future_wake_cannot_overtake_owner_handoff_publication() {
   use std::sync::mpsc;
 
-  let executor = multi_thread_executor(2, None, "owner-handoff-publication");
+  let executor = multi_thread_executor("owner-handoff-publication", 2, 2);
   let owner = executor.fresh_owner_token();
   let fallback_dependency = Arc::new(TaskDependency::default());
   fallback_dependency.set_owned(BlockingDependency {
@@ -704,7 +704,7 @@ fn cooperative_panic_forwards_pending_owner_handoff() {
     }
   }
 
-  let executor = multi_thread_executor(2, None, "panic-owner-handoff");
+  let executor = multi_thread_executor("panic-owner-handoff", 2, 2);
   let owner = executor.fresh_owner_token();
   let fallback_dependency = Arc::new(TaskDependency::default());
   fallback_dependency.set_owned(BlockingDependency {
@@ -788,7 +788,7 @@ fn cooperative_panic_flushes_lifo_slot() {
     }
   }
 
-  let executor = multi_thread_executor(2, None, "panic-lifo-flush");
+  let executor = multi_thread_executor("panic-lifo-flush", 2, 2);
   executor
     .active_drainers
     .store(executor.max_drainers, Ordering::SeqCst);
@@ -844,7 +844,7 @@ fn cooperative_panic_compensates_absorbed_queue_wake() {
     }
   }
 
-  let executor = multi_thread_executor(2, None, "panic-wake-compensation");
+  let executor = multi_thread_executor("panic-wake-compensation", 2, 2);
   executor
     .active_drainers
     .store(executor.max_drainers, Ordering::SeqCst);

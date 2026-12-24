@@ -3,11 +3,7 @@ use super::*;
 #[test]
 fn current_thread_cancelled_host_dispatch_recovers_without_a_later_wake() {
   reset_current_thread_recovery_host_dispatches();
-  let metrics = Arc::new(RuntimeMetrics::default());
-  let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch(
-    Arc::clone(&metrics),
-    count_current_thread_recovery_host_dispatch,
-  ));
+  let (executor, metrics) = current_thread_executor(count_current_thread_recovery_host_dispatch);
 
   let scheduler = Arc::clone(&executor);
   let (runnable, task) = async_task::spawn(async { 1usize }, move |runnable| {
@@ -41,11 +37,7 @@ fn current_thread_cancelled_host_dispatch_recovers_without_a_later_wake() {
 #[test]
 fn current_thread_second_host_dispatch_failure_cancels_work_and_reopens() {
   reset_current_thread_recovery_host_dispatches();
-  let metrics = Arc::new(RuntimeMetrics::default());
-  let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch(
-    Arc::clone(&metrics),
-    count_current_thread_recovery_host_dispatch,
-  ));
+  let (executor, metrics) = current_thread_executor(count_current_thread_recovery_host_dispatch);
   let backend =
     RuntimeBackend::from_executor(RuntimeExecutor::CurrentThread(Arc::clone(&executor)));
 
@@ -114,11 +106,7 @@ fn current_thread_failed_dispatch_cancellation_does_not_drop_rejected_runnable_i
 
   let (done_tx, done_rx) = mpsc::channel();
   std::thread::spawn(move || {
-    let metrics = Arc::new(RuntimeMetrics::default());
-    let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch(
-      Arc::clone(&metrics),
-      accept_current_thread_host_dispatch,
-    ));
+    let (executor, metrics) = current_thread_executor(accept_current_thread_host_dispatch);
 
     // Task A: its JoinHandle is shared, exactly like a watcher close handle.
     let scheduler_a = Arc::clone(&executor);
@@ -188,11 +176,7 @@ fn current_thread_shutdown_does_not_drop_in_flight_rejected_runnable_inline() {
 
   let (done_tx, done_rx) = mpsc::channel();
   std::thread::spawn(move || {
-    let metrics = Arc::new(RuntimeMetrics::default());
-    let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch(
-      Arc::clone(&metrics),
-      accept_current_thread_host_dispatch,
-    ));
+    let (executor, metrics) = current_thread_executor(accept_current_thread_host_dispatch);
     let backend =
       RuntimeBackend::from_executor(RuntimeExecutor::CurrentThread(Arc::clone(&executor)));
     let generation = backend.generation();
@@ -291,14 +275,10 @@ fn current_thread_recovery_reservation_blocks_new_host_publication() {
 
   static HOST_DISPATCHES: AtomicUsize = AtomicUsize::new(0);
 
-  let metrics = Arc::new(RuntimeMetrics::default());
-  let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch(
-    Arc::clone(&metrics),
-    |_dispatch| {
-      HOST_DISPATCHES.fetch_add(1, Ordering::SeqCst);
-      CurrentThreadHostDispatchResult::Accepted
-    },
-  ));
+  let (executor, metrics) = current_thread_executor(|_dispatch| {
+    HOST_DISPATCHES.fetch_add(1, Ordering::SeqCst);
+    CurrentThreadHostDispatchResult::Accepted
+  });
   let backend =
     RuntimeBackend::from_executor(RuntimeExecutor::CurrentThread(Arc::clone(&executor)));
 
@@ -425,11 +405,7 @@ fn current_thread_terminal_dispatch_failure_keeps_blocking_capture_registered_un
   }
 
   reset_current_thread_recovery_host_dispatches();
-  let metrics = Arc::new(RuntimeMetrics::default());
-  let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch(
-    Arc::clone(&metrics),
-    count_current_thread_recovery_host_dispatch,
-  ));
+  let (executor, metrics) = current_thread_executor(count_current_thread_recovery_host_dispatch);
   let backend =
     RuntimeBackend::from_executor(RuntimeExecutor::CurrentThread(Arc::clone(&executor)));
 
@@ -522,14 +498,13 @@ fn current_thread_terminal_dispatch_failure_keeps_blocking_capture_registered_un
 fn current_thread_unavailable_recovery_dispatch_cancels_original_work() {
   static HOST_DISPATCHES: AtomicUsize = AtomicUsize::new(0);
 
-  let metrics = Arc::new(RuntimeMetrics::default());
-  let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch(
-    Arc::clone(&metrics),
-    |_dispatch| match HOST_DISPATCHES.fetch_add(1, Ordering::SeqCst) {
-      0 => CurrentThreadHostDispatchResult::Accepted,
-      _ => CurrentThreadHostDispatchResult::Unavailable,
-    },
-  ));
+  let (executor, metrics) =
+    current_thread_executor(
+      |_dispatch| match HOST_DISPATCHES.fetch_add(1, Ordering::SeqCst) {
+        0 => CurrentThreadHostDispatchResult::Accepted,
+        _ => CurrentThreadHostDispatchResult::Unavailable,
+      },
+    );
 
   let scheduler = Arc::clone(&executor);
   let (runnable, task) = async_task::spawn(std::future::pending::<()>(), move |runnable| {

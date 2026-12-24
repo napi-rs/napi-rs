@@ -21,16 +21,7 @@ fn multi_thread_hot_runnable_yields_to_exact_blocking_dependency() {
     }
   }
 
-  let options = RuntimeOptions {
-    flavor: RuntimeFlavor::MultiThread,
-    worker_threads: 1,
-    max_blocking_tasks: 1,
-    thread_name_prefix: "exact-dependency-fairness".to_string(),
-    park_deadline: None,
-    drain_linger: DEFAULT_DRAIN_LINGER,
-  };
-  let executor =
-    Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+  let executor = multi_thread_executor("exact-dependency-fairness", 1, 1);
   let stop = Arc::new(AtomicBool::new(false));
   let (queued_tx, queued_rx) = mpsc::channel();
   let (exact_tx, exact_rx) = mpsc::channel();
@@ -106,16 +97,7 @@ fn multi_thread_exact_dependency_precedes_last_slot_fifo_admission() {
     }
   }
 
-  let options = RuntimeOptions {
-    flavor: RuntimeFlavor::MultiThread,
-    worker_threads: 3,
-    max_blocking_tasks: 2,
-    thread_name_prefix: "exact-before-last-slot".to_string(),
-    park_deadline: None,
-    drain_linger: DEFAULT_DRAIN_LINGER,
-  };
-  let executor =
-    Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+  let executor = multi_thread_executor("exact-before-last-slot", 3, 2);
 
   let released = Arc::new((Mutex::new(false), Condvar::new()));
   let (blocker_started_tx, blocker_started_rx) = mpsc::channel();
@@ -240,19 +222,11 @@ fn multi_thread_exact_dependency_precedes_last_slot_fifo_admission() {
 fn blocking_saturation_preserves_a_runnable_execution_lane() {
   use std::{sync::mpsc, time::Duration};
 
-  let options = RuntimeOptions {
-    flavor: RuntimeFlavor::MultiThread,
-    worker_threads: 2,
-    max_blocking_tasks: 2,
-    thread_name_prefix: "blocking-reserve".to_string(),
-    park_deadline: None,
-    drain_linger: DEFAULT_DRAIN_LINGER,
-  }
-  .validate()
-  .expect("production options must reserve a runnable lane");
+  let options = multi_thread_options("blocking-reserve", 2, 2)
+    .validate()
+    .expect("production options must reserve a runnable lane");
   assert_eq!((options.worker_threads, options.max_blocking_tasks), (2, 1));
-  let executor =
-    Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+  let executor = multi_thread_executor_with(&options);
   let (release_tx, release_rx) = mpsc::channel();
   let (started_tx, started_rx) = mpsc::channel();
   let first = executor.schedule_blocking(move || {
@@ -304,16 +278,7 @@ fn multi_thread_nested_spawn_blocking_does_not_deadlock_when_saturated() {
 
   let (done_tx, done_rx) = mpsc::channel();
   let runner = std::thread::spawn(move || {
-    let metrics = Arc::new(RuntimeMetrics::default());
-    let options = RuntimeOptions {
-      flavor: RuntimeFlavor::MultiThread,
-      worker_threads: 2,
-      max_blocking_tasks: 2,
-      thread_name_prefix: "rd1-nested-blk".to_string(),
-      park_deadline: None,
-      drain_linger: DEFAULT_DRAIN_LINGER,
-    };
-    let executor = Arc::new(MultiThreadExecutor::new(&options, metrics).unwrap());
+    let executor = multi_thread_executor("rd1-nested-blk", 2, 2);
 
     let outer_count = 2usize; // saturates max_blocking_tasks
     let barrier = Arc::new(Barrier::new(outer_count));
@@ -352,7 +317,7 @@ fn multi_thread_nested_spawn_blocking_does_not_deadlock_when_saturated() {
 
 #[test]
 fn scheduler_unclaimed_worker_cannot_infer_sole_blocking_owner() {
-  let executor = multi_thread_executor(2, None, "no-owner-cardinality-inference");
+  let executor = multi_thread_executor("no-owner-cardinality-inference", 2, 2);
   let owner = executor.fresh_owner_token();
   let _active_owner = ActiveBlockingOwnerGuard::enter(&executor.active_blocking_owners, owner);
   let job = BlockingJobId(u64::MAX - 5);
@@ -390,16 +355,7 @@ fn scheduler_unclaimed_worker_cannot_infer_sole_blocking_owner() {
 fn owner_lending_is_exact_frame_scoped_with_two_saturated_owners() {
   use std::sync::{Barrier, mpsc};
 
-  let options = RuntimeOptions {
-    flavor: RuntimeFlavor::MultiThread,
-    worker_threads: 2,
-    max_blocking_tasks: 2,
-    thread_name_prefix: "exact-owner-frame".to_string(),
-    park_deadline: None,
-    drain_linger: DEFAULT_DRAIN_LINGER,
-  };
-  let executor =
-    Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+  let executor = multi_thread_executor("exact-owner-frame", 2, 2);
   let owners_saturated = Arc::new(Barrier::new(3));
   let (dependency_queued_tx, dependency_queued_rx) = mpsc::channel();
   let begin_lending = Arc::new(Barrier::new(3));
@@ -489,16 +445,7 @@ fn parked_unrelated_rayon_worker_cannot_block_later_lending_or_idle() {
 
   const DEPENDENCY_COUNT: usize = 4;
 
-  let options = RuntimeOptions {
-    flavor: RuntimeFlavor::MultiThread,
-    worker_threads: 3,
-    max_blocking_tasks: 1,
-    thread_name_prefix: "parked-unrelated-worker".to_string(),
-    park_deadline: None,
-    drain_linger: DEFAULT_DRAIN_LINGER,
-  };
-  let executor =
-    Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+  let executor = multi_thread_executor("parked-unrelated-worker", 3, 1);
   let (parked_tx, parked_rx) = mpsc::channel();
   let (release_parked_tx, release_parked_rx) = mpsc::channel();
   executor.pool.spawn(move || {
@@ -573,16 +520,7 @@ fn parked_unrelated_rayon_worker_cannot_block_later_lending_or_idle() {
 fn same_owner_lending_rearms_one_parked_dependency_per_completion() {
   use std::sync::{Condvar, Mutex, mpsc};
 
-  let options = RuntimeOptions {
-    flavor: RuntimeFlavor::MultiThread,
-    worker_threads: 3,
-    max_blocking_tasks: 1,
-    thread_name_prefix: "same-owner-rearm".to_string(),
-    park_deadline: None,
-    drain_linger: DEFAULT_DRAIN_LINGER,
-  };
-  let executor =
-    Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+  let executor = multi_thread_executor("same-owner-rearm", 3, 1);
   let releases = Arc::new((Mutex::new([false; 2]), Condvar::new()));
   let (job_started_tx, job_started_rx) = mpsc::channel();
   let owner_executor = Arc::clone(&executor);
@@ -678,7 +616,7 @@ fn same_owner_lending_rearms_one_parked_dependency_per_completion() {
 
 #[test]
 fn failed_exact_claim_rearms_parked_same_owner_dependency() {
-  let executor = multi_thread_executor(2, None, "failed-claim-owner-handoff");
+  let executor = multi_thread_executor("failed-claim-owner-handoff", 2, 2);
   let owner = executor.fresh_owner_token();
   let _active_owner = ActiveBlockingOwnerGuard::enter(&executor.active_blocking_owners, owner);
   let failed_dependency = Arc::new(TaskDependency::default());
@@ -723,16 +661,7 @@ fn failed_exact_claim_rearms_parked_same_owner_dependency() {
 fn exact_owner_lending_does_not_start_blocking_after_stop() {
   use std::sync::mpsc;
 
-  let options = RuntimeOptions {
-    flavor: RuntimeFlavor::MultiThread,
-    worker_threads: 2,
-    max_blocking_tasks: 1,
-    thread_name_prefix: "stopped-exact-owner".to_string(),
-    park_deadline: None,
-    drain_linger: DEFAULT_DRAIN_LINGER,
-  };
-  let executor =
-    Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+  let executor = multi_thread_executor("stopped-exact-owner", 2, 1);
   let ran = Arc::new(AtomicBool::new(false));
   let (claim_entered_tx, claim_entered_rx) = mpsc::channel();
   let (release_claim_tx, release_claim_rx) = mpsc::channel();
@@ -793,16 +722,7 @@ fn exact_owner_lending_does_not_start_blocking_after_stop() {
 fn exact_owner_lending_attempts_scale_linearly_with_topology() {
   const DEPENDENCY_COUNT: usize = 1024;
 
-  let options = RuntimeOptions {
-    flavor: RuntimeFlavor::MultiThread,
-    worker_threads: 2,
-    max_blocking_tasks: 1,
-    thread_name_prefix: "linear-owner-lending".to_string(),
-    park_deadline: None,
-    drain_linger: DEFAULT_DRAIN_LINGER,
-  };
-  let executor =
-    Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+  let executor = multi_thread_executor("linear-owner-lending", 2, 1);
   let completed = Arc::new(AtomicUsize::new(0));
 
   for index in 0..DEPENDENCY_COUNT {
@@ -846,7 +766,7 @@ fn exact_owner_lending_attempts_scale_linearly_with_topology() {
 fn one_dependency_interspersed_owner_publications_stays_linear() {
   const PUBLICATION_COUNT: usize = 1024;
 
-  let executor = multi_thread_executor(2, None, "linear-publication-lending");
+  let executor = multi_thread_executor("linear-publication-lending", 2, 2);
   let owner = executor.fresh_owner_token();
   let wrong_owner = executor.fresh_owner_token();
   let dependency = TaskDependency::new(u64::MAX, Some(owner));
@@ -1050,15 +970,7 @@ fn dependency_lending_keeps_public_blocking_metrics_within_cap() {
     dependency_lending_keeps_public_blocking_metrics_within_cap,
     "dependency lending must preserve the public blocking-cap metric invariant",
   ) {
-    configure(RuntimeOptions {
-      flavor: RuntimeFlavor::MultiThread,
-      worker_threads: 2,
-      max_blocking_tasks: 1,
-      thread_name_prefix: "dependency-lending-metrics".to_string(),
-      park_deadline: None,
-      drain_linger: DEFAULT_DRAIN_LINGER,
-    })
-    .unwrap();
+    configure(multi_thread_options("dependency-lending-metrics", 2, 1)).unwrap();
 
     let outer = spawn_blocking(|| {
       let inner = spawn_blocking(|| 42usize);
@@ -1088,16 +1000,7 @@ fn nested_blocking_runs_exact_awaited_job_before_same_owner_sibling() {
 
   let (done_tx, done_rx) = mpsc::channel();
   let runner = std::thread::spawn(move || {
-    let options = RuntimeOptions {
-      flavor: RuntimeFlavor::MultiThread,
-      worker_threads: 2,
-      max_blocking_tasks: 1,
-      thread_name_prefix: "exact-blocking-job".to_string(),
-      park_deadline: None,
-      drain_linger: DEFAULT_DRAIN_LINGER,
-    };
-    let executor =
-      Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+    let executor = multi_thread_executor("exact-blocking-job", 2, 1);
     let outer_exec = Arc::clone(&executor);
     let (sibling_started_tx, sibling_started_rx) = mpsc::channel();
     let (release_sibling_tx, release_sibling_rx) = mpsc::channel();
@@ -1156,16 +1059,8 @@ fn multi_thread_block_on_respects_blocking_cap_for_non_owner_driver() {
   let peak_out = Arc::new(Mutex::new(None));
   let peak_slot = Arc::clone(&peak_out);
   let runner = std::thread::spawn(move || {
-    let metrics = Arc::new(RuntimeMetrics::default());
-    let options = RuntimeOptions {
-      flavor: RuntimeFlavor::MultiThread,
-      worker_threads: 4,
-      max_blocking_tasks: 2,
-      thread_name_prefix: "rd1-cap".to_string(),
-      park_deadline: None,
-      drain_linger: DEFAULT_DRAIN_LINGER,
-    };
-    let executor = Arc::new(MultiThreadExecutor::new(&options, Arc::clone(&metrics)).unwrap());
+    let executor = multi_thread_executor("rd1-cap", 4, 2);
+    let metrics = Arc::clone(&executor.metrics);
 
     let holder_count = 2usize; // saturates max_blocking_tasks
     let driver_count = 2usize;
@@ -1262,16 +1157,8 @@ fn multi_thread_block_on_runnable_driven_by_owner_respects_cap() {
   let peak_out = Arc::new(Mutex::new(None));
   let peak_slot = Arc::clone(&peak_out);
   let runner = std::thread::spawn(move || {
-    let metrics = Arc::new(RuntimeMetrics::default());
-    let options = RuntimeOptions {
-      flavor: RuntimeFlavor::MultiThread,
-      worker_threads: 2,
-      max_blocking_tasks: 2,
-      thread_name_prefix: "rd1-owner-runnable".to_string(),
-      park_deadline: None,
-      drain_linger: DEFAULT_DRAIN_LINGER,
-    };
-    let executor = Arc::new(MultiThreadExecutor::new(&options, Arc::clone(&metrics)).unwrap());
+    let executor = multi_thread_executor("rd1-owner-runnable", 2, 2);
+    let metrics = Arc::clone(&executor.metrics);
 
     let saturated = Arc::new(Barrier::new(2));
     let release = Arc::new(Barrier::new(2));
@@ -1352,16 +1239,7 @@ fn multi_thread_over_cap_escape_runs_only_owner_job_not_unrelated() {
   let order_out = Arc::new(Mutex::new(Vec::<&'static str>::new()));
   let order_read = Arc::clone(&order_out);
   let runner = std::thread::spawn(move || {
-    let metrics = Arc::new(RuntimeMetrics::default());
-    let options = RuntimeOptions {
-      flavor: RuntimeFlavor::MultiThread,
-      worker_threads: 2,
-      max_blocking_tasks: 2,
-      thread_name_prefix: "rd1-unrelated".to_string(),
-      park_deadline: None,
-      drain_linger: DEFAULT_DRAIN_LINGER,
-    };
-    let executor = Arc::new(MultiThreadExecutor::new(&options, Arc::clone(&metrics)).unwrap());
+    let executor = multi_thread_executor("rd1-unrelated", 2, 2);
 
     // O and H signal once they each hold a counted slot (cap saturated), then
     // wait so U is queued before O nests. H stays held until the very end.
@@ -1443,18 +1321,9 @@ fn multi_thread_over_cap_escape_runs_only_owner_job_not_unrelated() {
 fn multi_thread_over_cap_escape_is_dependency_and_executor_scoped() {
   use std::sync::{Barrier, mpsc};
 
-  let opts = RuntimeOptions {
-    flavor: RuntimeFlavor::MultiThread,
-    worker_threads: 2,
-    max_blocking_tasks: 2,
-    thread_name_prefix: "rd1-scope".to_string(),
-    park_deadline: None,
-    drain_linger: DEFAULT_DRAIN_LINGER,
-  };
-  let exec1 =
-    Arc::new(MultiThreadExecutor::new(&opts, Arc::new(RuntimeMetrics::default())).unwrap());
-  let exec2 =
-    Arc::new(MultiThreadExecutor::new(&opts, Arc::new(RuntimeMetrics::default())).unwrap());
+  let opts = multi_thread_options("rd1-scope", 2, 2);
+  let exec1 = multi_thread_executor_with(&opts);
+  let exec2 = multi_thread_executor_with(&opts);
   assert_ne!(exec1.id, exec2.id, "executors must get distinct ids");
 
   let holder_count = opts.max_blocking_tasks;
@@ -1542,7 +1411,7 @@ fn multi_thread_over_cap_escape_is_dependency_and_executor_scoped() {
 
 #[test]
 fn ambiguous_active_owners_do_not_authorize_untagged_dependency() {
-  let executor = multi_thread_executor(2, None, "untagged-owner-dependency");
+  let executor = multi_thread_executor("untagged-owner-dependency", 2, 2);
   let first_owner = executor.fresh_owner_token();
   let second_owner = executor.fresh_owner_token();
   let _first_owner = ActiveBlockingOwnerGuard::enter(&executor.active_blocking_owners, first_owner);
@@ -1579,7 +1448,7 @@ fn ambiguous_active_owners_do_not_authorize_untagged_dependency() {
 
 #[test]
 fn owner_lending_claims_live_dependency_not_stale_snapshot() {
-  let executor = multi_thread_executor(2, None, "live-parked-dependency");
+  let executor = multi_thread_executor("live-parked-dependency", 2, 2);
   let owner = executor.fresh_owner_token();
   let dependency = TaskDependency::new(u64::MAX, Some(owner));
   let stale = BlockingJobId(u64::MAX - 10);
@@ -1636,7 +1505,7 @@ fn owner_lending_claims_live_dependency_not_stale_snapshot() {
 
 #[test]
 fn cancelled_child_publication_cannot_be_claimed_after_parent_publish() {
-  let executor = multi_thread_executor(2, None, "cancelled-child-publication");
+  let executor = multi_thread_executor("cancelled-child-publication", 2, 2);
   let owner = executor.fresh_owner_token();
   let child = TaskDependency::new_task(u64::MAX);
   let parent = TaskDependency::new(u64::MAX, Some(owner));
@@ -1685,7 +1554,7 @@ fn cancelled_child_publication_cannot_be_claimed_after_parent_publish() {
 
 #[test]
 fn intermediate_repoll_does_not_cancel_child_source_claim() {
-  let executor = multi_thread_executor(2, None, "intermediate-repoll-source-claim");
+  let executor = multi_thread_executor("intermediate-repoll-source-claim", 2, 2);
   let owner = executor.fresh_owner_token();
   let child = TaskDependency::new_task(u64::MAX);
   let intermediate = TaskDependency::new_task(u64::MAX);
@@ -1743,7 +1612,7 @@ fn intermediate_repoll_does_not_cancel_child_source_claim() {
 fn exact_claim_linearizes_before_concurrent_source_withdrawal() {
   use std::sync::mpsc;
 
-  let executor = multi_thread_executor(2, None, "claim-cancel-linearization");
+  let executor = multi_thread_executor("claim-cancel-linearization", 2, 2);
   let owner = executor.fresh_owner_token();
   let _active_owner = ActiveBlockingOwnerGuard::enter(&executor.active_blocking_owners, owner);
   let child = Arc::new(TaskDependency::new_task(u64::MAX));
@@ -1857,18 +1726,9 @@ fn multi_thread_block_on_cooperative_branch_is_executor_scoped() {
     task.detach();
   }
 
-  let opts = RuntimeOptions {
-    flavor: RuntimeFlavor::MultiThread,
-    worker_threads: 2,
-    max_blocking_tasks: 2,
-    thread_name_prefix: "rd-onpool-scope".to_string(),
-    park_deadline: None,
-    drain_linger: DEFAULT_DRAIN_LINGER,
-  };
-  let exec1 =
-    Arc::new(MultiThreadExecutor::new(&opts, Arc::new(RuntimeMetrics::default())).unwrap());
-  let exec2 =
-    Arc::new(MultiThreadExecutor::new(&opts, Arc::new(RuntimeMetrics::default())).unwrap());
+  let opts = multi_thread_options("rd-onpool-scope", 2, 2);
+  let exec1 = multi_thread_executor_with(&opts);
+  let exec2 = multi_thread_executor_with(&opts);
   assert_ne!(exec1.id, exec2.id, "executors must get distinct ids");
 
   // Simulate being on exec1's pool worker for the whole scenario.
@@ -1953,18 +1813,10 @@ fn multi_thread_rd2_long_lived_blocking_consumer_does_not_starve_async_producers
   let expected_sum: usize = (0..PRODUCER_COUNT).sum();
   let (done_tx, done_rx) = mpsc::sync_channel(1);
   let runner = std::thread::spawn(move || {
-    let options = RuntimeOptions {
-      flavor: RuntimeFlavor::MultiThread,
-      worker_threads: 1,
-      max_blocking_tasks: 1,
-      thread_name_prefix: "rd2-pre-fix".to_string(),
-      park_deadline: None,
-      drain_linger: DEFAULT_DRAIN_LINGER,
-    }
-    .validate()
-    .expect("production MultiThread options must provide a reserve lane");
-    let executor =
-      Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+    let options = multi_thread_options("rd2-pre-fix", 1, 1)
+      .validate()
+      .expect("production MultiThread options must provide a reserve lane");
+    let executor = multi_thread_executor_with(&options);
 
     let (tx, rx) = mpsc::channel::<Option<usize>>();
     let (started_tx, started_rx) = mpsc::sync_channel(1);

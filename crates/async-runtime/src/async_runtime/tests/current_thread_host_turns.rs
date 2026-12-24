@@ -69,11 +69,7 @@ fn current_thread_shutdown_wake_does_not_repoll_user_future() {
 fn current_thread_admitted_host_turn_does_not_poll_after_stop_publication() {
   use std::sync::mpsc;
 
-  let metrics = Arc::new(RuntimeMetrics::default());
-  let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch(
-    Arc::clone(&metrics),
-    accept_current_thread_host_dispatch,
-  ));
+  let (executor, metrics) = current_thread_executor(accept_current_thread_host_dispatch);
   let polls = Arc::new(AtomicUsize::new(0));
   let task_polls = Arc::clone(&polls);
   let (runnable, task) = async_task::spawn(
@@ -125,11 +121,7 @@ fn current_thread_admitted_host_turn_does_not_poll_after_stop_publication() {
 fn current_thread_terminal_dispatch_cancellation_outranks_runnable_claim() {
   use std::sync::mpsc;
 
-  let metrics = Arc::new(RuntimeMetrics::default());
-  let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch(
-    Arc::clone(&metrics),
-    accept_current_thread_host_dispatch,
-  ));
+  let (executor, metrics) = current_thread_executor(accept_current_thread_host_dispatch);
   let polls = Arc::new(AtomicUsize::new(0));
   let task_polls = Arc::clone(&polls);
   let (runnable, task) = async_task::spawn(
@@ -188,10 +180,7 @@ fn current_thread_terminal_dispatch_cancellation_outranks_runnable_claim() {
 
 #[test]
 fn current_thread_pending_dispatch_does_not_allocate_another_capability() {
-  let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch(
-    Arc::new(RuntimeMetrics::default()),
-    accept_current_thread_host_dispatch,
-  ));
+  let (executor, _) = current_thread_executor(accept_current_thread_host_dispatch);
   let pending = u64::MAX - 1;
   executor.dispatch_pending.store(pending, Ordering::Release);
   let mut allocations = 0;
@@ -210,10 +199,7 @@ fn current_thread_pending_dispatch_does_not_allocate_another_capability() {
 fn current_thread_stopped_dispatch_claim_is_rejected_under_scheduler_lock() {
   use std::sync::mpsc;
 
-  let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch(
-    Arc::new(RuntimeMetrics::default()),
-    accept_current_thread_host_dispatch,
-  ));
+  let (executor, _) = current_thread_executor(accept_current_thread_host_dispatch);
   let dispatch = current_thread_dispatch(&executor);
   let scheduler = executor.scheduler_idle_lock.lock_unpoisoned();
   let (claiming_tx, claiming_rx) = mpsc::channel();
@@ -249,14 +235,10 @@ fn current_thread_stopped_dispatch_publication_is_rejected_under_scheduler_lock(
 
   static HOST_DISPATCHES: AtomicUsize = AtomicUsize::new(0);
 
-  let metrics = Arc::new(RuntimeMetrics::default());
-  let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch(
-    Arc::clone(&metrics),
-    |_dispatch| {
-      HOST_DISPATCHES.fetch_add(1, Ordering::SeqCst);
-      CurrentThreadHostDispatchResult::Accepted
-    },
-  ));
+  let (executor, metrics) = current_thread_executor(|_dispatch| {
+    HOST_DISPATCHES.fetch_add(1, Ordering::SeqCst);
+    CurrentThreadHostDispatchResult::Accepted
+  });
   let scheduler = executor.scheduler_idle_lock.lock_unpoisoned();
   let (publication_blocked_tx, publication_blocked_rx) = mpsc::channel();
   let scheduling_executor = Arc::clone(&executor);
@@ -296,11 +278,7 @@ fn current_thread_stopped_dispatch_publication_is_rejected_under_scheduler_lock(
 fn current_thread_host_dispatch_does_not_poll_inline_from_shared_wake() {
   use std::{sync::mpsc, time::Duration};
 
-  let metrics = Arc::new(RuntimeMetrics::default());
-  let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch(
-    Arc::clone(&metrics),
-    accept_current_thread_host_dispatch,
-  ));
+  let (executor, metrics) = current_thread_executor(accept_current_thread_host_dispatch);
   let scheduler = Arc::clone(&executor);
   let completed = Arc::new(AtomicBool::new(false));
   let completed_task = Arc::clone(&completed);
@@ -487,10 +465,8 @@ fn current_thread_submission_wakes_older_driver_when_newer_is_blocked_in_poll() 
     }
   }
 
-  let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch(
-    Arc::new(RuntimeMetrics::default()),
-    |_dispatch| CurrentThreadHostDispatchResult::Unavailable,
-  ));
+  let (executor, _) =
+    current_thread_executor(|_dispatch| CurrentThreadHostDispatchResult::Unavailable);
   let (value_tx, value_rx) = oneshot::channel();
   let (older_done_tx, older_done_rx) = mpsc::channel();
   let older_executor = Arc::clone(&executor);
@@ -567,11 +543,7 @@ fn current_thread_shutdown_cancels_host_queued_task() {
     }
   }
 
-  let metrics = Arc::new(RuntimeMetrics::default());
-  let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch(
-    Arc::clone(&metrics),
-    accept_current_thread_host_dispatch,
-  ));
+  let (executor, metrics) = current_thread_executor(accept_current_thread_host_dispatch);
   let scheduler = Arc::clone(&executor);
   let (dropped_tx, dropped_rx) = mpsc::channel();
   let signal = DropSignal(dropped_tx);
@@ -600,11 +572,7 @@ fn current_thread_shutdown_cancels_host_queued_task() {
 #[test]
 fn current_thread_new_host_republishes_the_existing_dispatch_capability() {
   reset_current_thread_recovery_host_dispatches();
-  let metrics = Arc::new(RuntimeMetrics::default());
-  let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch(
-    Arc::clone(&metrics),
-    count_current_thread_recovery_host_dispatch,
-  ));
+  let (executor, metrics) = current_thread_executor(count_current_thread_recovery_host_dispatch);
   let scheduler = Arc::clone(&executor);
   let completed = Arc::new(AtomicBool::new(false));
   let completed_task = Arc::clone(&completed);
@@ -674,11 +642,7 @@ fn current_thread_new_host_republishes_the_existing_dispatch_capability() {
 
 #[test]
 fn current_thread_new_host_joins_an_existing_recovery_dispatch() {
-  let metrics = Arc::new(RuntimeMetrics::default());
-  let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch(
-    Arc::clone(&metrics),
-    accept_current_thread_host_dispatch,
-  ));
+  let (executor, metrics) = current_thread_executor(accept_current_thread_host_dispatch);
   let scheduler = Arc::clone(&executor);
   let (runnable, task) = async_task::spawn(async { 17usize }, move |runnable| {
     scheduler.schedule(runnable)
@@ -713,14 +677,10 @@ fn current_thread_host_admission_serializes_dispatch_publication() {
 
   static HOST_DISPATCHES: AtomicUsize = AtomicUsize::new(0);
 
-  let metrics = Arc::new(RuntimeMetrics::default());
-  let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch(
-    Arc::clone(&metrics),
-    |_dispatch| {
-      HOST_DISPATCHES.fetch_add(1, Ordering::SeqCst);
-      CurrentThreadHostDispatchResult::Accepted
-    },
-  ));
+  let (executor, metrics) = current_thread_executor(|_dispatch| {
+    HOST_DISPATCHES.fetch_add(1, Ordering::SeqCst);
+    CurrentThreadHostDispatchResult::Accepted
+  });
   let first_scheduler = Arc::clone(&executor);
   let (first_runnable, first_task) =
     async_task::spawn(async {}, move |runnable| first_scheduler.schedule(runnable));
@@ -811,14 +771,10 @@ fn current_thread_host_turn_yields_after_runnable_budget() {
     }
   }
 
-  let metrics = Arc::new(RuntimeMetrics::default());
-  let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch(
-    Arc::clone(&metrics),
-    |_dispatch| {
-      HOST_DISPATCHES.fetch_add(1, Ordering::SeqCst);
-      CurrentThreadHostDispatchResult::Accepted
-    },
-  ));
+  let (executor, metrics) = current_thread_executor(|_dispatch| {
+    HOST_DISPATCHES.fetch_add(1, Ordering::SeqCst);
+    CurrentThreadHostDispatchResult::Accepted
+  });
   let scheduler = Arc::clone(&executor);
   let (runnable, task) = async_task::spawn(
     SelfWakingFuture {
@@ -852,14 +808,10 @@ fn current_thread_host_turn_yields_after_inline_blocking_releases_queued_fifo() 
 
   const QUEUED_BLOCKING_JOBS: usize = CurrentThreadExecutor::HOST_TURN_RUNNABLE_BUDGET + 1;
 
-  let metrics = Arc::new(RuntimeMetrics::default());
-  let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch(
-    Arc::clone(&metrics),
-    |_dispatch| {
-      HOST_DISPATCHES.fetch_add(1, Ordering::SeqCst);
-      CurrentThreadHostDispatchResult::Accepted
-    },
-  ));
+  let (executor, metrics) = current_thread_executor(|_dispatch| {
+    HOST_DISPATCHES.fetch_add(1, Ordering::SeqCst);
+    CurrentThreadHostDispatchResult::Accepted
+  });
   let work = GenerationWork::new();
   let observed = Arc::new(Mutex::new(Vec::new()));
 

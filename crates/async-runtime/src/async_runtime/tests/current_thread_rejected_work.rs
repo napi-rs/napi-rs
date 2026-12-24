@@ -233,12 +233,8 @@ fn current_thread_synchronous_dispatch_failure_does_not_sweep_on_the_waker_stack
     ));
     let registration =
       TASK_DRIVERS.register(Arc::clone(&driver) as Arc<dyn CurrentThreadTaskDriver>);
-    let metrics = Arc::new(RuntimeMetrics::default());
-    let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch_registry(
-      Arc::clone(&metrics),
-      |dispatch| TASK_DRIVERS.dispatch(dispatch),
-      &TASK_DRIVERS,
-    ));
+    let (executor, metrics) =
+      current_thread_executor_on(&TASK_DRIVERS, |dispatch| TASK_DRIVERS.dispatch(dispatch));
 
     // Task B awaits a clone of a Shared and parks after its first poll.
     let (tx, rx) = futures::channel::oneshot::channel::<()>();
@@ -377,12 +373,8 @@ fn current_thread_submission_after_waker_stack_failure_is_delivered_to_a_healthy
     }
     let driver = Arc::new(SynchronouslyFailingCurrentThreadTaskDriver::new(registry));
     let registration = registry.register(Arc::clone(&driver) as Arc<dyn CurrentThreadTaskDriver>);
-    let metrics = Arc::new(RuntimeMetrics::default());
-    let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch_registry(
-      Arc::clone(&metrics),
-      |dispatch| TASK_DRIVERS.dispatch(dispatch),
-      registry,
-    ));
+    let (executor, metrics) =
+      current_thread_executor_on(registry, |dispatch| TASK_DRIVERS.dispatch(dispatch));
 
     // Service one accepted delivery the way the host does.
     let service = |index: usize| {
@@ -515,12 +507,8 @@ fn current_thread_waker_stack_failure_publishes_its_own_retirement_turn() {
     }
     let driver = Arc::new(BoundedFailureCurrentThreadTaskDriver::new(registry));
     let registration = registry.register(Arc::clone(&driver) as Arc<dyn CurrentThreadTaskDriver>);
-    let metrics = Arc::new(RuntimeMetrics::default());
-    let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch_registry(
-      Arc::clone(&metrics),
-      |dispatch| TASK_DRIVERS.dispatch(dispatch),
-      registry,
-    ));
+    let (executor, metrics) =
+      current_thread_executor_on(registry, |dispatch| TASK_DRIVERS.dispatch(dispatch));
 
     // Service one accepted delivery the way the host does.
     let service = |index: usize| {
@@ -665,12 +653,8 @@ fn current_thread_nested_retirement_failure_keeps_its_continuation() {
     }
     let driver = Arc::new(BoundedFailureCurrentThreadTaskDriver::new(registry));
     let registration = registry.register(Arc::clone(&driver) as Arc<dyn CurrentThreadTaskDriver>);
-    let metrics = Arc::new(RuntimeMetrics::default());
-    let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch_registry(
-      Arc::clone(&metrics),
-      |dispatch| TASK_DRIVERS.dispatch(dispatch),
-      registry,
-    ));
+    let (executor, metrics) =
+      current_thread_executor_on(registry, |dispatch| TASK_DRIVERS.dispatch(dispatch));
 
     // Service one accepted delivery the way the host does.
     let service = |index: usize| {
@@ -869,12 +853,8 @@ fn current_thread_rejected_work_retirement_is_bounded_under_a_sustained_producer
     }
     let driver = Arc::new(SustainedProducerCurrentThreadTaskDriver::new(registry));
     let registration = registry.register(Arc::clone(&driver) as Arc<dyn CurrentThreadTaskDriver>);
-    let metrics = Arc::new(RuntimeMetrics::default());
-    let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch_registry(
-      Arc::clone(&metrics),
-      |dispatch| TASK_DRIVERS.dispatch(dispatch),
-      registry,
-    ));
+    let (executor, metrics) =
+      current_thread_executor_on(registry, |dispatch| TASK_DRIVERS.dispatch(dispatch));
     let backend =
       RuntimeBackend::from_executor(RuntimeExecutor::CurrentThread(Arc::clone(&executor)));
 
@@ -1091,12 +1071,8 @@ fn current_thread_final_retirement_offer_outlives_a_producer_that_spends_the_bud
     }
     let driver = Arc::new(SustainedProducerCurrentThreadTaskDriver::new(registry));
     let registration = registry.register(Arc::clone(&driver) as Arc<dyn CurrentThreadTaskDriver>);
-    let metrics = Arc::new(RuntimeMetrics::default());
-    let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch_registry(
-      Arc::clone(&metrics),
-      |dispatch| TASK_DRIVERS.dispatch(dispatch),
-      registry,
-    ));
+    let (executor, metrics) =
+      current_thread_executor_on(registry, |dispatch| TASK_DRIVERS.dispatch(dispatch));
     let backend =
       RuntimeBackend::from_executor(RuntimeExecutor::CurrentThread(Arc::clone(&executor)));
 
@@ -1288,12 +1264,8 @@ fn current_thread_rejected_work_retirement_offers_again_when_the_host_refuses() 
     }
     let driver = Arc::new(BoundedFailureCurrentThreadTaskDriver::new(registry));
     let registration = registry.register(Arc::clone(&driver) as Arc<dyn CurrentThreadTaskDriver>);
-    let metrics = Arc::new(RuntimeMetrics::default());
-    let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch_registry(
-      Arc::clone(&metrics),
-      |dispatch| TASK_DRIVERS.dispatch(dispatch),
-      registry,
-    ));
+    let (executor, metrics) =
+      current_thread_executor_on(registry, |dispatch| TASK_DRIVERS.dispatch(dispatch));
     let backend =
       RuntimeBackend::from_executor(RuntimeExecutor::CurrentThread(Arc::clone(&executor)));
 
@@ -1443,12 +1415,8 @@ fn current_thread_final_retirement_offer_serviced_inside_dispatch_leaves_a_conti
     }
     let driver = Arc::new(BoundedFailureCurrentThreadTaskDriver::new(registry));
     let registration = registry.register(Arc::clone(&driver) as Arc<dyn CurrentThreadTaskDriver>);
-    let metrics = Arc::new(RuntimeMetrics::default());
-    let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch_registry(
-      Arc::clone(&metrics),
-      |dispatch| TASK_DRIVERS.dispatch(dispatch),
-      registry,
-    ));
+    let (executor, metrics) =
+      current_thread_executor_on(registry, |dispatch| TASK_DRIVERS.dispatch(dispatch));
     let backend =
       RuntimeBackend::from_executor(RuntimeExecutor::CurrentThread(Arc::clone(&executor)));
 
@@ -1599,12 +1567,8 @@ fn current_thread_submission_dispatch_failure_cancels_on_the_submitter_stack() {
   }
   let driver = Arc::new(SynchronouslyFailingCurrentThreadTaskDriver::new(registry));
   let registration = registry.register(Arc::clone(&driver) as Arc<dyn CurrentThreadTaskDriver>);
-  let metrics = Arc::new(RuntimeMetrics::default());
-  let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch_registry(
-    Arc::clone(&metrics),
-    |dispatch| TASK_DRIVERS.dispatch(dispatch),
-    registry,
-  ));
+  let (executor, metrics) =
+    current_thread_executor_on(registry, |dispatch| TASK_DRIVERS.dispatch(dispatch));
   let backend =
     RuntimeBackend::from_executor(RuntimeExecutor::CurrentThread(Arc::clone(&executor)));
 

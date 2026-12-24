@@ -111,14 +111,7 @@ fn runtime_metrics_snapshot_clamps_high_water_marks_to_loaded_live_gauges() {
     });
   }
 
-  let options = RuntimeOptions {
-    flavor: RuntimeFlavor::CurrentThread,
-    worker_threads: 1,
-    max_blocking_tasks: 1,
-    thread_name_prefix: "metrics-snapshot".to_string(),
-    park_deadline: None,
-    drain_linger: DEFAULT_DRAIN_LINGER,
-  };
+  let options = current_thread_options("metrics-snapshot");
 
   let queued_metrics = Arc::new(RuntimeMetrics::default());
   let (queued_entered_tx, queued_entered_rx) = mpsc::channel();

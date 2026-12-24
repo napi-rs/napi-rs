@@ -250,16 +250,7 @@ fn multi_thread_cooperative_park_past_deadline_with_no_progress_panics_with_type
 
   let (done_tx, done_rx) = mpsc::channel();
   let runner = std::thread::spawn(move || {
-    let options = RuntimeOptions {
-      flavor: RuntimeFlavor::MultiThread,
-      worker_threads: 1,
-      max_blocking_tasks: 1,
-      thread_name_prefix: "deadline-fire".to_string(),
-      park_deadline: Some(Duration::from_millis(50)),
-      drain_linger: DEFAULT_DRAIN_LINGER,
-    };
-    let executor =
-      Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+    let executor = park_deadline_executor("deadline-fire", 1, 1, Duration::from_millis(50));
 
     let payload = {
       let _on_pool = OnPoolWorkerGuard::enter(executor.id);
@@ -325,16 +316,8 @@ fn multi_thread_cooperative_park_deadline_resets_on_executor_progress() {
   let (done_tx, done_rx) = mpsc::channel();
   let runner = std::thread::spawn(move || {
     let deadline = Duration::from_millis(1000);
-    let metrics = Arc::new(RuntimeMetrics::default());
-    let options = RuntimeOptions {
-      flavor: RuntimeFlavor::MultiThread,
-      worker_threads: 1,
-      max_blocking_tasks: 1,
-      thread_name_prefix: "deadline-reset".to_string(),
-      park_deadline: Some(deadline),
-      drain_linger: DEFAULT_DRAIN_LINGER,
-    };
-    let executor = Arc::new(MultiThreadExecutor::new(&options, Arc::clone(&metrics)).unwrap());
+    let executor = park_deadline_executor("deadline-reset", 1, 1, deadline);
+    let metrics = Arc::clone(&executor.metrics);
 
     // Park the sole worker as a cooperative driver awaiting a gate (same
     // topology as the miss-compensation test).
@@ -404,16 +387,7 @@ fn multi_thread_foreign_block_on_long_park_is_excluded_from_deadline() {
 
   let (done_tx, done_rx) = mpsc::channel();
   let runner = std::thread::spawn(move || {
-    let options = RuntimeOptions {
-      flavor: RuntimeFlavor::MultiThread,
-      worker_threads: 2,
-      max_blocking_tasks: 2,
-      thread_name_prefix: "foreign-exempt".to_string(),
-      park_deadline: Some(Duration::from_millis(40)),
-      drain_linger: DEFAULT_DRAIN_LINGER,
-    };
-    let executor =
-      Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+    let executor = park_deadline_executor("foreign-exempt", 2, 2, Duration::from_millis(40));
 
     let (value_tx, value_rx) = oneshot::channel::<usize>();
     let waker_thread = std::thread::spawn(move || {
@@ -478,16 +452,7 @@ fn multi_thread_wake_delivered_at_deadline_expiry_edge_is_not_reported_as_deadlo
 
   let (done_tx, done_rx) = mpsc::channel();
   let runner = std::thread::spawn(move || {
-    let options = RuntimeOptions {
-      flavor: RuntimeFlavor::MultiThread,
-      worker_threads: 1,
-      max_blocking_tasks: 1,
-      thread_name_prefix: "edge-wake".to_string(),
-      park_deadline: Some(Duration::from_millis(40)),
-      drain_linger: DEFAULT_DRAIN_LINGER,
-    };
-    let executor =
-      Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+    let executor = park_deadline_executor("edge-wake", 1, 1, Duration::from_millis(40));
 
     // Until the racing job sends this gate, the awaited future is Pending.
     let (gate_tx, gate_rx) = oneshot::channel::<usize>();
@@ -576,16 +541,7 @@ fn multi_thread_blocking_enqueue_between_queue_recheck_and_verdict_is_not_report
 
   let (done_tx, done_rx) = mpsc::channel();
   let runner = std::thread::spawn(move || {
-    let options = RuntimeOptions {
-      flavor: RuntimeFlavor::MultiThread,
-      worker_threads: 1,
-      max_blocking_tasks: 1,
-      thread_name_prefix: "verdict-blocking".to_string(),
-      park_deadline: Some(Duration::from_millis(40)),
-      drain_linger: DEFAULT_DRAIN_LINGER,
-    };
-    let executor =
-      Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+    let executor = park_deadline_executor("verdict-blocking", 1, 1, Duration::from_millis(40));
     executor
       .active_drainers
       .store(executor.max_drainers, Ordering::SeqCst);
@@ -671,16 +627,8 @@ fn multi_thread_cross_thread_publication_epoch_at_final_verdict_prevents_deadloc
 
   let (done_tx, done_rx) = mpsc::channel();
   let runner = std::thread::spawn(move || {
-    let options = RuntimeOptions {
-      flavor: RuntimeFlavor::MultiThread,
-      worker_threads: 1,
-      max_blocking_tasks: 1,
-      thread_name_prefix: "final-verdict-publication".to_string(),
-      park_deadline: Some(Duration::from_millis(40)),
-      drain_linger: DEFAULT_DRAIN_LINGER,
-    };
     let executor =
-      Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+      park_deadline_executor("final-verdict-publication", 1, 1, Duration::from_millis(40));
 
     let ready = Arc::new(AtomicBool::new(false));
     let baseline_fingerprint = executor.metrics.progress_fingerprint();
@@ -780,11 +728,8 @@ fn multi_thread_selected_owner_handoff_before_unpark_vetoes_gated_deadlock() {
   // leaving only the pending-handoff predicate to veto the false deadlock.
   use std::sync::mpsc;
 
-  let executor = multi_thread_executor(
-    1,
-    Some(Duration::from_millis(40)),
-    "deadline-selected-handoff",
-  );
+  let executor =
+    park_deadline_executor("deadline-selected-handoff", 1, 1, Duration::from_millis(40));
   let owner = executor.fresh_owner_token();
   executor.active_blocking_owners.register(owner);
   executor
@@ -932,11 +877,8 @@ fn multi_thread_owner_release_after_parker_deregistration_vetoes_gated_deadlock(
   // availability predicate must observe the released lane.
   use std::sync::mpsc;
 
-  let executor = multi_thread_executor(
-    1,
-    Some(Duration::from_millis(40)),
-    "deadline-owner-no-parker",
-  );
+  let executor =
+    park_deadline_executor("deadline-owner-no-parker", 1, 1, Duration::from_millis(40));
   let owner = executor.fresh_owner_token();
   executor.active_blocking_owners.register(owner);
   executor
@@ -1039,12 +981,8 @@ fn multi_thread_shutdown_stop_precedes_abort_wake_at_gated_deadlock_verdict() {
   let controller = Arc::new(RuntimeController::new());
   controller
     .configure(RuntimeOptions {
-      flavor: RuntimeFlavor::MultiThread,
-      worker_threads: 2,
-      max_blocking_tasks: 1,
-      thread_name_prefix: "shutdown-gated-verdict".to_string(),
       park_deadline: Some(Duration::from_millis(40)),
-      drain_linger: DEFAULT_DRAIN_LINGER,
+      ..multi_thread_options("shutdown-gated-verdict", 2, 1)
     })
     .expect("the shutdown race test configuration must be accepted");
 
@@ -1179,12 +1117,8 @@ fn multi_thread_gated_verdict_linearizes_before_shutdown_publication() {
   let controller = Arc::new(RuntimeController::new());
   controller
     .configure(RuntimeOptions {
-      flavor: RuntimeFlavor::MultiThread,
-      worker_threads: 2,
-      max_blocking_tasks: 1,
-      thread_name_prefix: "verdict-before-shutdown".to_string(),
       park_deadline: Some(Duration::from_millis(40)),
-      drain_linger: DEFAULT_DRAIN_LINGER,
+      ..multi_thread_options("verdict-before-shutdown", 2, 1)
     })
     .expect("the verdict-first test configuration must be accepted");
 
@@ -1280,7 +1214,7 @@ fn multi_thread_deadlock_panic_hook_can_submit_scheduler_work() {
     multi_thread_deadlock_panic_hook_can_submit_scheduler_work,
     "a panic-hook scheduler submission must not deadlock the verdict gate",
   ) {
-    let executor = multi_thread_executor(1, Some(Duration::from_millis(40)), "deadlock-panic-hook");
+    let executor = park_deadline_executor("deadlock-panic-hook", 1, 1, Duration::from_millis(40));
     // Keep the synthetic cooperative driver from arming a Rayon drainer. The
     // hook only needs to prove that scheduler admission returns.
     executor

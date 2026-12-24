@@ -6,16 +6,9 @@ use super::*;
 
 #[test]
 fn validate_rejects_zero_worker_threads() {
-  let error = RuntimeOptions {
-    flavor: RuntimeFlavor::MultiThread,
-    worker_threads: 0,
-    max_blocking_tasks: 1,
-    thread_name_prefix: "rd8".to_string(),
-    park_deadline: None,
-    drain_linger: DEFAULT_DRAIN_LINGER,
-  }
-  .validate()
-  .expect_err("worker_threads == 0 must be rejected");
+  let error = multi_thread_options("rd8", 0, 1)
+    .validate()
+    .expect_err("worker_threads == 0 must be rejected");
   assert_eq!(
     error.to_string(),
     "worker_threads must be greater than zero"
@@ -24,16 +17,9 @@ fn validate_rejects_zero_worker_threads() {
 
 #[test]
 fn validate_rejects_zero_max_blocking_tasks() {
-  let error = RuntimeOptions {
-    flavor: RuntimeFlavor::MultiThread,
-    worker_threads: 2,
-    max_blocking_tasks: 0,
-    thread_name_prefix: "rd8".to_string(),
-    park_deadline: None,
-    drain_linger: DEFAULT_DRAIN_LINGER,
-  }
-  .validate()
-  .expect_err("max_blocking_tasks == 0 must be rejected");
+  let error = multi_thread_options("rd8", 2, 0)
+    .validate()
+    .expect_err("max_blocking_tasks == 0 must be rejected");
   assert_eq!(
     error.to_string(),
     "max_blocking_tasks must be greater than zero"
@@ -45,12 +31,9 @@ fn validate_current_thread_coerces_worker_threads_to_one() {
   // CurrentThread forces `worker_threads` to 1; `max_blocking_tasks` is then
   // clamped to `.min(worker_threads)` == 1.
   let validated = RuntimeOptions {
-    flavor: RuntimeFlavor::CurrentThread,
     worker_threads: 8,
     max_blocking_tasks: 8,
-    thread_name_prefix: "rd8".to_string(),
-    park_deadline: None,
-    drain_linger: DEFAULT_DRAIN_LINGER,
+    ..current_thread_options("rd8")
   }
   .validate()
   .expect("CurrentThread options must validate");
@@ -65,16 +48,9 @@ fn validate_current_thread_coerces_worker_threads_to_one() {
 #[cfg(napi_runtime_os_threads)]
 #[test]
 fn validate_reserves_one_worker_from_blocking_admission() {
-  let validated = RuntimeOptions {
-    flavor: RuntimeFlavor::MultiThread,
-    worker_threads: 2,
-    max_blocking_tasks: 8,
-    thread_name_prefix: "rd8".to_string(),
-    park_deadline: None,
-    drain_linger: DEFAULT_DRAIN_LINGER,
-  }
-  .validate()
-  .expect("MultiThread options must validate");
+  let validated = multi_thread_options("rd8", 2, 8)
+    .validate()
+    .expect("MultiThread options must validate");
   assert_eq!(validated.worker_threads, 2);
   assert_eq!(validated.max_blocking_tasks, 1);
 }
@@ -82,16 +58,9 @@ fn validate_reserves_one_worker_from_blocking_admission() {
 #[cfg(napi_runtime_os_threads)]
 #[test]
 fn validate_promotes_multi_thread_one_to_truthful_two_worker_minimum() {
-  let validated = RuntimeOptions {
-    flavor: RuntimeFlavor::MultiThread,
-    worker_threads: 1,
-    max_blocking_tasks: 8,
-    thread_name_prefix: "rd8-minimum".to_string(),
-    park_deadline: None,
-    drain_linger: DEFAULT_DRAIN_LINGER,
-  }
-  .validate()
-  .expect("MultiThread options must validate");
+  let validated = multi_thread_options("rd8-minimum", 1, 8)
+    .validate()
+    .expect("MultiThread options must validate");
   assert_eq!(validated.worker_threads, 2);
   assert_eq!(validated.max_blocking_tasks, 1);
 }
@@ -99,16 +68,9 @@ fn validate_promotes_multi_thread_one_to_truthful_two_worker_minimum() {
 #[cfg(napi_runtime_os_threads)]
 #[test]
 fn validate_applies_worker_caps_before_blocking_reserve_and_reporting() {
-  let simulated_32_bit = RuntimeOptions {
-    flavor: RuntimeFlavor::MultiThread,
-    worker_threads: 256,
-    max_blocking_tasks: 256,
-    thread_name_prefix: "rd8-rayon-cap-32".to_string(),
-    park_deadline: None,
-    drain_linger: DEFAULT_DRAIN_LINGER,
-  }
-  .validate_with_rayon_max_threads(Some(255))
-  .expect("a 32-bit-sized request must clamp to Rayon's 255-thread cap");
+  let simulated_32_bit = multi_thread_options("rd8-rayon-cap-32", 256, 256)
+    .validate_with_rayon_max_threads(Some(255))
+    .expect("a 32-bit-sized request must clamp to Rayon's 255-thread cap");
   assert_eq!(simulated_32_bit.worker_threads, 255);
   assert_eq!(simulated_32_bit.max_blocking_tasks, 254);
 
@@ -119,14 +81,11 @@ fn validate_applies_worker_caps_before_blocking_reserve_and_reporting() {
     .expect("supported worker counts must leave room for an oversized request");
   let controller = RuntimeController::new();
   controller
-    .configure(RuntimeOptions {
-      flavor: RuntimeFlavor::MultiThread,
-      worker_threads: requested_threads,
-      max_blocking_tasks: requested_threads,
-      thread_name_prefix: "rd8-rayon-cap".to_string(),
-      park_deadline: None,
-      drain_linger: DEFAULT_DRAIN_LINGER,
-    })
+    .configure(multi_thread_options(
+      "rd8-rayon-cap",
+      requested_threads,
+      requested_threads,
+    ))
     .expect("an oversized request must clamp to the production worker ceiling");
 
   let reported = controller.options();
@@ -150,12 +109,8 @@ fn drain_linger_extreme_values_are_clamped_and_zero_disables() {
   // clamp for direct unvalidated test construction.
   let extreme = Duration::from_micros(u64::MAX);
   let validated = RuntimeOptions {
-    flavor: RuntimeFlavor::MultiThread,
-    worker_threads: 2,
-    max_blocking_tasks: 1,
-    thread_name_prefix: "linger-clamp".to_string(),
-    park_deadline: None,
     drain_linger: extreme,
+    ..multi_thread_options("linger-clamp", 2, 1)
   }
   .validate_with_rayon_max_threads(Some(2))
   .expect("an extreme linger budget must clamp, not fail validation");
@@ -183,12 +138,8 @@ fn drain_linger_extreme_values_are_clamped_and_zero_disables() {
 
   let metrics = Arc::new(RuntimeMetrics::default());
   let unvalidated = RuntimeOptions {
-    flavor: RuntimeFlavor::MultiThread,
-    worker_threads: 2,
-    max_blocking_tasks: 2,
-    thread_name_prefix: "linger-clamp-exec".to_string(),
-    park_deadline: None,
     drain_linger: extreme,
+    ..multi_thread_options("linger-clamp-exec", 2, 2)
   };
   let executor = MultiThreadExecutor::new(&unvalidated, metrics)
     .expect("the executor must construct with an extreme unvalidated budget");
@@ -200,12 +151,8 @@ fn drain_linger_extreme_values_are_clamped_and_zero_disables() {
 
   let metrics = Arc::new(RuntimeMetrics::default());
   let disabled = RuntimeOptions {
-    flavor: RuntimeFlavor::MultiThread,
-    worker_threads: 2,
-    max_blocking_tasks: 2,
-    thread_name_prefix: "linger-clamp-off".to_string(),
-    park_deadline: None,
     drain_linger: Duration::ZERO,
+    ..multi_thread_options("linger-clamp-off", 2, 2)
   };
   let executor = MultiThreadExecutor::new(&disabled, metrics)
     .expect("the executor must construct with lingering disabled");
@@ -399,14 +346,7 @@ fn configure_after_backend_started_is_rejected() {
   // so starting it is cheap and spawns no OS threads.
   let controller = RuntimeController::new();
   controller
-    .configure(RuntimeOptions {
-      flavor: RuntimeFlavor::CurrentThread,
-      worker_threads: 1,
-      max_blocking_tasks: 1,
-      thread_name_prefix: "rd8".to_string(),
-      park_deadline: None,
-      drain_linger: DEFAULT_DRAIN_LINGER,
-    })
+    .configure(current_thread_options("rd8"))
     .expect("first configure before the backend exists must succeed");
 
   // Materialize the backend; further configuration must now be refused.
@@ -438,15 +378,8 @@ fn partial_configuration_after_backend_started_is_rejected() {
   );
 }
 
-fn multi_thread_options(worker_threads: usize) -> RuntimeOptions {
-  RuntimeOptions {
-    flavor: RuntimeFlavor::MultiThread,
-    worker_threads,
-    max_blocking_tasks: worker_threads,
-    thread_name_prefix: "pool-workers".to_string(),
-    park_deadline: None,
-    drain_linger: DEFAULT_DRAIN_LINGER,
-  }
+fn pool_options(worker_threads: usize) -> RuntimeOptions {
+  multi_thread_options("pool-workers", worker_threads, worker_threads)
 }
 
 #[test]
@@ -456,14 +389,14 @@ fn pool_workers_follow_the_validated_flavor_and_worker_count() {
       .validate_with_rayon_max_threads(Some(MAX_ASYNC_RUNTIME_WORKER_THREADS))
       .expect("options must validate")
   };
-  assert_eq!(pool_workers_for(&validate(multi_thread_options(3))), 3);
+  assert_eq!(pool_workers_for(&validate(pool_options(3))), 3);
   // MultiThread is clamped to at least two lanes.
-  assert_eq!(pool_workers_for(&validate(multi_thread_options(1))), 2);
+  assert_eq!(pool_workers_for(&validate(pool_options(1))), 2);
   // CurrentThread runs on the host's thread: no pool Worker.
   assert_eq!(
     pool_workers_for(&validate(RuntimeOptions {
       flavor: RuntimeFlavor::CurrentThread,
-      ..multi_thread_options(8)
+      ..pool_options(8)
     })),
     0
   );
@@ -480,7 +413,7 @@ fn pool_workers_mirror_every_successful_configure() {
   );
 
   controller
-    .configure(multi_thread_options(3))
+    .configure(pool_options(3))
     .expect("configure before the backend exists must succeed");
   assert_eq!(controller.pool_workers(), 3);
 
@@ -509,13 +442,13 @@ fn pool_workers_mirror_every_successful_configure() {
   assert_eq!(controller.pool_workers(), 0);
 
   controller
-    .configure(multi_thread_options(4))
+    .configure(pool_options(4))
     .expect("configure before the backend exists must succeed");
   assert_eq!(controller.pool_workers(), 4);
 
   // A configure that fails validation changes nothing.
   controller
-    .configure(multi_thread_options(0))
+    .configure(pool_options(0))
     .expect_err("zero workers must be rejected");
   controller
     .configure_partial(RuntimeOptionsPatch {
@@ -533,7 +466,7 @@ fn pool_workers_survive_a_frozen_configure() {
   let _backend = controller.backend();
 
   controller
-    .configure(multi_thread_options(3))
+    .configure(pool_options(3))
     .expect_err("configure after the backend started must be rejected");
   controller
     .configure_partial(RuntimeOptionsPatch {
@@ -551,7 +484,7 @@ fn pool_workers_survive_a_frozen_configure() {
 fn pool_workers_drop_to_zero_once_the_backend_started() {
   let controller = RuntimeController::new();
   controller
-    .configure(multi_thread_options(3))
+    .configure(pool_options(3))
     .expect("configure before the backend exists must succeed");
   assert_eq!(controller.pool_workers(), 3);
 

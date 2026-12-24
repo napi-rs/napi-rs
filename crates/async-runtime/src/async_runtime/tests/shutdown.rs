@@ -4,7 +4,7 @@ use super::*;
 fn multi_thread_parking_shutdown_wake_does_not_repoll_user_future() {
   use std::sync::mpsc;
 
-  let executor = multi_thread_executor(2, None, "parking-stop-before-poll");
+  let executor = multi_thread_executor("parking-stop-before-poll", 2, 2);
   let polls = Arc::new(AtomicUsize::new(0));
   let (first_poll_tx, first_poll_rx) = mpsc::channel();
   let (outcome_tx, outcome_rx) = mpsc::channel();
@@ -40,7 +40,7 @@ fn multi_thread_parking_shutdown_wake_does_not_repoll_user_future() {
 fn multi_thread_cooperative_shutdown_wake_does_not_repoll_user_future() {
   use std::sync::mpsc;
 
-  let executor = multi_thread_executor(2, None, "cooperative-stop-before-poll");
+  let executor = multi_thread_executor("cooperative-stop-before-poll", 2, 2);
   let polls = Arc::new(AtomicUsize::new(0));
   let (first_poll_tx, first_poll_rx) = mpsc::channel();
   let (outcome_tx, outcome_rx) = mpsc::channel();
@@ -95,16 +95,8 @@ fn multi_thread_shutdown_does_not_drop_in_flight_rejected_runnable_inline() {
 
   let (done_tx, done_rx) = mpsc::channel();
   std::thread::spawn(move || {
-    let metrics = Arc::new(RuntimeMetrics::default());
-    let options = RuntimeOptions {
-      flavor: RuntimeFlavor::MultiThread,
-      worker_threads: 2,
-      max_blocking_tasks: 1,
-      thread_name_prefix: "mt-inline-drop".to_string(),
-      park_deadline: None,
-      drain_linger: DEFAULT_DRAIN_LINGER,
-    };
-    let executor = Arc::new(MultiThreadExecutor::new(&options, Arc::clone(&metrics)).unwrap());
+    let executor = multi_thread_executor("mt-inline-drop", 2, 1);
+    let metrics = Arc::clone(&executor.metrics);
     let backend =
       RuntimeBackend::from_executor(RuntimeExecutor::MultiThread(Arc::clone(&executor)));
     let generation = backend.generation();
@@ -1734,16 +1726,7 @@ fn multi_thread_completed_blocking_result_drop_panic_is_contained() {
     }
   }
 
-  let options = RuntimeOptions {
-    flavor: RuntimeFlavor::MultiThread,
-    worker_threads: 2,
-    max_blocking_tasks: 1,
-    thread_name_prefix: "buffered-blocking-result-drop".to_string(),
-    park_deadline: None,
-    drain_linger: DEFAULT_DRAIN_LINGER,
-  };
-  let executor =
-    Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+  let executor = multi_thread_executor("buffered-blocking-result-drop", 2, 1);
   let (started_tx, started_rx) = mpsc::channel();
   let (dropped_tx, dropped_rx) = mpsc::channel();
   let handle = executor.schedule_blocking(move || {
@@ -1784,7 +1767,7 @@ fn multi_thread_closed_queue_contains_panicking_blocking_destructor() {
     }
   }
 
-  let executor = multi_thread_executor(2, None, "closed-queue-drop");
+  let executor = multi_thread_executor("closed-queue-drop", 2, 2);
   executor.begin_shutdown();
 
   let (drop_tx, drop_rx) = mpsc::channel();

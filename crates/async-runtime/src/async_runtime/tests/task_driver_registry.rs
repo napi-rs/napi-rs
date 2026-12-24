@@ -333,10 +333,7 @@ fn current_thread_dispatch_races_all_live_hosts_with_one_capability() {
     }
   }
 
-  let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch(
-    Arc::new(RuntimeMetrics::default()),
-    accept_current_thread_host_dispatch,
-  ));
+  let (executor, _) = current_thread_executor(accept_current_thread_host_dispatch);
   let polls = Arc::new(AtomicUsize::new(0));
   let task_polls = Arc::clone(&polls);
   let scheduler = Arc::clone(&executor);

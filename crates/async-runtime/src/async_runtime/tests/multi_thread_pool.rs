@@ -4,16 +4,7 @@ use super::*;
 fn every_rayon_worker_is_classified_without_enabling_the_lifo_slot() {
   use std::{sync::mpsc, time::Duration};
 
-  let options = RuntimeOptions {
-    flavor: RuntimeFlavor::MultiThread,
-    worker_threads: 2,
-    max_blocking_tasks: 1,
-    thread_name_prefix: "worker-classification".to_string(),
-    park_deadline: None,
-    drain_linger: DEFAULT_DRAIN_LINGER,
-  };
-  let executor =
-    Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap());
+  let executor = multi_thread_executor("worker-classification", 2, 1);
   let id = executor.id;
   let (tx, rx) = mpsc::sync_channel(1);
 
@@ -60,16 +51,7 @@ fn lingering_drainer_periodic_work_does_not_starve_rayon_jobs() {
   use std::sync::mpsc;
 
   for round in 0..3 {
-    let metrics = Arc::new(RuntimeMetrics::default());
-    let options = RuntimeOptions {
-      flavor: RuntimeFlavor::MultiThread,
-      worker_threads: 2,
-      max_blocking_tasks: 1,
-      thread_name_prefix: format!("linger-starve-{round}"),
-      park_deadline: None,
-      drain_linger: DEFAULT_DRAIN_LINGER,
-    };
-    let executor = Arc::new(MultiThreadExecutor::new(&options, metrics).unwrap());
+    let executor = multi_thread_executor(&format!("linger-starve-{round}"), 2, 1);
 
     let r_done = Arc::new(AtomicBool::new(false));
     let give_up = Arc::new(AtomicBool::new(false));
@@ -228,14 +210,7 @@ fn multi_thread_blocking_active_never_exceeds_max_blocking() {
   let peak_slot = Arc::clone(&peak_out);
   let runner = std::thread::spawn(move || {
     let metrics = Arc::new(RuntimeMetrics::default());
-    let options = RuntimeOptions {
-      flavor: RuntimeFlavor::MultiThread,
-      worker_threads: 4,
-      max_blocking_tasks: 2,
-      thread_name_prefix: "rd9-blk-cap".to_string(),
-      park_deadline: None,
-      drain_linger: DEFAULT_DRAIN_LINGER,
-    };
+    let options = multi_thread_options("rd9-blk-cap", 4, 2);
     let executor = Arc::new(MultiThreadExecutor::new(&options, Arc::clone(&metrics)).unwrap());
 
     let holder_count = options.max_blocking_tasks; // saturates the cap exactly
@@ -326,16 +301,8 @@ fn multi_thread_drain_budget_completes_large_runnable_batch() {
 
   let (done_tx, done_rx) = mpsc::channel();
   let runner = std::thread::spawn(move || {
-    let metrics = Arc::new(RuntimeMetrics::default());
-    let options = RuntimeOptions {
-      flavor: RuntimeFlavor::MultiThread,
-      worker_threads: 2,
-      max_blocking_tasks: 2,
-      thread_name_prefix: "rd9-budget".to_string(),
-      park_deadline: None,
-      drain_linger: DEFAULT_DRAIN_LINGER,
-    };
-    let executor = Arc::new(MultiThreadExecutor::new(&options, Arc::clone(&metrics)).unwrap());
+    let executor = multi_thread_executor("rd9-budget", 2, 2);
+    let metrics = Arc::clone(&executor.metrics);
 
     let task_count = 200usize; // > RUNNABLE_BUDGET (64): forces budget re-drain
     let completed = Arc::new(AtomicU64::new(0));
@@ -403,16 +370,7 @@ fn multi_thread_spawned_panic_surfaces_as_join_error() {
 
   let (done_tx, done_rx) = mpsc::channel();
   let runner = std::thread::spawn(move || {
-    let metrics = Arc::new(RuntimeMetrics::default());
-    let options = RuntimeOptions {
-      flavor: RuntimeFlavor::MultiThread,
-      worker_threads: 2,
-      max_blocking_tasks: 2,
-      thread_name_prefix: "rd9-panic".to_string(),
-      park_deadline: None,
-      drain_linger: DEFAULT_DRAIN_LINGER,
-    };
-    let executor = Arc::new(MultiThreadExecutor::new(&options, metrics).unwrap());
+    let executor = multi_thread_executor("rd9-panic", 2, 2);
 
     let scheduler = Arc::clone(&executor);
     let wrapped = async {
@@ -450,18 +408,7 @@ fn multi_thread_pool_starts_and_joins_every_worker() {
   // The disposal order the WASI loader depends on, as a unit test: every
   // worker is joined BEFORE anything tears the environment down, so no
   // thread can still be running over memory that is about to disappear.
-  let options = RuntimeOptions {
-    flavor: RuntimeFlavor::MultiThread,
-    worker_threads: 3,
-    max_blocking_tasks: 2,
-    thread_name_prefix: "rd-os-threads-join".to_string(),
-    park_deadline: None,
-    drain_linger: DEFAULT_DRAIN_LINGER,
-  };
-  let executor = Arc::new(
-    MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default()))
-      .expect("a three-worker pool must build"),
-  );
+  let executor = multi_thread_executor("rd-os-threads-join", 3, 2);
   assert_eq!(executor.pool.current_num_threads(), 3);
 
   let ran = Arc::new(AtomicBool::new(false));

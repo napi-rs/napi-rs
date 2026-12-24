@@ -116,15 +116,8 @@ fn try_block_on_dyn_reports_concurrent_shutdown() {
       }
     }
 
-    configure(RuntimeOptions {
-      flavor: RuntimeFlavor::CurrentThread,
-      worker_threads: 1,
-      max_blocking_tasks: 1,
-      thread_name_prefix: "try-block-on-dyn-shutdown".to_string(),
-      park_deadline: None,
-      drain_linger: DEFAULT_DRAIN_LINGER,
-    })
-    .expect("the isolated runtime must accept CurrentThread configuration");
+    configure(current_thread_options("try-block-on-dyn-shutdown"))
+      .expect("the isolated runtime must accept CurrentThread configuration");
     start().expect("the isolated runtime must start");
 
     let (entered_tx, entered_rx) = mpsc::channel();
@@ -187,14 +180,7 @@ fn zero_work_lifecycle_cycles_preserve_lazy_configuration() {
     .start()
     .expect("a later zero-work restart must remain lazy");
   controller
-    .configure(RuntimeOptions {
-      flavor: RuntimeFlavor::CurrentThread,
-      worker_threads: 1,
-      max_blocking_tasks: 1,
-      thread_name_prefix: "lifecycle-zero-work-config".to_string(),
-      park_deadline: None,
-      drain_linger: DEFAULT_DRAIN_LINGER,
-    })
+    .configure(current_thread_options("lifecycle-zero-work-config"))
     .expect("zero-work lifecycle cycles must not consume the configuration window");
 
   let state = controller.state.lock_unpoisoned();
@@ -715,14 +701,9 @@ fn real_generation_after_zero_work_cycle_keeps_frozen_restart_semantics() {
     .start()
     .expect("zero-work lifecycle restart must remain lazy");
   controller
-    .configure(RuntimeOptions {
-      flavor: RuntimeFlavor::CurrentThread,
-      worker_threads: 1,
-      max_blocking_tasks: 1,
-      thread_name_prefix: "lifecycle-zero-work-real-generation".to_string(),
-      park_deadline: None,
-      drain_linger: DEFAULT_DRAIN_LINGER,
-    })
+    .configure(current_thread_options(
+      "lifecycle-zero-work-real-generation",
+    ))
     .expect("configuration before first real async use must succeed");
 
   let first_generation = controller.backend().generation();
