@@ -13,18 +13,16 @@ fn run_claim_with_deadlock_gate_assertion<T: Send + 'static>(
   let (release_start_tx, release_start_rx) = mpsc::channel();
   let starts_before = start_counter.load(Ordering::SeqCst);
   let worker = std::thread::spawn(move || {
-    MULTI_THREAD_WORK_CLAIMED_TEST_HOOK.with(|slot| {
-      *slot.borrow_mut() = Some(Box::new(move || {
-        claimed_tx.send(()).unwrap();
-        release_claim_rx.recv().unwrap();
-      }));
-    });
-    MULTI_THREAD_WORK_STARTED_TEST_HOOK.with(|slot| {
-      *slot.borrow_mut() = Some(Box::new(move || {
-        started_tx.send(()).unwrap();
-        release_start_rx.recv().unwrap();
-      }));
-    });
+    pause_at(
+      &MULTI_THREAD_WORK_CLAIMED_TEST_HOOK,
+      claimed_tx,
+      release_claim_rx,
+    );
+    pause_at(
+      &MULTI_THREAD_WORK_STARTED_TEST_HOOK,
+      started_tx,
+      release_start_rx,
+    );
     claim()
   });
   claimed_rx
@@ -493,12 +491,7 @@ fn owner_handoff_dependency_predicate_runs_outside_registry_lock() {
   let (release_tx, release_rx) = mpsc::channel();
   let selecting_registry = Arc::clone(&registry);
   let selector = std::thread::spawn(move || {
-    DEPENDENCY_PREDICATE_TEST_HOOK.with(|slot| {
-      *slot.borrow_mut() = Some(Box::new(move || {
-        predicate_tx.send(()).unwrap();
-        release_rx.recv().unwrap();
-      }));
-    });
+    pause_at(&DEPENDENCY_PREDICATE_TEST_HOOK, predicate_tx, release_rx);
     selecting_registry.wake_one_owner_dependency(owner)
   });
 
@@ -633,12 +626,11 @@ fn direct_future_wake_cannot_overtake_owner_handoff_publication() {
   let (release_selection_tx, release_selection_rx) = mpsc::channel();
   let selector_executor = Arc::clone(&executor);
   let selector = std::thread::spawn(move || {
-    OWNER_HANDOFF_SELECTED_TEST_HOOK.with(|slot| {
-      *slot.borrow_mut() = Some(Box::new(move || {
-        selected_tx.send(()).unwrap();
-        release_selection_rx.recv().unwrap();
-      }));
-    });
+    pause_at(
+      &OWNER_HANDOFF_SELECTED_TEST_HOOK,
+      selected_tx,
+      release_selection_rx,
+    );
     assert!(
       selector_executor
         .parked_drivers

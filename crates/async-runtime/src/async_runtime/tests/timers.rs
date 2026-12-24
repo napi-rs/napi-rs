@@ -16,12 +16,11 @@ fn multi_thread_timer_registration_holds_deadlock_admission_until_heap_publicati
   let (release_tx, release_rx) = mpsc::channel();
   let registration_executor = Arc::clone(&executor);
   let registration = std::thread::spawn(move || {
-    TIMER_REGISTRATION_ADMISSION_TEST_HOOK.with(|slot| {
-      *slot.borrow_mut() = Some(Box::new(move || {
-        entered_tx.send(()).unwrap();
-        release_rx.recv().unwrap();
-      }));
-    });
+    pause_at(
+      &TIMER_REGISTRATION_ADMISSION_TEST_HOOK,
+      entered_tx,
+      release_rx,
+    );
     registration_executor.register_timer(
       1,
       Instant::now() + Duration::from_secs(60),
@@ -1072,15 +1071,13 @@ fn multi_thread_timer_registered_at_verdict_edge_is_not_reported_as_deadlock() {
     // runner thread later cleans up.
     let parked_sleep: Arc<Mutex<Option<Sleep>>> = Arc::new(Mutex::new(None));
     let hook_sleep_slot = Arc::clone(&parked_sleep);
-    DEADLINE_VERDICT_TEST_HOOK.with(|slot| {
-      *slot.borrow_mut() = Some(Box::new(move || {
-        let mut sleep = heap_sleep(&hook_exec, Instant::now() + Duration::from_millis(120));
-        let waker = Waker::from(Arc::new(GateWake { gate: hook_gate }));
-        let mut cx = Context::from_waker(&waker);
-        assert!(Pin::new(&mut sleep).poll(&mut cx).is_pending());
-        *hook_sleep_slot.lock().unwrap() = Some(sleep);
-      }));
-    });
+    DEADLINE_VERDICT_TEST_HOOK.set(Some(Box::new(move || {
+      let mut sleep = heap_sleep(&hook_exec, Instant::now() + Duration::from_millis(120));
+      let waker = Waker::from(Arc::new(GateWake { gate: hook_gate }));
+      let mut cx = Context::from_waker(&waker);
+      assert!(Pin::new(&mut sleep).poll(&mut cx).is_pending());
+      *hook_sleep_slot.lock().unwrap() = Some(sleep);
+    })));
 
     // The test-only on-pool marker runs the cooperative branch and its
     // thread-local hook on THIS thread.

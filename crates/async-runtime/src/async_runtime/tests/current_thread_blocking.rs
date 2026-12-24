@@ -431,12 +431,11 @@ fn current_thread_blocking_admission_rechecks_stop_under_lock() {
   let (blocking_result_tx, blocking_result_rx) = mpsc::channel();
   let submit_controller = Arc::clone(&controller);
   let submitter = std::thread::spawn(move || {
-    CURRENT_THREAD_BLOCKING_CLAIM_TEST_HOOK.with(|slot| {
-      *slot.borrow_mut() = Some(Box::new(move || {
-        admission_locked_tx.send(()).unwrap();
-        release_admission_rx.recv().unwrap();
-      }));
-    });
+    pause_at(
+      &CURRENT_THREAD_BLOCKING_CLAIM_TEST_HOOK,
+      admission_locked_tx,
+      release_admission_rx,
+    );
     let handle = submit_controller
       .try_spawn_blocking(move || {
         blocking_ran.store(true, Ordering::SeqCst);
@@ -507,12 +506,11 @@ fn current_thread_fifo_blocking_claim_rechecks_stop_under_lock() {
   let (claim_result_tx, claim_result_rx) = mpsc::channel();
   let claim_executor = Arc::clone(&executor);
   let claimant = std::thread::spawn(move || {
-    CURRENT_THREAD_BLOCKING_CLAIM_TEST_HOOK.with(|slot| {
-      *slot.borrow_mut() = Some(Box::new(move || {
-        claim_locked_tx.send(()).unwrap();
-        release_claim_rx.recv().unwrap();
-      }));
-    });
+    pause_at(
+      &CURRENT_THREAD_BLOCKING_CLAIM_TEST_HOOK,
+      claim_locked_tx,
+      release_claim_rx,
+    );
     claim_result_tx
       .send(claim_executor.run_one_blocking())
       .unwrap();
@@ -580,12 +578,11 @@ fn current_thread_fifo_blocking_claim_rechecks_terminal_cancellation_under_lock(
   let (claim_result_tx, claim_result_rx) = mpsc::channel();
   let claim_executor = Arc::clone(&executor);
   let claimant = std::thread::spawn(move || {
-    CURRENT_THREAD_BLOCKING_CLAIM_TEST_HOOK.with(|slot| {
-      *slot.borrow_mut() = Some(Box::new(move || {
-        claim_locked_tx.send(()).unwrap();
-        release_claim_rx.recv().unwrap();
-      }));
-    });
+    pause_at(
+      &CURRENT_THREAD_BLOCKING_CLAIM_TEST_HOOK,
+      claim_locked_tx,
+      release_claim_rx,
+    );
     claim_result_tx
       .send(claim_executor.run_one_blocking())
       .unwrap();
@@ -681,12 +678,11 @@ fn current_thread_owned_blocking_claim_rechecks_stop_under_lock() {
   let claim_dependency = Arc::clone(&dependency);
   let claimant = std::thread::spawn(move || {
     let _owner = claim_executor.enter_blocking_owner(owner, false);
-    CURRENT_THREAD_BLOCKING_CLAIM_TEST_HOOK.with(|slot| {
-      *slot.borrow_mut() = Some(Box::new(move || {
-        claim_locked_tx.send(()).unwrap();
-        release_claim_rx.recv().unwrap();
-      }));
-    });
+    pause_at(
+      &CURRENT_THREAD_BLOCKING_CLAIM_TEST_HOOK,
+      claim_locked_tx,
+      release_claim_rx,
+    );
     claim_result_tx
       .send(claim_executor.try_run_owned_blocking(&claim_dependency))
       .unwrap();
@@ -765,12 +761,11 @@ fn current_thread_owned_blocking_claim_rechecks_terminal_cancellation_under_lock
   let claim_dependency = Arc::clone(&dependency);
   let claimant = std::thread::spawn(move || {
     let _owner = claim_executor.enter_blocking_owner(owner, false);
-    CURRENT_THREAD_BLOCKING_CLAIM_TEST_HOOK.with(|slot| {
-      *slot.borrow_mut() = Some(Box::new(move || {
-        claim_locked_tx.send(()).unwrap();
-        release_claim_rx.recv().unwrap();
-      }));
-    });
+    pause_at(
+      &CURRENT_THREAD_BLOCKING_CLAIM_TEST_HOOK,
+      claim_locked_tx,
+      release_claim_rx,
+    );
     claim_result_tx
       .send(claim_executor.try_run_owned_blocking(&claim_dependency))
       .unwrap();

@@ -504,11 +504,9 @@ fn failed_initial_submission_destructor_cannot_reenter_start() {
   let (external_start_tx, external_start_rx) = mpsc::channel();
   let start_controller = Arc::clone(&controller);
   let starter = std::thread::spawn(move || {
-    BEFORE_INITIAL_START_WAIT_TEST_HOOK.with(|slot| {
-      *slot.borrow_mut() = Some(Box::new(move || {
-        wait_entered_tx.send(()).unwrap();
-      }));
-    });
+    BEFORE_INITIAL_START_WAIT_TEST_HOOK.set(Some(Box::new(move || {
+      wait_entered_tx.send(()).unwrap();
+    })));
     external_start_tx.send(start_controller.start()).unwrap();
   });
   wait_entered_rx
@@ -1148,12 +1146,11 @@ fn admitted_current_thread_host_turn_holds_shutdown_until_it_retires() {
   let (release_tx, release_rx) = mpsc::channel();
   let driver_controller = Arc::clone(&controller);
   let driver = std::thread::spawn(move || {
-    AFTER_CURRENT_THREAD_HOST_ADMISSION_TEST_HOOK.with(|slot| {
-      *slot.borrow_mut() = Some(Box::new(move || {
-        admitted_tx.send(()).unwrap();
-        release_rx.recv().unwrap();
-      }));
-    });
+    pause_at(
+      &AFTER_CURRENT_THREAD_HOST_ADMISSION_TEST_HOOK,
+      admitted_tx,
+      release_rx,
+    );
     driver_controller.drive_current_thread_dispatch(dispatch, false);
   });
   admitted_rx
@@ -1206,16 +1203,14 @@ fn spawn_racing_shutdown_cannot_recreate_backend() {
   let ran_task = Arc::clone(&ran);
   let worker_controller = Arc::clone(&controller);
   let worker = std::thread::spawn(move || {
-    BEFORE_RUNTIME_SUBMISSION_LOCK_TEST_HOOK.with(|slot| {
-      *slot.borrow_mut() = Some(Box::new(move || {
-        at_hook_tx
-          .send(())
-          .expect("test coordinator must still be listening");
-        release_rx
-          .recv()
-          .expect("test coordinator must release the submission");
-      }));
-    });
+    BEFORE_RUNTIME_SUBMISSION_LOCK_TEST_HOOK.set(Some(Box::new(move || {
+      at_hook_tx
+        .send(())
+        .expect("test coordinator must still be listening");
+      release_rx
+        .recv()
+        .expect("test coordinator must release the submission");
+    })));
 
     let future = async move {
       ran_task.store(true, Ordering::SeqCst);

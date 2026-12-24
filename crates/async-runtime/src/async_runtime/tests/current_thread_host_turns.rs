@@ -80,12 +80,11 @@ fn current_thread_admitted_host_turn_does_not_poll_after_stop_publication() {
   let (release_claim_tx, release_claim_rx) = mpsc::channel();
   let driver_executor = Arc::clone(&executor);
   let driver = std::thread::spawn(move || {
-    CURRENT_THREAD_RUNNABLE_CLAIM_TEST_HOOK.with(|slot| {
-      *slot.borrow_mut() = Some(Box::new(move || {
-        claim_locked_tx.send(()).unwrap();
-        release_claim_rx.recv().unwrap();
-      }));
-    });
+    pause_at(
+      &CURRENT_THREAD_RUNNABLE_CLAIM_TEST_HOOK,
+      claim_locked_tx,
+      release_claim_rx,
+    );
     driver_executor.drive_host_turn_for_dispatch(dispatch);
   });
   claim_locked_rx
@@ -238,11 +237,9 @@ fn current_thread_stopped_dispatch_publication_is_rejected_under_scheduler_lock(
   let (publication_blocked_tx, publication_blocked_rx) = mpsc::channel();
   let scheduling_executor = Arc::clone(&executor);
   let scheduling = std::thread::spawn(move || {
-    CURRENT_THREAD_DISPATCH_PUBLICATION_BLOCKED_TEST_HOOK.with(|slot| {
-      *slot.borrow_mut() = Some(Box::new(move || {
-        publication_blocked_tx.send(()).unwrap();
-      }));
-    });
+    CURRENT_THREAD_DISPATCH_PUBLICATION_BLOCKED_TEST_HOOK.set(Some(Box::new(move || {
+      publication_blocked_tx.send(()).unwrap();
+    })));
     let (runnable, task) = task_on(&scheduling_executor, std::future::pending::<()>());
     task.detach();
     scheduling_executor.schedule(runnable);
@@ -646,12 +643,11 @@ fn current_thread_host_admission_serializes_dispatch_publication() {
   let (release_tx, release_rx) = mpsc::channel();
   let driver_executor = Arc::clone(&executor);
   let driver = std::thread::spawn(move || {
-    CURRENT_THREAD_DISPATCH_CLAIM_TEST_HOOK.with(|slot| {
-      *slot.borrow_mut() = Some(Box::new(move || {
-        claimed_tx.send(()).unwrap();
-        release_rx.recv().unwrap();
-      }));
-    });
+    pause_at(
+      &CURRENT_THREAD_DISPATCH_CLAIM_TEST_HOOK,
+      claimed_tx,
+      release_rx,
+    );
     driver_executor.drive_host_turn_for_dispatch(dispatch);
   });
   claimed_rx.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -662,11 +658,9 @@ fn current_thread_host_admission_serializes_dispatch_publication() {
   let (publication_blocked_tx, publication_blocked_rx) = mpsc::channel();
   let (scheduled_tx, scheduled_rx) = mpsc::channel();
   let scheduling = std::thread::spawn(move || {
-    CURRENT_THREAD_DISPATCH_PUBLICATION_BLOCKED_TEST_HOOK.with(|slot| {
-      *slot.borrow_mut() = Some(Box::new(move || {
-        publication_blocked_tx.send(()).unwrap();
-      }));
-    });
+    CURRENT_THREAD_DISPATCH_PUBLICATION_BLOCKED_TEST_HOOK.set(Some(Box::new(move || {
+      publication_blocked_tx.send(()).unwrap();
+    })));
     let (runnable, task) = task_on(&scheduling_executor, async move {
       second_ran_task.store(true, Ordering::SeqCst);
     });

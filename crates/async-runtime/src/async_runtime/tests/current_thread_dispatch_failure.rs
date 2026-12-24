@@ -286,12 +286,11 @@ fn current_thread_recovery_reservation_blocks_new_host_publication() {
   let (release_recovery_tx, release_recovery_rx) = mpsc::channel();
   let cancelling_executor = Arc::clone(&executor);
   let cancellation = std::thread::spawn(move || {
-    CURRENT_THREAD_DISPATCH_RECOVERY_TEST_HOOK.with(|slot| {
-      *slot.borrow_mut() = Some(Box::new(move || {
-        recovery_cleared_tx.send(()).unwrap();
-        release_recovery_rx.recv().unwrap();
-      }));
-    });
+    pause_at(
+      &CURRENT_THREAD_DISPATCH_RECOVERY_TEST_HOOK,
+      recovery_cleared_tx,
+      release_recovery_rx,
+    );
     cancelling_executor.cancel_host_dispatch_for_test(failed_dispatch);
   });
   recovery_cleared_rx
@@ -302,11 +301,9 @@ fn current_thread_recovery_reservation_blocks_new_host_publication() {
   let (publication_done_tx, publication_done_rx) = mpsc::channel();
   let publishing_executor = Arc::clone(&executor);
   let publication = std::thread::spawn(move || {
-    CURRENT_THREAD_DISPATCH_PUBLICATION_BLOCKED_TEST_HOOK.with(|slot| {
-      *slot.borrow_mut() = Some(Box::new(move || {
-        publication_blocked_tx.send(()).unwrap();
-      }));
-    });
+    CURRENT_THREAD_DISPATCH_PUBLICATION_BLOCKED_TEST_HOOK.set(Some(Box::new(move || {
+      publication_blocked_tx.send(()).unwrap();
+    })));
     publishing_executor.request_drain_if_queued();
     publication_done_tx.send(()).unwrap();
   });

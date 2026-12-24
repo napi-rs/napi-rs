@@ -133,18 +133,16 @@ fn concurrent_shutdown_during_two_phase_still_reports_success() {
   let hook_committed = Arc::clone(&committed);
   let owner_took_the_drain = Arc::new(AtomicBool::new(false));
   let hook_took_the_drain = Arc::clone(&owner_took_the_drain);
-  AFTER_SHUTDOWN_DRAIN_TAKEN_TEST_HOOK.with(|slot| {
-    *slot.borrow_mut() = Some(Box::new(move || {
-      hook_took_the_drain.store(true, Ordering::SeqCst);
-      let concurrent = std::thread::spawn(move || {
-        hook_committed.store(true, Ordering::SeqCst);
-        hook_controller.shutdown()
-      });
-      concurrent_tx
-        .send(concurrent)
-        .expect("the test thread must still be waiting for the concurrent handle");
-    }));
-  });
+  AFTER_SHUTDOWN_DRAIN_TAKEN_TEST_HOOK.set(Some(Box::new(move || {
+    hook_took_the_drain.store(true, Ordering::SeqCst);
+    let concurrent = std::thread::spawn(move || {
+      hook_committed.store(true, Ordering::SeqCst);
+      hook_controller.shutdown()
+    });
+    concurrent_tx
+      .send(concurrent)
+      .expect("the test thread must still be waiting for the concurrent handle");
+  })));
 
   controller
     .finish_shutdown()
@@ -213,30 +211,28 @@ fn a_phase_one_during_the_in_flight_drain_answers_without_waiting() {
   let (probe_tx, probe_rx) = std::sync::mpsc::channel();
   let hook_controller = Arc::clone(&controller);
   let hook_release = Arc::clone(&release);
-  AFTER_SHUTDOWN_DRAIN_TAKEN_TEST_HOOK.with(|slot| {
-    *slot.borrow_mut() = Some(Box::new(move || {
-      let probe_controller = Arc::clone(&hook_controller);
-      let probe = std::thread::spawn(move || {
-        let pending = probe_controller.runtime_work_pending();
-        (pending, probe_controller.begin_shutdown())
-      });
-      let watchdog = std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !probe.is_finished() && Instant::now() < deadline {
-          std::thread::yield_now();
-        }
-        // Whether the probe answered BEFORE the drained closure retired is
-        // the whole verdict: releasing afterwards would let a parked probe
-        // be woken by the `Stopped` publication and look healthy.
-        let answered_during_the_drain = probe.is_finished();
-        hook_release.store(true, Ordering::SeqCst);
-        (answered_during_the_drain, probe.join())
-      });
-      probe_tx
-        .send(watchdog)
-        .expect("the test thread must still be waiting for the probe handle");
-    }));
-  });
+  AFTER_SHUTDOWN_DRAIN_TAKEN_TEST_HOOK.set(Some(Box::new(move || {
+    let probe_controller = Arc::clone(&hook_controller);
+    let probe = std::thread::spawn(move || {
+      let pending = probe_controller.runtime_work_pending();
+      (pending, probe_controller.begin_shutdown())
+    });
+    let watchdog = std::thread::spawn(move || {
+      let deadline = Instant::now() + Duration::from_secs(5);
+      while !probe.is_finished() && Instant::now() < deadline {
+        std::thread::yield_now();
+      }
+      // Whether the probe answered BEFORE the drained closure retired is
+      // the whole verdict: releasing afterwards would let a parked probe
+      // be woken by the `Stopped` publication and look healthy.
+      let answered_during_the_drain = probe.is_finished();
+      hook_release.store(true, Ordering::SeqCst);
+      (answered_during_the_drain, probe.join())
+    });
+    probe_tx
+      .send(watchdog)
+      .expect("the test thread must still be waiting for the probe handle");
+  })));
 
   controller
     .finish_shutdown()
@@ -591,14 +587,12 @@ fn shutdown_racing_a_start_still_reports_ok() {
   let start_controller = Arc::clone(&controller);
   let started = Arc::new(AtomicBool::new(false));
   let hook_started = Arc::clone(&started);
-  BETWEEN_SHUTDOWN_PHASES_TEST_HOOK.with(|slot| {
-    *slot.borrow_mut() = Some(Box::new(move || {
-      start_controller
-        .start()
-        .expect("a stopped runtime must restart");
-      hook_started.store(true, Ordering::SeqCst);
-    }));
-  });
+  BETWEEN_SHUTDOWN_PHASES_TEST_HOOK.set(Some(Box::new(move || {
+    start_controller
+      .start()
+      .expect("a stopped runtime must restart");
+    hook_started.store(true, Ordering::SeqCst);
+  })));
   controller
     .shutdown()
     .expect("a shutdown must report the phase it opened, even across a racing start");
@@ -659,25 +653,23 @@ fn concurrent_split_finish_racing_a_single_call_shutdown() {
 
   let split_controller = Arc::clone(&controller);
   let (tx, rx) = std::sync::mpsc::channel();
-  BETWEEN_SHUTDOWN_PHASES_TEST_HOOK.with(|slot| {
-    *slot.borrow_mut() = Some(Box::new(move || {
-      let split = std::thread::spawn(move || {
-        let pending = split_controller
-          .begin_shutdown()
-          .expect("a second phase 1 must re-report the outstanding handoff");
-        split_controller
-          .finish_shutdown()
-          .expect("an in-protocol phase 2 must complete the outstanding stop");
-        pending
-      });
-      tx.send(
-        split
-          .join()
-          .expect("the split shutdown thread must not panic"),
-      )
-      .expect("the test thread must still be waiting for the split result");
-    }));
-  });
+  BETWEEN_SHUTDOWN_PHASES_TEST_HOOK.set(Some(Box::new(move || {
+    let split = std::thread::spawn(move || {
+      let pending = split_controller
+        .begin_shutdown()
+        .expect("a second phase 1 must re-report the outstanding handoff");
+      split_controller
+        .finish_shutdown()
+        .expect("an in-protocol phase 2 must complete the outstanding stop");
+      pending
+    });
+    tx.send(
+      split
+        .join()
+        .expect("the split shutdown thread must not panic"),
+    )
+    .expect("the test thread must still be waiting for the split result");
+  })));
 
   controller
     .shutdown()

@@ -658,12 +658,11 @@ fn exact_owner_lending_does_not_start_blocking_after_stop() {
   let owner_executor = Arc::clone(&executor);
   let child_ran = Arc::clone(&ran);
   let owner = executor.schedule_blocking(move || {
-    BEFORE_OWNED_BLOCKING_QUEUE_CLAIM_TEST_HOOK.with(|slot| {
-      *slot.borrow_mut() = Some(Box::new(move || {
-        claim_entered_tx.send(()).unwrap();
-        release_claim_rx.recv().unwrap();
-      }));
-    });
+    pause_at(
+      &BEFORE_OWNED_BLOCKING_QUEUE_CLAIM_TEST_HOOK,
+      claim_entered_tx,
+      release_claim_rx,
+    );
     let child = owner_executor.schedule_blocking(move || {
       child_ran.store(true, Ordering::SeqCst);
     });
@@ -1626,12 +1625,11 @@ fn exact_claim_linearizes_before_concurrent_source_withdrawal() {
   let claimant_executor = Arc::clone(&executor);
   let claimant_parent = Arc::clone(&parent);
   let claimant = std::thread::spawn(move || {
-    DEPENDENCY_CLAIM_TEST_HOOK.with(|slot| {
-      *slot.borrow_mut() = Some(Box::new(move || {
-        claim_entered_tx.send(()).unwrap();
-        release_claim_rx.recv().unwrap();
-      }));
-    });
+    pause_at(
+      &DEPENDENCY_CLAIM_TEST_HOOK,
+      claim_entered_tx,
+      release_claim_rx,
+    );
     let _owner = BlockingOwnerGuard::enter(Some(owner));
     claimant_executor.try_owned_blocking_over_cap(&claimant_parent)
   });

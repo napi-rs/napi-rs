@@ -236,12 +236,11 @@ fn accepted_current_thread_submission_destruction_blocks_shutdown_and_restart() 
   let submit_controller = Arc::clone(&controller);
   let submit_work = Arc::clone(&work);
   let submitter = std::thread::spawn(move || {
-    AFTER_ASYNC_WORK_REGISTRATION_TEST_HOOK.with(|slot| {
-      *slot.borrow_mut() = Some(Box::new(move || {
-        registered_tx.send(()).unwrap();
-        release_submission_rx.recv().unwrap();
-      }));
-    });
+    pause_at(
+      &AFTER_ASYNC_WORK_REGISTRATION_TEST_HOOK,
+      registered_tx,
+      release_submission_rx,
+    );
     submit_controller
       .try_spawn_detached(BlockingDropFuture {
         work: submit_work,
@@ -353,12 +352,11 @@ fn accepted_multi_thread_blocking_destruction_blocks_shutdown_and_restart() {
   let (release_drop_tx, release_drop_rx) = mpsc::channel();
   let submit_controller = Arc::clone(&controller);
   let submitter = std::thread::spawn(move || {
-    AFTER_BLOCKING_WORK_REGISTRATION_TEST_HOOK.with(|slot| {
-      *slot.borrow_mut() = Some(Box::new(move || {
-        registered_tx.send(()).unwrap();
-        release_submission_rx.recv().unwrap();
-      }));
-    });
+    pause_at(
+      &AFTER_BLOCKING_WORK_REGISTRATION_TEST_HOOK,
+      registered_tx,
+      release_submission_rx,
+    );
     let drop_signal = BlockingDrop {
       work,
       entered: drop_entered_tx,
@@ -714,18 +712,16 @@ fn multi_thread_fifo_claim_after_stop_publication_cancels_without_polling() {
   let observed_queue = Arc::new(Mutex::new(None));
   let hook_observed_queue = Arc::clone(&observed_queue);
   let hook_metrics = Arc::clone(&controller.metrics);
-  AFTER_GENERATION_STOP_PUBLICATION_TEST_HOOK.with(|slot| {
-    *slot.borrow_mut() = Some(Box::new(move || {
-      let (released, changed) = &*release_workers;
-      *released.lock_unpoisoned() = true;
-      changed.notify_all();
-      wait_until("the stopped FIFO runnable claim", || {
-        hook_metrics.queued_runnables.load(Ordering::SeqCst) == 0
-      });
-      *hook_observed_queue.lock_unpoisoned() =
-        Some(hook_metrics.queued_runnables.load(Ordering::SeqCst));
-    }));
-  });
+  AFTER_GENERATION_STOP_PUBLICATION_TEST_HOOK.set(Some(Box::new(move || {
+    let (released, changed) = &*release_workers;
+    *released.lock_unpoisoned() = true;
+    changed.notify_all();
+    wait_until("the stopped FIFO runnable claim", || {
+      hook_metrics.queued_runnables.load(Ordering::SeqCst) == 0
+    });
+    *hook_observed_queue.lock_unpoisoned() =
+      Some(hook_metrics.queued_runnables.load(Ordering::SeqCst));
+  })));
 
   controller
     .shutdown()
@@ -792,15 +788,13 @@ fn multi_thread_lifo_claim_after_stop_publication_cancels_without_polling() {
 
   let observed_claim = Arc::new(Mutex::new(None));
   let hook_observed_claim = Arc::clone(&observed_claim);
-  AFTER_GENERATION_STOP_PUBLICATION_TEST_HOOK.with(|slot| {
-    *slot.borrow_mut() = Some(Box::new(move || {
-      release_slot_tx.send(()).unwrap();
-      let result = claim_done_rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("the stopped LIFO runnable claim must complete before abort");
-      *hook_observed_claim.lock_unpoisoned() = Some(result);
-    }));
-  });
+  AFTER_GENERATION_STOP_PUBLICATION_TEST_HOOK.set(Some(Box::new(move || {
+    release_slot_tx.send(()).unwrap();
+    let result = claim_done_rx
+      .recv_timeout(Duration::from_secs(5))
+      .expect("the stopped LIFO runnable claim must complete before abort");
+    *hook_observed_claim.lock_unpoisoned() = Some(result);
+  })));
 
   controller
     .shutdown()

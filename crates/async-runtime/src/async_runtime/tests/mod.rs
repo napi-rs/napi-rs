@@ -354,6 +354,19 @@ impl Drop for PanickingCancelDropTimerDriver {
   }
 }
 
+/// Makes `hook` report on `reached` and then wait for `release`. Hooks are
+/// thread-local: call this on the thread that runs into the hook.
+fn pause_at(
+  hook: &'static std::thread::LocalKey<std::cell::RefCell<Option<Box<dyn FnOnce()>>>>,
+  reached: std::sync::mpsc::Sender<()>,
+  release: std::sync::mpsc::Receiver<()>,
+) {
+  hook.set(Some(Box::new(move || {
+    reached.send(()).unwrap();
+    release.recv().unwrap();
+  })));
+}
+
 /// The two executors, for `task_on` and `spawn_on`.
 trait ScheduleRunnable: Send + Sync + 'static {
   fn schedule_runnable(self: &Arc<Self>, runnable: Runnable);

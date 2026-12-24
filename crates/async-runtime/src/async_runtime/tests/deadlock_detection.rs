@@ -458,21 +458,19 @@ fn multi_thread_wake_delivered_at_deadline_expiry_edge_is_not_reported_as_deadlo
     let (hook_saw_tx, hook_saw_rx) = mpsc::channel::<(usize, usize)>();
 
     let hook_exec = Arc::clone(&executor);
-    DEADLINE_EXPIRY_TEST_HOOK.with(|slot| {
-      *slot.borrow_mut() = Some(Box::new(move || {
-        let before = hook_exec.parked_drivers.count.load(Ordering::SeqCst);
-        // The racing schedule: pushes the job, then `wake_one` pops the
-        // still-registered parker (permit stored, wake counted as
-        // delivered, no drainer).
-        let handle = hook_exec.schedule_blocking(move || {
-          let _ = gate_tx.send(5usize);
-          0usize
-        });
-        drop(handle); // result unobserved; the gate send is the signal
-        let after = hook_exec.parked_drivers.count.load(Ordering::SeqCst);
-        hook_saw_tx.send((before, after)).unwrap();
-      }));
-    });
+    DEADLINE_EXPIRY_TEST_HOOK.set(Some(Box::new(move || {
+      let before = hook_exec.parked_drivers.count.load(Ordering::SeqCst);
+      // The racing schedule: pushes the job, then `wake_one` pops the
+      // still-registered parker (permit stored, wake counted as
+      // delivered, no drainer).
+      let handle = hook_exec.schedule_blocking(move || {
+        let _ = gate_tx.send(5usize);
+        0usize
+      });
+      drop(handle); // result unobserved; the gate send is the signal
+      let after = hook_exec.parked_drivers.count.load(Ordering::SeqCst);
+      hook_saw_tx.send((before, after)).unwrap();
+    })));
 
     // The test-only on-pool marker runs the cooperative branch and its
     // thread-local hook on THIS thread.
@@ -551,18 +549,16 @@ fn multi_thread_blocking_enqueue_between_queue_recheck_and_verdict_is_not_report
     let (hook_saw_tx, hook_saw_rx) = mpsc::channel::<usize>();
 
     let hook_exec = Arc::clone(&executor);
-    DEADLINE_VERDICT_TEST_HOOK.with(|slot| {
-      *slot.borrow_mut() = Some(Box::new(move || {
-        let handle = hook_exec.schedule_blocking(move || {
-          let _ = gate_tx.send(11usize);
-          0usize
-        });
-        drop(handle); // result unobserved; the gate send is the signal
-        hook_saw_tx
-          .send(hook_exec.parked_drivers.count.load(Ordering::SeqCst))
-          .unwrap();
-      }));
-    });
+    DEADLINE_VERDICT_TEST_HOOK.set(Some(Box::new(move || {
+      let handle = hook_exec.schedule_blocking(move || {
+        let _ = gate_tx.send(11usize);
+        0usize
+      });
+      drop(handle); // result unobserved; the gate send is the signal
+      hook_saw_tx
+        .send(hook_exec.parked_drivers.count.load(Ordering::SeqCst))
+        .unwrap();
+    })));
 
     // The test-only on-pool marker runs the cooperative branch and its
     // thread-local hook on THIS thread.
@@ -634,30 +630,28 @@ fn multi_thread_cross_thread_publication_epoch_at_final_verdict_prevents_deadloc
     let (hook_saw_tx, hook_saw_rx) = mpsc::channel::<(u64, bool, bool, bool, bool, usize)>();
     let hook_exec = Arc::clone(&executor);
     let hook_ready = Arc::clone(&ready);
-    DEADLINE_FINAL_VERDICT_TEST_HOOK.with(|slot| {
-      *slot.borrow_mut() = Some(Box::new(move || {
-        let publication_executor = Arc::clone(&hook_exec);
-        std::thread::spawn(move || {
-          let mut admission = publication_executor
-            .begin_deadlock_admission()
-            .expect("the deadline detector must enable admission accounting");
-          hook_ready.store(true, Ordering::SeqCst);
-          admission.mark_published();
-        })
-        .join()
+    DEADLINE_FINAL_VERDICT_TEST_HOOK.set(Some(Box::new(move || {
+      let publication_executor = Arc::clone(&hook_exec);
+      std::thread::spawn(move || {
+        let mut admission = publication_executor
+          .begin_deadlock_admission()
+          .expect("the deadline detector must enable admission accounting");
+        hook_ready.store(true, Ordering::SeqCst);
+        admission.mark_published();
+      })
+      .join()
+      .unwrap();
+      hook_saw_tx
+        .send((
+          hook_exec.deadlock_state.publications(),
+          !hook_exec.has_queued_runnable(),
+          hook_exec.blocking_queue.lock_unpoisoned().is_empty(),
+          hook_exec.next_timer_deadline().is_none(),
+          hook_exec.metrics.progress_fingerprint() == baseline_fingerprint,
+          hook_exec.parked_drivers.count.load(Ordering::SeqCst),
+        ))
         .unwrap();
-        hook_saw_tx
-          .send((
-            hook_exec.deadlock_state.publications(),
-            !hook_exec.has_queued_runnable(),
-            hook_exec.blocking_queue.lock_unpoisoned().is_empty(),
-            hook_exec.next_timer_deadline().is_none(),
-            hook_exec.metrics.progress_fingerprint() == baseline_fingerprint,
-            hook_exec.parked_drivers.count.load(Ordering::SeqCst),
-          ))
-          .unwrap();
-      }));
-    });
+    })));
 
     let _on_pool = OnPoolWorkerGuard::enter(executor.id);
     let mut future = std::pin::pin!(ReadyAfterPublication(ready));
@@ -749,18 +743,16 @@ fn multi_thread_selected_owner_handoff_before_unpark_vetoes_gated_deadlock() {
       OwnerLaneReservation::try_acquire(&release_executor.active_blocking_owners, owner)
         .expect("the synthetic exact-owner lane must start reserved");
     reservation_ready_tx.send(()).unwrap();
-    OWNER_HANDOFF_SELECTED_TEST_HOOK.with(|slot| {
-      *slot.borrow_mut() = Some(Box::new(move || {
-        selected_tx.send(()).unwrap();
-        allow_unpark_rx.recv().unwrap();
-        let renewed = renewal_executor
-          .active_blocking_owners
-          .reserve(owner)
-          .expect("the released exact-owner lane must be reservable before unpark");
-        release_ready.store(true, Ordering::SeqCst);
-        renewed_tx.send(renewed).unwrap();
-      }));
-    });
+    OWNER_HANDOFF_SELECTED_TEST_HOOK.set(Some(Box::new(move || {
+      selected_tx.send(()).unwrap();
+      allow_unpark_rx.recv().unwrap();
+      let renewed = renewal_executor
+        .active_blocking_owners
+        .reserve(owner)
+        .expect("the released exact-owner lane must be reservable before unpark");
+      release_ready.store(true, Ordering::SeqCst);
+      renewed_tx.send(renewed).unwrap();
+    })));
     release_reservation_rx.recv().unwrap();
     released_tx
       .send(release_executor.release_owner_lane_and_wake(reservation))
@@ -773,65 +765,59 @@ fn multi_thread_selected_owner_handoff_before_unpark_vetoes_gated_deadlock() {
   let baseline_fingerprint = executor.metrics.progress_fingerprint();
   let baseline_publications = executor.deadlock_state.publications();
   let expiry_executor = Arc::clone(&executor);
-  DEADLINE_EXPIRY_TEST_HOOK.with(|slot| {
-    *slot.borrow_mut() = Some(Box::new(move || {
-      release_reservation_tx.send(()).unwrap();
-      selected_rx
-        .recv_timeout(Duration::from_secs(2))
-        .expect("reservation release must select the still-registered exact-owner driver");
-      assert_eq!(
-        expiry_executor.parked_drivers.count.load(Ordering::SeqCst),
-        0,
-        "handoff selection must remove the driver before pausing ahead of unpark"
-      );
-    }));
-  });
+  DEADLINE_EXPIRY_TEST_HOOK.set(Some(Box::new(move || {
+    release_reservation_tx.send(()).unwrap();
+    selected_rx
+      .recv_timeout(Duration::from_secs(2))
+      .expect("reservation release must select the still-registered exact-owner driver");
+    assert_eq!(
+      expiry_executor.parked_drivers.count.load(Ordering::SeqCst),
+      0,
+      "handoff selection must remove the driver before pausing ahead of unpark"
+    );
+  })));
 
   let verdict_executor = Arc::clone(&executor);
   let verdict_ready = Arc::clone(&ready);
-  DEADLINE_SYNCHRONIZED_STOP_TEST_HOOK.with(|slot| {
-    *slot.borrow_mut() = Some(Box::new(move || {
-      assert!(
-        verdict_executor.active_blocking_owners.is_available(owner),
-        "reservation release must publish lane availability before handoff selection"
-      );
-      assert!(!verdict_executor.has_queued_runnable());
-      assert!(verdict_executor.blocking_queue.lock_unpoisoned().is_empty());
-      assert!(verdict_executor.next_timer_deadline().is_none());
-      assert!(
-        verdict_executor.metrics.progress_fingerprint() == baseline_fingerprint,
-        "ordinary metrics progress must not save the selected-handoff verdict"
-      );
-      assert_eq!(
-        verdict_executor.deadlock_state.publications(),
-        baseline_publications
-      );
-      assert!(
-        !verdict_ready.load(Ordering::SeqCst),
-        "the selected handoff must still be paused before unpark at the gated verdict"
-      );
-      allow_unpark_tx.send(()).unwrap();
-    }));
-  });
+  DEADLINE_SYNCHRONIZED_STOP_TEST_HOOK.set(Some(Box::new(move || {
+    assert!(
+      verdict_executor.active_blocking_owners.is_available(owner),
+      "reservation release must publish lane availability before handoff selection"
+    );
+    assert!(!verdict_executor.has_queued_runnable());
+    assert!(verdict_executor.blocking_queue.lock_unpoisoned().is_empty());
+    assert!(verdict_executor.next_timer_deadline().is_none());
+    assert!(
+      verdict_executor.metrics.progress_fingerprint() == baseline_fingerprint,
+      "ordinary metrics progress must not save the selected-handoff verdict"
+    );
+    assert_eq!(
+      verdict_executor.deadlock_state.publications(),
+      baseline_publications
+    );
+    assert!(
+      !verdict_ready.load(Ordering::SeqCst),
+      "the selected handoff must still be paused before unpark at the gated verdict"
+    );
+    allow_unpark_tx.send(()).unwrap();
+  })));
   let exact_owner_executor = Arc::clone(&executor);
-  DEADLINE_EXACT_OWNER_VERDICT_TEST_HOOK.with(|slot| {
-    *slot.borrow_mut() = Some(Box::new(move |parker| {
-      assert!(
-        parker.consume_permit(),
-        "the selected handoff must unpark before exact-owner final predicates run"
-      );
-      assert!(
-        parker.has_owner_handoff(),
-        "consuming the ordinary permit must leave the exact-owner handoff pending"
-      );
-      assert!(
-        !exact_owner_executor
-          .active_blocking_owners
-          .is_available(owner),
-        "the renewed reservation must prevent lane availability from saving the verdict"
-      );
-    }));
-  });
+  DEADLINE_EXACT_OWNER_VERDICT_TEST_HOOK.set(Some(Box::new(move |parker| {
+    assert!(
+      parker.consume_permit(),
+      "the selected handoff must unpark before exact-owner final predicates run"
+    );
+    assert!(
+      parker.has_owner_handoff(),
+      "consuming the ordinary permit must leave the exact-owner handoff pending"
+    );
+    assert!(
+      !exact_owner_executor
+        .active_blocking_owners
+        .is_available(owner),
+      "the renewed reservation must prevent lane availability from saving the verdict"
+    );
+  })));
 
   {
     let _on_pool = OnPoolWorkerGuard::enter(executor.id);
@@ -906,34 +892,32 @@ fn multi_thread_owner_release_after_parker_deregistration_vetoes_gated_deadlock(
   let baseline_fingerprint = executor.metrics.progress_fingerprint();
   let baseline_publications = executor.deadlock_state.publications();
   let verdict_executor = Arc::clone(&executor);
-  DEADLINE_FINAL_VERDICT_TEST_HOOK.with(|slot| {
-    *slot.borrow_mut() = Some(Box::new(move || {
-      assert_eq!(
-        verdict_executor.parked_drivers.count.load(Ordering::SeqCst),
-        0,
-        "the release must begin only after deadline deregistration"
-      );
-      release_reservation_tx.send(()).unwrap();
-      assert!(
-        !released_rx
-          .recv_timeout(Duration::from_secs(2))
-          .expect("the no-parker owner release must finish"),
-        "no registered parker may receive the released owner lane"
-      );
-      assert!(verdict_executor.active_blocking_owners.is_available(owner));
-      assert!(!verdict_executor.has_queued_runnable());
-      assert!(verdict_executor.blocking_queue.lock_unpoisoned().is_empty());
-      assert!(verdict_executor.next_timer_deadline().is_none());
-      assert!(
-        verdict_executor.metrics.progress_fingerprint() == baseline_fingerprint,
-        "ordinary metrics progress must not save the no-parker release verdict"
-      );
-      assert_eq!(
-        verdict_executor.deadlock_state.publications(),
-        baseline_publications
-      );
-    }));
-  });
+  DEADLINE_FINAL_VERDICT_TEST_HOOK.set(Some(Box::new(move || {
+    assert_eq!(
+      verdict_executor.parked_drivers.count.load(Ordering::SeqCst),
+      0,
+      "the release must begin only after deadline deregistration"
+    );
+    release_reservation_tx.send(()).unwrap();
+    assert!(
+      !released_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("the no-parker owner release must finish"),
+      "no registered parker may receive the released owner lane"
+    );
+    assert!(verdict_executor.active_blocking_owners.is_available(owner));
+    assert!(!verdict_executor.has_queued_runnable());
+    assert!(verdict_executor.blocking_queue.lock_unpoisoned().is_empty());
+    assert!(verdict_executor.next_timer_deadline().is_none());
+    assert!(
+      verdict_executor.metrics.progress_fingerprint() == baseline_fingerprint,
+      "ordinary metrics progress must not save the no-parker release verdict"
+    );
+    assert_eq!(
+      verdict_executor.deadlock_state.publications(),
+      baseline_publications
+    );
+  })));
 
   {
     let _on_pool = OnPoolWorkerGuard::enter(executor.id);
@@ -1008,12 +992,11 @@ fn multi_thread_shutdown_stop_precedes_abort_wake_at_gated_deadlock_verdict() {
   let (driver_result_tx, driver_result_rx) = mpsc::channel();
   let driver_controller = Arc::clone(&controller);
   let driver = std::thread::spawn(move || {
-    DEADLINE_GATED_VERDICT_TEST_HOOK.with(|slot| {
-      *slot.borrow_mut() = Some(Box::new(move || {
-        gate_closed_tx.send(()).unwrap();
-        release_verdict_rx.recv().unwrap();
-      }));
-    });
+    pause_at(
+      &DEADLINE_GATED_VERDICT_TEST_HOOK,
+      gate_closed_tx,
+      release_verdict_rx,
+    );
 
     let _on_pool = OnPoolWorkerGuard::enter(executor_id);
     let mut pending = std::pin::pin!(NeverReady);
@@ -1039,11 +1022,9 @@ fn multi_thread_shutdown_stop_precedes_abort_wake_at_gated_deadlock_verdict() {
   let (shutdown_result_tx, shutdown_result_rx) = mpsc::channel();
   let shutdown_controller = Arc::clone(&controller);
   let shutdown = std::thread::spawn(move || {
-    DEADLOCK_CLOSED_GATE_ADMISSION_TEST_HOOK.with(|slot| {
-      *slot.borrow_mut() = Some(Box::new(move || {
-        abort_blocked_tx.send(()).unwrap();
-      }));
-    });
+    DEADLOCK_CLOSED_GATE_ADMISSION_TEST_HOOK.set(Some(Box::new(move || {
+      abort_blocked_tx.send(()).unwrap();
+    })));
     shutdown_result_tx
       .send(shutdown_controller.shutdown())
       .unwrap();
@@ -1132,12 +1113,11 @@ fn multi_thread_gated_verdict_linearizes_before_shutdown_publication() {
   let (driver_result_tx, driver_result_rx) = mpsc::channel();
   let driver_controller = Arc::clone(&controller);
   let driver = std::thread::spawn(move || {
-    DEADLINE_SYNCHRONIZED_STOP_TEST_HOOK.with(|slot| {
-      *slot.borrow_mut() = Some(Box::new(move || {
-        verdict_locked_tx.send(()).unwrap();
-        release_verdict_rx.recv().unwrap();
-      }));
-    });
+    pause_at(
+      &DEADLINE_SYNCHRONIZED_STOP_TEST_HOOK,
+      verdict_locked_tx,
+      release_verdict_rx,
+    );
 
     let _on_pool = OnPoolWorkerGuard::enter(executor_id);
     let mut pending = std::pin::pin!(NeverReady);
@@ -1163,11 +1143,9 @@ fn multi_thread_gated_verdict_linearizes_before_shutdown_publication() {
   let (shutdown_result_tx, shutdown_result_rx) = mpsc::channel();
   let shutdown_controller = Arc::clone(&controller);
   let shutdown = std::thread::spawn(move || {
-    BEFORE_GENERATION_STOP_PUBLICATION_LOCK_TEST_HOOK.with(|slot| {
-      *slot.borrow_mut() = Some(Box::new(move || {
-        shutdown_waiting_tx.send(()).unwrap();
-      }));
-    });
+    BEFORE_GENERATION_STOP_PUBLICATION_LOCK_TEST_HOOK.set(Some(Box::new(move || {
+      shutdown_waiting_tx.send(()).unwrap();
+    })));
     shutdown_result_tx
       .send(shutdown_controller.shutdown())
       .unwrap();

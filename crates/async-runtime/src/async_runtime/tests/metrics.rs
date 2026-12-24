@@ -103,12 +103,10 @@ fn runtime_metrics_snapshot_clamps_high_water_marks_to_loaded_live_gauges() {
   use std::sync::mpsc;
 
   fn pause_next_high_water_update(entered: mpsc::Sender<()>, release: mpsc::Receiver<()>) {
-    RUNTIME_METRICS_HIGH_WATER_TEST_HOOK.with(|slot| {
-      *slot.borrow_mut() = Some(Box::new(move || {
-        entered.send(()).unwrap();
-        release.recv().unwrap();
-      }));
-    });
+    RUNTIME_METRICS_HIGH_WATER_TEST_HOOK.set(Some(Box::new(move || {
+      entered.send(()).unwrap();
+      release.recv().unwrap();
+    })));
   }
 
   let options = current_thread_options("metrics-snapshot");

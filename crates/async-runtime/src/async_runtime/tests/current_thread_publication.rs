@@ -49,12 +49,11 @@ fn current_thread_shutdown_waits_for_continuation_dispatch_publication() {
   let (release_dispatch_tx, release_dispatch_rx) = mpsc::channel();
   let driver_controller = Arc::clone(&controller);
   let driver = std::thread::spawn(move || {
-    CURRENT_THREAD_DISPATCH_CALL_TEST_HOOK.with(|slot| {
-      *slot.borrow_mut() = Some(Box::new(move || {
-        dispatch_entered_tx.send(()).unwrap();
-        release_dispatch_rx.recv().unwrap();
-      }));
-    });
+    pause_at(
+      &CURRENT_THREAD_DISPATCH_CALL_TEST_HOOK,
+      dispatch_entered_tx,
+      release_dispatch_rx,
+    );
     driver_controller.drive_current_thread_dispatch(dispatch, false);
   });
   dispatch_entered_rx
@@ -130,15 +129,13 @@ fn current_thread_shutdown_waits_for_initial_dispatch_publication() {
   let submit_controller = Arc::clone(&controller);
   let reentrant_controller = Arc::clone(&controller);
   let submitter = std::thread::spawn(move || {
-    CURRENT_THREAD_DISPATCH_CALL_TEST_HOOK.with(|slot| {
-      *slot.borrow_mut() = Some(Box::new(move || {
-        reentrant_shutdown_tx
-          .send(reentrant_controller.shutdown())
-          .unwrap();
-        dispatch_entered_tx.send(()).unwrap();
-        release_dispatch_rx.recv().unwrap();
-      }));
-    });
+    CURRENT_THREAD_DISPATCH_CALL_TEST_HOOK.set(Some(Box::new(move || {
+      reentrant_shutdown_tx
+        .send(reentrant_controller.shutdown())
+        .unwrap();
+      dispatch_entered_tx.send(()).unwrap();
+      release_dispatch_rx.recv().unwrap();
+    })));
     submit_controller
       .try_spawn_detached(std::future::pending::<()>())
       .unwrap_or_else(|_| panic!("the CurrentThread runtime must accept the pending task"));
@@ -286,12 +283,11 @@ fn current_thread_publication_unwind_services_armed_republish_before_resuming_pa
   let (release_tx, release_rx) = mpsc::channel();
   let publishing_executor = Arc::clone(&executor);
   let publication = std::thread::spawn(move || {
-    CURRENT_THREAD_DISPATCH_CALL_TEST_HOOK.with(|slot| {
-      *slot.borrow_mut() = Some(Box::new(move || {
-        called_tx.send(()).unwrap();
-        release_rx.recv().unwrap();
-      }));
-    });
+    pause_at(
+      &CURRENT_THREAD_DISPATCH_CALL_TEST_HOOK,
+      called_tx,
+      release_rx,
+    );
     catch_unwind(AssertUnwindSafe(|| publishing_executor.schedule(runnable)))
   });
   called_rx
@@ -388,12 +384,11 @@ fn current_thread_first_panic_survives_failed_republish_and_nested_recovery_pani
   let (release_tx, release_rx) = mpsc::channel();
   let publishing_executor = Arc::clone(&executor);
   let publication = std::thread::spawn(move || {
-    CURRENT_THREAD_DISPATCH_CALL_TEST_HOOK.with(|slot| {
-      *slot.borrow_mut() = Some(Box::new(move || {
-        called_tx.send(()).unwrap();
-        release_rx.recv().unwrap();
-      }));
-    });
+    pause_at(
+      &CURRENT_THREAD_DISPATCH_CALL_TEST_HOOK,
+      called_tx,
+      release_rx,
+    );
     catch_unwind(AssertUnwindSafe(|| publishing_executor.schedule(runnable)))
   });
   called_rx
@@ -506,12 +501,11 @@ fn current_thread_shutdown_suppresses_queued_republish() {
   let (release_tx, release_rx) = mpsc::channel();
   let publishing_executor = Arc::clone(&executor);
   let publication = std::thread::spawn(move || {
-    CURRENT_THREAD_DISPATCH_RETURNED_TEST_HOOK.with(|slot| {
-      *slot.borrow_mut() = Some(Box::new(move || {
-        returned_tx.send(()).unwrap();
-        release_rx.recv().unwrap();
-      }));
-    });
+    pause_at(
+      &CURRENT_THREAD_DISPATCH_RETURNED_TEST_HOOK,
+      returned_tx,
+      release_rx,
+    );
     publishing_executor.schedule(runnable);
   });
   returned_rx
@@ -567,18 +561,16 @@ fn current_thread_republish_bit_rearms_across_successive_broadcasts() {
   let (release_second_tx, release_second_rx) = mpsc::channel();
   let publishing_executor = Arc::clone(&executor);
   let publication = std::thread::spawn(move || {
-    CURRENT_THREAD_DISPATCH_RETURNED_TEST_HOOK.with(|slot| {
-      *slot.borrow_mut() = Some(Box::new(move || {
-        first_returned_tx.send(()).unwrap();
-        release_first_rx.recv().unwrap();
-        CURRENT_THREAD_DISPATCH_RETURNED_TEST_HOOK.with(|slot| {
-          *slot.borrow_mut() = Some(Box::new(move || {
-            second_returned_tx.send(()).unwrap();
-            release_second_rx.recv().unwrap();
-          }));
-        });
-      }));
-    });
+    CURRENT_THREAD_DISPATCH_RETURNED_TEST_HOOK.set(Some(Box::new(move || {
+      first_returned_tx.send(()).unwrap();
+      release_first_rx.recv().unwrap();
+      CURRENT_THREAD_DISPATCH_RETURNED_TEST_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move || {
+          second_returned_tx.send(()).unwrap();
+          release_second_rx.recv().unwrap();
+        }));
+      });
+    })));
     publishing_executor.schedule(runnable);
   });
   first_returned_rx
@@ -658,12 +650,11 @@ fn current_thread_initial_unavailable_cannot_retire_later_accepted_publication()
   let (release_tx, release_rx) = mpsc::channel();
   let publishing_executor = Arc::clone(&executor);
   let publication = std::thread::spawn(move || {
-    CURRENT_THREAD_DISPATCH_RETURNED_TEST_HOOK.with(|slot| {
-      *slot.borrow_mut() = Some(Box::new(move || {
-        returned_tx.send(()).unwrap();
-        release_rx.recv().unwrap();
-      }));
-    });
+    pause_at(
+      &CURRENT_THREAD_DISPATCH_RETURNED_TEST_HOOK,
+      returned_tx,
+      release_rx,
+    );
     publishing_executor.schedule(runnable);
   });
   returned_rx
@@ -720,12 +711,11 @@ fn current_thread_replacement_unavailable_cannot_cancel_later_accepted_publicati
   let (release_tx, release_rx) = mpsc::channel();
   let cancelling_executor = Arc::clone(&executor);
   let cancellation = std::thread::spawn(move || {
-    CURRENT_THREAD_DISPATCH_RETURNED_TEST_HOOK.with(|slot| {
-      *slot.borrow_mut() = Some(Box::new(move || {
-        returned_tx.send(()).unwrap();
-        release_rx.recv().unwrap();
-      }));
-    });
+    pause_at(
+      &CURRENT_THREAD_DISPATCH_RETURNED_TEST_HOOK,
+      returned_tx,
+      release_rx,
+    );
     cancelling_executor.cancel_host_dispatch_for_test(failed_dispatch);
   });
   returned_rx
@@ -807,12 +797,11 @@ fn current_thread_replacement_failed_retries_armed_republish_before_cancellation
   let (release_tx, release_rx) = mpsc::channel();
   let cancelling_executor = Arc::clone(&executor);
   let cancellation = std::thread::spawn(move || {
-    CURRENT_THREAD_DISPATCH_RETURNED_TEST_HOOK.with(|slot| {
-      *slot.borrow_mut() = Some(Box::new(move || {
-        returned_tx.send(()).unwrap();
-        release_rx.recv().unwrap();
-      }));
-    });
+    pause_at(
+      &CURRENT_THREAD_DISPATCH_RETURNED_TEST_HOOK,
+      returned_tx,
+      release_rx,
+    );
     cancelling_executor.cancel_host_dispatch(failed_dispatch_failure);
   });
   returned_rx
@@ -918,12 +907,11 @@ fn current_thread_delayed_failure_cannot_cancel_successfully_rearmed_epoch() {
   let (release_tx, release_rx) = mpsc::channel();
   let publishing_executor = Arc::clone(&executor);
   let publication = std::thread::spawn(move || {
-    CURRENT_THREAD_DISPATCH_RETURNED_TEST_HOOK.with(|slot| {
-      *slot.borrow_mut() = Some(Box::new(move || {
-        returned_tx.send(()).unwrap();
-        release_rx.recv().unwrap();
-      }));
-    });
+    pause_at(
+      &CURRENT_THREAD_DISPATCH_RETURNED_TEST_HOOK,
+      returned_tx,
+      release_rx,
+    );
     publishing_executor.request_drain_if_queued();
   });
   returned_rx
@@ -1034,14 +1022,12 @@ fn current_thread_failed_replacement_closes_ownerless_registration_gap() {
   let (request_blocked_tx, request_blocked_rx) = mpsc::channel();
   let publishing_executor = Arc::clone(&executor);
   let publication = std::thread::spawn(move || {
-    CURRENT_THREAD_FAILED_PUBLICATION_RETIRED_TEST_HOOK.with(|slot| {
-      *slot.borrow_mut() = Some(Box::new(move || {
-        owner_retired_tx.send(()).unwrap();
-        request_blocked_rx
-          .recv_timeout(Duration::from_secs(2))
-          .expect("the binding-like drain request must wait for the failure transition");
-      }));
-    });
+    CURRENT_THREAD_FAILED_PUBLICATION_RETIRED_TEST_HOOK.set(Some(Box::new(move || {
+      owner_retired_tx.send(()).unwrap();
+      request_blocked_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("the binding-like drain request must wait for the failure transition");
+    })));
     publishing_executor.request_drain_if_queued();
   });
   owner_retired_rx
@@ -1055,11 +1041,9 @@ fn current_thread_failed_replacement_closes_ownerless_registration_gap() {
     TASK_DRIVERS.register(Arc::clone(&healthy) as Arc<dyn CurrentThreadTaskDriver>);
   let requesting_executor = Arc::clone(&executor);
   let request = std::thread::spawn(move || {
-    CURRENT_THREAD_DISPATCH_PUBLICATION_BLOCKED_TEST_HOOK.with(|slot| {
-      *slot.borrow_mut() = Some(Box::new(move || {
-        request_blocked_tx.send(()).unwrap();
-      }));
-    });
+    CURRENT_THREAD_DISPATCH_PUBLICATION_BLOCKED_TEST_HOOK.set(Some(Box::new(move || {
+      request_blocked_tx.send(()).unwrap();
+    })));
     requesting_executor.request_drain_if_queued();
   });
 
@@ -1132,13 +1116,11 @@ fn current_thread_nested_replacement_unwind_finalizes_old_dispatch_and_retries_s
   let (executor, metrics) = current_thread_executor_on(&TASK_DRIVERS, dispatch_to_host);
   let (runnable, task) = task_on(&executor, async { 37usize });
 
-  CURRENT_THREAD_FAILED_PUBLICATION_RETIRED_TEST_HOOK.with(|slot| {
-    *slot.borrow_mut() = Some(Box::new(|| {
-      TASK_DRIVERS
-        .next_delivery
-        .store(u64::MAX, Ordering::Relaxed);
-    }));
-  });
+  CURRENT_THREAD_FAILED_PUBLICATION_RETIRED_TEST_HOOK.set(Some(Box::new(|| {
+    TASK_DRIVERS
+      .next_delivery
+      .store(u64::MAX, Ordering::Relaxed);
+  })));
   let publication = catch_unwind(AssertUnwindSafe(|| executor.schedule(runnable)));
   assert!(
     publication.is_err(),
