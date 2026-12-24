@@ -191,15 +191,11 @@ pub(super) struct TaskDependencyState {
   next_sequence: u64,
   pub(super) unowned_sequences: VecDeque<u64>,
   pub(super) owner_sequences: FxHashMap<BlockingOwnerToken, VecDeque<u64>>,
-  // NOTE: there is deliberately no `job_sequences` index. It used to be a
-  // `FxHashMap<BlockingJobId, FxHashSet<u64>>` costing TWO heap allocations
-  // per blocking dispatch (the map's table plus an inner set that almost
-  // always held exactly one sequence). Its only job was to let a dropped
-  // blocking `JoinHandle` find the entry it had published, and the handle can
-  // simply remember the `sequence` `append` gave it: `current` is positionally
-  // indexed by sequence via `entry_in`, so the handle retires its own entry in
-  // O(1) with no map, no hash, and no scan. `next_sequence` never rewinds, so
-  // a remembered sequence can never alias a later entry.
+  // There is deliberately no index from a job to its entry. The publisher
+  // remembers the sequence `append` returned, and `current` is positionally
+  // indexed by it (`entry_in`), so a dropped blocking `JoinHandle` retires its
+  // own entry in O(1) with no map and no scan. `next_sequence` never rewinds,
+  // so a remembered sequence can never alias a later entry.
   waiter: Option<Waker>,
 }
 
@@ -341,15 +337,9 @@ impl TaskDependency {
     self.notify_waiter(waiter);
   }
 
-  /// Retire the single entry filed under `sequence`, in O(1).
-  ///
-  /// This replaces a job-id lookup through a `job_sequences` index. `current`
-  /// is positionally indexed by sequence, so the publisher that remembers the
-  /// sequence `append` returned can cancel exactly its own entry without a
-  /// map and without a scan. `entry_in` re-checks `entry.sequence == sequence`
-  /// after the positional lookup and `next_sequence` never rewinds, so a
-  /// sequence whose entry has already been drained (`begin_poll`) or pruned
-  /// resolves to `None` rather than aliasing a later entry.
+  /// Retire the single entry filed under `sequence`, in O(1). When that entry
+  /// was already drained (`begin_poll`) or pruned, this cancels nothing: the
+  /// positional lookup re-checks the sequence, so it never hits a later entry.
   pub(super) fn retire(&self, sequence: u64) {
     let waiter = {
       let mut state = self.state.lock_unpoisoned();
@@ -404,8 +394,8 @@ impl TaskDependency {
           Some(current.sequence)
         })
         .collect::<Vec<_>>();
-      // No `job_sequences` index to maintain; the cancelled entries stay in
-      // `current` until `prune_stale_prefix` retires them, exactly as before.
+      // The cancelled entries stay in `current` until `prune_stale_prefix`
+      // retires them.
       if removed.is_empty() {
         None
       } else {
@@ -776,27 +766,20 @@ impl BlockOnDependencyGuard {
 ///
 /// The sequence alone is not enough: sequences are allocated per
 /// `TaskDependency`, so applying one to a different state would cancel an
-/// unrelated entry. The state's identity therefore travels with it, as a
-/// `Weak` rather than a raw pointer so a freed state cannot be impersonated by
-/// a later allocation reusing its address -- a `Weak` keeps the allocation
-/// itself reserved, so the pointer stays unique even after the state is gone.
-///
-/// It is deliberately NOT a strong `Arc`: a handle can be polled under many
-/// frames over its life, and holding each one alive to remember it would retain
-/// one dead `TaskDependency`, with its deque and index maps, per frame the
-/// handle has ever seen.
+/// unrelated entry. The state's identity travels with it, as a `Weak`, which
+/// keeps the allocation reserved so that no later state can reuse the address
+/// and impersonate a freed one. It is deliberately NOT a strong `Arc`: a handle
+/// can be polled under many frames, and that would retain one dead
+/// `TaskDependency`, with its deque and index maps, per frame it has ever seen.
 pub(super) struct PublishedBlockingDependency {
   pub(super) state: Weak<TaskDependency>,
   pub(super) sequence: u64,
 }
 
-/// Every publication a blocking handle has made, one per dependency frame it
-/// has been polled under.
-///
-/// A handle publishes once per Pending poll into whichever frame is on top of
-/// `CURRENT_DEPENDENCY_STACK`. Re-polling under a frame it has already
-/// published into supersedes that frame's entry, so the common case is exactly
-/// one publication and `rest` never allocates.
+/// Every publication a blocking handle has made, one per dependency frame (the
+/// top of `CURRENT_DEPENDENCY_STACK`) it was Pending under. A repeat poll under
+/// the same frame reuses that frame's entry, so the common case is exactly one
+/// publication and `rest` never allocates.
 ///
 /// Retiring EVERY publication is load-bearing. Dropping a blocking handle
 /// detaches rather than dequeues, so any entry left live keeps a job that
@@ -804,10 +787,8 @@ pub(super) struct PublishedBlockingDependency {
 /// picks the LOWEST live sequence, so a forgotten entry outranks dependencies
 /// published after it. Lending then runs the detached job inline in the owner's
 /// single lane, which deadlocks if that job waits on the dependency it
-/// displaced. The job-id index this replaces cancelled every entry for the job
-/// in the frame it was called on, so nothing was forgotten; a handle that
-/// remembered only its newest publication would forget both a repeat poll in
-/// one frame and a poll under a nested frame.
+/// displaced. Remembering only the newest publication would forget the others
+/// as soon as the handle is polled under a nested frame.
 #[derive(Default)]
 pub(super) struct PublishedBlockingDependencies {
   pub(super) first: Option<PublishedBlockingDependency>,
@@ -815,16 +796,14 @@ pub(super) struct PublishedBlockingDependencies {
 }
 
 impl PublishedBlockingDependency {
-  /// Whether this publication is still worth remembering.
-  ///
-  /// A token stops standing when its frame is gone -- a dropped
-  /// `TaskDependency` already cancelled every entry it held -- or when the
-  /// frame no longer holds the entry as live, because its `begin_poll` drained
-  /// `current`, `prune_stale_prefix` retired it, or a lending claim took it.
+  /// Whether this publication is still worth remembering: its frame is alive (a
+  /// dropped `TaskDependency` already cancelled every entry it held) and still
+  /// holds the entry as live (not drained by its `begin_poll`, retired by
+  /// `prune_stale_prefix`, or taken by a lending claim).
   ///
   /// Absence from this thread's dependency stack deliberately does NOT count.
-  /// It would bound this list more tightly, but it is not sound: a `JoinHandle`
-  /// is `Send + Unpin`, so a safe adapter can serialise one behind a mutex and
+  /// It would bound the list more tightly but is not sound: a `JoinHandle` is
+  /// `Send + Unpin`, so a safe adapter can serialise one behind a mutex and
   /// poll it from several tasks, and then a frame parked on another thread can
   /// still be awaiting a handle that is being polled here. Retiring on local
   /// absence would take that frame's publication away while it still needs it
@@ -838,30 +817,17 @@ impl PublishedBlockingDependency {
 }
 
 impl PublishedBlockingDependencies {
-  /// Forget publications whose frame is gone.
+  /// Forget publications that no longer stand, which keeps this list at the
+  /// handle's currently-live frame count rather than the number of frames it
+  /// has ever been polled under. Checking only that the frame is alive would
+  /// not do that: a handle carried through many tasks whose `JoinHandle`s are
+  /// still held would keep one token per task, since those handles keep the
+  /// states alive, and this walk and detach would grow with that count.
   ///
-  /// A dropped `TaskDependency` cancels every entry it holds, so an expired
-  /// token has nothing left to retire. Discarding it here is what keeps this
-  /// list at the handle's currently-live frame count rather than the total
-  /// number of frames it has ever been polled under: without it, a pending
-  /// handle carried through a sequence of completed tasks would accumulate one
-  /// token per task and the lookup below would grow with it.
-  /// Forget publications that no longer stand.
-  ///
-  /// A token is obsolete once its frame is gone -- a dropped `TaskDependency`
-  /// cancels every entry it holds, so there is nothing left to retire -- or
-  /// once that frame no longer holds the entry, because its `begin_poll`
-  /// drained `current`. Dropping both kinds keeps this list at the handle's
-  /// currently-live frame count rather than the number of frames it has ever
-  /// been polled under.
-  ///
-  /// Testing the second condition costs a lock, so it is confined to the
-  /// multi-frame path: a handle polled under a single frame -- the
-  /// overwhelmingly common case -- reuses its one token and never reaches it.
-  /// Without that condition a handle carried through many tasks whose
-  /// `JoinHandle`s are still held would keep one token per task, since those
-  /// handles keep the states alive, and both this walk and detach would grow
-  /// with that count.
+  /// The full test ([`PublishedBlockingDependency::still_stands`]) costs a
+  /// lock, so it is confined to the multi-frame path: a handle polled under a
+  /// single frame -- the overwhelmingly common case -- reuses its one token and
+  /// never reaches it.
   fn prune(&mut self) {
     if self.rest.is_empty() {
       if self
@@ -892,22 +858,17 @@ impl PublishedBlockingDependencies {
       .chain(self.rest.iter_mut())
       .find(|published| std::ptr::eq(published.state.as_ptr(), target))
     {
-      // The entry this handle already published into this frame still says the
-      // frame depends on this job, so a repeat Pending poll must LEAVE IT
-      // ALONE. Publishing again would append at the tail, and
-      // `select_for_owner` picks the LOWEST live sequence, so re-polling a
-      // handle would push its own dependency behind ones published after it.
-      // In an H1 -> H2 -> H1 poll pass that reorders H1 behind H2, and if H2
+      // A repeat Pending poll must LEAVE a live entry ALONE. Publishing again
+      // would append at the tail, and `select_for_owner` picks the LOWEST live
+      // sequence: an H1 -> H2 -> H1 poll pass would put H1 behind H2, and if H2
       // waits on H1 the owner lane lends H2 inline while H1 stays queued
-      // forever. Keeping the original sequence preserves the publication order
-      // the job index produced, and skips a `DependencyClaim`/`DependencyLink`
-      // pair per repeat poll.
+      // forever. Keeping the entry also skips a
+      // `DependencyClaim`/`DependencyLink` pair per repeat poll.
       if state.holds_live(existing.sequence) {
         return;
       }
-      // The entry was drained, pruned or claimed, so it no longer stands and
-      // this frame needs a fresh one. Reusing the token keeps the list at one
-      // entry per frame.
+      // The entry was drained, pruned or claimed, so this frame needs a fresh
+      // one. Reusing the token keeps the list at one entry per frame.
       existing.sequence = state.set_owned(dependency);
       return;
     }
@@ -922,15 +883,12 @@ impl PublishedBlockingDependencies {
     }
   }
 
-  /// Retire every publication, each against the state it was filed in.
-  ///
-  /// This is exactly inverse to publication, so it can never cancel an entry
-  /// this handle did not create. It cannot strand a frame either: a frame is
-  /// only stranded if it is parked awaiting something, and it cannot be parked
-  /// awaiting a handle that is concurrently being dropped, because the handle
-  /// is owned by the future that frame is driving. A frame that has already
-  /// gone cancelled its entries in its own `Drop`, so an expired token is
-  /// simply skipped.
+  /// Retire every publication, each against the state it was filed in, so this
+  /// can never cancel an entry the handle did not create. It cannot strand a
+  /// frame either: a frame parked awaiting this handle owns it through the
+  /// future it is driving, so the handle is not being dropped. A frame that has
+  /// already gone cancelled its entries in its own `Drop`, so an expired token
+  /// is simply skipped.
   fn retire_all(self) {
     for published in self.first.into_iter().chain(self.rest) {
       if let Some(state) = published.state.upgrade() {
@@ -967,8 +925,8 @@ pub(super) fn propagate_blocking_dependency(publication: DependencyPublication) 
 
 pub(super) fn clear_blocking_dependency(published: PublishedBlockingDependencies) {
   // Retire against the states that were published to, NOT against whatever
-  // frame happens to be on top of the stack at drop time. The frame that
-  // published is the frame whose dependency graph is now wrong.
+  // frame is on top of the stack at drop time: the frame that published is the
+  // one whose dependency graph is now wrong.
   published.retire_all();
 }
 
