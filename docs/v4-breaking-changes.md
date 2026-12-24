@@ -35,7 +35,7 @@ In v3, `Property` ([`crates/napi/src/js_values/object_property.rs`](../crates/na
 
 To fix issue [#3697](https://github.com/napi-rs/napi-rs/issues/3697) without breaking SemVer, v3 retains those JS values at runtime via `Rc<RetainedValue>` ([`object_property.rs:22-33`](../crates/napi/src/js_values/object_property.rs#L22-L33)) backed by `napi_ref` (and a private holder object for primitives on Node-API < 10), checks environment identity on resolve, and defers `with_value` retention errors until `Property::raw`.
 
-At the same time, `Property` is reused as the static registration type for `#[napi]` classes in `register_class` ([`crates/napi/src/bindgen_runtime/module_register.rs:696-725`](../crates/napi/src/bindgen_runtime/module_register.rs#L696-L725)) and `MODULE_CLASS_PROPERTIES` ([`module_register.rs:74-91,118`](../crates/napi/src/bindgen_runtime/module_register.rs#L74-L91)). Because `Property` can carry non-thread-safe `Rc<OwnedClosure>` and `Rc<RetainedValue>` fields, `ModuleClassProperty` relies on `unsafe impl Send + Sync` plus runtime `assert!` panics in `register_class` (`!prop.has_owned_closure()` and `!prop.has_js_value()`).
+At the same time, `Property` is reused as the static registration type for `#[napi]` classes in `register_class` ([`crates/napi/src/bindgen_runtime/module_register.rs:270-299`](../crates/napi/src/bindgen_runtime/module_register.rs#L270-L299)) and `MODULE_CLASS_PROPERTIES` ([`module_register.rs:125-130,157`](../crates/napi/src/bindgen_runtime/module_register.rs#L125-L130)). Because `Property` can carry non-thread-safe `Rc<OwnedClosure>` and `Rc<RetainedValue>` fields, `ModuleClassProperty` relies on `unsafe impl Send + Sync` plus runtime `assert!` panics in `register_class` (`!prop.has_owned_closure()` and `!prop.has_js_value()`).
 
 ### Why v3 Cannot Use `Property<'env>`
 
@@ -43,7 +43,7 @@ Keeping v3 SemVer-compatible requires the runtime retention fix for #3697 (`Rc<R
 
 1. Adding `'env` to `Property` breaks every user signature referencing `Property` (Rust has no default lifetime parameters) and breaks `register_class(..., props: Vec<Property>, ...)`.
 2. Without Section 2's sound `'env` model, `Property<'env>` would still allow safe `Property<'static>` handles.
-3. Without Section 3's Node-API version negotiation, `napi_create_reference` rejects primitive values in Node, requiring a private JS holder object (the same indirection `ErrorRef` uses in [`crates/napi/src/error.rs:477-506`](../crates/napi/src/error.rs#L477-L506)) plus `Rc` so `Property: Clone` still holds.
+3. Without Section 3's Node-API version negotiation, `napi_create_reference` rejects primitive values in Node, requiring a private JS holder object (the same indirection `ErrorRef` uses in [`crates/napi/src/error/capture.rs:41-70`](../crates/napi/src/error/capture.rs#L41-L70)) plus `Rc` so `Property: Clone` still holds.
 
 ### v4 Design
 
@@ -180,10 +180,10 @@ To close this, `Env<'env>` must act as a **unique capability token (`&mut Env<'e
 
 #### 2.5 Raw-Handle Types Missing `'env`
 
-| Type                  | Location                                                                                        | Raw Fields Held                                      | Target in v4                                           |
-| --------------------- | ----------------------------------------------------------------------------------------------- | ---------------------------------------------------- | ------------------------------------------------------ |
-| `AsyncWorkPromise<T>` | [`crates/napi/src/async_work.rs:60-70`](../crates/napi/src/async_work.rs#L60-L70)               | `raw_promise: sys::napi_value`, `env: sys::napi_env` | `AsyncWorkPromise<'env, T>` tied to `Env<'env>::spawn` |
-| `AsyncBlock<T>`       | [`crates/napi/src/tokio_runtime.rs:2535-2544`](../crates/napi/src/tokio_runtime.rs#L2535-L2544) | `inner: sys::napi_value`                             | `AsyncBlock<'env, T>` tied to `Env<'env>`              |
+| Type                  | Location                                                                                                          | Raw Fields Held                                      | Target in v4                                           |
+| --------------------- | ----------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------- | ------------------------------------------------------ |
+| `AsyncWorkPromise<T>` | [`crates/napi/src/async_work.rs:60-70`](../crates/napi/src/async_work.rs#L60-L70)                                 | `raw_promise: sys::napi_value`, `env: sys::napi_env` | `AsyncWorkPromise<'env, T>` tied to `Env<'env>::spawn` |
+| `AsyncBlock<T>`       | [`crates/napi/src/tokio_runtime/async_block.rs:95-104`](../crates/napi/src/tokio_runtime/async_block.rs#L95-L104) | `inner: sys::napi_value`                             | `AsyncBlock<'env, T>` tied to `Env<'env>`              |
 
 ---
 
@@ -191,7 +191,7 @@ To close this, `Env<'env>` must act as a **unique capability token (`&mut Env<'e
 
 ### Current State
 
-- `crates/napi` exports `napi_register_module_v1` ([`crates/napi/src/bindgen_runtime/module_register.rs:1246`](../crates/napi/src/bindgen_runtime/module_register.rs#L1246)) and `napi_register_wasm_v1` ([`module_register.rs:736`](../crates/napi/src/bindgen_runtime/module_register.rs#L736)), but does **not** define or export `node_api_module_get_api_version_v1`.
+- `crates/napi` exports `napi_register_module_v1` ([`crates/napi/src/bindgen_runtime/module_register.rs:362`](../crates/napi/src/bindgen_runtime/module_register.rs#L362)) and `napi_register_wasm_v1` ([`module_register/wasm_exports.rs:16`](../crates/napi/src/bindgen_runtime/module_register/wasm_exports.rs#L16)), but does **not** define or export `node_api_module_get_api_version_v1`.
 - `crates/build/src/wasi.rs:384` ([`wasi.rs:384`](../crates/build/src/wasi.rs#L384)) already emits `--export-if-defined=node_api_module_get_api_version_v1` for WASI, so the linker plumbing on wasm is ready, while native targets automatically export `#[no_mangle] pub extern "C"` symbols.
 - Without `node_api_module_get_api_version_v1`, Node.js treats every addon as **Node-API v8** even when the crate enables the `napi9` or `napi10` Cargo feature (noted in [`crates/napi/src/threadsafe_function.rs:839-841`](../crates/napi/src/threadsafe_function.rs#L839-L841)).
 
@@ -199,7 +199,7 @@ Because Node negotiates v8:
 
 1. `napi_create_reference` rejects all primitive JS values (strings, numbers, booleans, bigints, `null`, `undefined`) with `napi_invalid_arg`.
 2. `Unknown::create_ref` and `FromNapiValue for UnknownRef` ([`crates/napi/src/js_values/unknown.rs:90-97,145-154`](../crates/napi/src/js_values/unknown.rs#L90-L154)) fail on primitives even under `napi10`.
-3. `Error::from_unknown_without_coercion` ([`crates/napi/src/error.rs:471-506`](../crates/napi/src/error.rs#L471-L506)) has to allocate a private JS holder object, define `[[ErrorValue]]` on it via `napi_define_properties`, reference the holder, and track an `ErrorRef::indirect` flag ([`error.rs:58,123`](../crates/napi/src/error.rs#L53-L58)) to unwrap it on read.
+3. `Error::from_unknown_without_coercion` ([`crates/napi/src/error/capture.rs:41-70`](../crates/napi/src/error/capture.rs#L41-L70)) has to allocate a private JS holder object, define `[[ErrorValue]]` on it via `napi_define_properties`, reference the holder, and track an `ErrorRef::indirect` flag ([`error/reference.rs:23-46,93`](../crates/napi/src/error/reference.rs#L23-L46)) to unwrap it on read.
 4. Any v3 `Property` retention fix for #3697 has to repeat the same holder-object workaround.
 
 ### Flow Comparison: v3 vs v4
@@ -272,5 +272,5 @@ Deprecated since `2.17.0` in [`crates/napi/src/threadsafe_function.rs`](../crate
 | -------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
 | `PropertyClosures::{setter_drop_fn, getter_drop_fn}`                                                           | [`object_property.rs:249-254`](../crates/napi/src/js_values/object_property.rs#L249-L254)                                                                                            | _"Kept so this public struct does not change"_                                                                        | Remove dead fields                                                                                      |
 | `JsStringUtf8::as_str` & `JsStringUtf8::into_owned`                                                            | [`js_values/string/utf8.rs:13-16,32-34`](../crates/napi/src/js_values/string/utf8.rs#L11-L34)                                                                                        | _"This never fails. It returns `Result` only to keep the signature backwards compatible"_                             | Return `&str` and `String` directly; implement `From<JsStringUtf8<'_>> for String` instead of `TryFrom` |
-| `get_class_constructor` (`napi::__private`)                                                                    | [`module_register.rs:682-692`](../crates/napi/src/bindgen_runtime/module_register.rs#L682-L692), [`lib.rs:276`](../crates/napi/src/lib.rs#L276)                                      | Legacy lookup kept for code generated by older `napi-derive`; can mix up classes across multi-env loads on one thread | Remove; use `get_class_constructor_in_env` exclusively                                                  |
+| `get_class_constructor` (`napi::__private`)                                                                    | [`module_register.rs:264-266`](../crates/napi/src/bindgen_runtime/module_register.rs#L264-L266), [`lib.rs:276`](../crates/napi/src/lib.rs#L276)                                      | Legacy lookup kept for code generated by older `napi-derive`; can mix up classes across multi-env loads on one thread | Remove; use `get_class_constructor_in_env` exclusively                                                  |
 | Legacy v2 `napi-build` env vars (`DEBUG_GENERATED_CODE`, `TYPE_DEF_TMP_PATH`, `CARGO_CFG_NAPI_RS_CLI_VERSION`) | [`crates/build/src/lib.rs:72-77`](../crates/build/src/lib.rs#L72-L77), [`crates/macro/src/expand/typedef/type_def.rs:22-32`](../crates/macro/src/expand/typedef/type_def.rs#L22-L32) | _"compatible with the v2 versions, will remove in the future"_                                                        | Remove; keep only `NAPI_DEBUG_GENERATED_CODE` and `NAPI_TYPE_DEF_TMP_FOLDER`                            |
