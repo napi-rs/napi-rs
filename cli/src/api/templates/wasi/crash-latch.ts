@@ -399,3 +399,8 @@ function __rollbackWasiInitializationAfterThreadCrash() {
 }
 `
 }
+
+/** The check a poll turn or step boundary makes to stop after a thread crash. */
+export const createDisposalCrashCheck =
+  (threadCrashLatch: boolean) => (indent: string) =>
+    threadCrashLatch ? `${indent}__abortWasiDisposalIfThreadCrashed()\n` : ''
