@@ -1,6 +1,7 @@
 import { resolve } from 'node:path'
 
 import {
+  cargoTargetTriple,
   getSystemDefaultTarget,
   parseTriple,
   type Target,
@@ -92,4 +93,19 @@ export function resolveTarget(targetOption?: string): Target {
     : process.env.CARGO_BUILD_TARGET
       ? parseTriple(process.env.CARGO_BUILD_TARGET)
       : getSystemDefaultTarget()
+}
+
+/**
+ * The triple Cargo itself compiles. `--cross-compile` routes non-Windows
+ * targets through `cargo zigbuild`, which hands Cargo only the part before the
+ * first dot of `--target`. Every other build mode, `cargo xwin` included,
+ * gives Cargo the requested target verbatim.
+ */
+export function resolveCargoTriple(
+  target: Target,
+  crossCompile: boolean | undefined,
+): string {
+  return crossCompile && target.platform !== 'win32'
+    ? cargoTargetTriple(target.triple)
+    : target.triple
 }

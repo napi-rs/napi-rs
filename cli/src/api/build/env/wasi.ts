@@ -219,26 +219,11 @@ export function setWasiEnv(
   }
 
   if (WASI_SDK_PATH && existsSync(WASI_SDK_PATH)) {
-    envs.CARGO_TARGET_WASM32_WASI_PREVIEW1_THREADS_LINKER = join(
-      WASI_SDK_PATH,
-      'bin',
-      'wasm-ld',
-    )
-    envs.CARGO_TARGET_WASM32_WASIP1_LINKER = join(
-      WASI_SDK_PATH,
-      'bin',
-      'wasm-ld',
-    )
-    envs.CARGO_TARGET_WASM32_WASIP1_THREADS_LINKER = join(
-      WASI_SDK_PATH,
-      'bin',
-      'wasm-ld',
-    )
-    envs.CARGO_TARGET_WASM32_WASIP2_LINKER = join(
-      WASI_SDK_PATH,
-      'bin',
-      'wasm-ld',
-    )
+    const wasmLd = join(WASI_SDK_PATH, 'bin', 'wasm-ld')
+    envs.CARGO_TARGET_WASM32_WASI_PREVIEW1_THREADS_LINKER = wasmLd
+    envs.CARGO_TARGET_WASM32_WASIP1_LINKER = wasmLd
+    envs.CARGO_TARGET_WASM32_WASIP1_THREADS_LINKER = wasmLd
+    envs.CARGO_TARGET_WASM32_WASIP2_LINKER = wasmLd
     setEnvIfNotExists(envs, 'TARGET_CC', join(WASI_SDK_PATH, 'bin', 'clang'))
     setEnvIfNotExists(envs, 'TARGET_CXX', join(WASI_SDK_PATH, 'bin', 'clang++'))
     setEnvIfNotExists(envs, 'TARGET_AR', join(WASI_SDK_PATH, 'bin', 'ar'))

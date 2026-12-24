@@ -8,7 +8,6 @@ import { basename, dirname, join, parse, relative, resolve } from 'node:path'
 
 import { unlinkFileIfExists } from '../../utils/fs.js'
 import {
-  cargoTargetTriple,
   collectFeatureSelection,
   commitFileSystemTransaction,
   copyFileAtomic,
@@ -69,6 +68,7 @@ import { getCargoDependencyGraphFingerprint } from './cargo-fingerprint.js'
 import {
   hasCargoTargetSelection,
   resolveCargoTargetDir,
+  resolveCargoTriple,
   resolveTarget,
 } from './cargo-options.js'
 import {
@@ -172,14 +172,7 @@ export class Builder {
     requestedTarget?: Target,
   ) {
     const requested = requestedTarget ?? resolveTarget(options.target)
-    // `cargo zigbuild` is only the `-x` route for non-Windows targets —
-    // win32 ones go to `cargo xwin` (or plain `cargo build` on a Windows
-    // host), which forward `--target` verbatim — so only the zigbuild route
-    // splits the requested spelling.
-    this.cargoTriple =
-      options.crossCompile && requested.platform !== 'win32'
-        ? cargoTargetTriple(requested.triple)
-        : requested.triple
+    this.cargoTriple = resolveCargoTriple(requested, options.crossCompile)
     // Platform/arch/abi describe the triple Cargo compiles, so artifact
     // names, `--platform` naming, and platform dispatch agree with the
     // directory Cargo writes to. Only the zigbuild suffix needs this —
@@ -1621,6 +1614,24 @@ export class Builder {
     return []
   }
 
+  private assertAsyncRuntimeHostContract(
+    idents: string[],
+    asyncRuntime: boolean,
+  ) {
+    const { error, warning } = checkAsyncRuntimeHostContract({
+      idents,
+      asyncRuntime,
+      typeDefAvailable: this.enableTypeDef,
+      packageName: this.config.packageName,
+    })
+    if (error) {
+      throw new Error(error)
+    }
+    if (warning) {
+      debug.warn(warning)
+    }
+  }
+
   private async writeWasiBindingForTarget(
     wasiTarget: Target,
     dir: string,
@@ -1628,18 +1639,7 @@ export class Builder {
   ): Promise<Output[]> {
     const { exports: idents } = metadata
     const asyncRuntime = this.config.wasm?.asyncRuntime === true
-    const hostContract = checkAsyncRuntimeHostContract({
-      idents,
-      asyncRuntime,
-      typeDefAvailable: this.enableTypeDef,
-      packageName: this.config.packageName,
-    })
-    if (hostContract.error) {
-      throw new Error(hostContract.error)
-    }
-    if (hostContract.warning) {
-      debug.warn(hostContract.warning)
-    }
+    this.assertAsyncRuntimeHostContract(idents, asyncRuntime)
     const hasThreads = wasiTargetHasThreads(wasiTarget)
     const { initialMemory, maximumMemory } = resolveWasmMemory(
       this.config.wasm,
@@ -1838,18 +1838,7 @@ export = binding
     }
     const { dir } = parse(distFileName)
     const asyncRuntime = this.config.wasm?.asyncRuntime === true
-    const hostContract = checkAsyncRuntimeHostContract({
-      idents,
-      asyncRuntime,
-      typeDefAvailable: this.enableTypeDef,
-      packageName: this.config.packageName,
-    })
-    if (hostContract.error) {
-      throw new Error(hostContract.error)
-    }
-    if (hostContract.warning) {
-      debug.warn(hostContract.warning)
-    }
+    this.assertAsyncRuntimeHostContract(idents, asyncRuntime)
 
     const platformArchABI = this.target.platformArchABI
     const wasmFileStem = `${this.config.binaryName}.${platformArchABI}`

@@ -2,7 +2,6 @@ import { existsSync } from 'node:fs'
 import { resolve } from 'node:path'
 
 import {
-  cargoTargetTriple,
   parseMetadata,
   readNapiConfig,
   type Target,
@@ -10,7 +9,7 @@ import {
 } from '../utils/index.js'
 
 import { Builder } from './build/builder.js'
-import { resolveTarget } from './build/cargo-options.js'
+import { resolveCargoTriple, resolveTarget } from './build/cargo-options.js'
 import {
   validateCrossCompileFlags,
   validateNapiCrossHost,
@@ -134,16 +133,6 @@ export async function buildProject(rawOptions: BuildOptions) {
     throw new Error(`No crate found in manifest: ${manifestPath}`)
   }
   requestedTarget ??= resolveTarget(options.target)
-  // `parseTriple` canonicalizes legacy spellings (e.g. `wasm32-wasi` ->
-  // `wasm32-wasip1-threads`) the same way the build's own target resolution
-  // does. `--cross-compile` routes non-Windows targets through
-  // `cargo zigbuild`, which hands Cargo only the part before the first dot of
-  // `--target`; filter the resolve for that same spelling. Every other build
-  // mode gives Cargo the requested target verbatim.
-  const cargoTriple =
-    options.crossCompile && requestedTarget.platform !== 'win32'
-      ? cargoTargetTriple(requestedTarget.triple)
-      : requestedTarget.triple
   const metadata = await parseMetadata(manifestPath, {
     cwd: options.cwd,
     featurePackage: options.package,
@@ -151,7 +140,10 @@ export async function buildProject(rawOptions: BuildOptions) {
     allFeatures: options.allFeatures,
     noDefaultFeatures: options.noDefaultFeatures,
     cargoOptions: options.cargoOptions,
-    filterPlatform: cargoTriple,
+    // `parseTriple` canonicalizes legacy spellings (e.g. `wasm32-wasi` ->
+    // `wasm32-wasip1-threads`) the same way the build's own target resolution
+    // does, so this filters for the triple the build compiles.
+    filterPlatform: resolveCargoTriple(requestedTarget, options.crossCompile),
   })
 
   const crate = metadata.packages.find((p) => {
