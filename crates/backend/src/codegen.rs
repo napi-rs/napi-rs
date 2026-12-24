@@ -32,6 +32,21 @@ fn get_intermediate_ident(name: &str) -> Ident {
   Ident::new(&new_name, Span::call_site())
 }
 
+/// The `napi_property_attributes` bits of a class member.
+fn property_attribute_bits(writable: bool, enumerable: bool, configurable: bool) -> i32 {
+  let mut attribute = PROPERTY_ATTRIBUTE_DEFAULT;
+  if writable {
+    attribute |= PROPERTY_ATTRIBUTE_WRITABLE;
+  }
+  if enumerable {
+    attribute |= PROPERTY_ATTRIBUTE_ENUMERABLE;
+  }
+  if configurable {
+    attribute |= PROPERTY_ATTRIBUTE_CONFIGURABLE;
+  }
+  attribute
+}
+
 fn js_mod_to_token_stream(js_mod: Option<&String>) -> TokenStream {
   js_mod
     .map(|i| {

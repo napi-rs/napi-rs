@@ -140,6 +140,8 @@ pub(super) fn gen_napi_value_map_impl(
   } else {
     quote! {}
   };
+  let from_napi_ref_impl = gen_from_napi_ref_impl(&name, &name_str, false);
+  let from_napi_mut_ref_impl = gen_from_napi_ref_impl(&name, &name_str, true);
   quote! {
     #[automatically_derived]
     impl napi::bindgen_prelude::TypeName for #name {
@@ -185,83 +187,9 @@ pub(super) fn gen_napi_value_map_impl(
       }
     }
 
-    #[automatically_derived]
-    impl napi::bindgen_prelude::FromNapiRef for #name {
-      unsafe fn from_napi_ref(
-        env: napi::bindgen_prelude::sys::napi_env,
-        napi_val: napi::bindgen_prelude::sys::napi_value
-      ) -> napi::bindgen_prelude::Result<&'static Self> {
-        let mut wrapped_val: *mut std::ffi::c_void = std::ptr::null_mut();
+    #from_napi_ref_impl
 
-        napi::bindgen_prelude::check_status!(
-          napi::bindgen_prelude::sys::napi_unwrap(env, napi_val, &mut wrapped_val),
-          "Failed to recover `{}` type from napi value",
-          #name_str,
-        )?;
-
-        // Reject a wrong-class / prototype-spoofed `&T` argument before the
-        // blind cast. `validate_type_tag` is a no-op on builds without the
-        // `napi8` feature (the gate lives inside napi, since this code expands
-        // in the consumer crate where `cfg(feature = "napi8")` would not see
-        // napi's features).
-        napi::bindgen_prelude::validate_type_tag(
-          env,
-          napi_val,
-          &<#name as napi::bindgen_prelude::TypeTag>::type_tag(),
-          #name_str,
-        )?;
-
-        // Register the shared alias guard in the active conversion scope so the
-        // borrow stays tracked for as long as generated glue holds the `&T`.
-        napi::bindgen_prelude::register_native_borrow_with_value(
-          env,
-          napi_val,
-          wrapped_val.cast::<#name>(),
-          false,
-        )?;
-
-        Ok(&*(wrapped_val as *const #name))
-      }
-    }
-
-    #[automatically_derived]
-    impl napi::bindgen_prelude::FromNapiMutRef for #name {
-      unsafe fn from_napi_mut_ref(
-        env: napi::bindgen_prelude::sys::napi_env,
-        napi_val: napi::bindgen_prelude::sys::napi_value
-      ) -> napi::bindgen_prelude::Result<&'static mut Self> {
-        let mut wrapped_val: *mut std::ffi::c_void = std::ptr::null_mut();
-
-        napi::bindgen_prelude::check_status!(
-          napi::bindgen_prelude::sys::napi_unwrap(env, napi_val, &mut wrapped_val),
-          "Failed to recover `{}` type from napi value",
-          #name_str,
-        )?;
-
-        // Reject a wrong-class / prototype-spoofed `&mut T` argument before the
-        // blind cast. `validate_type_tag` is a no-op on builds without the
-        // `napi8` feature (the gate lives inside napi, since this code expands
-        // in the consumer crate where `cfg(feature = "napi8")` would not see
-        // napi's features).
-        napi::bindgen_prelude::validate_type_tag(
-          env,
-          napi_val,
-          &<#name as napi::bindgen_prelude::TypeTag>::type_tag(),
-          #name_str,
-        )?;
-
-        // Register the exclusive alias guard in the active conversion scope so any
-        // overlapping borrow of the same native value conflicts instead of aliasing.
-        napi::bindgen_prelude::register_native_borrow_with_value(
-          env,
-          napi_val,
-          wrapped_val.cast::<#name>(),
-          true,
-        )?;
-
-        Ok(&mut *(wrapped_val as *mut #name))
-      }
-    }
+    #from_napi_mut_ref_impl
 
     #[automatically_derived]
     impl napi::bindgen_prelude::ValidateNapiValue for &#name {
@@ -274,6 +202,67 @@ pub(super) fn gen_napi_value_map_impl(
     }
 
     #copy_impls
+  }
+}
+
+/// `FromNapiRef`, or `FromNapiMutRef` when `is_mut`.
+fn gen_from_napi_ref_impl(name: &TokenStream, name_str: &str, is_mut: bool) -> TokenStream {
+  let (trait_name, fn_name, ref_type, reborrow) = if is_mut {
+    (
+      quote! { FromNapiMutRef },
+      quote! { from_napi_mut_ref },
+      quote! { &'static mut Self },
+      quote! { &mut *(wrapped_val as *mut #name) },
+    )
+  } else {
+    (
+      quote! { FromNapiRef },
+      quote! { from_napi_ref },
+      quote! { &'static Self },
+      quote! { &*(wrapped_val as *const #name) },
+    )
+  };
+  quote! {
+    #[automatically_derived]
+    impl napi::bindgen_prelude::#trait_name for #name {
+      unsafe fn #fn_name(
+        env: napi::bindgen_prelude::sys::napi_env,
+        napi_val: napi::bindgen_prelude::sys::napi_value
+      ) -> napi::bindgen_prelude::Result<#ref_type> {
+        let mut wrapped_val: *mut std::ffi::c_void = std::ptr::null_mut();
+
+        napi::bindgen_prelude::check_status!(
+          napi::bindgen_prelude::sys::napi_unwrap(env, napi_val, &mut wrapped_val),
+          "Failed to recover `{}` type from napi value",
+          #name_str,
+        )?;
+
+        // Reject a wrong-class / prototype-spoofed `&T` or `&mut T` argument before
+        // the blind cast. `validate_type_tag` is a no-op on builds without the
+        // `napi8` feature (the gate lives inside napi, since this code expands
+        // in the consumer crate where `cfg(feature = "napi8")` would not see
+        // napi's features).
+        napi::bindgen_prelude::validate_type_tag(
+          env,
+          napi_val,
+          &<#name as napi::bindgen_prelude::TypeTag>::type_tag(),
+          #name_str,
+        )?;
+
+        // Register the alias guard (shared for `&T`, exclusive for `&mut T`) in the
+        // active conversion scope, so the borrow stays tracked for as long as generated
+        // glue holds the reference and an overlapping borrow of the same native value
+        // conflicts instead of aliasing.
+        napi::bindgen_prelude::register_native_borrow_with_value(
+          env,
+          napi_val,
+          wrapped_val.cast::<#name>(),
+          #is_mut,
+        )?;
+
+        Ok(#reborrow)
+      }
+    }
   }
 }
 

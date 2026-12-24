@@ -7,9 +7,8 @@ use quote::ToTokens;
 use super::gen_member_property;
 use crate::{
   codegen::{
-    get_intermediate_ident, js_mod_to_token_stream, PROPERTY_ATTRIBUTE_CONFIGURABLE,
-    PROPERTY_ATTRIBUTE_DEFAULT, PROPERTY_ATTRIBUTE_ENUMERABLE, PROPERTY_ATTRIBUTE_STATIC,
-    PROPERTY_ATTRIBUTE_WRITABLE,
+    get_intermediate_ident, js_mod_to_token_stream, property_attribute_bits,
+    PROPERTY_ATTRIBUTE_STATIC,
   },
   BindgenResult, FnKind, NapiImpl, TryToTokens,
 };
@@ -54,16 +53,8 @@ impl NapiImpl {
       let intermediate_name = get_intermediate_ident(&item_str);
       methods.push(item.try_to_token_stream()?);
 
-      let mut attribute = PROPERTY_ATTRIBUTE_DEFAULT;
-      if item.writable {
-        attribute |= PROPERTY_ATTRIBUTE_WRITABLE;
-      }
-      if item.enumerable {
-        attribute |= PROPERTY_ATTRIBUTE_ENUMERABLE;
-      }
-      if item.configurable {
-        attribute |= PROPERTY_ATTRIBUTE_CONFIGURABLE;
-      }
+      let mut attribute =
+        property_attribute_bits(item.writable, item.enumerable, item.configurable);
       let is_static =
         item.fn_self.is_none() && matches!(item.kind, FnKind::Normal | FnKind::Factory);
       if is_static {

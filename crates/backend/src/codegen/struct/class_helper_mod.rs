@@ -3,12 +3,12 @@ use quote::ToTokens;
 
 use super::{gen_member_property, rm_raw_prefix};
 use crate::{
-  codegen::{
-    js_mod_to_token_stream, PROPERTY_ATTRIBUTE_CONFIGURABLE, PROPERTY_ATTRIBUTE_DEFAULT,
-    PROPERTY_ATTRIBUTE_ENUMERABLE, PROPERTY_ATTRIBUTE_WRITABLE,
-  },
+  codegen::{js_mod_to_token_stream, property_attribute_bits},
   NapiClass, NapiStruct,
 };
+
+/// Prefix of the static that holds a field's getter and setter.
+const ACCESSOR_DESCRIPTOR_PREFIX: &str = "__napi_field_accessor_descriptor";
 
 const STRUCT_FIELD_SPECIAL_CASE: &[&str] = &["Option", "Result"];
 
@@ -23,6 +23,18 @@ fn gen_tracing_debug(class_name: &str, method_name: &str) -> TokenStream {
 #[cfg(not(feature = "tracing"))]
 fn gen_tracing_debug(_class_name: &str, _method_name: &str) -> TokenStream {
   quote! {}
+}
+
+/// `{prefix}_{field}`, with `field{i}` for the fields of a tuple struct.
+fn field_accessor_ident(prefix: &str, field: &syn::Member) -> Ident {
+  let field_name = match field {
+    syn::Member::Named(ident) => ident.to_string(),
+    syn::Member::Unnamed(i) => format!("field{}", i.index),
+  };
+  Ident::new(
+    &format!("{prefix}_{}", rm_raw_prefix(&field_name)),
+    Span::call_site(),
+  )
 }
 
 impl NapiStruct {
@@ -134,30 +146,34 @@ impl NapiStruct {
     let mut getters_setters = vec![];
     let struct_name = &self.name;
     let js_name_str = &self.js_name;
+    let borrow_this = quote! {
+      let this_ptr = unsafe {
+        napi::bindgen_prelude::class_accessor_unwrap_this::<#struct_name>(env, this)?
+      };
+      // Held until the end of this call, so the field borrow or assignment stays exclusive
+      // across return-value conversion and any re-entrant dispose finishes on exit.
+      let _napi_native_borrow =
+        napi::bindgen_prelude::acquire_native_borrow_with_env(env, this_ptr, true)?;
+      // Reborrow anchored to `&this_ptr` so `obj` cannot unify with `'static`.
+      let obj: &mut #struct_name = {
+        #[inline(always)]
+        #[allow(unused_unsafe)]
+        unsafe fn __napi_reborrow_mut<'__napi_this, T>(
+          ptr: &'__napi_this *mut T,
+        ) -> &'__napi_this mut T {
+          unsafe { &mut **ptr }
+        }
+        unsafe { __napi_reborrow_mut(&this_ptr) }
+      };
+    };
 
     for field in class.fields.iter() {
       let field_ident = &field.name;
-      let field_name = match &field.name {
-        syn::Member::Named(ident) => ident.to_string(),
-        syn::Member::Unnamed(i) => format!("field{}", i.index),
-      };
       let ty = &field.ty;
 
-      let getter_name = Ident::new(
-        &format!("get_{}", rm_raw_prefix(&field_name)),
-        Span::call_site(),
-      );
-      let setter_name = Ident::new(
-        &format!("set_{}", rm_raw_prefix(&field_name)),
-        Span::call_site(),
-      );
-      let accessor_descriptor_name = Ident::new(
-        &format!(
-          "__napi_field_accessor_descriptor_{}",
-          rm_raw_prefix(&field_name)
-        ),
-        Span::call_site(),
-      );
+      let getter_name = field_accessor_ident("get", field_ident);
+      let setter_name = field_accessor_ident("set", field_ident);
+      let accessor_descriptor_name = field_accessor_ident(ACCESSOR_DESCRIPTOR_PREFIX, field_ident);
 
       if field.getter {
         let default_to_napi_value_convert = quote! {
@@ -193,24 +209,7 @@ impl NapiStruct {
               this: napi::bindgen_prelude::sys::napi_value
             ) -> napi::Result<napi::bindgen_prelude::sys::napi_value> {
               #tracing_debug
-              let this_ptr = unsafe {
-                napi::bindgen_prelude::class_accessor_unwrap_this::<#struct_name>(env, this)?
-              };
-              // Held until the end of this call, so the field borrow stays exclusive
-              // across return-value conversion and any re-entrant dispose finishes on exit.
-              let _napi_native_borrow =
-                napi::bindgen_prelude::acquire_native_borrow_with_env(env, this_ptr, true)?;
-              // Reborrow anchored to `&this_ptr` so `obj` cannot unify with `'static`.
-              let obj: &mut #struct_name = {
-                #[inline(always)]
-                #[allow(unused_unsafe)]
-                unsafe fn __napi_reborrow_mut<'__napi_this, T>(
-                  ptr: &'__napi_this *mut T,
-                ) -> &'__napi_this mut T {
-                  unsafe { &mut **ptr }
-                }
-                unsafe { __napi_reborrow_mut(&this_ptr) }
-              };
+              #borrow_this
               #to_napi_value_convert
             }
           },
@@ -232,24 +231,7 @@ impl NapiStruct {
               let val = unsafe {
                 <#ty as napi::bindgen_prelude::FromNapiValue>::from_napi_value(env, value)?
               };
-              let this_ptr = unsafe {
-                napi::bindgen_prelude::class_accessor_unwrap_this::<#struct_name>(env, this)?
-              };
-              // Held until the end of this call, so the field assignment stays exclusive
-              // and any re-entrant dispose finishes on exit.
-              let _napi_native_borrow =
-                napi::bindgen_prelude::acquire_native_borrow_with_env(env, this_ptr, true)?;
-              // Reborrow anchored to `&this_ptr` so `obj` cannot unify with `'static`.
-              let obj: &mut #struct_name = {
-                #[inline(always)]
-                #[allow(unused_unsafe)]
-                unsafe fn __napi_reborrow_mut<'__napi_this, T>(
-                  ptr: &'__napi_this *mut T,
-                ) -> &'__napi_this mut T {
-                  unsafe { &mut **ptr }
-                }
-                unsafe { __napi_reborrow_mut(&this_ptr) }
-              };
+              #borrow_this
               obj.#field_ident = val;
               unsafe { <() as napi::bindgen_prelude::ToNapiValue>::to_napi_value(env, ()) }
             }
@@ -291,56 +273,22 @@ impl NapiStruct {
     }
 
     for field in class.fields.iter() {
-      let field_name = match &field.name {
-        syn::Member::Named(ident) => ident.to_string(),
-        syn::Member::Unnamed(i) => format!("field{}", i.index),
-      };
-
       if !field.getter {
         continue;
       }
 
       let js_name = &field.js_name;
-      let mut attribute = PROPERTY_ATTRIBUTE_DEFAULT;
-      if field.writable {
-        attribute |= PROPERTY_ATTRIBUTE_WRITABLE;
-      }
-      if field.enumerable {
-        attribute |= PROPERTY_ATTRIBUTE_ENUMERABLE;
-      }
-      if field.configurable {
-        attribute |= PROPERTY_ATTRIBUTE_CONFIGURABLE;
-      }
-
+      let attribute = property_attribute_bits(field.writable, field.enumerable, field.configurable);
       let property = gen_member_property(js_name, &field.symbol_for, &field.well_known_symbol);
+      let accessor_descriptor_name = field_accessor_ident(ACCESSOR_DESCRIPTOR_PREFIX, &field.name);
       let mut prop = quote! {
         #property
           .with_property_attributes(napi::bindgen_prelude::PropertyAttributes::from_bits(#attribute).unwrap())
-      };
-
-      if field.getter {
-        let accessor_descriptor_name = Ident::new(
-          &format!(
-            "__napi_field_accessor_descriptor_{}",
-            rm_raw_prefix(&field_name)
-          ),
-          Span::call_site(),
-        );
-        (quote! {
           .with_getter(napi::bindgen_prelude::class_getter_trampoline)
           .with_data(&#accessor_descriptor_name as *const _ as *mut _)
-        })
-        .to_tokens(&mut prop);
-      }
+      };
 
       if field.writable && field.setter {
-        let accessor_descriptor_name = Ident::new(
-          &format!(
-            "__napi_field_accessor_descriptor_{}",
-            rm_raw_prefix(&field_name)
-          ),
-          Span::call_site(),
-        );
         (quote! {
           .with_setter(napi::bindgen_prelude::class_setter_trampoline)
           .with_data(&#accessor_descriptor_name as *const _ as *mut _)
