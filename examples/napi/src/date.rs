@@ -1,4 +1,5 @@
 use std::str::FromStr;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::{Duration, FixedOffset, Local, TimeZone, Utc};
 use napi::bindgen_prelude::*;
@@ -89,4 +90,50 @@ pub fn chrono_date_fixture_return2() -> chrono::DateTime<FixedOffset> {
     .with_ymd_and_hms(2024, 2, 7, 18, 28, 18)
     .single()
     .unwrap()
+}
+
+#[napi]
+fn system_time_to_millis(input: SystemTime) -> i64 {
+  match input.duration_since(UNIX_EPOCH) {
+    Ok(duration) => duration.as_millis() as i64,
+    Err(earlier) => -(earlier.duration().as_millis() as i64),
+  }
+}
+
+#[napi]
+fn system_time_from_millis(millis: i64) -> Result<SystemTime> {
+  let duration = std::time::Duration::from_millis(millis.unsigned_abs());
+  if millis >= 0 {
+    UNIX_EPOCH.checked_add(duration)
+  } else {
+    UNIX_EPOCH.checked_sub(duration)
+  }
+  .ok_or_else(|| {
+    Error::new(
+      Status::InvalidArg,
+      "SystemTime is outside the range representable on this platform".to_owned(),
+    )
+  })
+}
+
+#[napi]
+fn system_time_roundtrip(input: SystemTime) -> SystemTime {
+  input
+}
+
+#[napi]
+fn system_time_with_submillis() -> SystemTime {
+  UNIX_EPOCH + std::time::Duration::from_nanos(1_500_000)
+}
+
+#[napi]
+fn system_time_just_before_epoch() -> Option<SystemTime> {
+  // WASI `SystemTime` cannot represent an instant before the epoch.
+  UNIX_EPOCH.checked_sub(std::time::Duration::from_nanos(500_000))
+}
+
+#[napi]
+fn system_time_out_of_range() -> Option<SystemTime> {
+  // Windows `SystemTime` ends long before the JavaScript `Date` range does.
+  UNIX_EPOCH.checked_add(std::time::Duration::from_millis(8_640_000_000_000_001))
 }
