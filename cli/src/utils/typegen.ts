@@ -2676,12 +2676,17 @@ function hasConstructorMember(def: string): boolean {
       atLineStart &&
       braceDepth === 0 &&
       templateStack.length === 0 &&
-      /^constructor(?:\s|\/\*[\s\S]*?\*\/)*\(/.test(def.slice(index))
+      /^(?:(?:public|private|protected)\s+)?constructor(?:\s|\/\*(?:[^*]|\*(?!\/))*\*\/)*\(/.test(
+        def.slice(index),
+      )
     ) {
       return true
     }
 
     atLineStart = false
+    if (character === ';' && braceDepth === 0 && templateStack.length === 0) {
+      atLineStart = true
+    }
     if (templateContext?.kind === 'interpolation') {
       if (character === '{') {
         templateContext.braceDepth += 1

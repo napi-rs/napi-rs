@@ -212,6 +212,59 @@ test('spaced and commented constructor declarations count as constructors', asyn
   t.false(dts.includes('protected constructor()'))
 })
 
+test('a constructor after a semicolon counts as a constructor', async (t) => {
+  const { dts } = await processInlineTypeDef([
+    {
+      kind: 'struct',
+      name: 'SemicolonConstructor',
+      def: 'method(): void; constructor()',
+    },
+  ])
+  t.true(dts.includes('method(): void; constructor()'))
+  t.false(dts.includes('protected constructor()'))
+})
+
+test('a public constructor counts as a constructor', async (t) => {
+  const { dts } = await processInlineTypeDef([
+    {
+      kind: 'struct',
+      name: 'PublicConstructor',
+      def: 'public constructor()',
+    },
+  ])
+  t.true(dts.includes('public constructor()'))
+  t.false(dts.includes('protected constructor()'))
+})
+
+test('a constructor in an object type after a semicolon does not count', async (t) => {
+  const { dts } = await processInlineTypeDef([
+    {
+      kind: 'struct',
+      name: 'NestedSemicolonConstructor',
+      def: 'method(): { a: number; constructor(): void }',
+    },
+  ])
+  t.true(dts.includes('protected constructor()'))
+  t.true(dts.includes('method(): { a: number; constructor(): void }'))
+})
+
+test('many constructor comments without an opening parenthesis finish quickly', async (t) => {
+  const comments = Array.from({ length: 40 }, () => '/* x */').join(' ')
+  const start = Date.now()
+  const { dts } = await processInlineTypeDef([
+    {
+      kind: 'struct',
+      name: 'ManyConstructorComments',
+      def: `constructor ${comments} & object`,
+    },
+  ])
+  const elapsed = Date.now() - start
+
+  t.log(`constructor comment scan completed in ${elapsed}ms`)
+  t.true(elapsed < 5_000)
+  t.true(dts.includes('protected constructor()'))
+})
+
 test('a constructor after a nested template return type counts as a constructor', async (t) => {
   const { dts } = await processInlineTypeDef([
     {
