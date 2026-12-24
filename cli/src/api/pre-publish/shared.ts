@@ -1,5 +1,6 @@
 import { isAbsolute, resolve } from 'node:path'
 
+import type { applyDefaultPrePublishOptions } from '../../def/pre-publish.js'
 import {
   debugFactory,
   managedPackagePathIsWithin,
@@ -7,6 +8,10 @@ import {
 } from '../../utils/index.js'
 
 export const debug = debugFactory('pre-publish')
+
+export type ResolvedPrePublishOptions = ReturnType<
+  typeof applyDefaultPrePublishOptions
+>
 
 export interface PreparedReleasePackage {
   artifactPath: string
