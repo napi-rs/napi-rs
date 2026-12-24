@@ -366,10 +366,7 @@ impl MultiThreadExecutor {
       }),
     };
     let rejected = {
-      let mut queue = self
-        .blocking_queue
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let mut queue = self.blocking_queue.lock_unpoisoned();
       if queue.closed {
         Some(queued)
       } else {
@@ -620,11 +617,7 @@ impl MultiThreadExecutor {
     self.active_drainers.fetch_sub(1, Ordering::AcqRel);
     let has_runnable = self.has_queued_runnable();
     let has_blocking = self.active_blocking.load(Ordering::Acquire) < self.max_blocking
-      && !self
-        .blocking_queue
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .is_empty();
+      && !self.blocking_queue.lock_unpoisoned().is_empty();
     if has_runnable || has_blocking {
       self.ensure_drainer();
     }
@@ -633,10 +626,7 @@ impl MultiThreadExecutor {
     // to evaluate the predicate. Only the wake is now conditional, and the
     // waiter count is read under the very mutex the waiter must hold to
     // register, so a waiter is never missed. See `wait_until_scheduler_idle`.
-    let idle = self
-      .scheduler_idle_lock
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let idle = self.scheduler_idle_lock.lock_unpoisoned();
     if *idle > 0 {
       self.scheduler_idle.notify_all();
     }
@@ -850,11 +840,7 @@ impl MultiThreadExecutor {
       return;
     }
     if self.active_blocking.load(Ordering::Acquire) < self.max_blocking
-      && !self
-        .blocking_queue
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .is_empty()
+      && !self.blocking_queue.lock_unpoisoned().is_empty()
     {
       // This driver may have absorbed the queue wake that made its awaited
       // future ready. Runnable and blocking residue are independent. If no
@@ -865,11 +851,7 @@ impl MultiThreadExecutor {
       // blocking-capable driver.
       let consumed = can_run_blocking && self.run_one_blocking();
       let has_residue = self.active_blocking.load(Ordering::Acquire) < self.max_blocking
-        && !self
-          .blocking_queue
-          .lock()
-          .unwrap_or_else(std::sync::PoisonError::into_inner)
-          .is_empty();
+        && !self.blocking_queue.lock_unpoisoned().is_empty();
       if !self.stop.is_stopping() && (!consumed || has_residue) {
         self.wake_for_blocking_work();
       }
@@ -897,10 +879,7 @@ impl MultiThreadExecutor {
       if active >= self.max_blocking {
         return None;
       }
-      let mut queue = self
-        .blocking_queue
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let mut queue = self.blocking_queue.lock_unpoisoned();
       if queue.closed || self.stop.is_stopping() || queue.is_empty() {
         return None;
       }
@@ -928,10 +907,7 @@ impl MultiThreadExecutor {
     // is still false or observes stop after this publication.
     self.stop.begin_shutdown();
     let queued = {
-      let mut queue = self
-        .blocking_queue
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let mut queue = self.blocking_queue.lock_unpoisoned();
       // The blocking FIFO mutex closes queue admission. `take_blocking` either
       // claimed a job before stop publication or observes stop/closure.
       queue.closed = true;
@@ -956,10 +932,7 @@ impl MultiThreadExecutor {
 
   pub(super) fn wait_until_scheduler_idle(&self) {
     self.timers.join();
-    let mut idle = self
-      .scheduler_idle_lock
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut idle = self.scheduler_idle_lock.lock_unpoisoned();
     // Register BEFORE the first predicate evaluation and stay registered for
     // the whole wait. `finish_draining` reads this count under the same mutex,
     // so any drainer that retires after this increment is published either

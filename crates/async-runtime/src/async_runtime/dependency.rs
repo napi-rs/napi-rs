@@ -25,18 +25,12 @@ impl DependencyClaim {
   }
 
   fn cancel_link(&self, link: &DependencyLink) {
-    let _transition = self
-      .transition
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _transition = self.transition.lock_unpoisoned();
     link.cancel();
   }
 
   fn try_claim(&self, link: &DependencyLink) -> bool {
-    let _transition = self
-      .transition
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _transition = self.transition.lock_unpoisoned();
     #[cfg(test)]
     run_dependency_claim_test_hook();
     if self.claimed.load(Ordering::Acquire) || !link.is_live() {
@@ -323,12 +317,7 @@ impl TaskDependency {
   }
 
   pub(super) fn clear_waiter(&self) {
-    let waiter = self
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .waiter
-      .take();
+    let waiter = self.state.lock_unpoisoned().waiter.take();
     if let Some(waiter) = waiter {
       let _generation = RuntimeGenerationGuard::enter(self.generation);
       let _ = catch_unwind_contained(|| drop(waiter));
@@ -337,10 +326,7 @@ impl TaskDependency {
 
   pub(super) fn clear(&self) {
     let waiter = {
-      let mut state = self
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let mut state = self.state.lock_unpoisoned();
       if state.current.is_empty() {
         None
       } else {
@@ -366,10 +352,7 @@ impl TaskDependency {
   /// resolves to `None` rather than aliasing a later entry.
   pub(super) fn retire(&self, sequence: u64) {
     let waiter = {
-      let mut state = self
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let mut state = self.state.lock_unpoisoned();
       let cancelled = match state.entry_mut(sequence) {
         Some(current) => {
           self.note_entry_visit();
@@ -399,10 +382,7 @@ impl TaskDependency {
         .collect::<FxHashSet<_>>()
     });
     let waiter = {
-      let mut state = self
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let mut state = self.state.lock_unpoisoned();
       let removed = state
         .current
         .iter_mut()
@@ -452,10 +432,7 @@ impl TaskDependency {
   /// stands. `false` means the entry was drained by `begin_poll`, pruned, or
   /// cancelled (by a lending claim, say), so a fresh publication is needed.
   fn holds_live(&self, sequence: u64) -> bool {
-    let state = self
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let state = self.state.lock_unpoisoned();
     TaskDependencyState::entry_in(&state.current, sequence).is_some_and(|entry| {
       self.note_entry_visit();
       entry.publication.is_live()
@@ -468,10 +445,7 @@ impl TaskDependency {
 
   fn set_entry(&self, publication: DependencyPublication) -> u64 {
     let (sequence, waiter) = {
-      let mut state = self
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let mut state = self.state.lock_unpoisoned();
       // Owned publications and propagated publications both create a fresh
       // local liveness link, so identity cannot already exist in this state.
       let sequence = state.append(publication);
@@ -548,8 +522,7 @@ impl TaskDependency {
   pub(super) fn get(&self) -> Option<DependencyPublication> {
     self
       .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .lock_unpoisoned()
       .current
       .iter()
       .find(|current| current.publication.is_live())
@@ -559,8 +532,7 @@ impl TaskDependency {
   pub(super) fn snapshot_all_live(&self) -> Vec<DependencyPublication> {
     self
       .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .lock_unpoisoned()
       .current
       .iter()
       .filter(|current| {
@@ -575,10 +547,7 @@ impl TaskDependency {
     &self,
     owner: BlockingOwnerToken,
   ) -> Option<SelectedDependencyPublication> {
-    let mut state = self
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut state = self.state.lock_unpoisoned();
     self.prune_stale_prefix(&mut state);
     let exact_sequence = self.first_live_owner_sequence(&mut state, owner);
     let unowned_sequence = self.first_live_unowned_sequence(&mut state);
@@ -623,10 +592,7 @@ impl TaskDependency {
   ) -> bool {
     #[cfg(test)]
     run_dependency_predicate_test_hook();
-    let mut state = self
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut state = self.state.lock_unpoisoned();
     self.prune_stale_prefix(&mut state);
     if self.first_live_owner_sequence(&mut state, owner).is_some() {
       return true;
@@ -663,10 +629,7 @@ impl TaskDependency {
   /// transition that wins this race makes the claim fail, so lending can never
   /// execute a stale job copied from an earlier poll.
   pub(super) fn try_claim(&self, selected: &SelectedDependencyPublication) -> bool {
-    let mut state = self
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut state = self.state.lock_unpoisoned();
     let Some(current) = state.entry(selected.sequence) else {
       return false;
     };
@@ -691,10 +654,7 @@ impl TaskDependency {
       return Vec::new();
     };
     let (previous, unused, current) = {
-      let mut state = self
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let mut state = self.state.lock_unpoisoned();
       let current = state
         .current
         .iter()
@@ -725,10 +685,7 @@ impl TaskDependency {
       return;
     }
     let waiter = {
-      let mut state = self
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let mut state = self.state.lock_unpoisoned();
       if state.current.is_empty() {
         self.has_current.store(false, Ordering::Release);
         None

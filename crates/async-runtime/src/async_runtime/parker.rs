@@ -44,10 +44,7 @@ pub(super) struct DriverParker {
 impl DriverParker {
   #[cfg(napi_runtime_os_threads)]
   pub(super) fn grant_owner_handoff(&self, owner: BlockingOwnerToken) {
-    let mut pending = self
-      .owner_handoff
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut pending = self.owner_handoff.lock_unpoisoned();
     debug_assert!(pending.is_none());
     *pending = Some(owner);
     self.owner_handoff_pending.store(true, Ordering::Release);
@@ -58,11 +55,7 @@ impl DriverParker {
     if !self.owner_handoff_pending.swap(false, Ordering::AcqRel) {
       return None;
     }
-    self
-      .owner_handoff
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .take()
+    self.owner_handoff.lock_unpoisoned().take()
   }
 
   #[cfg(napi_runtime_os_threads)]
@@ -82,12 +75,7 @@ impl DriverParker {
       // releases the lock only inside `condvar.wait`; the empty critical
       // section here fences the notify so it cannot fire in the window
       // between the sleeper's state store and its wait.
-      drop(
-        self
-          .lock
-          .lock()
-          .unwrap_or_else(std::sync::PoisonError::into_inner),
-      );
+      drop(self.lock.lock_unpoisoned());
       self.condvar.notify_one();
     }
   }
@@ -116,10 +104,7 @@ impl DriverParker {
     if self.consume_permit() {
       return;
     }
-    let mut guard = self
-      .lock
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut guard = self.lock.lock_unpoisoned();
     match self.state.compare_exchange(
       PARKER_EMPTY,
       PARKER_SLEEPING,
@@ -165,10 +150,7 @@ impl DriverParker {
     if self.consume_permit() {
       return true;
     }
-    let mut guard = self
-      .lock
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut guard = self.lock.lock_unpoisoned();
     match self.state.compare_exchange(
       PARKER_EMPTY,
       PARKER_SLEEPING,

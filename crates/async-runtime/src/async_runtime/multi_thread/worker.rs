@@ -109,18 +109,14 @@ impl WorkerLifecycle {
   pub(super) fn retain(&self, handle: std::thread::JoinHandle<()>) {
     self
       .handles
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .lock_unpoisoned()
       .as_mut()
       .expect("runtime worker handles already joined")
       .push(handle);
   }
 
   pub(super) fn worker_exited(&self) {
-    let mut remaining = self
-      .remaining
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut remaining = self.remaining.lock_unpoisoned();
     *remaining = remaining
       .checked_sub(1)
       .expect("runtime worker exit count underflow");
@@ -129,8 +125,7 @@ impl WorkerLifecycle {
   pub(in crate::async_runtime) fn wait_for_all_workers(&self) {
     let handles = self
       .handles
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .lock_unpoisoned()
       .take()
       .expect("runtime worker handles already joined");
     for handle in handles {
@@ -142,9 +137,6 @@ impl WorkerLifecycle {
 
   #[cfg(test)]
   pub(in crate::async_runtime) fn remaining(&self) -> usize {
-    *self
-      .remaining
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
+    *self.remaining.lock_unpoisoned()
   }
 }

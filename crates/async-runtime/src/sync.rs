@@ -43,6 +43,21 @@ pub(crate) use bounded::{Condvar, Mutex, MutexGuard, UnboundedCondvar};
 #[cfg(all(test, panic = "unwind"))]
 pub(crate) use bounded::{GaveUpAfterThreadCrash, watch_crash_flag_for_test};
 
+/// Locks and ignores poison: a panic in contained user code must not wedge the
+/// scheduler.
+pub(crate) trait MutexExt<T: ?Sized> {
+  fn lock_unpoisoned(&self) -> MutexGuard<'_, T>;
+}
+
+impl<T: ?Sized> MutexExt<T> for Mutex<T> {
+  #[inline]
+  fn lock_unpoisoned(&self) -> MutexGuard<'_, T> {
+    self
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+  }
+}
+
 /// The longest a wait inside [`BoundedWaits`] sleeps before it checks the
 /// crash flag again: 1 ms, like emnapi's waits on the runtime thread.
 #[cfg(any(napi_runtime_wasi_threads, test))]

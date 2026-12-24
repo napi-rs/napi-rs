@@ -73,28 +73,17 @@ pub(super) struct ActiveBlockingOwners {
 #[cfg(napi_runtime_os_threads)]
 impl ActiveBlockingOwners {
   pub(super) fn register(&self, owner: BlockingOwnerToken) {
-    let previous = self
-      .owners
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .insert(owner, None);
+    let previous = self.owners.lock_unpoisoned().insert(owner, None);
     debug_assert!(previous.is_none());
   }
 
   pub(super) fn unregister(&self, owner: BlockingOwnerToken) {
-    let removed = self
-      .owners
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .remove(&owner);
+    let removed = self.owners.lock_unpoisoned().remove(&owner);
     debug_assert!(removed.is_some());
   }
 
   pub(super) fn reserve(&self, owner: BlockingOwnerToken) -> Option<u64> {
-    let mut owners = self
-      .owners
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut owners = self.owners.lock_unpoisoned();
     let reservation = owners.get_mut(&owner)?;
     if reservation.is_some() {
       return None;
@@ -108,10 +97,7 @@ impl ActiveBlockingOwners {
   }
 
   pub(super) fn release(&self, owner: BlockingOwnerToken, reservation: u64) {
-    let mut owners = self
-      .owners
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut owners = self.owners.lock_unpoisoned();
     if let Some(current) = owners.get_mut(&owner)
       && *current == Some(reservation)
     {
@@ -122,8 +108,7 @@ impl ActiveBlockingOwners {
   pub(super) fn is_available(&self, owner: BlockingOwnerToken) -> bool {
     self
       .owners
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .lock_unpoisoned()
       .get(&owner)
       .is_some_and(Option::is_none)
   }

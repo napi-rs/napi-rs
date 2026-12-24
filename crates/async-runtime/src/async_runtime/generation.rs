@@ -61,10 +61,7 @@ impl GenerationStop {
   pub(super) fn runnable_claim_guard(&self) -> GenerationStopPublicationGuard<'_> {
     GenerationStopPublicationGuard {
       stop: self,
-      _publication: self
-        .publication
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner),
+      _publication: self.publication.lock_unpoisoned(),
     }
   }
 
@@ -74,10 +71,7 @@ impl GenerationStop {
 
   pub(super) fn register(self: &Arc<Self>, parker: &Arc<DriverParker>) -> GenerationStopGuard {
     {
-      let mut parkers = self
-        .parkers
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let mut parkers = self.parkers.lock_unpoisoned();
       parkers.retain(|candidate| candidate.strong_count() != 0);
       parkers.push(Arc::downgrade(parker));
     }
@@ -96,10 +90,7 @@ impl GenerationStop {
   /// inside its poll while an older driver is already asleep.
   pub(super) fn wake_all(&self) -> usize {
     let mut count = 0;
-    let mut registered = self
-      .parkers
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut registered = self.parkers.lock_unpoisoned();
     registered.retain(|candidate| {
       let Some(parker) = candidate.upgrade() else {
         return false;
@@ -116,10 +107,7 @@ impl GenerationStop {
   pub(super) fn begin_shutdown(&self) {
     self.publish_stopping();
     let parkers = {
-      let mut registered = self
-        .parkers
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let mut registered = self.parkers.lock_unpoisoned();
       let parkers = registered
         .iter()
         .filter_map(Weak::upgrade)
@@ -158,11 +146,7 @@ impl Drop for GenerationStopGuard {
     let Some(parker) = self.parker.upgrade() else {
       return;
     };
-    let mut registered = self
-      .stop
-      .parkers
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut registered = self.stop.parkers.lock_unpoisoned();
     if let Some(index) = registered.iter().position(|candidate| {
       candidate
         .upgrade()
@@ -234,10 +218,7 @@ impl GenerationWork {
     self: &Arc<Self>,
   ) -> Option<(AbortRegistration, GenerationWorkGuard)> {
     let (abort_handle, abort_registration) = AbortHandle::new_pair();
-    let mut state = self
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut state = self.state.lock_unpoisoned();
     if state.closed {
       return None;
     }
@@ -259,10 +240,7 @@ impl GenerationWork {
   }
 
   pub(super) fn try_register_work(self: &Arc<Self>) -> Option<GenerationWorkGuard> {
-    let mut state = self
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut state = self.state.lock_unpoisoned();
     if state.closed {
       return None;
     }
@@ -279,10 +257,7 @@ impl GenerationWork {
     // handle under it (see `GenerationWorkGuard::drop`). Admission is closed
     // in the same critical section, so no handle can be added afterwards.
     let abort_handles = {
-      let mut state = self
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let mut state = self.state.lock_unpoisoned();
       state.closed = true;
       std::mem::take(&mut state.abort_handles)
     };
@@ -313,18 +288,12 @@ impl GenerationWork {
     has_deferred: impl Fn() -> bool,
     retire: impl Fn(),
   ) {
-    let mut state = self
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut state = self.state.lock_unpoisoned();
     while state.active != 0 {
       if has_deferred() {
         drop(state);
         retire();
-        state = self
-          .state
-          .lock()
-          .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state = self.state.lock_unpoisoned();
         continue;
       }
       state = self
@@ -335,10 +304,7 @@ impl GenerationWork {
   }
 
   pub(super) fn notify_idle_waiters(&self) {
-    let _state = self
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _state = self.state.lock_unpoisoned();
     self.idle.notify_all();
   }
 }
@@ -356,11 +322,7 @@ impl Drop for GenerationWorkGuard {
     // on `wasm32-wasip1-threads` a trap in there unwinds nothing, which
     // would leave the lock held for good.
     let abort_handle = {
-      let mut state = self
-        .work
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let mut state = self.work.state.lock_unpoisoned();
       let abort_handle = self
         .task_id
         .and_then(|task_id| state.abort_handles.remove(&task_id));

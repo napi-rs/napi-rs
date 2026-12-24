@@ -193,20 +193,13 @@ impl TimerDriverRegistry {
   pub fn register(&self, driver: Arc<dyn TimerDriver>) -> TimerDriverId {
     let id = next_unique_id(&self.next_id, "timer driver id space exhausted");
     let id = TimerDriverId(id);
-    self
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .insert_driver(id, driver);
+    self.state.lock_unpoisoned().insert_driver(id, driver);
     // Publish the driver before snapshotting pending sleeps. A sleep publishes
     // its repoll signal before selecting live drivers. Therefore either this
     // snapshot sees the sleep, or that sleep's subsequent selection sees this
     // driver; no registration/insertion interleaving can miss both sides.
     let pending = {
-      let mut entries = self
-        .pending
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let mut entries = self.pending.lock_unpoisoned();
       let mut pending = Vec::with_capacity(entries.len());
       entries.retain(|_, repoll| {
         if let Some(repoll) = repoll.upgrade() {
@@ -226,11 +219,7 @@ impl TimerDriverRegistry {
 
   /// Drop the registration behind `id` (no-op when already swept/removed).
   pub fn unregister(&self, id: TimerDriverId) {
-    let removed = self
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .remove_driver(id);
+    let removed = self.state.lock_unpoisoned().remove_driver(id);
     // A driver's destructor may re-enter this registry. Keep it outside the
     // entries lock just like is_live/on_swept callbacks.
     let _ = catch_unwind_contained(|| drop(removed));
@@ -249,10 +238,7 @@ impl TimerDriverRegistry {
   pub(in crate::async_runtime) fn live(&self) -> HostTimerDriverSnapshot {
     loop {
       let snapshot = HostTimerDriverSnapshot::new({
-        let state = self
-          .state
-          .lock()
-          .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = self.state.lock_unpoisoned();
         state.ordered_snapshot()
       });
       let mut dead_ids = FxHashSet::default();
@@ -266,10 +252,7 @@ impl TimerDriverRegistry {
       }
 
       let (live, swept, retry) = {
-        let mut state = self
-          .state
-          .lock()
-          .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.state.lock_unpoisoned();
         let mut swept = Vec::new();
         let mut current = state.oldest;
         while let Some(id) = current {
@@ -321,8 +304,7 @@ impl TimerDriverRegistry {
   pub(super) fn register_pending(&self, id: TimerId, repoll: &Arc<HostTimerRepoll>) {
     let replaced = self
       .pending
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .lock_unpoisoned()
       .insert(id, Arc::downgrade(repoll));
     assert!(
       replaced.is_none(),
@@ -336,21 +318,13 @@ impl TimerDriverRegistry {
   }
 
   pub(super) fn remove_pending(&self, id: TimerId) {
-    let removed = self
-      .pending
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .remove(&id);
+    let removed = self.pending.lock_unpoisoned().remove(&id);
     let _ = catch_unwind_contained(|| drop(removed));
   }
 
   #[cfg(test)]
   pub(in crate::async_runtime) fn pending_len(&self) -> usize {
-    self
-      .pending
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .len()
+    self.pending.lock_unpoisoned().len()
   }
 }
 

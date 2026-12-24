@@ -165,10 +165,7 @@ impl RuntimeMetrics {
   }
 
   pub(super) fn reset(&self) {
-    let reset_guard = self
-      .reset_lock
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let reset_guard = self.reset_lock.lock_unpoisoned();
     // Event counters are safe to reset independently. Live gauges are not:
     // queued/active guards may still hold a future decrement, and zeroing a
     // gauge underneath them wraps the unsigned counter on completion.

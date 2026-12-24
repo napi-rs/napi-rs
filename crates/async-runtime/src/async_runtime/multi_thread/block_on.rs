@@ -111,10 +111,7 @@ impl MultiThreadExecutor {
     #[cfg(test)]
     run_before_owned_blocking_queue_claim_test_hook();
     let job = {
-      let mut queue = self
-        .blocking_queue
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let mut queue = self.blocking_queue.lock_unpoisoned();
       // Shutdown publishes stop before waiting on this queue mutex. Recheck both
       // admission states before consuming the dependency so a shutdown that
       // reached this claim first leaves the job queued for cancellation.
@@ -508,11 +505,7 @@ impl MultiThreadExecutor {
     }
     can_run_blocking
       && self.active_blocking.load(Ordering::Acquire) < self.max_blocking
-      && !self
-        .blocking_queue
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .is_empty()
+      && !self.blocking_queue.lock_unpoisoned().is_empty()
   }
 }
 

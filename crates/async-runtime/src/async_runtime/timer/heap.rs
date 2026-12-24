@@ -175,21 +175,13 @@ impl TimerHeap {
   }
 
   pub(in crate::async_runtime) fn ensure_started(&self) -> Result<(), RuntimeConfigError> {
-    if self
-      .inner
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .closed
-    {
+    if self.inner.lock_unpoisoned().closed {
       return Ok(());
     }
     let current_thread = std::thread::current().id();
     loop {
       let finished = {
-        let mut thread = self
-          .thread
-          .lock()
-          .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut thread = self.thread.lock_unpoisoned();
         match thread.as_ref() {
           Some(handle) if handle.thread().id() == current_thread => return Ok(()),
           Some(handle) if !handle.is_finished() => return Ok(()),
@@ -197,12 +189,7 @@ impl TimerHeap {
           None => {
             // Shutdown can close the heap after the optimistic check above.
             // Recheck before publishing another service thread.
-            if self
-              .inner
-              .lock()
-              .unwrap_or_else(std::sync::PoisonError::into_inner)
-              .closed
-            {
+            if self.inner.lock_unpoisoned().closed {
               return Ok(());
             }
             #[cfg(test)]
@@ -244,22 +231,14 @@ impl TimerHeap {
       {
         discard_panic_payload(payload);
       }
-      if self
-        .inner
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .closed
-      {
+      if self.inner.lock_unpoisoned().closed {
         return Ok(());
       }
     }
   }
 
   fn close(&self) -> Vec<Waker> {
-    let mut inner = self
-      .inner
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut inner = self.inner.lock_unpoisoned();
     inner.closed = true;
     inner.queue.clear();
     inner.timekeeper_parker = None;
@@ -274,11 +253,7 @@ impl TimerHeap {
   }
 
   pub(in crate::async_runtime) fn join(&self) {
-    let handle = self
-      .thread
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .take();
+    let handle = self.thread.lock_unpoisoned().take();
     if let Some(handle) = handle {
       if handle.thread().id() == std::thread::current().id() {
         // A custom RawWaker may own the final direct executor Arc and release
@@ -323,9 +298,7 @@ fn timer_timekeeper_main(
     // causes that guard to reopen.
     let mut admission = deadlock_state.begin_admission();
     let (due, deadline) = {
-      let mut inner = inner
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let mut inner = inner.lock_unpoisoned();
       if inner.closed {
         inner.timekeeper_parker = None;
         return;
@@ -396,11 +369,7 @@ impl MultiThreadExecutor {
       panic!("{error}");
     }
     let (became_earliest, published, discarded_waker) = {
-      let mut inner = self
-        .timers
-        .inner
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let mut inner = self.timers.inner.lock_unpoisoned();
       if inner.closed || fired.load(Ordering::SeqCst) {
         fired.store(true, Ordering::SeqCst);
         (false, false, Some(waker))
@@ -447,11 +416,7 @@ impl MultiThreadExecutor {
   /// driver so no pool worker remains parked on the stale deadline.
   pub(in crate::async_runtime) fn cancel_timer(&self, id: TimerId) {
     let (removed, earliest_changed) = {
-      let mut inner = self
-        .timers
-        .inner
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let mut inner = self.timers.inner.lock_unpoisoned();
       let previous = inner.next_deadline();
       let removed = inner.entries.remove(&id);
       if removed.is_some() {
@@ -477,12 +442,7 @@ impl MultiThreadExecutor {
 
   /// Earliest pending deadline (None when the heap is empty or closed).
   pub(in crate::async_runtime) fn next_timer_deadline(&self) -> Option<Instant> {
-    self
-      .timers
-      .inner
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .next_deadline()
+    self.timers.inner.lock_unpoisoned().next_deadline()
   }
 
   /// Pop and wake everything due at/before now. Wakers are collected under
@@ -492,11 +452,7 @@ impl MultiThreadExecutor {
   pub(in crate::async_runtime) fn fire_due_timers(&self) {
     let mut admission = self.begin_deadlock_admission();
     let due: Vec<Waker> = {
-      let mut inner = self
-        .timers
-        .inner
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let mut inner = self.timers.inner.lock_unpoisoned();
       let now = Instant::now();
       let mut due = Vec::new();
       while let Some((deadline, id)) = inner.queue.peek() {

@@ -137,10 +137,7 @@ impl CurrentThreadExecutor {
     loop {
       #[cfg(napi_runtime_os_threads)]
       let (rejected, rejected_blocking) = {
-        let mut queue = self
-          .queue
-          .lock()
-          .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut queue = self.queue.lock_unpoisoned();
         if queue.rejected.is_empty() && queue.rejected_blocking.is_empty() {
           return;
         }
@@ -151,10 +148,7 @@ impl CurrentThreadExecutor {
       };
       #[cfg(not(napi_runtime_os_threads))]
       let rejected = {
-        let mut queue = self
-          .queue
-          .lock()
-          .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut queue = self.queue.lock_unpoisoned();
         if queue.rejected.is_empty() {
           return;
         }
@@ -391,10 +385,7 @@ impl CurrentThreadExecutor {
       // Reopen while holding the queue lock, the way the transition does:
       // `schedule` consults the flag under it, so every runnable parked during
       // the publication is already in `queue.rejected` when the executor opens.
-      let _queue = self
-        .queue
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let _queue = self.queue.lock_unpoisoned();
       drop(cancelling);
     }
     // Those parked runnables carry their `GenerationWorkGuard`s and were
@@ -452,18 +443,11 @@ impl CurrentThreadExecutor {
     // nothing can join or leave the FIFO between this take and the reopen.
     #[cfg(napi_runtime_os_threads)]
     let queued_blocking = {
-      let mut state = self
-        .blocking_admission
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let mut state = self.blocking_admission.state.lock_unpoisoned();
       state.queue.take_all()
     };
     {
-      let mut queue = self
-        .queue
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let mut queue = self.queue.lock_unpoisoned();
       let moved = u64::try_from(queue.runnables.len()).expect("queued runnable count overflow");
       // Rejected runnables carry their `queued_runnables` debit already.
       self
@@ -503,10 +487,7 @@ impl CurrentThreadExecutor {
     loop {
       #[cfg(napi_runtime_os_threads)]
       let (rejected, rejected_blocking) = {
-        let mut queue = self
-          .queue
-          .lock()
-          .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut queue = self.queue.lock_unpoisoned();
         if queue.rejected.is_empty() && queue.rejected_blocking.is_empty() {
           drop(cancelling.take());
           break;
@@ -518,10 +499,7 @@ impl CurrentThreadExecutor {
       };
       #[cfg(not(napi_runtime_os_threads))]
       let rejected = {
-        let mut queue = self
-          .queue
-          .lock()
-          .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut queue = self.queue.lock_unpoisoned();
         if queue.rejected.is_empty() {
           drop(cancelling.take());
           break;

@@ -30,10 +30,7 @@ impl ParkedDrivers {
     can_run_blocking: bool,
     dependency: Option<Arc<TaskDependency>>,
   ) {
-    let mut parked = self
-      .parked
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut parked = self.parked.lock_unpoisoned();
     parked.push(ParkedDriver {
       parker: Arc::clone(parker),
       can_run_blocking,
@@ -47,10 +44,7 @@ impl ParkedDrivers {
   /// every park (and after a re-check aborts one).
   pub(in crate::async_runtime) fn deregister(&self, parker: &Arc<DriverParker>) {
     let removed = {
-      let mut parked = self
-        .parked
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let mut parked = self.parked.lock_unpoisoned();
       let removed = parked
         .iter()
         .position(|candidate| Arc::ptr_eq(&candidate.parker, parker))
@@ -91,10 +85,7 @@ impl ParkedDrivers {
       return false;
     }
     let driver = {
-      let mut parked = self
-        .parked
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let mut parked = self.parked.lock_unpoisoned();
       let driver = parked.pop();
       self.count.store(parked.len(), Ordering::SeqCst);
       driver
@@ -115,10 +106,7 @@ impl ParkedDrivers {
       return false;
     }
     let driver = {
-      let mut parked = self
-        .parked
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let mut parked = self.parked.lock_unpoisoned();
       let driver = parked
         .iter()
         .rposition(|driver| driver.can_run_blocking)
@@ -148,10 +136,7 @@ impl ParkedDrivers {
         return false;
       }
       let candidates = {
-        let parked = self
-          .parked
-          .lock()
-          .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let parked = self.parked.lock_unpoisoned();
         parked
           .iter()
           .rev()
@@ -173,10 +158,7 @@ impl ParkedDrivers {
         return false;
       };
       let driver = {
-        let mut parked = self
-          .parked
-          .lock()
-          .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut parked = self.parked.lock_unpoisoned();
         let driver = parked
           .iter()
           .rposition(|driver| {
@@ -213,10 +195,7 @@ impl ParkedDrivers {
       return;
     }
     let drivers = {
-      let mut parked = self
-        .parked
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let mut parked = self.parked.lock_unpoisoned();
       let drivers = parked.drain(..).collect::<Vec<_>>();
       self.count.store(0, Ordering::SeqCst);
       drivers

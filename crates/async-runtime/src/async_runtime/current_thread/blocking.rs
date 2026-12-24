@@ -30,12 +30,7 @@ impl Drop for CurrentThreadBlockingGuard<'_> {
     if !self.owns_lane {
       return;
     }
-    let mut state = self
-      .executor
-      .blocking_admission
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut state = self.executor.blocking_admission.state.lock_unpoisoned();
     debug_assert_eq!(state.owner, Some(self.owner));
     state.owner = None;
     drop(state);
@@ -92,11 +87,7 @@ impl CurrentThreadExecutor {
     let mut queued = false;
 
     {
-      let mut state = self
-        .blocking_admission
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let mut state = self.blocking_admission.state.lock_unpoisoned();
       #[cfg(all(test, napi_runtime_os_threads))]
       run_current_thread_blocking_claim_test_hook();
       // Shutdown publishes generation stop before taking this mutex. Recheck
@@ -214,11 +205,7 @@ impl CurrentThreadExecutor {
     CurrentThreadBlockingGuard<'_>,
   )> {
     let (job, owner) = {
-      let mut state = self
-        .blocking_admission
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let mut state = self.blocking_admission.state.lock_unpoisoned();
       #[cfg(all(test, napi_runtime_os_threads))]
       run_current_thread_blocking_claim_test_hook();
       if self.stop.is_stopping()
@@ -257,11 +244,7 @@ impl CurrentThreadExecutor {
 
   #[cfg(napi_runtime_os_threads)]
   pub(super) fn has_serviceable_blocking_work(&self) -> bool {
-    let state = self
-      .blocking_admission
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let state = self.blocking_admission.state.lock_unpoisoned();
     !state.closed && state.owner.is_none() && !state.queue.is_empty()
   }
 
@@ -280,11 +263,7 @@ impl CurrentThreadExecutor {
       return false;
     };
     let job = {
-      let mut state = self
-        .blocking_admission
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let mut state = self.blocking_admission.state.lock_unpoisoned();
       #[cfg(all(test, napi_runtime_os_threads))]
       run_current_thread_blocking_claim_test_hook();
       if self.stop.is_stopping()
@@ -312,22 +291,14 @@ impl CurrentThreadExecutor {
   pub(in crate::async_runtime) fn close_blocking_admission(&self) {
     #[cfg(napi_runtime_os_threads)]
     let queued = {
-      let mut state = self
-        .blocking_admission
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let mut state = self.blocking_admission.state.lock_unpoisoned();
       state.closed = true;
       state.queue.closed = true;
       state.queue.take_all()
     };
     #[cfg(not(napi_runtime_os_threads))]
     {
-      let mut state = self
-        .blocking_admission
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let mut state = self.blocking_admission.state.lock_unpoisoned();
       state.closed = true;
     }
     #[cfg(napi_runtime_os_threads)]

@@ -77,11 +77,7 @@ pub(super) struct RejectedSubmissionGuard<'a> {
 
 impl Drop for RejectedSubmissionGuard<'_> {
   fn drop(&mut self) {
-    let mut state = self
-      .controller
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut state = self.controller.state.lock_unpoisoned();
     state.rejected_drops = state
       .rejected_drops
       .checked_sub(1)
@@ -113,10 +109,7 @@ impl RuntimeController {
 
   pub(super) fn configure(&self, options: RuntimeOptions) -> Result<(), RuntimeConfigError> {
     let options = options.validate()?;
-    let mut state = self
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut state = self.state.lock_unpoisoned();
     Self::ensure_configuration_mutable(&state)?;
     self
       .pool_workers
@@ -137,10 +130,7 @@ impl RuntimeController {
     patch: RuntimeOptionsPatch,
     after_merge: impl FnOnce(&RuntimeOptions),
   ) -> Result<(), RuntimeConfigError> {
-    let mut state = self
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut state = self.state.lock_unpoisoned();
     Self::ensure_configuration_mutable(&state)?;
 
     let mut options = state.options.clone();
@@ -222,10 +212,7 @@ impl RuntimeController {
   }
 
   pub(super) fn try_backend(&self) -> Result<RuntimeBackend, RuntimeConfigError> {
-    let mut state = self
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut state = self.state.lock_unpoisoned();
     self.backend_locked(&mut state)
   }
 
@@ -294,10 +281,7 @@ impl RuntimeController {
     }
 
     let (backend, registration) = {
-      let mut state = self
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let mut state = self.state.lock_unpoisoned();
       let backend = match self.backend_locked(&mut state) {
         Ok(backend) => backend,
         Err(error) => {
@@ -394,10 +378,7 @@ impl RuntimeController {
     }
 
     let (backend, registration) = {
-      let mut state = self
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let mut state = self.state.lock_unpoisoned();
       let backend = match self.backend_locked(&mut state) {
         Ok(backend) => backend,
         Err(error) => {
@@ -468,10 +449,7 @@ impl RuntimeController {
   pub(super) fn try_block_on_scope(
     &self,
   ) -> Result<(RuntimeBackend, GenerationWorkGuard), (RuntimeConfigError, Option<u64>)> {
-    let mut state = self
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut state = self.state.lock_unpoisoned();
     let backend = match self.backend_locked(&mut state) {
       Ok(backend) => backend,
       Err(error) => {
@@ -508,10 +486,7 @@ impl RuntimeController {
   }
 
   pub(super) fn start(&self) -> Result<(), RuntimeConfigError> {
-    let mut state = self
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut state = self.state.lock_unpoisoned();
     loop {
       Self::ensure_active_generation_current(&state)?;
       match &state.lifecycle {
@@ -600,19 +575,11 @@ impl RuntimeController {
   }
 
   pub(super) fn options(&self) -> RuntimeOptions {
-    self
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .options
-      .clone()
+    self.state.lock_unpoisoned().options.clone()
   }
 
   pub(super) fn running_current_thread_executor(&self) -> Option<Arc<CurrentThreadExecutor>> {
-    let state = self
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let state = self.state.lock_unpoisoned();
     let RuntimeLifecycle::Running(backend) = &state.lifecycle else {
       return None;
     };
@@ -637,10 +604,7 @@ impl RuntimeController {
 
   pub(super) fn cancel_current_thread_dispatch(&self, failure: CurrentThreadTaskDispatchFailure) {
     let executor = {
-      let state = self
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let state = self.state.lock_unpoisoned();
       let RuntimeLifecycle::Running(backend) = &state.lifecycle else {
         return;
       };
@@ -656,10 +620,7 @@ impl RuntimeController {
   #[cfg(test)]
   pub(super) fn cancel_current_thread_dispatch_for_test(&self, dispatch: u64) {
     let executor = {
-      let state = self
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let state = self.state.lock_unpoisoned();
       let RuntimeLifecycle::Running(backend) = &state.lifecycle else {
         return;
       };
@@ -686,10 +647,7 @@ impl RuntimeController {
     mark_serviced: bool,
   ) -> Option<CurrentThreadTaskCallbackLease> {
     let mut host_turn = {
-      let state = self
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let state = self.state.lock_unpoisoned();
       let RuntimeLifecycle::Running(backend) = &state.lifecycle else {
         return None;
       };

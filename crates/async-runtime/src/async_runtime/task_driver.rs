@@ -308,11 +308,7 @@ impl CurrentThreadTaskDriverRegistry {
       "CurrentThread task driver id space exhausted",
     );
     let id = CurrentThreadTaskDriverId(id);
-    self
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .insert_driver(id, driver);
+    self.state.lock_unpoisoned().insert_driver(id, driver);
     id
   }
 
@@ -321,10 +317,7 @@ impl CurrentThreadTaskDriverRegistry {
     id: CurrentThreadTaskDriverId,
   ) -> CurrentThreadTaskDeliveryCompletion {
     let (removed, failed_dispatches) = {
-      let mut state = self
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let mut state = self.state.lock_unpoisoned();
       let removed = state.remove_driver(id);
       let mut failed_dispatches = Vec::new();
       if let Some(entry) = &removed {
@@ -343,10 +336,7 @@ impl CurrentThreadTaskDriverRegistry {
     let mut failed_dispatches = Vec::new();
     loop {
       let snapshot = CurrentThreadTaskDriverSnapshot::new({
-        let state = self
-          .state
-          .lock()
-          .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = self.state.lock_unpoisoned();
         state.ordered_snapshot()
       });
       let mut dead_ids = FxHashSet::default();
@@ -360,10 +350,7 @@ impl CurrentThreadTaskDriverRegistry {
       }
 
       let (live, swept, retry) = {
-        let mut state = self
-          .state
-          .lock()
-          .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.state.lock_unpoisoned();
         let mut swept = Vec::new();
         let mut current = state.oldest;
         while let Some(id) = current {
@@ -459,10 +446,7 @@ impl CurrentThreadTaskDriverRegistry {
     dispatch: u64,
   ) -> CurrentThreadTaskDispatchCompletion {
     let publication = {
-      let mut state = self
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let mut state = self.state.lock_unpoisoned();
       let dispatch_state = state.dispatches.entry(dispatch).or_default();
       if dispatch_state.is_serviced() {
         return CurrentThreadTaskDispatchCompletion {
@@ -491,10 +475,7 @@ impl CurrentThreadTaskDriverRegistry {
       mut failed_dispatches,
     } = self.live();
     let planned_deliveries = {
-      let mut state = self
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let mut state = self.state.lock_unpoisoned();
       let Some(dispatch_state) = state.dispatches.get(&dispatch) else {
         return CurrentThreadTaskDispatchCompletion {
           result: CurrentThreadHostDispatchResult::Unavailable,
@@ -660,10 +641,7 @@ impl CurrentThreadTaskDriverRegistry {
   }
 
   fn accept_delivery(&self, id: CurrentThreadTaskDriverId, delivery: CurrentThreadTaskDelivery) {
-    let mut state = self
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut state = self.state.lock_unpoisoned();
     let delivery_remains = if state.entries.get(&id).is_some_and(|entry| {
       entry
         .delivery
@@ -700,10 +678,7 @@ impl CurrentThreadTaskDriverRegistry {
     Option<CurrentThreadTaskDriverEntry>,
     Vec<CurrentThreadTaskDispatchFailure>,
   ) {
-    let mut state = self
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut state = self.state.lock_unpoisoned();
     if !state.entries.get(&id).is_some_and(|entry| {
       entry
         .delivery
@@ -725,10 +700,7 @@ impl CurrentThreadTaskDriverRegistry {
     delivery: CurrentThreadTaskDelivery,
     failed: bool,
   ) -> CurrentThreadTaskDeliveryCompletion {
-    let mut state = self
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut state = self.state.lock_unpoisoned();
     if !state.entries.get(&delivery.driver).is_some_and(|entry| {
       entry
         .delivery
@@ -780,10 +752,7 @@ impl CurrentThreadTaskDriverRegistry {
   }
 
   pub(super) fn claim_delivery(&self, capability: u64) -> Option<u64> {
-    let mut state = self
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut state = self.state.lock_unpoisoned();
     let driver = *state.delivery_drivers.get(&capability)?;
     let delivery = state.entries.get(&driver)?.delivery.as_ref()?.delivery;
     if delivery.capability != capability {
@@ -804,10 +773,7 @@ impl CurrentThreadTaskDriverRegistry {
   }
 
   pub(super) fn mark_serviced(&self, dispatch: u64) {
-    let mut state = self
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut state = self.state.lock_unpoisoned();
     let Some(dispatch_state) = state.dispatches.get_mut(&dispatch) else {
       return;
     };
@@ -834,10 +800,7 @@ impl CurrentThreadTaskDriverRegistry {
 
   pub(super) fn fail_delivery(&self, capability: u64) -> CurrentThreadTaskDeliveryCompletion {
     let delivery = {
-      let state = self
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let state = self.state.lock_unpoisoned();
       state
         .delivery_drivers
         .get(&capability)
@@ -907,10 +870,7 @@ impl CurrentThreadTaskDriverRegistry {
   }
 
   fn finish_publication(&self, dispatch: u64) -> CurrentThreadHostDispatchResult {
-    let mut state = self
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut state = self.state.lock_unpoisoned();
     let publications = {
       let Some(dispatch_state) = state.dispatches.get_mut(&dispatch) else {
         return CurrentThreadHostDispatchResult::Unavailable;
@@ -944,10 +904,7 @@ impl CurrentThreadTaskDriverRegistry {
   }
 
   fn abort_publication(&self, dispatch: u64) {
-    let mut state = self
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut state = self.state.lock_unpoisoned();
     let Some(dispatch_state) = state.dispatches.get_mut(&dispatch) else {
       return;
     };
@@ -959,10 +916,7 @@ impl CurrentThreadTaskDriverRegistry {
   }
 
   pub(super) fn rearm_failed_publication(&self, failure: CurrentThreadTaskDispatchFailure) -> bool {
-    let mut state = self
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut state = self.state.lock_unpoisoned();
     let can_rearm = state
       .dispatches
       .get(&failure.dispatch)
@@ -993,8 +947,7 @@ impl CurrentThreadTaskDriverRegistry {
   pub(super) fn is_current_failure(&self, failure: CurrentThreadTaskDispatchFailure) -> bool {
     self
       .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .lock_unpoisoned()
       .dispatches
       .get(&failure.dispatch)
       .is_some_and(|dispatch_state| {
@@ -1031,10 +984,7 @@ impl CurrentThreadTaskDriverRegistry {
   }
 
   pub(super) fn finish_cancellation(&self, failure: CurrentThreadTaskDispatchFailure) {
-    let mut state = self
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut state = self.state.lock_unpoisoned();
     if state
       .dispatches
       .get(&failure.dispatch)
@@ -1047,10 +997,7 @@ impl CurrentThreadTaskDriverRegistry {
   }
 
   pub(super) fn retire_for_shutdown(&self) {
-    let mut state = self
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut state = self.state.lock_unpoisoned();
     state.dispatches.clear();
     for entry in state.entries.values_mut() {
       entry.pending = None;

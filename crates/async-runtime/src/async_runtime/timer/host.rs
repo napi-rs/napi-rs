@@ -18,10 +18,7 @@ struct HostTimerRepollState {
 impl HostTimerRepoll {
   pub(super) fn register(&self, waker: Waker) {
     let (replaced, wake) = {
-      let mut state = self
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let mut state = self.state.lock_unpoisoned();
       if state.closed {
         (Some(waker), None)
       } else if state.notified {
@@ -39,10 +36,7 @@ impl HostTimerRepoll {
 
   pub(super) fn wake(&self) {
     let waker = {
-      let mut state = self
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let mut state = self.state.lock_unpoisoned();
       if state.closed {
         return;
       }
@@ -60,10 +54,7 @@ impl HostTimerRepoll {
 
   pub(super) fn close(&self) {
     let waker = {
-      let mut state = self
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let mut state = self.state.lock_unpoisoned();
       state.closed = true;
       state.notified = false;
       state.waker.take()
@@ -72,11 +63,7 @@ impl HostTimerRepoll {
   }
 
   pub(super) fn is_closed(&self) -> bool {
-    self
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .closed
+    self.state.lock_unpoisoned().closed
   }
 }
 
@@ -116,10 +103,7 @@ impl HostTimerRegistry {
     repoll: &Arc<HostTimerRepoll>,
   ) -> bool {
     let replaced = {
-      let mut state = self
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let mut state = self.state.lock_unpoisoned();
       if state.closed || fired.load(Ordering::SeqCst) {
         fired.store(true, Ordering::SeqCst);
         Err(waker)
@@ -150,12 +134,7 @@ impl HostTimerRegistry {
   }
 
   pub(in crate::async_runtime) fn remove(&self, id: TimerId) {
-    let removed = self
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .timers
-      .remove(&id);
+    let removed = self.state.lock_unpoisoned().timers.remove(&id);
     if let Some(entry) = removed {
       let _ = catch_unwind_contained(|| drop(entry));
     }
@@ -163,10 +142,7 @@ impl HostTimerRegistry {
 
   pub(in crate::async_runtime) fn shutdown(&self) {
     let timers = {
-      let mut state = self
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let mut state = self.state.lock_unpoisoned();
       state.closed = true;
       state
         .timers
@@ -191,12 +167,7 @@ impl HostTimerRegistry {
   /// provably dead either way (the host relay shares the parked thread), but
   /// a pending timer means the timer-backed message applies.
   pub(in crate::async_runtime) fn has_pending(&self) -> bool {
-    !self
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .timers
-      .is_empty()
+    !self.state.lock_unpoisoned().timers.is_empty()
   }
 
   /// Any host timer whose deadline (plus `grace` for host firing lag) is
@@ -209,18 +180,12 @@ impl HostTimerRegistry {
   /// indistinguishable from an expiry racing the fire).
   pub(in crate::async_runtime) fn has_live_wait(&self, grace: Duration) -> bool {
     let now = Instant::now();
-    self
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .timers
-      .values()
-      .any(|entry| {
-        entry
-          .deadline
-          .checked_add(grace)
-          .is_none_or(|deadline| deadline > now)
-      })
+    self.state.lock_unpoisoned().timers.values().any(|entry| {
+      entry
+        .deadline
+        .checked_add(grace)
+        .is_none_or(|deadline| deadline > now)
+    })
   }
 }
 

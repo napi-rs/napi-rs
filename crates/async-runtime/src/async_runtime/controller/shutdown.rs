@@ -43,10 +43,7 @@ impl RuntimeController {
     // See `finish_shutdown`: the same waits, the same reason.
     let _bounded_waits = BoundedWaits::enter();
     let backend = {
-      let mut state = self
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let mut state = self.state.lock_unpoisoned();
       // Before the outstanding-handoff arm, not only inside the loop below:
       // that arm returns early, and work of a RETIRED generation must be told
       // so rather than be handed the current stop's verdict. The window it
@@ -303,10 +300,7 @@ impl RuntimeController {
       "the async runtime shutdown was not started; call begin_shutdown before finish_shutdown";
 
     let backend = {
-      let mut state = self
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let mut state = self.state.lock_unpoisoned();
       // Every arm but `Backend` leaves this function; only that one falls
       // through to the take below.
       match &state.draining {
@@ -434,10 +428,7 @@ impl RuntimeController {
     // join -- it just stops carrying a backend, which `wait_until_idle`
     // having returned already makes the truthful answer.
     {
-      let mut state = self
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let mut state = self.state.lock_unpoisoned();
       debug_assert!(
         matches!(state.draining, Some(ShutdownDrain::Joining(Some(_)))),
         "nothing may disturb an in-flight drain marker before its publication"
@@ -451,10 +442,7 @@ impl RuntimeController {
       worker_lifecycle.wait_for_all_workers();
     }
 
-    let mut state = self
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut state = self.state.lock_unpoisoned();
     while state.rejected_drops != 0 {
       state = self
         .lifecycle_changed

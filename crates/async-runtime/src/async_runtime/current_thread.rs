@@ -247,10 +247,7 @@ impl CurrentThreadExecutor {
   fn schedule_runnable(self: &Arc<Self>, runnable: Runnable) {
     self.metrics.runnable_scheduled();
     {
-      let mut queue = self
-        .queue
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let mut queue = self.queue.lock_unpoisoned();
       // Never drop a rejected runnable here: that destroys the future inline
       // on the waker's thread, and a waker can be invoked while its producer
       // holds a mutex that this future's destructor needs (`futures::Shared`
@@ -309,10 +306,7 @@ impl CurrentThreadExecutor {
 
   fn has_serviceable_work(&self) -> bool {
     let has_queued_runnable = {
-      let queue = self
-        .queue
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let queue = self.queue.lock_unpoisoned();
       !queue.closed && !queue.runnables.is_empty()
     };
     #[cfg(napi_runtime_os_threads)]
@@ -333,10 +327,7 @@ impl CurrentThreadExecutor {
     // generation shutdown publishes while holding `stop.publication`. Claiming
     // under both locks gives each publication one exact ordering edge with the
     // runnable queue. The guards are released before polling user code.
-    let scheduler = self
-      .scheduler_idle_lock
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let scheduler = self.scheduler_idle_lock.lock_unpoisoned();
     #[cfg(all(test, napi_runtime_os_threads))]
     run_current_thread_runnable_claim_test_hook();
     let stop_publication = self.stop.publication_guard();
@@ -344,10 +335,7 @@ impl CurrentThreadExecutor {
       return None;
     }
     let runnable = {
-      let mut queue = self
-        .queue
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let mut queue = self.queue.lock_unpoisoned();
       if queue.closed {
         None
       } else {
@@ -506,10 +494,7 @@ impl CurrentThreadExecutor {
     self.stop.begin_shutdown();
     self.close_blocking_admission();
     let (queued, rejected) = {
-      let mut queue = self
-        .queue
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let mut queue = self.queue.lock_unpoisoned();
       queue.closed = true;
       #[cfg(napi_runtime_os_threads)]
       let rejected_blocking = std::mem::take(&mut queue.rejected_blocking);
@@ -548,10 +533,7 @@ impl CurrentThreadExecutor {
     // Registered work has retired by now on the backend path; this catches
     // rejections from unregistered tasks (tests) before the executor goes.
     self.retire_rejected_work();
-    let mut idle = self
-      .scheduler_idle_lock
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut idle = self.scheduler_idle_lock.lock_unpoisoned();
     while idle.active_host_turns != 0 || idle.active_dispatch_calls != 0 {
       idle = self
         .scheduler_idle

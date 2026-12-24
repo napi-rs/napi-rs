@@ -66,12 +66,9 @@ impl MultiThreadDeadlockState {
   }
 
   pub(super) fn owner_handoff_publication_guard(&self) -> Option<MutexGuard<'_, ()>> {
-    self.enabled.then(|| {
-      self
-        .owner_handoff_publication
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-    })
+    self
+      .enabled
+      .then(|| self.owner_handoff_publication.lock_unpoisoned())
   }
 }
 

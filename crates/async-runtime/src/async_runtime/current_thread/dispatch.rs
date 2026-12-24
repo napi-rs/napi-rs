@@ -51,11 +51,7 @@ impl CurrentThreadHostTurn {
     if !self.draining {
       return;
     }
-    let _scheduler = self
-      .executor
-      .scheduler_idle_lock
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _scheduler = self.executor.scheduler_idle_lock.lock_unpoisoned();
     self.executor.draining.store(false, Ordering::Release);
     self.draining = false;
   }
@@ -63,11 +59,7 @@ impl CurrentThreadHostTurn {
 
 impl Drop for CurrentThreadHostTurn {
   fn drop(&mut self) {
-    let mut scheduler = self
-      .executor
-      .scheduler_idle_lock
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut scheduler = self.executor.scheduler_idle_lock.lock_unpoisoned();
     if self.draining {
       self.executor.draining.store(false, Ordering::Release);
       self.draining = false;
@@ -124,11 +116,7 @@ impl CurrentThreadDispatchCall<'_> {
 
 impl Drop for CurrentThreadDispatchCall<'_> {
   fn drop(&mut self) {
-    let mut scheduler = self
-      .executor
-      .scheduler_idle_lock
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut scheduler = self.executor.scheduler_idle_lock.lock_unpoisoned();
     if let Some(dispatch) = self.publication.take()
       && let Some(index) = scheduler
         .dispatch_publications
@@ -206,18 +194,12 @@ impl CurrentThreadExecutor {
       Ok(scheduler) => scheduler,
       Err(std::sync::TryLockError::WouldBlock) => {
         run_current_thread_dispatch_publication_blocked_test_hook();
-        self
-          .scheduler_idle_lock
-          .lock()
-          .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.scheduler_idle_lock.lock_unpoisoned()
       }
       Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
     }
     #[cfg(any(not(test), not(napi_runtime_os_threads)))]
-    self
-      .scheduler_idle_lock
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
+    self.scheduler_idle_lock.lock_unpoisoned()
   }
 
   pub(in crate::async_runtime) fn request_drain_with(
@@ -317,10 +299,7 @@ impl CurrentThreadExecutor {
 
       let step = catch_unwind(AssertUnwindSafe(|| {
         let (republish, cancelling, failure, result) = {
-          let mut scheduler = self
-            .scheduler_idle_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+          let mut scheduler = self.scheduler_idle_lock.lock_unpoisoned();
           let index = scheduler
             .dispatch_publications
             .iter()
@@ -412,10 +391,7 @@ impl CurrentThreadExecutor {
     self: &Arc<Self>,
     dispatch: u64,
   ) -> Option<CurrentThreadHostTurn> {
-    let mut scheduler = self
-      .scheduler_idle_lock
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut scheduler = self.scheduler_idle_lock.lock_unpoisoned();
     if self.stop.is_stopping() || self.draining.load(Ordering::Acquire) {
       return None;
     }
@@ -438,10 +414,7 @@ impl CurrentThreadExecutor {
 
   #[cfg(test)]
   fn try_admit_host_turn_without_dispatch(self: &Arc<Self>) -> Option<CurrentThreadHostTurn> {
-    let mut scheduler = self
-      .scheduler_idle_lock
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut scheduler = self.scheduler_idle_lock.lock_unpoisoned();
     if self.stop.is_stopping() || self.draining.load(Ordering::Acquire) {
       return None;
     }
@@ -564,10 +537,7 @@ impl CurrentThreadExecutor {
   ) {
     // See the implementation notes in this crate's README.
     let failure = {
-      let mut scheduler = self
-        .scheduler_idle_lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let mut scheduler = self.scheduler_idle_lock.lock_unpoisoned();
       self.begin_host_dispatch_failure_locked(&mut scheduler, failure)
     };
     if let Some(failure) = failure {
@@ -649,10 +619,7 @@ impl CurrentThreadExecutor {
   #[cfg(test)]
   pub(in crate::async_runtime) fn cancel_host_dispatch_for_test(self: &Arc<Self>, dispatch: u64) {
     let failure = {
-      let mut scheduler = self
-        .scheduler_idle_lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let mut scheduler = self.scheduler_idle_lock.lock_unpoisoned();
       self.begin_host_dispatch_failure_transition_locked(&mut scheduler, dispatch)
     };
     self.run_host_dispatch_failure(failure);

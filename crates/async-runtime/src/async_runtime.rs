@@ -22,7 +22,7 @@ use arc_swap::ArcSwapOption;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::MAX_ASYNC_RUNTIME_WORKER_THREADS;
-use crate::sync::{BoundedWaits, Condvar, Mutex, MutexGuard, UnboundedCondvar};
+use crate::sync::{BoundedWaits, Condvar, Mutex, MutexExt, MutexGuard, UnboundedCondvar};
 // Both users are MultiThread pool tests.
 #[cfg(all(test, napi_runtime_os_threads))]
 use async_task::Task;
