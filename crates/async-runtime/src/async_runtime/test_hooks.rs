@@ -35,27 +35,23 @@ test_hooks! {
   run_dependency_predicate_test_hook => DEPENDENCY_PREDICATE_TEST_HOOK;
   run_before_owned_blocking_queue_claim_test_hook => BEFORE_OWNED_BLOCKING_QUEUE_CLAIM_TEST_HOOK;
 
-  // Test-only injection seam for the deadline-expiry race: fired on the driver
-  // thread immediately after
-  // `park_with_deadline` reports `Expired`, while the parker is STILL
-  // REGISTERED in `parked_drivers` and before the expiry decision runs -- the
-  // exact window in which a racing `wake_one` can pop the parker, store its
-  // permit and report the wake as delivered. Lets a test interleave that race
-  // deterministically instead of wall-clock lottery.
+  // Fired on the driver thread immediately after `park_with_deadline` reports
+  // `Expired`, while the parker is STILL REGISTERED in `parked_drivers` and
+  // before the expiry decision runs -- the exact window in which a racing
+  // `wake_one` can pop the parker, store its permit and report the wake as
+  // delivered.
   run_deadline_expiry_test_hook => DEADLINE_EXPIRY_TEST_HOOK;
 
-  // Second test-only injection seam for the enqueue/verdict race: fired AFTER
-  // the expiry decision's permit and queued-work re-checks both came up
-  // empty (parker already deregistered) and BEFORE the final fingerprint
-  // verdict -- the window in which an enqueue is invisible to every earlier
-  // re-check and only its ENQUEUE counter in the fingerprint can prevent a
-  // false BlockOnDeadlock.
+  // Fired AFTER the expiry decision's permit and queued-work re-checks both
+  // came up empty (parker already deregistered) and BEFORE the fingerprint
+  // re-check -- the window in which only its ENQUEUE counter in the fingerprint
+  // can prevent an enqueue from ending in a false BlockOnDeadlock.
   run_deadline_verdict_test_hook => DEADLINE_VERDICT_TEST_HOOK;
 
-  // Final test-only injection seam: fired after every permit/queue/fingerprint/
-  // timer check from the legacy verdict and immediately before the synchronized
-  // admission gate closes. A separate OS thread can complete a publication here
-  // to prove the final verdict recheck has a real cross-thread ordering edge.
+  // Fired after every unsynchronized permit/queue/fingerprint/timer check and
+  // immediately before the synchronized admission gate closes. A separate OS
+  // thread can complete a publication here to prove the final verdict recheck
+  // has a real cross-thread ordering edge.
   run_deadline_final_verdict_test_hook => DEADLINE_FINAL_VERDICT_TEST_HOOK;
 
   // Fired after the synchronized verdict gate has closed and before the verdict
@@ -118,17 +114,13 @@ pub(super) struct WorkerTlsDropProbe {
   pub(super) action: Option<WorkerTlsDropAction>,
 }
 
-// LOADER-LOCK RULE for every probe action below: TLS destructors run at
-// thread exit -- on Windows inside `LdrShutdownThread`, which HOLDS the
-// process loader lock while walking TLS callbacks. Any cross-thread wait
-// here (condvar, channel recv, barrier, joining a thread) therefore freezes
-// every other `thread::spawn` and thread-exit in the process -- and, with
-// RUST_BACKTRACE=1, even panic reporting (dbghelp loads DLLs under the same
-// lock). A previous `Wait { entered, release }` action parked the FIRST
-// exiting worker's destructor on a condvar; the SECOND worker then could not
-// even enter its destructor (loader lock), the release condition (both
-// entered) became unsatisfiable, and the whole test suite went silent until
-// the CI step timeout (Windows x64 jobs, runs 29195160953 / 86662331487).
+// LOADER-LOCK RULE for every probe action below: TLS destructors run at thread
+// exit -- on Windows inside `LdrShutdownThread`, which HOLDS the process loader
+// lock while walking TLS callbacks. Any cross-thread wait here (condvar,
+// channel recv, barrier, joining a thread) therefore freezes every other
+// `thread::spawn` and thread-exit in the process, including the one that would
+// end the wait, and the whole test suite goes silent. With RUST_BACKTRACE=1
+// even panic reporting freezes (dbghelp loads DLLs under the same lock).
 // Destructor actions may only RECORD (atomic stores, non-blocking sends);
 // ordering invariants are asserted from OUTSIDE, after `shutdown()` returns.
 #[cfg(napi_runtime_os_threads)]

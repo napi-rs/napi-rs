@@ -23,13 +23,13 @@
 //! ends if a pool thread took the lock meanwhile and then trapped.
 //!
 //! Before each slice this thread reads the crash flag
-//! (`napi_sys::wasi_thread_crash`), a word in the shared linear memory that
-//! the cli's worker raises with `Atomics.store` when its wasm thread dies
-//! (napi's `napi_wasm_thread_crash_flag_address` export gives the loader its
-//! address), and once that is up the wait traps with `unreachable`. The
-//! worker raises the loader's own crash flag first, so the loader reports
-//! that trap as the crash. emnapi's `wasi_wait.c` does the same for waits in C; std's `Mutex` and `Condvar`
-//! call `memory.atomic.wait32` directly, so they never reach it.
+//! (`napi_sys::wasi_thread_crash`), a word in the shared linear memory that the
+//! cli's worker raises with `Atomics.store` when its wasm thread dies (napi's
+//! `napi_wasm_thread_crash_flag_address` export gives the loader its address),
+//! and once that is up the wait traps with `unreachable`. The worker raises the
+//! loader's own crash flag first, so the loader reports that trap as the crash.
+//! emnapi's `wasi_wait.c` does the same for waits in C; std's `Mutex` and
+//! `Condvar` call `memory.atomic.wait32` directly, so they never reach it.
 //!
 //! Outside a scope the waits are std's own, so pool threads never wait in
 //! slices. `lock` only tries the lock first, before it reads the scope flag,
@@ -260,9 +260,8 @@ mod bounded {
     }
   }
 
-  /// `std::sync::Condvar` for a [`Mutex`]'s guards, whose waits stay std's
-  /// own in a scope too: the driver parker's, as before this module had a
-  /// guard type of its own.
+  /// `std::sync::Condvar` for a [`Mutex`]'s guards, whose waits stay std's own
+  /// in a scope too. For the driver parker.
   #[derive(Debug, Default)]
   pub(crate) struct UnboundedCondvar(std::sync::Condvar);
 

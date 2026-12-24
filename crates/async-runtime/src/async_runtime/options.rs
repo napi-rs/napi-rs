@@ -231,19 +231,17 @@ pub(super) const DEFAULT_DRAIN_LINGER: Duration =
 /// [`MAX_DRAIN_LINGER_MICROS`] as a `Duration`.
 pub(super) const MAX_DRAIN_LINGER: Duration = Duration::from_micros(MAX_DRAIN_LINGER_MICROS);
 
-/// Bound on a single drain frame's TOTAL lingering residence, as a multiple
-/// of the per-episode idle budget (default 16 x 500us = 8ms). The per-episode
-/// deadline alone does NOT bound how long a drain frame occupies its rayon
-/// worker: every executed work unit re-arms it, so periodic sub-budget work
-/// (e.g. a timer publishing one short task every <500us) would keep the frame
-/// resident FOREVER -- and a raw rayon job spawned onto the pool (which only
-/// a worker that returned to rayon's scheduler can run) would starve behind
-/// it indefinitely. Once cumulative residence past the frame's FIRST idle
-/// observation reaches this bound, the drainer exits through the unchanged
-/// `finish_draining` path even though more sub-budget work may be arriving;
-/// the exit-and-respawn through rayon's queue is exactly the interleaving
-/// point that lets pending raw rayon work (par_iter splits, `pool.spawn`
-/// jobs) take the worker before the re-armed FIFO drain.
+/// Bound on a single drain frame's TOTAL lingering residence past its FIRST
+/// idle observation, as a multiple of the per-episode idle budget (default 16 x
+/// 500us = 8ms). The per-episode deadline alone does NOT bound how long a drain
+/// frame occupies its rayon worker: every executed work unit re-arms it, so
+/// periodic sub-budget work (e.g. a timer publishing one short task every
+/// <500us) would keep the frame resident FOREVER -- and a raw rayon job, which
+/// only a worker that returned to rayon's scheduler can run, would starve
+/// behind it. At this bound the drainer exits through `finish_draining` even if
+/// more work may be arriving; the respawn through rayon's queue is the
+/// interleaving point that lets pending raw rayon work (par_iter splits,
+/// `pool.spawn` jobs) take the worker before the re-armed FIFO drain.
 #[cfg(napi_runtime_os_threads)]
 pub(super) const DRAIN_LINGER_FRAME_FACTOR: u32 = 16;
 
