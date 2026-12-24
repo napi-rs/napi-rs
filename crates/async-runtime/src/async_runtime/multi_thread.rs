@@ -22,23 +22,20 @@ pub(super) struct MultiThreadExecutor {
   // executor can never authorize an over-cap escape on a replacement.
   pub(super) id: u64,
   pub(super) pool: ThreadPool,
-  // Lock-free MPMC injector replacing the former `Mutex<VecDeque<Runnable>>`.
-  // Invariant: every push goes through `push_to_queue_and_wake` and every
-  // emptiness check through `has_queued_runnable` -- their paired SeqCst fences
-  // restore the removed mutex's synchronizes-with edge (full lost-wakeup proof
-  // at `push_to_queue_and_wake`). A raw `injector.push`/`is_empty` at a new site
-  // silently breaks the pairing.
+  // Lock-free MPMC queue of runnables. Every push goes through
+  // `push_to_queue_and_wake` and every emptiness check through
+  // `has_queued_runnable`: only their paired SeqCst fences prevent a lost
+  // wakeup (see [`ParkedDrivers::wake_one`]). A raw `injector.push` or
+  // `is_empty` at a new site silently breaks the pairing.
   pub(super) injector: Injector<Runnable>,
   pub(super) blocking_queue: Mutex<BlockingQueue>,
   pub(super) active_drainers: AtomicUsize,
   pub(super) active_blocking: AtomicUsize,
-  // Guards the idle-waiter count. `finish_draining` runs once per drain batch
-  // -- i.e. per task whenever the drainer catches the producer -- and used to
-  // call `notify_all` unconditionally. On Linux `Condvar::notify_all` issues a
-  // `futex_wake_all` SYSCALL even with an empty waiter set, and the only waiter
-  // site in this crate (`wait_until_scheduler_idle`) is reachable only from
-  // shutdown/restart. Counting waiters under this same mutex lets the steady
-  // state skip the syscall entirely.
+  // How many threads are in `wait_until_scheduler_idle`, which only shutdown
+  // and restart reach. `finish_draining` runs once per drain batch (per task
+  // when the drainer catches up with the producer), and `Condvar::notify_all`
+  // is a futex SYSCALL on Linux even with no waiter, so it notifies only when
+  // this count is nonzero.
   scheduler_idle_lock: Mutex<usize>,
   scheduler_idle: Condvar,
   pub(super) worker_lifecycle: Arc<WorkerLifecycle>,
@@ -52,26 +49,21 @@ pub(super) struct MultiThreadExecutor {
   pub(super) active_blocking_owners: ActiveBlockingOwners,
   #[cfg(test)]
   pub(super) owner_lending_attempts: AtomicUsize,
-  // Linger-lifecycle observability for tests (see the idle-linger block in
-  // `drain`): counts every linger-parker REGISTRATION into `parked_drivers`
-  // and every idle-budget EXPIRY exit (the deadline-elapsed `break` paths,
-  // counted AFTER the parker is deregistered, so `expiries` rising implies
-  // the linger parker has permanently left the registry for that episode).
-  // Tests that must observe a lingering drainer's full register->expire
-  // lifecycle wait on these instead of sampling the non-monotonic registry
-  // count, which is transiently at its settled value BEFORE the linger
-  // parker registers.
+  // Linger-lifecycle counters for tests: every linger parker registered in
+  // `parked_drivers`, and every idle-budget EXPIRY, counted AFTER that parker
+  // is deregistered, so a rise means it has left the registry for that episode.
+  // Tests wait on these because the registry count is not monotonic: it also
+  // has its settled value BEFORE the linger parker registers.
   #[cfg(test)]
   pub(super) drain_linger_registrations: AtomicUsize,
   #[cfg(test)]
   pub(super) drain_linger_expiries: AtomicUsize,
   pub(super) max_drainers: usize,
   pub(super) max_blocking: usize,
-  // Deadline-based deadlock detection for COOPERATIVE driver parks ONLY. The
-  // foreign/napi whole-build park in `block_on`'s else-branch is exempt by
-  // design because it parks for entire builds and a deadline there would
-  // panic healthy production runs. Off unless
-  // configured via `RuntimeOptions::park_deadline` (the embedder resolves
+  // Deadline-based deadlock detection for COOPERATIVE driver parks ONLY.
+  // `parking_block_on` is exempt by design: it parks for entire builds, and a
+  // deadline there would panic healthy production runs. Off unless
+  // `RuntimeOptions::park_deadline` is set (the embedder resolves
   // `PARK_DEADLINE_ENV` into it).
   park_deadline: Option<Duration>,
   // Idle-linger budget for pool drainers (`None` = disabled); resolved from
@@ -227,25 +219,18 @@ impl MultiThreadExecutor {
     // Fires for BOTH the slot and the FIFO path: a slot-resident runnable is
     // still "queued" until popped (`runnable_started` balances it either way).
     self.metrics.runnable_scheduled();
-    // LIFO fast path: a runnable scheduled from a pool
-    // worker OF THIS EXECUTOR goes into that worker's slot instead of the
-    // shared FIFO -- this thread pops it before its next FIFO look, so no
-    // queue mutex, no wake, no drainer spawn.
+    // LIFO fast path: a runnable scheduled from a driver frame of THIS EXECUTOR
+    // goes into this worker's slot. The thread pops it before its next FIFO
+    // look, so it needs no shared queue, no wake and no drainer spawn.
     //
-    // "Pops it before its next FIFO look" is only true while RUNNABLE code is
-    // on the stack (drain/run_one loop iterations, cooperative polls). It is
-    // FALSE inside a blocking closure: `ON_POOL_WORKER` spans the whole drain
-    // frame including `blocking()` calls, but the slot is only popped after
-    // the closure returns -- so a closure that spawns and then synchronously
-    // waits on the child would deadlock with the child slotted (no wake, no
-    // drainer, even with idle workers). `BLOCKING_OWNER` is `Some` exactly
-    // while straight-line blocking-closure code runs (drain/run_one blocking
-    // branches, the over-cap escape) and `None` while runnables run (the
-    // slot/FIFO owner-clear guards), so it is the discriminator: bypass the
-    // slot and take the FIFO+wake path whenever an owner frame is ambient.
-    // (A cooperative poll entered FROM a blocking closure also carries the
-    // closure's token and loses the fast path -- a rare, conservative,
-    // correctness-first trade.)
+    // That holds only while RUNNABLE code is on the stack. A blocking closure
+    // runs inside the same driver frame, and the slot is popped only after it
+    // returns: a closure that spawns a task and synchronously waits for it
+    // would deadlock with the task in the slot, even with idle workers.
+    // `BLOCKING_OWNER` is `Some` exactly while blocking-closure code runs and
+    // `None` while a runnable does, so an ambient owner bypasses the slot. (A
+    // cooperative poll entered FROM a closure also carries its token and loses
+    // the fast path: rare, and on the safe side.)
     if IN_SCHEDULER_DRIVER
       .with(std::cell::Cell::get)
       .is_some_and(|role| role.executor_id == self.id)
@@ -270,11 +255,10 @@ impl MultiThreadExecutor {
           }
           return;
         }
-        // Foreign-executor occupant (defensive: requires a thread acting as a
-        // worker of two executors, e.g. under a test-installed marker; the
-        // production process has one global executor). We must not flush
-        // another executor's runnable onto OUR queue, so leave it in place --
-        // its own executor's drain on this thread pops or flushes it -- and
+        // Foreign-executor occupant (defensive: it takes a thread that works
+        // for two executors, e.g. under a test-installed marker; the production
+        // process has one global executor). Its runnable must not land on OUR
+        // queue, so leave it for its own executor's drain on this thread and
         // route the new runnable to the FIFO.
         Some(foreign) => {
           LIFO_SLOT.with(|slot| slot.set(Some(foreign)));
@@ -292,14 +276,13 @@ impl MultiThreadExecutor {
   /// already happened at their original schedule).
   fn push_to_queue_and_wake(self: &Arc<Self>, runnable: Runnable) {
     self.injector.push(runnable);
-    // The former queue mutex provided the synchronizes-with edge the
-    // lost-wakeup proof depends on (see `wake_one`). With a lock-free injector
-    // that edge is gone, so restore it explicitly: a SeqCst fence between the
-    // push and BOTH wake mechanisms (`wake_one`'s SeqCst `count` load and
-    // `ensure_drainer`'s `active_drainers` load), mirrored by the SeqCst fence
-    // in `has_queued_runnable` before the waiter/drainer re-check. This is the
-    // Dekker ordering rayon-core's injector+sleep protocol uses; without both
-    // fences a worker can park next to stealable work.
+    // SeqCst fence between the push and BOTH wake mechanisms (`wake_one`'s
+    // `count` load and `ensure_drainer`'s `active_drainers` load), mirrored by
+    // the fence in `has_queued_runnable` before a parking driver's or an
+    // exiting drainer's re-check. The injector has no lock that would order the
+    // two sides; without both fences a worker can park next to stealable work.
+    // This is the Dekker ordering of rayon-core's injector+sleep protocol; the
+    // argument is at [`ParkedDrivers::wake_one`].
     std::sync::atomic::fence(Ordering::SeqCst);
     self.wake_for_new_work();
   }
@@ -379,7 +362,6 @@ impl MultiThreadExecutor {
       let _generation = RuntimeGenerationGuard::enter(self.generation);
       let _ = catch_unwind_contained(|| drop(rejected));
     } else {
-      // Wake a blocking-capable cooperative driver, or arm a normal drainer.
       self.wake_for_blocking_work();
       if let Some(admission) = admission.as_mut() {
         admission.mark_published();
@@ -411,20 +393,18 @@ impl MultiThreadExecutor {
   }
 
   pub(super) fn drain(self: Arc<Self>) {
-    // LINGER GATE: captured BEFORE the guard installs the marker below. In
-    // production `drain` only ever runs via `pool.spawn_fifo`, i.e. on a pool
-    // worker whose start handler already set `ON_POOL_WORKER`, so lingering is
-    // active there; a direct test call from a foreign thread keeps the legacy
-    // return-when-empty shape.
+    // Linger only on a real pool worker. Read the marker BEFORE the guard below
+    // installs it: in production `drain` always runs through `pool.spawn_fifo`,
+    // on a worker whose start handler set it. A direct test call from another
+    // thread returns as soon as the queue is empty.
     let on_pool_worker = ON_POOL_WORKER.with(std::cell::Cell::get) == Some(self.id);
     // Mark this worker so a re-entrant `block_on` (reached from a polled task)
     // drives the queue cooperatively instead of parking the worker.
     let _on_pool = OnPoolWorkerGuard::enter(self.id);
-    // Unwind backstop: never leave a runnable stranded in
-    // the LIFO slot. Normal exits flush explicitly BEFORE `finish_draining`
-    // below (so its re-check can see the flushed runnable); this guard only
-    // covers unwinds, which should be impossible (runnables and blocking
-    // wrappers are catch_unwind'd) but must not lose a task if they happen.
+    // Unwind backstop for the LIFO slot. Normal exits flush explicitly BEFORE
+    // `finish_draining`, so that its re-check sees the flushed runnable.
+    // Unwinds should be impossible (runnables and blocking wrappers are
+    // catch_unwind'd) but must not lose a task if they happen.
     let _slot_backstop = LifoSlotFlushGuard(&self);
 
     let linger_budget = self.drain_linger.filter(|_| on_pool_worker);
@@ -432,16 +412,15 @@ impl MultiThreadExecutor {
     // this frame's first idle episode and reused for the rest of the frame.
     let mut linger: Option<DrainLinger> = None;
     // Absolute exit deadline of the CURRENT idle episode, armed on the first
-    // empty observation after work ran. Spurious wakes (timer churn, a stolen
-    // queue wake) re-park with the REMAINING time rather than a fresh budget,
-    // so a lingering drainer occupies its pool slot for at most
-    // `linger_budget` past the last work unit it executed.
+    // empty observation after work ran. A spurious wake (timer churn, a stolen
+    // queue wake) re-parks with the REMAINING time, so a lingering drainer
+    // occupies its pool slot for at most `linger_budget` past the last work
+    // unit it executed.
     let mut idle_deadline: Option<Instant> = None;
-    // Absolute residence deadline of the WHOLE frame, armed on the frame's
-    // FIRST idle observation and -- unlike `idle_deadline` -- never reset by
-    // executed work. Without it, periodic sub-budget work re-arms the episode
-    // deadline forever and this frame never returns its rayon worker; see
-    // [`DRAIN_LINGER_FRAME_FACTOR`].
+    // Absolute residence deadline of the WHOLE frame, armed on its FIRST idle
+    // observation and never reset by executed work. Without it, periodic
+    // sub-budget work re-arms the episode deadline forever and this frame never
+    // returns its rayon worker; see [`DRAIN_LINGER_FRAME_FACTOR`].
     let mut frame_deadline: Option<Instant> = None;
 
     'frame: loop {
@@ -451,35 +430,29 @@ impl MultiThreadExecutor {
           idle_deadline = None;
           continue;
         }
-        // Queue observed empty. MANDATORY flush before the shared exit AND
-        // before any park: slot work is invisible to other threads and to
-        // `finish_draining`'s re-check, so no path may leave this loop (or
-        // sleep) with an occupied slot. On this path the slot was observed
-        // empty at the top of the iteration and no user code ran since, so
-        // the flush is defensive -- kept unconditional so every exit upholds
-        // the stranding invariant by construction.
+        // Queue observed empty. MANDATORY flush before the exit AND before any
+        // park (see the stranding invariant at `LIFO_SLOT`). It is defensive
+        // here, since the slot was observed empty in this iteration and no user
+        // code ran since, but unconditional, so every exit upholds the
+        // invariant by construction.
         self.flush_lifo_slot();
-        // IDLE LINGER: instead of exiting and paying a full
-        // spawn_fifo/rayon-idle-protocol round trip on the NEXT wave, park on
-        // our own parker, registered in `parked_drivers` so
-        // `wake_for_new_work`/`wake_for_blocking_work` deliver ONE targeted
-        // wake. `active_drainers` stays counted for the whole linger: this
-        // frame is still a live drainer, so `ensure_drainer`'s cap and the
-        // idle-wait predicate keep their meaning.
+        // IDLE LINGER: exiting would make the NEXT wave pay a full `spawn_fifo`
+        // round trip through rayon's idle protocol. Park on our own parker
+        // instead, registered in `parked_drivers` for ONE targeted wake.
+        // `active_drainers` stays counted for the whole linger: this frame is
+        // still a live drainer, so `ensure_drainer`'s cap and the idle-wait
+        // predicate keep their meaning.
         //
-        // LOST-WAKEUP ARGUMENT (identical protocol to a cooperative driver's
-        // park): register FIRST (the registry `count` store), THEN re-check
-        // the shared queues (`has_queued_work_for_role`'s SeqCst fence pairs
-        // with `push_to_queue_and_wake`'s post-push fence), THEN park -- see
-        // [`ParkedDrivers::wake_one`]. On the timeout path, `wake_one` may
-        // have popped this parker (counting the wake as DELIVERED, so the
-        // producer spawned no drainer) while its `unpark` is still in flight:
-        // the pop precedes our `deregister` on the registry mutex, so the
-        // producer's push (made BEFORE its wake) is visible to the
-        // post-deregister permit/queue re-checks below, which then RESUME
-        // draining instead of exiting. Only a truly empty re-check falls
-        // through to `finish_draining`, whose own post-decrement re-check
-        // remains the existing final net for pushes racing the exit.
+        // LOST-WAKEUP ARGUMENT: the park follows a cooperative driver's
+        // protocol (register, THEN re-check the shared queues, THEN park; see
+        // [`ParkedDrivers::wake_one`]). On timeout, `wake_one` may have popped
+        // this parker and counted the wake as DELIVERED, so the producer
+        // spawned no drainer, while its `unpark` is still in flight. That pop
+        // precedes our `deregister` on the registry mutex, so the producer's
+        // push (made BEFORE its wake) is visible to the permit/queue re-checks
+        // after it, which RESUME draining. Only a truly empty re-check falls
+        // through to `finish_draining`, whose own post-decrement re-check is
+        // the final net for pushes that race the exit.
         let Some(budget) = linger_budget else {
           break 'frame;
         };
@@ -487,11 +460,10 @@ impl MultiThreadExecutor {
           break 'frame;
         }
         let now = Instant::now();
-        // FRAME RESIDENCE BOUND: exiting here (or via the min-capped park
-        // below) funnels through the UNCHANGED finish_draining path, whose
-        // re-check re-arms a FIFO drain via ensure_drainer/spawn_fifo when
-        // work remains -- that re-entry through rayon's queue is exactly the
-        // interleaving point that lets pending raw rayon work run.
+        // FRAME RESIDENCE BOUND: exiting here (or after the capped park below)
+        // goes through `finish_draining`, which re-arms a FIFO drain when work
+        // remains. That re-entry through rayon's queue is the interleaving
+        // point that lets pending raw rayon work run.
         let frame = *frame_deadline.get_or_insert_with(|| {
           now
             + budget
@@ -500,12 +472,10 @@ impl MultiThreadExecutor {
         });
         let deadline = (*idle_deadline.get_or_insert_with(|| now + budget)).min(frame);
         if now >= deadline {
-          // Deadline EXPIRY observed at the top: either a wake consumed the
-          // rest of the episode's idle budget, or the frame residence bound
-          // elapsed while work kept re-arming the episode deadline. Either
-          // way this frame's lingering is over, and the linger parker of the
-          // previous episode -- if one registered -- was already deregistered
-          // after its park.
+          // Either a wake consumed the rest of the episode's idle budget, or
+          // the frame residence bound elapsed while work kept re-arming the
+          // episode deadline. The linger parker of the previous episode, if one
+          // registered, was deregistered after its park.
           #[cfg(test)]
           self.drain_linger_expiries.fetch_add(1, Ordering::SeqCst);
           break 'frame;
@@ -526,9 +496,9 @@ impl MultiThreadExecutor {
           continue 'frame;
         }
         // Stop re-check AFTER registering: `begin_shutdown` unparks every
-        // generation-stop-registered parker (ours included, via
-        // `DrainLinger`'s registration), so a stop publishing after this
-        // check still cuts the park short instead of waiting out the budget.
+        // parker registered with the generation stop (`DrainLinger` registers
+        // ours), so a stop published after this check still cuts the park short
+        // instead of waiting out the budget.
         if self.stop.is_stopping() {
           self.parked_drivers.deregister(&state.parker);
           break 'frame;
@@ -538,23 +508,21 @@ impl MultiThreadExecutor {
         if woken || state.parker.consume_permit() || self.has_queued_work_for_role(true) {
           continue 'frame;
         }
-        // Idle-budget EXPIRY: the park timed out with no wake, no permit and
-        // no queued work. Counted AFTER the deregister above, so a test
-        // observing `drain_linger_expiries` rise knows the linger parker has
-        // permanently left the registry for this idle episode.
+        // Idle-budget EXPIRY: no wake, no permit and no queued work. Counted
+        // AFTER the deregister above; tests rely on that order.
         #[cfg(test)]
         self.drain_linger_expiries.fetch_add(1, Ordering::SeqCst);
         break 'frame;
       }
-      // Budget exhausted: yield this worker back to rayon exactly as before
-      // the linger existed -- `finish_draining` re-arms a FIFO drain job
-      // BEHIND any pending rayon work (par_iter splits, nested jobs), which
-      // is the pool-fairness property the budget exists for.
+      // Budget exhausted: yield this worker back to rayon. `finish_draining`
+      // re-arms a FIFO drain job BEHIND any pending rayon work (par_iter
+      // splits, nested jobs), which is the pool-fairness property the budget
+      // exists for.
       break 'frame;
     }
 
-    // MANDATORY flush before `finish_draining` so its
-    // re-check sees a slot runnable on the shared FIFO and re-arms a drainer.
+    // MANDATORY flush before `finish_draining`, so its re-check sees a slot
+    // runnable on the shared FIFO and re-arms a drainer.
     self.flush_lifo_slot();
     self.finish_draining();
   }
@@ -574,10 +542,8 @@ impl MultiThreadExecutor {
 
   /// Move this worker's slot entry (same-executor only) to the shared FIFO,
   /// with a wake so any worker can pick it up. MANDATORY on every path where
-  /// this thread stops draining this executor: `drain`'s
-  /// returns (BEFORE `finish_draining`), before a cooperative park, and on
-  /// unwind via `LifoSlotFlushGuard` -- a runnable stranded in a thread-local
-  /// slot while its thread leaves executor code is a silently lost task.
+  /// this thread stops draining this executor; see the stranding invariant at
+  /// `LIFO_SLOT`.
   pub(super) fn flush_lifo_slot(self: &Arc<Self>) {
     let mut admission = self.begin_deadlock_admission();
     if let Some(runnable) = self.pop_lifo_slot() {
@@ -602,26 +568,22 @@ impl MultiThreadExecutor {
   }
 
   fn finish_draining(self: &Arc<Self>) {
-    // LIFO-slot invariant: this re-check reads only the
-    // SHARED queues -- per-worker slots are invisible to it, and that is
-    // sound because slot work never needs a foreign observer. A slot entry is
-    // always either popped and run by its owning thread (drain / run_one) or
-    // flushed to the shared FIFO by that same thread BEFORE it stops draining
-    // (both `drain` returns flush ahead of this call; `LifoSlotFlushGuard`
-    // covers unwinds; cooperative parks flush defensively). No thread leaves
-    // executor code with its slot occupied, so the exit-then-respawn window
-    // below cannot hide slot work from `ensure_drainer`.
+    // This re-check reads only the SHARED queues. That is sound: the owning
+    // thread runs its slot entry or flushes it to the shared FIFO BEFORE it
+    // stops draining (see the stranding invariant at `LIFO_SLOT`), so the
+    // exit-then-respawn window below cannot hide slot work from
+    // `ensure_drainer`.
     self.active_drainers.fetch_sub(1, Ordering::AcqRel);
     let has_runnable = self.has_queued_runnable();
     let has_blocking = self.has_admissible_blocking_work();
     if has_runnable || has_blocking {
       self.ensure_drainer();
     }
-    // The lock is still taken unconditionally: it is the release edge that
+    // Take the lock even when nobody waits: it is the release edge that
     // publishes the `active_drainers` decrement above to a waiter that is about
-    // to evaluate the predicate. Only the wake is now conditional, and the
-    // waiter count is read under the very mutex the waiter must hold to
-    // register, so a waiter is never missed. See `wait_until_scheduler_idle`.
+    // to evaluate the predicate. The waiter count is read under the very mutex
+    // a waiter must hold to register, so a waiter is never missed. See
+    // `wait_until_scheduler_idle`.
     let idle = self.scheduler_idle_lock.lock_unpoisoned();
     if *idle > 0 {
       self.scheduler_idle.notify_all();
@@ -693,9 +655,8 @@ impl MultiThreadExecutor {
     }
   }
 
-  /// Lock-free single-item steal from the shared injector, retrying the
-  /// transient `Steal::Retry` contention state. Replaces the former
-  /// `queue.lock().pop_front()`; `Injector` preserves FIFO order.
+  /// Lock-free single-item steal from the shared injector, in FIFO order,
+  /// retrying the transient `Steal::Retry` contention state.
   pub(super) fn steal_one(&self) -> Option<Runnable> {
     loop {
       match self.injector.steal() {
@@ -706,12 +667,10 @@ impl MultiThreadExecutor {
     }
   }
 
-  /// Test-only raw FIFO enqueue: the former `queue.lock().push_back()` staging
-  /// that tests use to seed queued work WITHOUT the accompanying wake (so no
-  /// drainer races the manual `run_one`/`drain` calls). Keeps the post-push
-  /// SeqCst fence from `push_to_queue_and_wake` so any wake/park interaction a
-  /// test performs afterwards still sees the Dekker pairing documented on
-  /// `injector`.
+  /// Test-only raw FIFO enqueue WITHOUT the accompanying wake, so that no
+  /// drainer races a manual `run_one`/`drain` call. It keeps the post-push
+  /// SeqCst fence of `push_to_queue_and_wake`, so any wake/park interaction the
+  /// test performs afterwards still has both halves of the pairing.
   #[cfg(test)]
   pub(super) fn push_fifo_raw(&self, runnable: Runnable) {
     self.injector.push(runnable);
@@ -853,11 +812,9 @@ impl MultiThreadExecutor {
 
   pub(super) fn has_queued_runnable(&self) -> bool {
     // Waiter-side mirror of the `push_to_queue_and_wake` fence: a parking
-    // driver (pre-park re-check) and the drainer-exit re-check in
-    // `finish_draining` must not observe the injector empty when a racing push
-    // is already visible to a wake. This SeqCst fence pairs with the post-push
-    // fence so the Dekker ordering holds without the former queue mutex. Only
-    // on park/quiesce decision paths, never the per-task hot path.
+    // driver's re-check and the drainer-exit re-check in `finish_draining` must
+    // see any push whose wake did not see them. Only on park/quiesce decision
+    // paths, never the per-task hot path.
     std::sync::atomic::fence(Ordering::SeqCst);
     !self.injector.is_empty()
   }
@@ -948,11 +905,10 @@ impl MultiThreadExecutor {
   }
 }
 
-/// Unwind backstop for `drain`: flushes the worker's LIFO slot on drop so an
-/// unwinding drain can never strand a runnable in the
-/// thread-local slot of a thread that is about to return to rayon. Normal
-/// drain exits flush explicitly BEFORE `finish_draining`; this drop is then a
-/// no-op (the slot is already empty).
+/// Unwind backstop for `drain`: flushes the worker's LIFO slot on drop, so an
+/// unwinding drain can never strand a runnable in the thread-local slot of a
+/// thread that is about to return to rayon. After a normal exit the slot is
+/// already empty and this is a no-op.
 struct LifoSlotFlushGuard<'a>(&'a Arc<MultiThreadExecutor>);
 
 impl Drop for LifoSlotFlushGuard<'_> {
@@ -961,12 +917,11 @@ impl Drop for LifoSlotFlushGuard<'_> {
   }
 }
 
-/// Per-drain-frame idle-linger state, created lazily on the frame's first
-/// idle episode (see the linger block in `MultiThreadExecutor::drain`): the
-/// parker queue wakes are delivered to while this drainer lingers, plus its
-/// generation-stop registration so `begin_shutdown` cuts a linger short
+/// Idle-linger state of one drain frame, created on its first idle episode: the
+/// parker that queue wakes reach while the drainer lingers, plus its
+/// generation-stop registration, so that `begin_shutdown` cuts a linger short
 /// instead of `wait_until_scheduler_idle` waiting out the idle budget. The
-/// registration guard deregisters on drop when the drain frame exits.
+/// registration ends when the drain frame exits.
 struct DrainLinger {
   parker: Arc<DriverParker>,
   _stop_registration: GenerationStopGuard,

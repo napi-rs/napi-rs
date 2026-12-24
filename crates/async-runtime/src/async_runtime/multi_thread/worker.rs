@@ -1,17 +1,13 @@
 use super::*;
 
-// Identifies the executor whose Rayon pool owns THIS worker thread (or `None`
-// when not on a pool worker). Used by `MultiThreadExecutor::block_on` to detect
-// a re-entrant (on-pool) call OF THE SAME EXECUTOR and drive the queue
-// cooperatively instead of parking the worker. Carrying the executor id (not a
-// bare bool) keeps this marker scoped exactly like
-// `BlockingOwnerToken.executor_id`: a worker of executor A that re-enters
-// `block_on` on executor B must NOT be treated as B's on-pool driver -- it owns
-// none of B's accounting, so it parks like any foreign-thread caller rather
-// than driving B's queues as an unaccounted within-cap driver. Under the single
-// global executor used in production these ids always match, so this is a
-// defensive scoping gate (consistent with the blocking-owner machinery), not a
-// reachable production change.
+// The executor whose Rayon pool owns THIS worker thread (`None` off the pool).
+// `MultiThreadExecutor::block_on` uses it to drive the queue cooperatively on a
+// re-entrant call instead of parking the worker. It carries the executor id,
+// not a bare bool, for the same scoping as `BlockingOwnerToken.executor_id`: a
+// worker of executor A that enters `block_on` on executor B owns none of B's
+// accounting, so it must park like any foreign-thread caller rather than drive
+// B's queues as an unaccounted driver. Production has a single global executor,
+// so there the ids always match and the check is defensive.
 thread_local! {
   pub(in crate::async_runtime) static ON_POOL_WORKER: std::cell::Cell<Option<u64>> =
     const { std::cell::Cell::new(None) };
@@ -39,22 +35,19 @@ thread_local! {
       const { std::cell::Cell::new(None) };
 }
 
-// Per-worker LIFO slot (tokio-style): holds at most ONE
-// runnable that was scheduled FROM this pool worker (typically a task the
-// currently running runnable just woke). It is popped by this same thread's
-// next drain/run_one iteration BEFORE the shared FIFO, so the hot
-// wake-then-await ping-pong pattern stays on one core with no queue mutex, no
-// wake and no drainer spawn. Tagged with the executor id -- the same scoping
-// pattern as `ON_POOL_WORKER` and `BlockingOwnerToken.executor_id` -- so only
-// drain/run_one/flush of the SAME executor may pop it.
+// Per-worker LIFO slot (tokio-style): at most ONE runnable that was scheduled
+// FROM this worker, typically a task the running runnable just woke. The same
+// thread pops it BEFORE the shared FIFO, so the hot wake-then-await ping-pong
+// stays on one core with no shared queue, no wake and no drainer spawn. Tagged
+// with the executor id, scoped like `ON_POOL_WORKER`: only the SAME executor
+// may pop it.
 //
-// STRANDING INVARIANT: slot work is invisible to every other
-// thread (`finish_draining`'s re-check and `wake_one` cannot see it), so the
-// owning thread MUST either run its slot entry or flush it to the shared FIFO
-// before it stops draining -- see the flush calls at `drain`'s returns, the
-// pre-park flush in `cooperative_block_on`, and `LifoSlotFlushGuard` for
-// unwinds. A runnable left here while the thread returns to rayon would be a
-// silently lost task and a `queued_runnables` leak.
+// STRANDING INVARIANT: slot work is invisible to every other thread, to
+// `wake_one` and to `finish_draining`'s re-check, so the owning thread MUST run
+// its slot entry or flush it to the shared FIFO before it stops draining:
+// before `drain` parks or returns, before a cooperative driver parks or exits,
+// and on unwind (`LifoSlotFlushGuard`). A runnable left here when the thread
+// returns to rayon is a silently lost task and a `queued_runnables` leak.
 thread_local! {
   pub(in crate::async_runtime) static LIFO_SLOT: std::cell::Cell<Option<(u64, Runnable)>> =
     const { std::cell::Cell::new(None) };
