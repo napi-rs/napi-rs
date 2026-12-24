@@ -2238,6 +2238,10 @@ mod tests {
     reset_host_timer_failures_after_success, retire_pending_relay, retire_pending_relays,
     take_pending_host_timers, wake_host_timer_safely,
   };
+  #[cfg(not(target_family = "wasm"))]
+  use crate::test_support::run_cases_in_subprocesses;
+  #[cfg(all(feature = "napi-task-host", not(target_family = "wasm")))]
+  use crate::test_support::run_in_subprocess;
 
   #[cfg(feature = "napi-timer-host")]
   #[derive(Default)]
@@ -3090,12 +3094,13 @@ mod tests {
     );
   }
 
-  #[cfg(feature = "napi-timer-host")]
+  #[cfg(all(feature = "napi-timer-host", not(target_family = "wasm")))]
   #[test]
   fn host_timer_cleanup_contains_panicking_payload_drop_across_ffi() {
-    const CHILD_ENV: &str = "NAPI_RUNTIME_TEST_HOST_TIMER_PANIC_PAYLOAD_CHILD";
-
-    if std::env::var_os(CHILD_ENV).is_some() {
+    if run_in_subprocess(
+      host_timer_cleanup_contains_panicking_payload_drop_across_ffi,
+      "host timer cleanup must contain panic-payload destruction across the C ABI",
+    ) {
       struct PanicOnDrop;
 
       impl Drop for PanicOnDrop {
@@ -3118,23 +3123,7 @@ mod tests {
       }
 
       cleanup_shim();
-      return;
     }
-
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-      .arg("--exact")
-      .arg("adapter::tests::host_timer_cleanup_contains_panicking_payload_drop_across_ffi")
-      .arg("--nocapture")
-      .env(CHILD_ENV, "1")
-      .output()
-      .expect("the host timer cleanup subprocess must start");
-    assert!(
-      output.status.success(),
-      "host timer cleanup must contain panic-payload destruction across the C ABI; status={:?}\nstdout={}\nstderr={}",
-      output.status.code(),
-      String::from_utf8_lossy(&output.stdout),
-      String::from_utf8_lossy(&output.stderr)
-    );
   }
 
   #[cfg(feature = "napi-timer-host")]
@@ -3439,9 +3428,10 @@ mod tests {
   #[cfg(all(feature = "napi-task-host", not(target_family = "wasm")))]
   #[test]
   fn native_task_host_null_env_retires_payload_and_recovers_exact_delivery() {
-    const CHILD_ENV: &str = "NAPI_RUNTIME_TEST_NATIVE_TASK_HOST_NULL_ENV_CHILD";
-
-    if std::env::var_os(CHILD_ENV).is_some() {
+    if run_in_subprocess(
+      native_task_host_null_env_retires_payload_and_recovers_exact_delivery,
+      "the null-env task-host regression failed",
+    ) {
       use std::sync::{Arc, mpsc};
       use std::time::Duration;
 
@@ -3547,31 +3537,16 @@ mod tests {
 
       unregister_current_thread_task_driver(driver_id);
       shutdown().expect("the isolated CurrentThread runtime must shut down cleanly");
-      return;
     }
-
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-      .arg("--exact")
-      .arg("adapter::tests::native_task_host_null_env_retires_payload_and_recovers_exact_delivery")
-      .arg("--nocapture")
-      .env(CHILD_ENV, "1")
-      .output()
-      .expect("the null-env task-host subprocess must start");
-    assert!(
-      output.status.success(),
-      "the null-env task-host regression failed; status={:?}\nstdout={}\nstderr={}",
-      output.status.code(),
-      String::from_utf8_lossy(&output.stdout),
-      String::from_utf8_lossy(&output.stderr)
-    );
   }
 
   #[cfg(all(feature = "napi-task-host", not(target_family = "wasm")))]
   #[test]
   fn native_task_host_callback_lease_covers_ack_payload_and_restart() {
-    const CHILD_ENV: &str = "NAPI_RUNTIME_TEST_NATIVE_TASK_HOST_CALLBACK_LEASE_CHILD";
-
-    if std::env::var_os(CHILD_ENV).is_some() {
+    if run_in_subprocess(
+      native_task_host_callback_lease_covers_ack_payload_and_restart,
+      "the native task-host callback lease regression failed",
+    ) {
       use std::sync::{Arc, mpsc};
       use std::time::{Duration, Instant};
 
@@ -3732,32 +3707,28 @@ mod tests {
 
       unregister_current_thread_task_driver(driver_id);
       shutdown().expect("the replacement CurrentThread runtime must shut down cleanly");
-      return;
     }
-
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-      .arg("--exact")
-      .arg("adapter::tests::native_task_host_callback_lease_covers_ack_payload_and_restart")
-      .arg("--nocapture")
-      .env(CHILD_ENV, "1")
-      .output()
-      .expect("the native task-host callback lease subprocess must start");
-    assert!(
-      output.status.success(),
-      "the native task-host callback lease regression failed; status={:?}\nstdout={}\nstderr={}",
-      output.status.code(),
-      String::from_utf8_lossy(&output.stdout),
-      String::from_utf8_lossy(&output.stderr)
-    );
   }
 
   #[cfg(all(feature = "napi-timer-host", not(target_family = "wasm")))]
   #[test]
   fn timer_relay_terminal_drop_at_host_turn_budget_settles_without_later_work() {
-    const CHILD_ENV: &str = "NAPI_RUNTIME_TEST_TIMER_RELAY_TERMINAL_DROP_CHILD";
     const HOST_TURN_RUNNABLE_BUDGET: usize = 64;
 
-    if let Some(relay_state) = std::env::var_os(CHILD_ENV) {
+    if let Some(relay_state) = run_cases_in_subprocesses(
+      timer_relay_terminal_drop_at_host_turn_budget_settles_without_later_work,
+      &[
+        (
+          "awaiting",
+          "awaiting timer relay terminal-drop regression failed",
+        ),
+        (
+          "complete",
+          "complete timer relay terminal-drop regression failed",
+        ),
+      ],
+      &[],
+    ) {
       use std::sync::{Arc, mpsc};
       use std::time::Duration;
 
@@ -3894,26 +3865,6 @@ mod tests {
 
       unregister_current_thread_task_driver(driver_id);
       shutdown().expect("the isolated CurrentThread runtime must shut down cleanly");
-      return;
-    }
-
-    for relay_state in ["awaiting", "complete"] {
-      let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .arg("--exact")
-        .arg(
-          "adapter::tests::timer_relay_terminal_drop_at_host_turn_budget_settles_without_later_work",
-        )
-        .arg("--nocapture")
-        .env(CHILD_ENV, relay_state)
-        .output()
-        .expect("the timer relay regression subprocess must start");
-      assert!(
-        output.status.success(),
-        "{relay_state} timer relay terminal-drop regression failed; status={:?}\nstdout={}\nstderr={}",
-        output.status.code(),
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-      );
     }
   }
 
@@ -4041,9 +3992,14 @@ mod tests {
   #[cfg(not(target_family = "wasm"))]
   #[test]
   fn install_exact_ignores_drain_linger_env_while_install_applies_it() {
-    const CHILD_ENV: &str = "NAPI_RUNTIME_TEST_INSTALL_EXACT_MODE";
-
-    if let Some(mode) = std::env::var_os(CHILD_ENV) {
+    if let Some(mode) = run_cases_in_subprocesses(
+      install_exact_ignores_drain_linger_env_while_install_applies_it,
+      &[
+        ("exact", "install mode `exact` failed"),
+        ("env", "install mode `env` failed"),
+      ],
+      &[(crate::async_runtime::DRAIN_LINGER_ENV, "777")],
+    ) {
       use std::time::Duration;
 
       use crate::async_runtime::{RuntimeOptions, configured_options};
@@ -4067,25 +4023,6 @@ mod tests {
           "install must apply DRAIN_LINGER_ENV when present"
         );
       }
-      return;
-    }
-
-    for mode in ["exact", "env"] {
-      let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .arg("--exact")
-        .arg("adapter::tests::install_exact_ignores_drain_linger_env_while_install_applies_it")
-        .arg("--nocapture")
-        .env(CHILD_ENV, mode)
-        .env(crate::async_runtime::DRAIN_LINGER_ENV, "777")
-        .output()
-        .expect("the install_exact subprocess must start");
-      assert!(
-        output.status.success(),
-        "install mode `{mode}` failed; status={:?}\nstdout={}\nstderr={}",
-        output.status.code(),
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-      );
     }
   }
 }

@@ -12571,6 +12571,8 @@ pub fn metrics() -> RuntimeMetricsSnapshot {
 #[cfg_attr(target_family = "wasm", allow(dead_code))]
 mod tests {
   use super::*;
+  #[cfg(not(target_family = "wasm"))]
+  use crate::test_support::run_in_subprocess;
 
   // Three gates in here do NOT mean "can this build create OS threads?", so
   // the `napi_runtime_os_threads` rewrite deliberately does not reach them.
@@ -19135,9 +19137,10 @@ mod tests {
   #[cfg(not(target_family = "wasm"))]
   #[test]
   fn current_thread_task_driver_registry_snapshot_contains_each_driver_drop() {
-    const CHILD_ENV: &str = "NAPI_RUNTIME_TEST_TASK_DRIVER_SNAPSHOT_DROP_PANIC_CHILD";
-
-    if std::env::var_os(CHILD_ENV).is_some() {
+    if run_in_subprocess(
+      current_thread_task_driver_registry_snapshot_contains_each_driver_drop,
+      "reentrant liveness removal must not combine task-driver destructor panics",
+    ) {
       let registry = Arc::new(CurrentThreadTaskDriverRegistry::default());
       let fallback = Arc::new(TestCurrentThreadTaskDriver {
         behavior: TestCurrentThreadTaskDriverBehavior::Healthy,
@@ -19180,33 +19183,16 @@ mod tests {
       assert_eq!(state.entries.len(), 1);
       assert!(state.entries.contains_key(&fallback_id));
       assert!(state.dispatches.is_empty());
-      return;
     }
-
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-      .arg("--exact")
-      .arg(
-        "async_runtime::tests::current_thread_task_driver_registry_snapshot_contains_each_driver_drop",
-      )
-      .arg("--nocapture")
-      .env(CHILD_ENV, "1")
-      .output()
-      .expect("the hostile task-driver snapshot subprocess test must start");
-    assert!(
-      output.status.success(),
-      "reentrant liveness removal must not combine task-driver destructor panics; status={:?}\nstdout={}\nstderr={}",
-      output.status.code(),
-      String::from_utf8_lossy(&output.stdout),
-      String::from_utf8_lossy(&output.stderr)
-    );
   }
 
   #[cfg(not(target_family = "wasm"))]
   #[test]
   fn current_thread_task_driver_dispatch_contains_each_delivery_driver_drop() {
-    const CHILD_ENV: &str = "NAPI_RUNTIME_TEST_TASK_DRIVER_DELIVERY_DROP_PANIC_CHILD";
-
-    if std::env::var_os(CHILD_ENV).is_some() {
+    if run_in_subprocess(
+      current_thread_task_driver_dispatch_contains_each_delivery_driver_drop,
+      "reentrant dispatch removal must not combine delivery-driver destructor panics",
+    ) {
       let registry = Arc::new(CurrentThreadTaskDriverRegistry::default());
 
       let first_drops = Arc::new(AtomicUsize::new(0));
@@ -19251,25 +19237,7 @@ mod tests {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
       assert!(state.entries.is_empty());
       assert!(state.dispatches.is_empty());
-      return;
     }
-
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-      .arg("--exact")
-      .arg(
-        "async_runtime::tests::current_thread_task_driver_dispatch_contains_each_delivery_driver_drop",
-      )
-      .arg("--nocapture")
-      .env(CHILD_ENV, "1")
-      .output()
-      .expect("the hostile task-driver delivery subprocess test must start");
-    assert!(
-      output.status.success(),
-      "reentrant dispatch removal must not combine delivery-driver destructor panics; status={:?}\nstdout={}\nstderr={}",
-      output.status.code(),
-      String::from_utf8_lossy(&output.stdout),
-      String::from_utf8_lossy(&output.stderr)
-    );
   }
 
   // Builds the `JoinHandleInner::Task` literal directly, whose `dependency`
@@ -19300,9 +19268,10 @@ mod tests {
   #[cfg(not(target_family = "wasm"))]
   #[test]
   fn join_handle_completion_contains_panicking_awaiter_wake_and_drop() {
-    const CHILD_ENV: &str = "NAPI_RUNTIME_TEST_JOIN_HANDLE_COMPLETION_PANIC_CHILD";
-
-    if std::env::var_os(CHILD_ENV).is_some() {
+    if run_in_subprocess(
+      join_handle_completion_contains_panicking_awaiter_wake_and_drop,
+      "a panicking JoinHandle completion awaiter must not abort the process",
+    ) {
       let wakes = Arc::new(AtomicUsize::new(0));
       let drops = Arc::new(AtomicUsize::new(0));
       let (runnable, task) = async_task::spawn(
@@ -19337,31 +19306,16 @@ mod tests {
       drop(handle);
       assert!(wakes.load(Ordering::SeqCst) >= 1);
       assert_eq!(drops.load(Ordering::SeqCst), 1);
-      return;
     }
-
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-      .arg("--exact")
-      .arg("async_runtime::tests::join_handle_completion_contains_panicking_awaiter_wake_and_drop")
-      .arg("--nocapture")
-      .env(CHILD_ENV, "1")
-      .output()
-      .expect("the JoinHandle completion awaiter subprocess must start");
-    assert!(
-      output.status.success(),
-      "a panicking JoinHandle completion awaiter must not abort the process; status={:?}\nstdout={}\nstderr={}",
-      output.status.code(),
-      String::from_utf8_lossy(&output.stdout),
-      String::from_utf8_lossy(&output.stderr)
-    );
   }
 
   #[cfg(not(target_family = "wasm"))]
   #[test]
   fn join_handle_shutdown_contains_panicking_awaiter_wake_and_drop() {
-    const CHILD_ENV: &str = "NAPI_RUNTIME_TEST_JOIN_HANDLE_SHUTDOWN_PANIC_CHILD";
-
-    if std::env::var_os(CHILD_ENV).is_some() {
+    if run_in_subprocess(
+      join_handle_shutdown_contains_panicking_awaiter_wake_and_drop,
+      "a panicking JoinHandle shutdown awaiter must not abort the process",
+    ) {
       let controller = multi_thread_controller("join-awaiter-shutdown", 2, 1);
       let wakes = Arc::new(AtomicUsize::new(0));
       let drops = Arc::new(AtomicUsize::new(0));
@@ -19379,23 +19333,7 @@ mod tests {
       drop(handle);
       assert!(wakes.load(Ordering::SeqCst) >= 1);
       assert_eq!(drops.load(Ordering::SeqCst), 1);
-      return;
     }
-
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-      .arg("--exact")
-      .arg("async_runtime::tests::join_handle_shutdown_contains_panicking_awaiter_wake_and_drop")
-      .arg("--nocapture")
-      .env(CHILD_ENV, "1")
-      .output()
-      .expect("the JoinHandle shutdown awaiter subprocess must start");
-    assert!(
-      output.status.success(),
-      "a panicking JoinHandle shutdown awaiter must not abort the process; status={:?}\nstdout={}\nstderr={}",
-      output.status.code(),
-      String::from_utf8_lossy(&output.stdout),
-      String::from_utf8_lossy(&output.stderr)
-    );
   }
 
   #[cfg(napi_runtime_os_threads)]
@@ -23614,9 +23552,10 @@ mod tests {
   #[cfg(not(target_family = "wasm"))]
   #[test]
   fn dependency_lending_keeps_public_blocking_metrics_within_cap() {
-    const CHILD_ENV: &str = "NAPI_RUNTIME_TEST_DEPENDENCY_LENDING_METRICS_CHILD";
-
-    if std::env::var_os(CHILD_ENV).is_some() {
+    if run_in_subprocess(
+      dependency_lending_keeps_public_blocking_metrics_within_cap,
+      "dependency lending must preserve the public blocking-cap metric invariant",
+    ) {
       configure(RuntimeOptions {
         flavor: RuntimeFlavor::MultiThread,
         worker_threads: 2,
@@ -23646,23 +23585,7 @@ mod tests {
         snapshot.max_active_blocking_tasks, snapshot.max_blocking_tasks as u64,
         "dependency lending reuses the owner's admitted lane instead of increasing the active gauge"
       );
-      return;
     }
-
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-      .arg("--exact")
-      .arg("async_runtime::tests::dependency_lending_keeps_public_blocking_metrics_within_cap")
-      .arg("--nocapture")
-      .env(CHILD_ENV, "1")
-      .output()
-      .expect("the dependency-lending metrics subprocess must start");
-    assert!(
-      output.status.success(),
-      "dependency lending must preserve the public blocking-cap metric invariant; status={:?}\nstdout={}\nstderr={}",
-      output.status.code(),
-      String::from_utf8_lossy(&output.stdout),
-      String::from_utf8_lossy(&output.stderr)
-    );
   }
 
   #[cfg(napi_runtime_os_threads)]
@@ -24330,9 +24253,10 @@ mod tests {
   #[cfg(not(target_family = "wasm"))]
   #[test]
   fn deep_dependency_liveness_chain_is_iterative() {
-    const CHILD_ENV: &str = "NAPI_RUNTIME_TEST_DEEP_DEPENDENCY_CHAIN_CHILD";
-
-    if std::env::var_os(CHILD_ENV).is_some() {
+    if run_in_subprocess(
+      deep_dependency_liveness_chain_is_iterative,
+      "deep dependency liveness traversal must not overflow the stack",
+    ) {
       const DEPTH: usize = 100_000;
 
       let mut links = Vec::with_capacity(DEPTH + 1);
@@ -24343,23 +24267,7 @@ mod tests {
       assert!(links.last().unwrap().is_live());
       links[0].cancel();
       assert!(!links.last().unwrap().is_live());
-      return;
     }
-
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-      .arg("--exact")
-      .arg("async_runtime::tests::deep_dependency_liveness_chain_is_iterative")
-      .arg("--nocapture")
-      .env(CHILD_ENV, "1")
-      .output()
-      .expect("the subprocess test must start");
-    assert!(
-      output.status.success(),
-      "deep dependency liveness traversal must not overflow the stack; status={:?}\nstdout={}\nstderr={}",
-      output.status.code(),
-      String::from_utf8_lossy(&output.stdout),
-      String::from_utf8_lossy(&output.stderr)
-    );
   }
 
   #[cfg(all(napi_runtime_os_threads, panic = "unwind"))]
@@ -24736,9 +24644,10 @@ mod tests {
   #[cfg(not(target_family = "wasm"))]
   #[test]
   fn dependency_waker_and_buffered_result_drop_panics_are_independently_contained() {
-    const CHILD_ENV: &str = "NAPI_RUNTIME_TEST_DEPENDENCY_WAKER_DOUBLE_PANIC_CHILD";
-
-    if std::env::var_os(CHILD_ENV).is_some() {
+    if run_in_subprocess(
+      dependency_waker_and_buffered_result_drop_panics_are_independently_contained,
+      "dependency cleanup and buffered result destruction must not double-panic",
+    ) {
       struct PanicWake;
       impl std::task::Wake for PanicWake {
         fn wake(self: Arc<Self>) {
@@ -24780,25 +24689,7 @@ mod tests {
         },
       }));
       assert_eq!(parent.get_dependency(), None);
-      return;
     }
-
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-      .arg("--exact")
-      .arg(
-        "async_runtime::tests::dependency_waker_and_buffered_result_drop_panics_are_independently_contained",
-      )
-      .arg("--nocapture")
-      .env(CHILD_ENV, "1")
-      .output()
-      .expect("the subprocess test must start");
-    assert!(
-      output.status.success(),
-      "dependency cleanup and buffered result destruction must not double-panic; status={:?}\nstdout={}\nstderr={}",
-      output.status.code(),
-      String::from_utf8_lossy(&output.stdout),
-      String::from_utf8_lossy(&output.stderr)
-    );
   }
 
   #[cfg(napi_runtime_os_threads)]
@@ -27431,9 +27322,10 @@ mod tests {
   #[cfg(not(target_family = "wasm"))]
   #[test]
   fn try_block_on_dyn_rejects_stopped_runtime_without_polling() {
-    const CHILD_ENV: &str = "NAPI_RUNTIME_TEST_TRY_BLOCK_ON_DYN_STOPPED_CHILD";
-
-    if std::env::var_os(CHILD_ENV).is_some() {
+    if run_in_subprocess(
+      try_block_on_dyn_rejects_stopped_runtime_without_polling,
+      "stopped try_block_on_dyn must preserve the unpolled future",
+    ) {
       struct PollProbe {
         polls: Arc<AtomicUsize>,
       }
@@ -27468,31 +27360,16 @@ mod tests {
       try_block_on_dyn(future.as_mut()).expect("restart must accept the same borrowed future");
       assert_eq!(polls.load(Ordering::SeqCst), 1);
       shutdown().expect("the restarted isolated runtime must stop");
-      return;
     }
-
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-      .arg("--exact")
-      .arg("async_runtime::tests::try_block_on_dyn_rejects_stopped_runtime_without_polling")
-      .arg("--nocapture")
-      .env(CHILD_ENV, "1")
-      .output()
-      .expect("the stopped block_on subprocess must start");
-    assert!(
-      output.status.success(),
-      "stopped try_block_on_dyn must preserve the unpolled future; status={:?}\nstdout={}\nstderr={}",
-      output.status.code(),
-      String::from_utf8_lossy(&output.stdout),
-      String::from_utf8_lossy(&output.stderr)
-    );
   }
 
   #[cfg(not(target_family = "wasm"))]
   #[test]
   fn try_block_on_dyn_reports_concurrent_shutdown() {
-    const CHILD_ENV: &str = "NAPI_RUNTIME_TEST_TRY_BLOCK_ON_DYN_SHUTDOWN_CHILD";
-
-    if std::env::var_os(CHILD_ENV).is_some() {
+    if run_in_subprocess(
+      try_block_on_dyn_reports_concurrent_shutdown,
+      "try_block_on_dyn must return the shutdown diagnostic",
+    ) {
       use std::sync::mpsc;
 
       struct PendingProbe {
@@ -27557,23 +27434,7 @@ mod tests {
       retry_tx.send(()).unwrap();
       runner.join().unwrap();
       shutdown().expect("the retried isolated runtime must stop");
-      return;
     }
-
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-      .arg("--exact")
-      .arg("async_runtime::tests::try_block_on_dyn_reports_concurrent_shutdown")
-      .arg("--nocapture")
-      .env(CHILD_ENV, "1")
-      .output()
-      .expect("the concurrent block_on shutdown subprocess must start");
-    assert!(
-      output.status.success(),
-      "try_block_on_dyn must return the shutdown diagnostic; status={:?}\nstdout={}\nstderr={}",
-      output.status.code(),
-      String::from_utf8_lossy(&output.stdout),
-      String::from_utf8_lossy(&output.stderr)
-    );
   }
 
   #[test]
@@ -28135,9 +27996,10 @@ mod tests {
   #[cfg(not(target_family = "wasm"))]
   #[test]
   fn public_block_on_contains_poll_and_drop_double_panic() {
-    const CHILD_ENV: &str = "NAPI_RUNTIME_TEST_BLOCK_ON_DOUBLE_PANIC_CHILD";
-
-    if std::env::var_os(CHILD_ENV).is_some() {
+    if run_in_subprocess(
+      public_block_on_contains_poll_and_drop_double_panic,
+      "a block_on poll panic plus future destructor panic must not abort the process",
+    ) {
       struct PanicInPollAndDrop;
 
       impl Future for PanicInPollAndDrop {
@@ -28165,23 +28027,7 @@ mod tests {
       controller
         .shutdown()
         .expect("contained future destruction must not strand the runtime");
-      return;
     }
-
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-      .arg("--exact")
-      .arg("async_runtime::tests::public_block_on_contains_poll_and_drop_double_panic")
-      .arg("--nocapture")
-      .env(CHILD_ENV, "1")
-      .output()
-      .expect("the subprocess test must start");
-    assert!(
-      output.status.success(),
-      "a block_on poll panic plus future destructor panic must not abort the process; status={:?}\nstdout={}\nstderr={}",
-      output.status.code(),
-      String::from_utf8_lossy(&output.stdout),
-      String::from_utf8_lossy(&output.stderr)
-    );
   }
 
   #[test]
@@ -29154,9 +29000,10 @@ mod tests {
   #[cfg(not(target_family = "wasm"))]
   #[test]
   fn worker_tls_destructor_lifecycle_reentry_fails_fast_without_self_join() {
-    const CHILD_ENV: &str = "NAPI_RUNTIME_TEST_WORKER_TLS_LIFECYCLE_REENTRY_CHILD";
-
-    if std::env::var_os(CHILD_ENV).is_some() {
+    if run_in_subprocess(
+      worker_tls_destructor_lifecycle_reentry_fails_fast_without_self_join,
+      "worker TLS lifecycle reentry must fail fast",
+    ) {
       use std::sync::mpsc;
 
       let controller = Arc::new(multi_thread_controller("worker-tls-reentry", 2, 1));
@@ -29205,51 +29052,7 @@ mod tests {
         shutdown.unwrap_err(),
         "cannot wait for async runtime shutdown from work in the generation being stopped"
       );
-      return;
     }
-
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-      .arg("--exact")
-      .arg(
-        "async_runtime::tests::worker_tls_destructor_lifecycle_reentry_fails_fast_without_self_join",
-      )
-      .arg("--nocapture")
-      .env(CHILD_ENV, "1")
-      .stdout(std::process::Stdio::piped())
-      .stderr(std::process::Stdio::piped())
-      .spawn()
-      .expect("the TLS lifecycle-reentry subprocess must start");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let status = loop {
-      if let Some(status) = child
-        .try_wait()
-        .expect("the subprocess status must be readable")
-      {
-        break status;
-      }
-      if Instant::now() >= deadline {
-        let _ = child.kill();
-        let output = child
-          .wait_with_output()
-          .expect("the timed-out subprocess must be reaped");
-        panic!(
-          "worker TLS lifecycle reentry deadlocked shutdown\nstdout={}\nstderr={}",
-          String::from_utf8_lossy(&output.stdout),
-          String::from_utf8_lossy(&output.stderr)
-        );
-      }
-      std::thread::sleep(Duration::from_millis(10));
-    };
-    let output = child
-      .wait_with_output()
-      .expect("the completed subprocess output must be read");
-    assert!(
-      status.success(),
-      "worker TLS lifecycle reentry must fail fast; status={:?}\nstdout={}\nstderr={}",
-      status.code(),
-      String::from_utf8_lossy(&output.stdout),
-      String::from_utf8_lossy(&output.stderr)
-    );
   }
 
   #[cfg(napi_runtime_os_threads)]
@@ -29739,9 +29542,10 @@ mod tests {
   #[cfg(not(target_family = "wasm"))]
   #[test]
   fn shutdown_contains_panicking_nested_block_on_future_drop() {
-    const CHILD_ENV: &str = "NAPI_RUNTIME_TEST_NESTED_BLOCK_ON_DROP_PANIC_CHILD";
-
-    if std::env::var_os(CHILD_ENV).is_some() {
+    if run_in_subprocess(
+      shutdown_contains_panicking_nested_block_on_future_drop,
+      "shutdown must not abort while destroying a hostile nested block_on future",
+    ) {
       use std::sync::mpsc;
 
       struct PendingPanicOnDrop {
@@ -29789,31 +29593,16 @@ mod tests {
         futures::executor::block_on(task).is_err(),
         "shutdown cancellation must still surface as a task error"
       );
-      return;
     }
-
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-      .arg("--exact")
-      .arg("async_runtime::tests::shutdown_contains_panicking_nested_block_on_future_drop")
-      .arg("--nocapture")
-      .env(CHILD_ENV, "1")
-      .output()
-      .expect("the subprocess test must start");
-    assert!(
-      output.status.success(),
-      "shutdown must not abort while destroying a hostile nested block_on future; status={:?}\nstdout={}\nstderr={}",
-      output.status.code(),
-      String::from_utf8_lossy(&output.stdout),
-      String::from_utf8_lossy(&output.stderr)
-    );
   }
 
   #[cfg(not(target_family = "wasm"))]
   #[test]
   fn panicking_future_drop_is_contained_before_async_task_drop() {
-    const CHILD_ENV: &str = "NAPI_RUNTIME_TEST_PANICKING_FUTURE_DROP_CHILD";
-
-    if std::env::var_os(CHILD_ENV).is_some() {
+    if run_in_subprocess(
+      panicking_future_drop_is_contained_before_async_task_drop,
+      "panicking future destruction must not trigger async-task exit 134",
+    ) {
       struct PanicOnDrop;
       impl Drop for PanicOnDrop {
         fn drop(&mut self) {
@@ -29832,31 +29621,16 @@ mod tests {
       controller
         .shutdown()
         .expect("shutdown must contain the future destructor panic");
-      return;
     }
-
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-      .arg("--exact")
-      .arg("async_runtime::tests::panicking_future_drop_is_contained_before_async_task_drop")
-      .arg("--nocapture")
-      .env(CHILD_ENV, "1")
-      .output()
-      .expect("the subprocess test must start");
-    assert!(
-      output.status.success(),
-      "panicking future destruction must not trigger async-task exit 134; status={:?}\nstdout={}\nstderr={}",
-      output.status.code(),
-      String::from_utf8_lossy(&output.stdout),
-      String::from_utf8_lossy(&output.stderr)
-    );
   }
 
   #[cfg(not(target_family = "wasm"))]
   #[test]
   fn panicking_detached_output_drop_is_contained_before_async_task_drop() {
-    const CHILD_ENV: &str = "NAPI_RUNTIME_TEST_PANICKING_TASK_OUTPUT_CHILD";
-
-    if std::env::var_os(CHILD_ENV).is_some() {
+    if run_in_subprocess(
+      panicking_detached_output_drop_is_contained_before_async_task_drop,
+      "panicking detached output destruction must not trigger async-task exit 134",
+    ) {
       struct PanicOnDrop;
       impl Drop for PanicOnDrop {
         fn drop(&mut self) {
@@ -29872,25 +29646,7 @@ mod tests {
       let dispatch = controller_current_thread_dispatch(&controller);
       controller.drive_current_thread_dispatch(dispatch, false);
       controller.shutdown().unwrap();
-      return;
     }
-
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-      .arg("--exact")
-      .arg(
-        "async_runtime::tests::panicking_detached_output_drop_is_contained_before_async_task_drop",
-      )
-      .arg("--nocapture")
-      .env(CHILD_ENV, "1")
-      .output()
-      .expect("the subprocess test must start");
-    assert!(
-      output.status.success(),
-      "panicking detached output destruction must not trigger async-task exit 134; status={:?}\nstdout={}\nstderr={}",
-      output.status.code(),
-      String::from_utf8_lossy(&output.stdout),
-      String::from_utf8_lossy(&output.stderr)
-    );
   }
 
   #[cfg(napi_runtime_os_threads)]
@@ -33949,9 +33705,10 @@ mod tests {
   #[cfg(not(target_family = "wasm"))]
   #[test]
   fn multi_thread_deadlock_panic_hook_can_submit_scheduler_work() {
-    const CHILD_ENV: &str = "NAPI_RUNTIME_TEST_DEADLOCK_PANIC_HOOK_CHILD";
-
-    if std::env::var_os(CHILD_ENV).is_some() {
+    if run_in_subprocess(
+      multi_thread_deadlock_panic_hook_can_submit_scheduler_work,
+      "a panic-hook scheduler submission must not deadlock the verdict gate",
+    ) {
       let executor =
         multi_thread_executor(1, Some(Duration::from_millis(40)), "deadlock-panic-hook");
       // Keep the synthetic cooperative driver from arming a Rayon drainer. The
@@ -33990,49 +33747,7 @@ mod tests {
       executor.active_drainers.store(0, Ordering::SeqCst);
       executor.begin_shutdown();
       executor.wait_until_scheduler_idle();
-      return;
     }
-
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-      .arg("--exact")
-      .arg("async_runtime::tests::multi_thread_deadlock_panic_hook_can_submit_scheduler_work")
-      .arg("--nocapture")
-      .env(CHILD_ENV, "1")
-      .stdout(std::process::Stdio::piped())
-      .stderr(std::process::Stdio::piped())
-      .spawn()
-      .expect("the panic-hook subprocess must start");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let status = loop {
-      if let Some(status) = child
-        .try_wait()
-        .expect("the subprocess status must be readable")
-      {
-        break status;
-      }
-      if Instant::now() >= deadline {
-        let _ = child.kill();
-        let output = child
-          .wait_with_output()
-          .expect("the timed-out subprocess must be reaped");
-        panic!(
-          "a panic-hook scheduler submission deadlocked the verdict gate\nstdout={}\nstderr={}",
-          String::from_utf8_lossy(&output.stdout),
-          String::from_utf8_lossy(&output.stderr)
-        );
-      }
-      std::thread::sleep(Duration::from_millis(10));
-    };
-    let output = child
-      .wait_with_output()
-      .expect("the completed subprocess output must be read");
-    assert!(
-      status.success(),
-      "the panic-hook admission subprocess failed; status={:?}\nstdout={}\nstderr={}",
-      status.code(),
-      String::from_utf8_lossy(&output.stdout),
-      String::from_utf8_lossy(&output.stderr)
-    );
   }
 
   // The PARK_DEADLINE_ENV parse (unset/zero/garbage => disabled) lives in
@@ -35938,9 +35653,10 @@ mod tests {
   #[cfg(not(target_family = "wasm"))]
   #[test]
   fn timer_driver_registry_snapshot_contains_each_driver_drop() {
-    const CHILD_ENV: &str = "NAPI_RUNTIME_TEST_TIMER_DRIVER_SNAPSHOT_DROP_PANIC_CHILD";
-
-    if std::env::var_os(CHILD_ENV).is_some() {
+    if run_in_subprocess(
+      timer_driver_registry_snapshot_contains_each_driver_drop,
+      "reentrant liveness removal must not combine timer-driver destructor panics",
+    ) {
       let registry = Arc::new(TimerDriverRegistry::default());
       let fallback = ManualStubDriver::new();
       let fallback_id = registry.register(Arc::clone(&fallback) as Arc<dyn TimerDriver>);
@@ -35987,31 +35703,16 @@ mod tests {
           .len(),
         1
       );
-      return;
     }
-
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-      .arg("--exact")
-      .arg("async_runtime::tests::timer_driver_registry_snapshot_contains_each_driver_drop")
-      .arg("--nocapture")
-      .env(CHILD_ENV, "1")
-      .output()
-      .expect("the hostile timer-driver snapshot subprocess test must start");
-    assert!(
-      output.status.success(),
-      "reentrant liveness removal must not combine timer-driver destructor panics; status={:?}\nstdout={}\nstderr={}",
-      output.status.code(),
-      String::from_utf8_lossy(&output.stdout),
-      String::from_utf8_lossy(&output.stderr)
-    );
   }
 
   #[cfg(not(target_family = "wasm"))]
   #[test]
   fn timer_driver_registry_live_result_contains_each_driver_drop() {
-    const CHILD_ENV: &str = "NAPI_RUNTIME_TEST_TIMER_DRIVER_LIVE_DROP_PANIC_CHILD";
-
-    if std::env::var_os(CHILD_ENV).is_some() {
+    if run_in_subprocess(
+      timer_driver_registry_live_result_contains_each_driver_drop,
+      "a returned live snapshot must not combine final timer-driver destructor panics",
+    ) {
       let registry = TimerDriverRegistry::default();
 
       let first_cancels = Arc::new(AtomicUsize::new(0));
@@ -36050,31 +35751,16 @@ mod tests {
           .entries
           .is_empty()
       );
-      return;
     }
-
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-      .arg("--exact")
-      .arg("async_runtime::tests::timer_driver_registry_live_result_contains_each_driver_drop")
-      .arg("--nocapture")
-      .env(CHILD_ENV, "1")
-      .output()
-      .expect("the hostile live timer-driver snapshot subprocess test must start");
-    assert!(
-      output.status.success(),
-      "a returned live snapshot must not combine final timer-driver destructor panics; status={:?}\nstdout={}\nstderr={}",
-      output.status.code(),
-      String::from_utf8_lossy(&output.stdout),
-      String::from_utf8_lossy(&output.stderr)
-    );
   }
 
   #[cfg(not(target_family = "wasm"))]
   #[test]
   fn timer_driver_registry_drop_contains_each_driver_destructor() {
-    const CHILD_ENV: &str = "NAPI_RUNTIME_TEST_TIMER_DRIVER_REGISTRY_DROP_PANIC_CHILD";
-
-    if std::env::var_os(CHILD_ENV).is_some() {
+    if run_in_subprocess(
+      timer_driver_registry_drop_contains_each_driver_destructor,
+      "registry drop must contain every driver destructor panic",
+    ) {
       let first_drops = Arc::new(AtomicUsize::new(0));
       let second_drops = Arc::new(AtomicUsize::new(0));
       let registry = TimerDriverRegistry::default();
@@ -36095,23 +35781,7 @@ mod tests {
 
       assert_eq!(first_drops.load(Ordering::SeqCst), 1);
       assert_eq!(second_drops.load(Ordering::SeqCst), 1);
-      return;
     }
-
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-      .arg("--exact")
-      .arg("async_runtime::tests::timer_driver_registry_drop_contains_each_driver_destructor")
-      .arg("--nocapture")
-      .env(CHILD_ENV, "1")
-      .output()
-      .expect("the hostile timer-driver registry drop subprocess test must start");
-    assert!(
-      output.status.success(),
-      "registry drop must contain every driver destructor panic; status={:?}\nstdout={}\nstderr={}",
-      output.status.code(),
-      String::from_utf8_lossy(&output.stdout),
-      String::from_utf8_lossy(&output.stderr)
-    );
   }
 
   #[test]
@@ -36241,9 +35911,11 @@ mod tests {
   #[cfg(not(target_family = "wasm"))]
   #[test]
   fn host_sleep_register_unwind_contains_later_unregistered_driver_drop() {
-    const CHILD_ENV: &str = "NAPI_RUNTIME_TEST_HOST_TIMER_SNAPSHOT_DROP_PANIC_CHILD";
-
-    if std::env::var_os(CHILD_ENV).is_some() {
+    if run_in_subprocess(
+      host_sleep_register_unwind_contains_later_unregistered_driver_drop,
+      "an earlier register panic must not combine with a later unregistered driver's destructor \
+       panic",
+    ) {
       let metrics = Arc::new(RuntimeMetrics::default());
       let executor = Arc::new(CurrentThreadExecutor::with_detection(metrics, false, None));
       let backend =
@@ -36300,33 +35972,16 @@ mod tests {
       );
       assert_eq!(registry.pending_len(), 0);
       assert!(!executor.host_timers.has_pending());
-      return;
     }
-
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-      .arg("--exact")
-      .arg(
-        "async_runtime::tests::host_sleep_register_unwind_contains_later_unregistered_driver_drop",
-      )
-      .arg("--nocapture")
-      .env(CHILD_ENV, "1")
-      .output()
-      .expect("the hostile host timer snapshot subprocess test must start");
-    assert!(
-      output.status.success(),
-      "an earlier register panic must not combine with a later unregistered driver's destructor panic; status={:?}\nstdout={}\nstderr={}",
-      output.status.code(),
-      String::from_utf8_lossy(&output.stdout),
-      String::from_utf8_lossy(&output.stderr)
-    );
   }
 
   #[cfg(not(target_family = "wasm"))]
   #[test]
   fn host_sleep_cancel_contains_each_callback_and_driver_drop_independently() {
-    const CHILD_ENV: &str = "NAPI_RUNTIME_TEST_HOST_TIMER_CANCEL_DROP_PANIC_CHILD";
-
-    if std::env::var_os(CHILD_ENV).is_some() {
+    if run_in_subprocess(
+      host_sleep_cancel_contains_each_callback_and_driver_drop_independently,
+      "host timer cancellation and driver destruction must not double-panic or skip later arms",
+    ) {
       let metrics = Arc::new(RuntimeMetrics::default());
       let executor = Arc::new(CurrentThreadExecutor::with_detection(metrics, false, None));
       let backend =
@@ -36365,33 +36020,16 @@ mod tests {
       );
       assert_eq!(registry.pending_len(), 0);
       assert!(!executor.host_timers.has_pending());
-      return;
     }
-
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-      .arg("--exact")
-      .arg(
-        "async_runtime::tests::host_sleep_cancel_contains_each_callback_and_driver_drop_independently",
-      )
-      .arg("--nocapture")
-      .env(CHILD_ENV, "1")
-      .output()
-      .expect("the hostile timer-driver cancellation subprocess test must start");
-    assert!(
-      output.status.success(),
-      "host timer cancellation and driver destruction must not double-panic or skip later arms; status={:?}\nstdout={}\nstderr={}",
-      output.status.code(),
-      String::from_utf8_lossy(&output.stdout),
-      String::from_utf8_lossy(&output.stderr)
-    );
   }
 
   #[cfg(not(target_family = "wasm"))]
   #[test]
   fn host_sleep_first_poll_clone_and_drop_panics_do_not_double_panic() {
-    const CHILD_ENV: &str = "NAPI_RUNTIME_TEST_HOST_TIMER_WAKER_CLONE_DROP_PANIC_CHILD";
-
-    if std::env::var_os(CHILD_ENV).is_some() {
+    if run_in_subprocess(
+      host_sleep_first_poll_clone_and_drop_panics_do_not_double_panic,
+      "host timer first-poll cleanup must not abort after clone and destructor panics",
+    ) {
       let metrics = Arc::new(RuntimeMetrics::default());
       let executor = Arc::new(CurrentThreadExecutor::with_detection(metrics, false, None));
       let backend =
@@ -36427,31 +36065,16 @@ mod tests {
       assert!(driver.registers.lock().unwrap().is_empty());
       assert_eq!(registry.pending_len(), 0);
       assert!(!executor.host_timers.has_pending());
-      return;
     }
-
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-      .arg("--exact")
-      .arg("async_runtime::tests::host_sleep_first_poll_clone_and_drop_panics_do_not_double_panic")
-      .arg("--nocapture")
-      .env(CHILD_ENV, "1")
-      .output()
-      .expect("the hostile RawWaker subprocess test must start");
-    assert!(
-      output.status.success(),
-      "host timer first-poll cleanup must not abort after clone and destructor panics; status={:?}\nstdout={}\nstderr={}",
-      output.status.code(),
-      String::from_utf8_lossy(&output.stdout),
-      String::from_utf8_lossy(&output.stderr)
-    );
   }
 
   #[cfg(not(target_family = "wasm"))]
   #[test]
   fn host_sleep_register_unwind_contains_unretained_waker_drop() {
-    const CHILD_ENV: &str = "NAPI_RUNTIME_TEST_HOST_TIMER_REGISTER_WAKER_DROP_PANIC_CHILD";
-
-    if std::env::var_os(CHILD_ENV).is_some() {
+    if run_in_subprocess(
+      host_sleep_register_unwind_contains_unretained_waker_drop,
+      "timer-driver register unwind must not double-panic through its unretained waker",
+    ) {
       let metrics = Arc::new(RuntimeMetrics::default());
       let executor = Arc::new(CurrentThreadExecutor::with_detection(metrics, false, None));
       let backend =
@@ -36498,23 +36121,7 @@ mod tests {
       );
       assert_eq!(registry.pending_len(), 0);
       assert!(!executor.host_timers.has_pending());
-      return;
     }
-
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-      .arg("--exact")
-      .arg("async_runtime::tests::host_sleep_register_unwind_contains_unretained_waker_drop")
-      .arg("--nocapture")
-      .env(CHILD_ENV, "1")
-      .output()
-      .expect("the hostile register-waker subprocess test must start");
-    assert!(
-      output.status.success(),
-      "timer-driver register unwind must not double-panic through its unretained waker; status={:?}\nstdout={}\nstderr={}",
-      output.status.code(),
-      String::from_utf8_lossy(&output.stdout),
-      String::from_utf8_lossy(&output.stderr)
-    );
   }
 
   #[test]
