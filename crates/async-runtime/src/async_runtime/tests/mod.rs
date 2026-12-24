@@ -477,10 +477,12 @@ fn assert_stopped(controller: &RuntimeController) {
   assert!(state.draining.is_none());
 }
 
+type TestHook = std::thread::LocalKey<std::cell::RefCell<Option<Box<dyn FnOnce()>>>>;
+
 /// Makes `hook` report on `reached` and then wait for `release`. Hooks are
 /// thread-local: call this on the thread that runs into the hook.
 fn pause_at(
-  hook: &'static std::thread::LocalKey<std::cell::RefCell<Option<Box<dyn FnOnce()>>>>,
+  hook: &'static TestHook,
   reached: std::sync::mpsc::Sender<()>,
   release: std::sync::mpsc::Receiver<()>,
 ) {
@@ -509,7 +511,7 @@ impl ScheduleRunnable for MultiThreadExecutor {
 }
 
 /// A task whose wakes schedule it on `executor`; the caller schedules it first.
-fn task_on<E, F>(executor: &Arc<E>, future: F) -> (Runnable, Task<F::Output>)
+fn task_on<E, F>(executor: &Arc<E>, future: F) -> (Runnable, async_task::Task<F::Output>)
 where
   E: ScheduleRunnable,
   F: Future + Send + 'static,
@@ -521,7 +523,7 @@ where
   })
 }
 
-fn spawn_on<E, F>(executor: &Arc<E>, future: F) -> Task<F::Output>
+fn spawn_on<E, F>(executor: &Arc<E>, future: F) -> async_task::Task<F::Output>
 where
   E: ScheduleRunnable,
   F: Future + Send + 'static,

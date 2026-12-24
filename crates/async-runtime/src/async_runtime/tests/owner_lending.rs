@@ -1729,8 +1729,7 @@ fn multi_thread_rd2_long_lived_blocking_consumer_does_not_starve_async_producers
     });
     started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
     schedule_pool_workload(&executor, &tx, PRODUCER_COUNT);
-    let sum = futures::executor::block_on(handle).unwrap();
-    sum
+    futures::executor::block_on(handle).unwrap()
   })
   .expect("a saturated blocking lane starved the async producers that feed it");
   assert_eq!(sum, expected_sum);
