@@ -15,17 +15,29 @@ import {
 
 export const createWasiBrowserBinding = (
   wasiFilename: string,
-  initialMemory = 4000,
-  maximumMemory = 65536,
-  fs = false,
-  asyncInit = false,
-  buffer = false,
-  errorEvent = false,
-  threads = true,
-  // `platformArchABI` of the flavor this loader belongs to. Defaults from
-  // `threads` so callers that predate the parameter keep their identity.
-  platformArchABI = threads ? 'wasm32-wasi' : 'wasm32-wasip1',
-  asyncRuntime = false,
+  {
+    initialMemory = 4000,
+    maximumMemory = 65536,
+    fs = false,
+    asyncInit = false,
+    buffer = false,
+    errorEvent = false,
+    threads = true,
+    // `platformArchABI` of the flavor this loader belongs to. Defaults from
+    // `threads` so callers that predate the parameter keep their identity.
+    platformArchABI = threads ? 'wasm32-wasi' : 'wasm32-wasip1',
+    asyncRuntime = false,
+  }: {
+    initialMemory?: number
+    maximumMemory?: number
+    fs?: boolean
+    asyncInit?: boolean
+    buffer?: boolean
+    errorEvent?: boolean
+    threads?: boolean
+    platformArchABI?: string
+    asyncRuntime?: boolean
+  } = {},
 ) => {
   // Threaded builds always get a pre-created worker pool (see
   // `reuseWorkerOption` below), and pool pre-creation is asynchronous, so

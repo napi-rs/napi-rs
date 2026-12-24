@@ -25,17 +25,25 @@ import {
 
 export const createWasiDeferredBrowserBinding = (
   wasiFilename: string,
-  // Fed by `napi.wasm.threadlessInitialMemory ?? napi.wasm.initialMemory`.
-  // 64 MiB leaves headroom for JS/runtime state under workerd's 128 MiB
-  // isolate limit. The regular Node/browser loaders retain their historical
-  // 4,000-page default.
-  initialMemory = 1024,
-  maximumMemory = 65536,
-  buffer = false,
-  // Deferred loaders are only emitted for non-threaded flavors, so the
-  // default matches the only flavor `napi build` generates one for.
-  platformArchABI = 'wasm32-wasip1',
-  asyncRuntime = false,
+  {
+    // Fed by `napi.wasm.threadlessInitialMemory ?? napi.wasm.initialMemory`.
+    // 64 MiB leaves headroom for JS/runtime state under workerd's 128 MiB
+    // isolate limit. The regular Node/browser loaders retain their historical
+    // 4,000-page default.
+    initialMemory = 1024,
+    maximumMemory = 65536,
+    buffer = false,
+    // Deferred loaders are only emitted for non-threaded flavors, so the
+    // default matches the only flavor `napi build` generates one for.
+    platformArchABI = 'wasm32-wasip1',
+    asyncRuntime = false,
+  }: {
+    initialMemory?: number
+    maximumMemory?: number
+    buffer?: boolean
+    platformArchABI?: string
+    asyncRuntime?: boolean
+  } = {},
 ) => {
   const bufferImport = buffer ? `import { Buffer } from 'buffer'` : ''
   const asyncRuntimeImport = asyncRuntime ? ASYNC_RUNTIME_DEFERRED_IMPORT : ''

@@ -20,14 +20,10 @@ test('WASI loaders self-identify their flavor', (t) => {
     ),
   )
   t.true(
-    createWasiBinding(
-      'test',
-      '@scope/test',
-      4000,
-      65536,
-      false,
-      'wasm32-wasip1',
-    ).includes("const __napiBindingTarget = 'wasm32-wasip1'"),
+    createWasiBinding('test', '@scope/test', {
+      threads: false,
+      platformArchABI: 'wasm32-wasip1',
+    }).includes("const __napiBindingTarget = 'wasm32-wasip1'"),
   )
   t.true(
     createWasiBrowserBinding('test').includes(
@@ -35,16 +31,9 @@ test('WASI loaders self-identify their flavor', (t) => {
     ),
   )
   t.true(
-    createWasiBrowserBinding(
-      'test',
-      4000,
-      65536,
-      false,
-      false,
-      false,
-      false,
-      false,
-    ).includes("export const __napiBindingTarget = 'wasm32-wasip1'"),
+    createWasiBrowserBinding('test', { threads: false }).includes(
+      "export const __napiBindingTarget = 'wasm32-wasip1'",
+    ),
   )
   t.true(
     createWasiDeferredBrowserBinding('test').includes(
@@ -182,16 +171,7 @@ const HOST_INSTALL_ORDER_CASES = [
   {
     name: 'wasi node cjs',
     build: (asyncRuntime: boolean) =>
-      createWasiBinding(
-        'test',
-        '@scope/test',
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        asyncRuntime,
-      ),
+      createWasiBinding('test', '@scope/test', { asyncRuntime }),
     stamp: WASI_CJS_STAMP_LINE,
     hostInstall: '__installCurrentThreadHosts(',
     endOfGuard: WASI_EXIT_LISTENER_CALL,
@@ -199,18 +179,7 @@ const HOST_INSTALL_ORDER_CASES = [
   {
     name: 'wasi browser esm',
     build: (asyncRuntime: boolean) =>
-      createWasiBrowserBinding(
-        'test',
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        asyncRuntime,
-      ),
+      createWasiBrowserBinding('test', { asyncRuntime }),
     stamp: WASI_STAMP_CALL,
     hostInstall: '__installCurrentThreadHosts(',
     endOfGuard: '\n} catch (error) {',
@@ -218,14 +187,7 @@ const HOST_INSTALL_ORDER_CASES = [
   {
     name: 'wasi deferred esm',
     build: (asyncRuntime: boolean) =>
-      createWasiDeferredBrowserBinding(
-        'test',
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        asyncRuntime,
-      ),
+      createWasiDeferredBrowserBinding('test', { asyncRuntime }),
     stamp: WASI_STAMP_CALL,
     hostInstall: '__registerWorkerdCurrentThreadTaskHost(',
     endOfGuard: "__lifecycleState === 'pending'",

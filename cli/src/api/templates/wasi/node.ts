@@ -23,15 +23,24 @@ import { WASI_ROLLBACK_REGISTRY_SYMBOL } from './symbols.js'
 export const createWasiBinding = (
   wasmFileName: string,
   packageName: string,
-  initialMemory = 4000,
-  maximumMemory = 65536,
-  threads = true,
-  // `platformArchABI` of the flavor this loader belongs to; the fallback
-  // package (`<packageName>-<platformArchABI>`) must ship the same flavor's
-  // wasm artifact.
-  platformArchABI = 'wasm32-wasi',
-  packageWasmFileName = wasmFileName,
-  asyncRuntime = false,
+  {
+    initialMemory = 4000,
+    maximumMemory = 65536,
+    threads = true,
+    // `platformArchABI` of the flavor this loader belongs to; the fallback
+    // package (`<packageName>-<platformArchABI>`) must ship the same flavor's
+    // wasm artifact.
+    platformArchABI = 'wasm32-wasi',
+    packageWasmFileName = wasmFileName,
+    asyncRuntime = false,
+  }: {
+    initialMemory?: number
+    maximumMemory?: number
+    threads?: boolean
+    platformArchABI?: string
+    packageWasmFileName?: string
+    asyncRuntime?: boolean
+  } = {},
 ) => {
   const asyncRuntimeImport = asyncRuntime
     ? `const {

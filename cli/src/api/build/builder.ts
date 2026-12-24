@@ -1686,34 +1686,31 @@ export class Builder {
         this.config.binaryName,
         idents,
       ) +
-        createWasiBinding(
-          name,
-          this.config.packageName,
+        createWasiBinding(name, this.config.packageName, {
           initialMemory,
           maximumMemory,
-          hasThreads,
-          wasiTarget.platformArchABI,
-          `${this.config.binaryName}.${wasiTarget.platformArchABI}`,
+          threads: hasThreads,
+          platformArchABI: wasiTarget.platformArchABI,
+          packageWasmFileName: `${this.config.binaryName}.${wasiTarget.platformArchABI}`,
           asyncRuntime,
-        ) +
+        }) +
         exportsCode +
         '\n',
       'utf8',
     )
     await writeFileAtomic(
       browserBindingPath,
-      createWasiBrowserBinding(
-        name,
+      createWasiBrowserBinding(name, {
         initialMemory,
         maximumMemory,
-        this.config.wasm?.browser?.fs,
-        this.config.wasm?.browser?.asyncInit,
-        this.config.wasm?.browser?.buffer,
-        this.config.wasm?.browser?.errorEvent,
-        hasThreads,
-        wasiTarget.platformArchABI,
+        fs: this.config.wasm?.browser?.fs,
+        asyncInit: this.config.wasm?.browser?.asyncInit,
+        buffer: this.config.wasm?.browser?.buffer,
+        errorEvent: this.config.wasm?.browser?.errorEvent,
+        threads: hasThreads,
+        platformArchABI: wasiTarget.platformArchABI,
         asyncRuntime,
-      ) +
+      }) +
         `export default __napiModule.exports\n` +
         idents
           .map(
@@ -1802,14 +1799,13 @@ export = binding
       )
       await writeFileAtomic(
         deferredBindingPath,
-        createWasiDeferredBrowserBinding(
-          name,
+        createWasiDeferredBrowserBinding(name, {
           initialMemory,
           maximumMemory,
-          this.config.wasm?.browser?.buffer,
-          wasiTarget.platformArchABI,
+          buffer: this.config.wasm?.browser?.buffer,
+          platformArchABI: wasiTarget.platformArchABI,
           asyncRuntime,
-        ),
+        }),
         'utf8',
       )
       await writeFileAtomic(

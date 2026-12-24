@@ -18,7 +18,7 @@ const wasiLoaderCases: Array<{ name: string; code: string }> = [
   { name: 'node cjs', code: createWasiBinding('test', '@scope/test') },
   {
     name: 'node cjs threadless',
-    code: createWasiBinding('test', '@scope/test', 4000, 65536, false),
+    code: createWasiBinding('test', '@scope/test', { threads: false }),
   },
   { name: 'browser esm', code: createWasiBrowserBinding('test') },
   { name: 'deferred/workerd', code: createWasiDeferredBrowserBinding('test') },
@@ -176,20 +176,11 @@ test('the node loader keeps its pool workers unreferenced for life', (t) => {
 for (const { name, code } of [
   {
     name: 'node cjs threadless',
-    code: createWasiBinding('test', '@scope/test', 4000, 65536, false),
+    code: createWasiBinding('test', '@scope/test', { threads: false }),
   },
   {
     name: 'browser esm threadless',
-    code: createWasiBrowserBinding(
-      'test',
-      4000,
-      65536,
-      false,
-      false,
-      false,
-      false,
-      false,
-    ),
+    code: createWasiBrowserBinding('test', { threads: false }),
   },
   { name: 'deferred/workerd', code: createWasiDeferredBrowserBinding('test') },
 ]) {
@@ -731,7 +722,7 @@ const wrappedContextCreationCases: Array<{
   },
   {
     name: 'node cjs threadless',
-    code: createWasiBinding('test', '@scope/test', 4000, 65536, false),
+    code: createWasiBinding('test', '@scope/test', { threads: false }),
     prepare: '__prepareWasmEnvCleanup',
     guard: preparingBarrierGuards.shared,
   },
@@ -744,16 +735,7 @@ const wrappedContextCreationCases: Array<{
   },
   {
     name: 'browser esm threadless',
-    code: createWasiBrowserBinding(
-      'test',
-      4000,
-      65536,
-      false,
-      false,
-      false,
-      false,
-      false,
-    ),
+    code: createWasiBrowserBinding('test', { threads: false }),
     prepare: '__prepareWasmEnvCleanup',
     guard: preparingBarrierGuards.shared,
   },

@@ -594,16 +594,10 @@ return __disposeWasiBindingAfterThreadCrash
 // reach: its unregister calls enter wasm. A dispose() that rejected after a
 // crash left the process alive until the longest sleep ended. The threaded
 // asyncRuntime loader now clears those timeouts itself on every crash path.
-const threadedAsyncRuntimeCode = createWasiBinding(
-  'test',
-  '@scope/test',
-  4000,
-  65536,
-  true,
-  'wasm32-wasi',
-  'test',
-  true,
-)
+const threadedAsyncRuntimeCode = createWasiBinding('test', '@scope/test', {
+  threads: true,
+  asyncRuntime: true,
+})
 
 test('node WASI crash paths release the CurrentThread host timers', async (t) => {
   const code = threadedAsyncRuntimeCode
@@ -796,20 +790,15 @@ return {
   for (const [label, code] of [
     [
       'node cjs threadless',
-      createWasiBinding('test', '@scope/test', 4000, 65536, false),
+      createWasiBinding('test', '@scope/test', { threads: false }),
     ],
     [
       'node cjs threadless + asyncRuntime',
-      createWasiBinding(
-        'test',
-        '@scope/test',
-        4000,
-        65536,
-        false,
-        'wasm32-wasip1',
-        'test',
-        true,
-      ),
+      createWasiBinding('test', '@scope/test', {
+        threads: false,
+        platformArchABI: 'wasm32-wasip1',
+        asyncRuntime: true,
+      }),
     ],
   ] as const) {
     t.false(code.includes('__wasiSetImmediate'), label)
@@ -1639,23 +1628,12 @@ test('node WASI crash error takes its cause from the worker error listener', asy
 
 test('WASI loaders without the crash latch keep their disposal polls unchanged', (t) => {
   const loaders = {
-    'threadless node': createWasiBinding(
-      'test',
-      '@scope/test',
-      4000,
-      65536,
-      false,
-    ),
-    'threadless browser': createWasiBrowserBinding(
-      'test-wasi',
-      4000,
-      65536,
-      false,
-      false,
-      false,
-      false,
-      false,
-    ),
+    'threadless node': createWasiBinding('test', '@scope/test', {
+      threads: false,
+    }),
+    'threadless browser': createWasiBrowserBinding('test-wasi', {
+      threads: false,
+    }),
   }
   for (const [label, code] of Object.entries(loaders)) {
     t.false(code.includes('__abortWasiDisposalIfThreadCrashed'), label)
@@ -1736,7 +1714,7 @@ test('node WASI loader shares the crash flag with its pool workers', (t) => {
 // The threadless flavor has no pool workers and must not reference the latch:
 // a name the exit listener cannot resolve would throw on every process exit.
 test('threadless node WASI loader keeps its exit teardown unconditional', (t) => {
-  const code = createWasiBinding('test', '@scope/test', 4000, 65536, false)
+  const code = createWasiBinding('test', '@scope/test', { threads: false })
   t.false(code.includes('__hasWasiThreadCrashed'))
   t.false(code.includes('__wasiThreadCrash'))
   t.false(code.includes('SharedArrayBuffer'))
@@ -1753,16 +1731,7 @@ test('threadless node WASI loader keeps its exit teardown unconditional', (t) =>
 // Threaded browser loader has the full crash latch; threadless browser loader
 // stays completely free of SharedArrayBuffer, Worker, and crash-latch identifiers.
 test('browser WASI loader crash latch is present only when threads=true', (t) => {
-  const threaded = createWasiBrowserBinding(
-    'test-wasi',
-    4000,
-    65536,
-    false,
-    false,
-    false,
-    false,
-    true,
-  )
+  const threaded = createWasiBrowserBinding('test-wasi', { threads: true })
   t.true(threaded.includes('__hasWasiThreadCrashed'))
   t.true(threaded.includes('__disposeWasiBindingAfterThreadCrash'))
   t.true(threaded.includes('__wasiSetImmediate'))
@@ -1776,16 +1745,7 @@ test('browser WASI loader crash latch is present only when threads=true', (t) =>
     'browser __wasiSetImmediate must never call bare setImmediate',
   )
 
-  const threadless = createWasiBrowserBinding(
-    'test-wasi',
-    4000,
-    65536,
-    false,
-    false,
-    false,
-    false,
-    false,
-  )
+  const threadless = createWasiBrowserBinding('test-wasi', { threads: false })
   t.false(threadless.includes('__hasWasiThreadCrashed'))
   t.false(threadless.includes('__disposeWasiBindingAfterThreadCrash'))
   t.false(threadless.includes('__wasiThreadCrash'))
@@ -1796,18 +1756,10 @@ test('browser WASI loader crash latch is present only when threads=true', (t) =>
 })
 
 test('threaded browser WASI loader supports crash-latch disposal, rollback, macrotask __wasiSetImmediate, timer release, and crash report round-trip', async (t) => {
-  const code = createWasiBrowserBinding(
-    'test-wasi',
-    4000,
-    65536,
-    false,
-    false,
-    false,
-    false,
-    true,
-    'wasm32-wasi',
-    true,
-  )
+  const code = createWasiBrowserBinding('test-wasi', {
+    threads: true,
+    asyncRuntime: true,
+  })
   assertValidJS(t, code, 'threaded browser + asyncRuntime')
 
   // 1. In-flight disposal crash abort during async-work drain

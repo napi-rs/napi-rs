@@ -30,57 +30,34 @@ export const asyncRuntimeLoaderCases: Array<{
 }> = [
   {
     name: 'node cjs',
-    code: createWasiBinding(
-      'test',
-      '@scope/test',
-      4000,
-      65536,
-      true,
-      'wasm32-wasi',
-      'test',
-      true,
-    ),
+    code: createWasiBinding('test', '@scope/test', {
+      threads: true,
+      asyncRuntime: true,
+    }),
     install: "require('@napi-rs/async-runtime')",
   },
   {
     name: 'node cjs threadless',
-    code: createWasiBinding(
-      'test',
-      '@scope/test',
-      4000,
-      65536,
-      false,
-      'wasm32-wasip1',
-      'test',
-      true,
-    ),
+    code: createWasiBinding('test', '@scope/test', {
+      threads: false,
+      platformArchABI: 'wasm32-wasip1',
+      asyncRuntime: true,
+    }),
     install: "require('@napi-rs/async-runtime')",
   },
   {
     name: 'browser esm',
-    code: createWasiBrowserBinding(
-      'test',
-      4000,
-      65536,
-      false,
-      false,
-      false,
-      false,
-      true,
-      'wasm32-wasi',
-      true,
-    ),
+    code: createWasiBrowserBinding('test', {
+      threads: true,
+      asyncRuntime: true,
+    }),
     install: "from '@napi-rs/async-runtime'",
   },
 ]
 
 export const asyncRuntimeDeferredCode = createWasiDeferredBrowserBinding(
   'test',
-  1024,
-  65536,
-  false,
-  'wasm32-wasip1',
-  true,
+  { asyncRuntime: true },
 )
 
 export const WASI_STAMP_CALL =

@@ -438,16 +438,7 @@ test('browser WASI worker writes crash report and raises loader + addon crash fl
 // the full error to the shared report in `beforeReportError`, so a message-only
 // Error from the event must not become the crash error's cause.
 test('browser WASI loader keeps the worker report over a message-only error event', (t) => {
-  const code = createWasiBrowserBinding(
-    'test-wasi',
-    4000,
-    65536,
-    false,
-    false,
-    false,
-    false,
-    true,
-  )
+  const code = createWasiBrowserBinding('test-wasi', { threads: true })
   const latchStart = code.indexOf('const __wasiThreadCrashFlag = ')
   const latchState = code.slice(
     latchStart,

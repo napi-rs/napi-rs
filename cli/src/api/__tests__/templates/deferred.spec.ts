@@ -52,20 +52,20 @@ test('deferred loader is syntactically valid in both host modes', (t) => {
   assertValidJS(t, createWasiDeferredBrowserBinding('test'), 'deferred')
   assertValidJS(
     t,
-    createWasiDeferredBrowserBinding(
-      'test',
-      1027,
-      65536,
-      true,
-      'wasm32-wasip1',
-      true,
-    ),
+    createWasiDeferredBrowserBinding('test', {
+      initialMemory: 1027,
+      buffer: true,
+      asyncRuntime: true,
+    }),
     'deferred + hosts',
   )
 })
 
 test('deferred loader publishes the memory floor it was configured with', (t) => {
-  const code = createWasiDeferredBrowserBinding('test', 1027, 40000)
+  const code = createWasiDeferredBrowserBinding('test', {
+    initialMemory: 1027,
+    maximumMemory: 40000,
+  })
   t.true(code.includes('export const WASM_MEMORY = Object.freeze({'))
   t.true(code.includes('initialPages: 1027'))
   t.true(code.includes('maximumPages: 40000'))
@@ -184,14 +184,7 @@ test('deferred loader keeps the singleton on the loader-owned memory', (t) => {
 })
 
 test('deferred loader pulls its hosts from the isolate-safe subpath', (t) => {
-  const code = createWasiDeferredBrowserBinding(
-    'test',
-    1024,
-    65536,
-    false,
-    'wasm32-wasip1',
-    true,
-  )
+  const code = createWasiDeferredBrowserBinding('test', { asyncRuntime: true })
   // The barrel (`index.cjs`) also requires `current-thread-hosts.cjs`, the
   // Node-lane relay a worker bundle never runs and CJS cannot tree-shake.
   t.true(code.includes("} from '@napi-rs/async-runtime/workerd'"))

@@ -171,18 +171,13 @@ return {
 }
 
 const threadedNodeLoader = () =>
-  createWasiBinding('test', '@scope/test', 4000, 65536, true, 'wasm32-wasi')
+  createWasiBinding('test', '@scope/test', { threads: true })
 const threadedAsyncRuntimeNodeLoader = () =>
-  createWasiBinding(
-    'test',
-    '@scope/test',
-    4000,
-    65536,
-    true,
-    'wasm32-wasi',
-    'test.wasm32-wasi',
-    true,
-  )
+  createWasiBinding('test', '@scope/test', {
+    threads: true,
+    packageWasmFileName: 'test.wasm32-wasi',
+    asyncRuntime: true,
+  })
 
 const ids = (workers: PoolWorkerStub[] | Set<PoolWorkerStub>) =>
   [...workers].map((worker) => worker.id)
@@ -581,16 +576,12 @@ try {
   }
 
   const threadless = [false, true].map((asyncRuntime) =>
-    createWasiBinding(
-      'test',
-      '@scope/test',
-      4000,
-      65536,
-      false,
-      'wasm32-wasip1',
-      'test.wasm32-wasip1',
+    createWasiBinding('test', '@scope/test', {
+      threads: false,
+      platformArchABI: 'wasm32-wasip1',
+      packageWasmFileName: 'test.wasm32-wasip1',
       asyncRuntime,
-    ),
+    }),
   )
   for (const code of threadless) {
     assertValidJS(t, code, 'threadless node')
@@ -599,18 +590,7 @@ try {
     ...threadless,
     ...[false, true].flatMap((threads) =>
       [false, true].map((asyncRuntime) =>
-        createWasiBrowserBinding(
-          'test',
-          4000,
-          65536,
-          false,
-          false,
-          false,
-          false,
-          threads,
-          undefined,
-          asyncRuntime,
-        ),
+        createWasiBrowserBinding('test', { threads, asyncRuntime }),
       ),
     ),
     createWasiDeferredBrowserBinding('test'),
