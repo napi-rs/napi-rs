@@ -215,7 +215,7 @@ where
         }
       }
       #[cfg(not(all(
-        feature = "experimental",
+        feature = "napi10",
         feature = "node_version_detect",
         feature = "dyn-symbols"
       )))]
