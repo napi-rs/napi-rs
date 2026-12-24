@@ -1,45 +1,114 @@
 #[cfg(napi_runtime_os_threads)]
 use super::*;
 
+/// Declares one-shot, thread-local test hooks: a test stores a callback in the
+/// slot, and the production seam consumes it through the runner.
+macro_rules! test_hooks {
+  ($($run:ident => $slot:ident;)*) => {$(
+    thread_local! {
+      pub(super) static $slot: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn $run() {
+      // Taken first: the slot must not stay borrowed while the hook runs.
+      if let Some(hook) = $slot.with(|slot| slot.borrow_mut().take()) {
+        hook();
+      }
+    }
+  )*};
+}
+
+#[cfg(napi_runtime_os_threads)]
+test_hooks! {
+  run_dependency_claim_test_hook => DEPENDENCY_CLAIM_TEST_HOOK;
+  run_current_thread_dispatch_claim_test_hook => CURRENT_THREAD_DISPATCH_CLAIM_TEST_HOOK;
+  run_current_thread_dispatch_publication_blocked_test_hook => CURRENT_THREAD_DISPATCH_PUBLICATION_BLOCKED_TEST_HOOK;
+  run_current_thread_dispatch_recovery_test_hook => CURRENT_THREAD_DISPATCH_RECOVERY_TEST_HOOK;
+  run_current_thread_failed_publication_retired_test_hook => CURRENT_THREAD_FAILED_PUBLICATION_RETIRED_TEST_HOOK;
+  run_current_thread_dispatch_call_test_hook => CURRENT_THREAD_DISPATCH_CALL_TEST_HOOK;
+  run_current_thread_dispatch_returned_test_hook => CURRENT_THREAD_DISPATCH_RETURNED_TEST_HOOK;
+  run_current_thread_blocking_claim_test_hook => CURRENT_THREAD_BLOCKING_CLAIM_TEST_HOOK;
+  run_current_thread_runnable_claim_test_hook => CURRENT_THREAD_RUNNABLE_CLAIM_TEST_HOOK;
+  run_multi_thread_work_claimed_test_hook => MULTI_THREAD_WORK_CLAIMED_TEST_HOOK;
+  run_multi_thread_work_started_test_hook => MULTI_THREAD_WORK_STARTED_TEST_HOOK;
+  run_dependency_predicate_test_hook => DEPENDENCY_PREDICATE_TEST_HOOK;
+  run_before_owned_blocking_queue_claim_test_hook => BEFORE_OWNED_BLOCKING_QUEUE_CLAIM_TEST_HOOK;
+
+  // Test-only injection seam for the deadline-expiry race: fired on the driver
+  // thread immediately after
+  // `park_with_deadline` reports `Expired`, while the parker is STILL
+  // REGISTERED in `parked_drivers` and before the expiry decision runs -- the
+  // exact window in which a racing `wake_one` can pop the parker, store its
+  // permit and report the wake as delivered. Lets a test interleave that race
+  // deterministically instead of wall-clock lottery.
+  run_deadline_expiry_test_hook => DEADLINE_EXPIRY_TEST_HOOK;
+
+  // Second test-only injection seam for the enqueue/verdict race: fired AFTER
+  // the expiry decision's permit and queued-work re-checks both came up
+  // empty (parker already deregistered) and BEFORE the final fingerprint
+  // verdict -- the window in which an enqueue is invisible to every earlier
+  // re-check and only its ENQUEUE counter in the fingerprint can prevent a
+  // false BlockOnDeadlock.
+  run_deadline_verdict_test_hook => DEADLINE_VERDICT_TEST_HOOK;
+
+  // Final test-only injection seam: fired after every permit/queue/fingerprint/
+  // timer check from the legacy verdict and immediately before the synchronized
+  // admission gate closes. A separate OS thread can complete a publication here
+  // to prove the final verdict recheck has a real cross-thread ordering edge.
+  run_deadline_final_verdict_test_hook => DEADLINE_FINAL_VERDICT_TEST_HOOK;
+
+  // Fired after the synchronized verdict gate has closed and before the verdict
+  // takes the stop-publication mutex for its final rechecks. A test can pause
+  // here while shutdown publishes generation stop and its abort wake reaches the
+  // closed admission gate.
+  run_deadline_gated_verdict_test_hook => DEADLINE_GATED_VERDICT_TEST_HOOK;
+
+  // Fired after the final verdict has acquired the stop-publication mutex. A
+  // shutdown test can retain that guard while another thread reaches the
+  // lifecycle -> stop-publication lock edge.
+  run_deadline_synchronized_stop_test_hook => DEADLINE_SYNCHRONIZED_STOP_TEST_HOOK;
+
+  // Fired immediately before a test thread takes the stop-publication mutex.
+  // Installed only on the shutdown thread, this proves the controller still
+  // holds the lifecycle in Running while waiting for a verdict-owned guard.
+  run_before_generation_stop_publication_lock_test_hook => BEFORE_GENERATION_STOP_PUBLICATION_LOCK_TEST_HOOK;
+
+  // Fired on an admission thread after it observes a closed verdict gate. The
+  // hook is thread-local so a shutdown test can prove that an abort wake reached
+  // this exact wait without affecting unrelated scheduler threads.
+  run_deadlock_closed_gate_admission_test_hook => DEADLOCK_CLOSED_GATE_ADMISSION_TEST_HOOK;
+
+  // Timer registration enters the shared verdict admission before this seam.
+  // Tests can pause there to prove the timer remains an announced publication
+  // until its heap entry becomes visible.
+  run_timer_registration_admission_test_hook => TIMER_REGISTRATION_ADMISSION_TEST_HOOK;
+
+  run_owner_handoff_selected_test_hook => OWNER_HANDOFF_SELECTED_TEST_HOOK;
+}
+
+test_hooks! {
+  run_runtime_metrics_high_water_test_hook => RUNTIME_METRICS_HIGH_WATER_TEST_HOOK;
+  run_before_runtime_submission_lock_test_hook => BEFORE_RUNTIME_SUBMISSION_LOCK_TEST_HOOK;
+  run_after_async_work_registration_test_hook => AFTER_ASYNC_WORK_REGISTRATION_TEST_HOOK;
+  run_after_blocking_work_registration_test_hook => AFTER_BLOCKING_WORK_REGISTRATION_TEST_HOOK;
+  run_after_current_thread_host_admission_test_hook => AFTER_CURRENT_THREAD_HOST_ADMISSION_TEST_HOOK;
+  run_before_initial_start_wait_test_hook => BEFORE_INITIAL_START_WAIT_TEST_HOOK;
+  run_after_generation_stop_publication_test_hook => AFTER_GENERATION_STOP_PUBLICATION_TEST_HOOK;
+
+  // Runs on the thread that TOOK the outstanding phase 1, after the handoff is
+  // out of the state and before it waits: anything a test starts from here
+  // provably arrives at the handshake second.
+  run_after_shutdown_drain_taken_test_hook => AFTER_SHUTDOWN_DRAIN_TAKEN_TEST_HOOK;
+
+  // Runs inside the single-call `shutdown`, in the window between its two
+  // halves where it holds no lock: this is exactly where a racing `start` can
+  // land and drop the handoff phase 1 parked.
+  run_between_shutdown_phases_test_hook => BETWEEN_SHUTDOWN_PHASES_TEST_HOOK;
+}
+
 #[cfg(napi_runtime_os_threads)]
 thread_local! {
-  pub(super) static DEPENDENCY_CLAIM_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-    const { std::cell::RefCell::new(None) };
-  pub(super) static CURRENT_THREAD_DISPATCH_CLAIM_TEST_HOOK:
-    std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-      const { std::cell::RefCell::new(None) };
-  pub(super) static CURRENT_THREAD_DISPATCH_PUBLICATION_BLOCKED_TEST_HOOK:
-    std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-      const { std::cell::RefCell::new(None) };
-  pub(super) static CURRENT_THREAD_DISPATCH_RECOVERY_TEST_HOOK:
-    std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-      const { std::cell::RefCell::new(None) };
-  pub(super) static CURRENT_THREAD_FAILED_PUBLICATION_RETIRED_TEST_HOOK:
-    std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-      const { std::cell::RefCell::new(None) };
-  pub(super) static CURRENT_THREAD_DISPATCH_CALL_TEST_HOOK:
-    std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-      const { std::cell::RefCell::new(None) };
-  pub(super) static CURRENT_THREAD_DISPATCH_RETURNED_TEST_HOOK:
-    std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-      const { std::cell::RefCell::new(None) };
-  pub(super) static CURRENT_THREAD_BLOCKING_CLAIM_TEST_HOOK:
-    std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-      const { std::cell::RefCell::new(None) };
-  pub(super) static CURRENT_THREAD_RUNNABLE_CLAIM_TEST_HOOK:
-    std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-      const { std::cell::RefCell::new(None) };
-  pub(super) static MULTI_THREAD_WORK_CLAIMED_TEST_HOOK:
-    std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-      const { std::cell::RefCell::new(None) };
-  pub(super) static MULTI_THREAD_WORK_STARTED_TEST_HOOK:
-    std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-      const { std::cell::RefCell::new(None) };
-  pub(super) static DEPENDENCY_PREDICATE_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-    const { std::cell::RefCell::new(None) };
-  pub(super) static BEFORE_OWNED_BLOCKING_QUEUE_CLAIM_TEST_HOOK:
-    std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-      const { std::cell::RefCell::new(None) };
   pub(super) static WORKER_TLS_DROP_PROBE: std::cell::RefCell<Option<WorkerTlsDropProbe>> =
     const { std::cell::RefCell::new(None) };
 }
@@ -130,214 +199,6 @@ pub(super) fn platform_runs_thread_local_destructors() -> bool {
   ran.load(Ordering::SeqCst) == 1
 }
 
-#[cfg(napi_runtime_os_threads)]
-pub(super) fn run_dependency_claim_test_hook() {
-  if let Some(hook) = DEPENDENCY_CLAIM_TEST_HOOK.with(|slot| slot.borrow_mut().take()) {
-    hook();
-  }
-}
-
-#[cfg(napi_runtime_os_threads)]
-pub(super) fn run_current_thread_dispatch_claim_test_hook() {
-  if let Some(hook) = CURRENT_THREAD_DISPATCH_CLAIM_TEST_HOOK.with(|slot| slot.borrow_mut().take())
-  {
-    hook();
-  }
-}
-
-#[cfg(napi_runtime_os_threads)]
-pub(super) fn run_current_thread_dispatch_publication_blocked_test_hook() {
-  if let Some(hook) =
-    CURRENT_THREAD_DISPATCH_PUBLICATION_BLOCKED_TEST_HOOK.with(|slot| slot.borrow_mut().take())
-  {
-    hook();
-  }
-}
-
-#[cfg(napi_runtime_os_threads)]
-pub(super) fn run_current_thread_dispatch_recovery_test_hook() {
-  if let Some(hook) =
-    CURRENT_THREAD_DISPATCH_RECOVERY_TEST_HOOK.with(|slot| slot.borrow_mut().take())
-  {
-    hook();
-  }
-}
-
-#[cfg(napi_runtime_os_threads)]
-pub(super) fn run_current_thread_failed_publication_retired_test_hook() {
-  if let Some(hook) =
-    CURRENT_THREAD_FAILED_PUBLICATION_RETIRED_TEST_HOOK.with(|slot| slot.borrow_mut().take())
-  {
-    hook();
-  }
-}
-
-#[cfg(napi_runtime_os_threads)]
-pub(super) fn run_current_thread_dispatch_call_test_hook() {
-  if let Some(hook) = CURRENT_THREAD_DISPATCH_CALL_TEST_HOOK.with(|slot| slot.borrow_mut().take()) {
-    hook();
-  }
-}
-
-#[cfg(napi_runtime_os_threads)]
-pub(super) fn run_current_thread_dispatch_returned_test_hook() {
-  if let Some(hook) =
-    CURRENT_THREAD_DISPATCH_RETURNED_TEST_HOOK.with(|slot| slot.borrow_mut().take())
-  {
-    hook();
-  }
-}
-
-#[cfg(napi_runtime_os_threads)]
-pub(super) fn run_current_thread_blocking_claim_test_hook() {
-  if let Some(hook) = CURRENT_THREAD_BLOCKING_CLAIM_TEST_HOOK.with(|slot| slot.borrow_mut().take())
-  {
-    hook();
-  }
-}
-
-#[cfg(napi_runtime_os_threads)]
-pub(super) fn run_current_thread_runnable_claim_test_hook() {
-  if let Some(hook) = CURRENT_THREAD_RUNNABLE_CLAIM_TEST_HOOK.with(|slot| slot.borrow_mut().take())
-  {
-    hook();
-  }
-}
-
-#[cfg(napi_runtime_os_threads)]
-pub(super) fn run_multi_thread_work_claimed_test_hook() {
-  if let Some(hook) = MULTI_THREAD_WORK_CLAIMED_TEST_HOOK.with(|slot| slot.borrow_mut().take()) {
-    hook();
-  }
-}
-
-#[cfg(napi_runtime_os_threads)]
-pub(super) fn run_multi_thread_work_started_test_hook() {
-  if let Some(hook) = MULTI_THREAD_WORK_STARTED_TEST_HOOK.with(|slot| slot.borrow_mut().take()) {
-    hook();
-  }
-}
-
-#[cfg(napi_runtime_os_threads)]
-pub(super) fn run_dependency_predicate_test_hook() {
-  if let Some(hook) = DEPENDENCY_PREDICATE_TEST_HOOK.with(|slot| slot.borrow_mut().take()) {
-    hook();
-  }
-}
-
-#[cfg(napi_runtime_os_threads)]
-pub(super) fn run_before_owned_blocking_queue_claim_test_hook() {
-  if let Some(hook) =
-    BEFORE_OWNED_BLOCKING_QUEUE_CLAIM_TEST_HOOK.with(|slot| slot.borrow_mut().take())
-  {
-    hook();
-  }
-}
-
-thread_local! {
-  pub(super) static RUNTIME_METRICS_HIGH_WATER_TEST_HOOK:
-    std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-      const { std::cell::RefCell::new(None) };
-}
-
-pub(super) fn run_runtime_metrics_high_water_test_hook() {
-  if let Some(hook) = RUNTIME_METRICS_HIGH_WATER_TEST_HOOK.with(|slot| slot.borrow_mut().take()) {
-    hook();
-  }
-}
-
-// Test-only injection seam for the deadline-expiry race: fired on the driver
-// thread immediately after
-// `park_with_deadline` reports `Expired`, while the parker is STILL
-// REGISTERED in `parked_drivers` and before the expiry decision runs -- the
-// exact window in which a racing `wake_one` can pop the parker, store its
-// permit and report the wake as delivered. Lets a test interleave that race
-// deterministically instead of wall-clock lottery.
-#[cfg(napi_runtime_os_threads)]
-thread_local! {
-  pub(super) static DEADLINE_EXPIRY_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-    const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(napi_runtime_os_threads)]
-pub(super) fn run_deadline_expiry_test_hook() {
-  if let Some(hook) = DEADLINE_EXPIRY_TEST_HOOK.with(|slot| slot.borrow_mut().take()) {
-    hook();
-  }
-}
-
-// Second test-only injection seam for the enqueue/verdict race: fired AFTER
-// the expiry decision's permit and queued-work re-checks both came up
-// empty (parker already deregistered) and BEFORE the final fingerprint
-// verdict -- the window in which an enqueue is invisible to every earlier
-// re-check and only its ENQUEUE counter in the fingerprint can prevent a
-// false BlockOnDeadlock.
-#[cfg(napi_runtime_os_threads)]
-thread_local! {
-  pub(super) static DEADLINE_VERDICT_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-    const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(napi_runtime_os_threads)]
-pub(super) fn run_deadline_verdict_test_hook() {
-  if let Some(hook) = DEADLINE_VERDICT_TEST_HOOK.with(|slot| slot.borrow_mut().take()) {
-    hook();
-  }
-}
-
-// Final test-only injection seam: fired after every permit/queue/fingerprint/
-// timer check from the legacy verdict and immediately before the synchronized
-// admission gate closes. A separate OS thread can complete a publication here
-// to prove the final verdict recheck has a real cross-thread ordering edge.
-#[cfg(napi_runtime_os_threads)]
-thread_local! {
-  pub(super) static DEADLINE_FINAL_VERDICT_TEST_HOOK:
-    std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-      const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(napi_runtime_os_threads)]
-pub(super) fn run_deadline_final_verdict_test_hook() {
-  if let Some(hook) = DEADLINE_FINAL_VERDICT_TEST_HOOK.with(|slot| slot.borrow_mut().take()) {
-    hook();
-  }
-}
-
-// Fired after the synchronized verdict gate has closed and before the verdict
-// takes the stop-publication mutex for its final rechecks. A test can pause
-// here while shutdown publishes generation stop and its abort wake reaches the
-// closed admission gate.
-#[cfg(napi_runtime_os_threads)]
-thread_local! {
-  pub(super) static DEADLINE_GATED_VERDICT_TEST_HOOK:
-    std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-      const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(napi_runtime_os_threads)]
-pub(super) fn run_deadline_gated_verdict_test_hook() {
-  if let Some(hook) = DEADLINE_GATED_VERDICT_TEST_HOOK.with(|slot| slot.borrow_mut().take()) {
-    hook();
-  }
-}
-
-// Fired after the final verdict has acquired the stop-publication mutex. A
-// shutdown test can retain that guard while another thread reaches the
-// lifecycle -> stop-publication lock edge.
-#[cfg(napi_runtime_os_threads)]
-thread_local! {
-  pub(super) static DEADLINE_SYNCHRONIZED_STOP_TEST_HOOK:
-    std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-      const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(napi_runtime_os_threads)]
-pub(super) fn run_deadline_synchronized_stop_test_hook() {
-  if let Some(hook) = DEADLINE_SYNCHRONIZED_STOP_TEST_HOOK.with(|slot| slot.borrow_mut().take()) {
-    hook();
-  }
-}
-
 // Fired after the final verdict owns exact-owner publication and before it
 // checks handoff/lane predicates. Tests can remove unrelated saving predicates
 // while retaining the synchronized owner state under examination.
@@ -358,153 +219,7 @@ pub(super) fn run_deadline_exact_owner_verdict_test_hook(parker: &DriverParker) 
   }
 }
 
-// Fired immediately before a test thread takes the stop-publication mutex.
-// Installed only on the shutdown thread, this proves the controller still
-// holds the lifecycle in Running while waiting for a verdict-owned guard.
-#[cfg(napi_runtime_os_threads)]
 thread_local! {
-  pub(super) static BEFORE_GENERATION_STOP_PUBLICATION_LOCK_TEST_HOOK:
-    std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-      const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(napi_runtime_os_threads)]
-pub(super) fn run_before_generation_stop_publication_lock_test_hook() {
-  if let Some(hook) =
-    BEFORE_GENERATION_STOP_PUBLICATION_LOCK_TEST_HOOK.with(|slot| slot.borrow_mut().take())
-  {
-    hook();
-  }
-}
-
-// Fired on an admission thread after it observes a closed verdict gate. The
-// hook is thread-local so a shutdown test can prove that an abort wake reached
-// this exact wait without affecting unrelated scheduler threads.
-#[cfg(napi_runtime_os_threads)]
-thread_local! {
-  pub(super) static DEADLOCK_CLOSED_GATE_ADMISSION_TEST_HOOK:
-    std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-      const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(napi_runtime_os_threads)]
-pub(super) fn run_deadlock_closed_gate_admission_test_hook() {
-  if let Some(hook) = DEADLOCK_CLOSED_GATE_ADMISSION_TEST_HOOK.with(|slot| slot.borrow_mut().take())
-  {
-    hook();
-  }
-}
-
-// Timer registration enters the shared verdict admission before this seam.
-// Tests can pause there to prove the timer remains an announced publication
-// until its heap entry becomes visible.
-#[cfg(napi_runtime_os_threads)]
-thread_local! {
-  pub(super) static TIMER_REGISTRATION_ADMISSION_TEST_HOOK:
-    std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-      const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(napi_runtime_os_threads)]
-pub(super) fn run_timer_registration_admission_test_hook() {
-  if let Some(hook) = TIMER_REGISTRATION_ADMISSION_TEST_HOOK.with(|slot| slot.borrow_mut().take()) {
-    hook();
-  }
-}
-
-#[cfg(napi_runtime_os_threads)]
-thread_local! {
-  pub(super) static OWNER_HANDOFF_SELECTED_TEST_HOOK:
-    std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-      const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(napi_runtime_os_threads)]
-pub(super) fn run_owner_handoff_selected_test_hook() {
-  if let Some(hook) = OWNER_HANDOFF_SELECTED_TEST_HOOK.with(|slot| slot.borrow_mut().take()) {
-    hook();
-  }
-}
-
-thread_local! {
-  pub(super) static BEFORE_RUNTIME_SUBMISSION_LOCK_TEST_HOOK:
-    std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
-  pub(super) static AFTER_ASYNC_WORK_REGISTRATION_TEST_HOOK:
-    std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
-  pub(super) static AFTER_BLOCKING_WORK_REGISTRATION_TEST_HOOK:
-    std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
-  pub(super) static AFTER_CURRENT_THREAD_HOST_ADMISSION_TEST_HOOK:
-    std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
-  pub(super) static BEFORE_INITIAL_START_WAIT_TEST_HOOK:
-    std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
-  pub(super) static AFTER_GENERATION_STOP_PUBLICATION_TEST_HOOK:
-    std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
-  pub(super) static AFTER_SHUTDOWN_DRAIN_TAKEN_TEST_HOOK:
-    std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
-  pub(super) static BETWEEN_SHUTDOWN_PHASES_TEST_HOOK:
-    std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
   pub(super) static FAIL_NEXT_RUNTIME_BACKEND_CREATION:
     std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-pub(super) fn run_before_runtime_submission_lock_test_hook() {
-  if let Some(hook) = BEFORE_RUNTIME_SUBMISSION_LOCK_TEST_HOOK.with(|slot| slot.borrow_mut().take())
-  {
-    hook();
-  }
-}
-
-pub(super) fn run_after_async_work_registration_test_hook() {
-  if let Some(hook) = AFTER_ASYNC_WORK_REGISTRATION_TEST_HOOK.with(|slot| slot.borrow_mut().take())
-  {
-    hook();
-  }
-}
-
-pub(super) fn run_after_blocking_work_registration_test_hook() {
-  if let Some(hook) =
-    AFTER_BLOCKING_WORK_REGISTRATION_TEST_HOOK.with(|slot| slot.borrow_mut().take())
-  {
-    hook();
-  }
-}
-
-pub(super) fn run_after_current_thread_host_admission_test_hook() {
-  if let Some(hook) =
-    AFTER_CURRENT_THREAD_HOST_ADMISSION_TEST_HOOK.with(|slot| slot.borrow_mut().take())
-  {
-    hook();
-  }
-}
-
-pub(super) fn run_before_initial_start_wait_test_hook() {
-  if let Some(hook) = BEFORE_INITIAL_START_WAIT_TEST_HOOK.with(|slot| slot.borrow_mut().take()) {
-    hook();
-  }
-}
-
-pub(super) fn run_after_generation_stop_publication_test_hook() {
-  if let Some(hook) =
-    AFTER_GENERATION_STOP_PUBLICATION_TEST_HOOK.with(|slot| slot.borrow_mut().take())
-  {
-    hook();
-  }
-}
-
-/// Runs on the thread that TOOK the outstanding phase 1, after the handoff is
-/// out of the state and before it waits: anything a test starts from here
-/// provably arrives at the handshake second.
-pub(super) fn run_after_shutdown_drain_taken_test_hook() {
-  if let Some(hook) = AFTER_SHUTDOWN_DRAIN_TAKEN_TEST_HOOK.with(|slot| slot.borrow_mut().take()) {
-    hook();
-  }
-}
-
-/// Runs inside the single-call `shutdown`, in the window between its two
-/// halves where it holds no lock: this is exactly where a racing `start` can
-/// land and drop the handoff phase 1 parked.
-pub(super) fn run_between_shutdown_phases_test_hook() {
-  if let Some(hook) = BETWEEN_SHUTDOWN_PHASES_TEST_HOOK.with(|slot| slot.borrow_mut().take()) {
-    hook();
-  }
 }
