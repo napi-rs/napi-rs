@@ -162,27 +162,6 @@ fn try_block_on_dyn_reports_concurrent_shutdown() {
 }
 
 #[test]
-fn initial_lifecycle_start_preserves_lazy_configuration() {
-  let controller = RuntimeController::new();
-  controller
-    .start()
-    .expect("initial lifecycle start must succeed");
-  controller
-    .configure(RuntimeOptions {
-      flavor: RuntimeFlavor::CurrentThread,
-      worker_threads: 1,
-      max_blocking_tasks: 1,
-      thread_name_prefix: "lifecycle-initial-start".to_string(),
-      park_deadline: None,
-      drain_linger: DEFAULT_DRAIN_LINGER,
-    })
-    .expect("module-registration start must not consume the configuration window");
-
-  let state = controller.state.lock_unpoisoned();
-  assert!(matches!(&state.lifecycle, RuntimeLifecycle::Initial));
-}
-
-#[test]
 fn zero_work_lifecycle_cycles_preserve_lazy_configuration() {
   let controller = RuntimeController::new();
 

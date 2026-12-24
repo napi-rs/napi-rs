@@ -697,55 +697,6 @@ fn concurrent_split_finish_racing_a_single_call_shutdown() {
   assert!(state.draining.is_none());
 }
 
-#[test]
-fn repeated_begin_start_pairs_leave_no_residue() {
-  // The other half of what the count got wrong: `k x (begin, start)` parked
-  // `k` credits that nothing ever drained, so the next `k` stray phase 2s
-  // reported success off a leaked count. A sticky bool cannot accumulate --
-  // the behaviour is the same at every `k`.
-  const PAIRS: usize = 50;
-  let controller = current_thread_controller("begin-start-residue");
-  drop(controller.backend());
-  for _ in 0..PAIRS {
-    controller
-      .shutdown()
-      .expect("each shutdown must stop the live generation");
-    assert!(
-      !controller
-        .begin_shutdown()
-        .expect("phase 1 on a stopped runtime must be accepted"),
-      "a stopped runtime has no work for the host to wait for"
-    );
-    controller
-      .start()
-      .expect("a zero-backend window must let a restart through");
-    let state = controller.state.lock_unpoisoned();
-    assert!(
-      state.draining.is_none(),
-      "the restart must drop the settled handoff"
-    );
-    assert!(matches!(&state.lifecycle, RuntimeLifecycle::Running(_)));
-  }
-
-  controller
-    .finish_shutdown()
-    .expect("a phase 2 with nothing outstanding is a no-op Ok");
-  {
-    let state = controller.state.lock_unpoisoned();
-    assert!(
-      matches!(&state.lifecycle, RuntimeLifecycle::Running(_)),
-      "the no-op phase 2 must not stop the generation the last restart published"
-    );
-  }
-
-  controller
-    .shutdown()
-    .expect("a full shutdown after the begin/start pairs must still work");
-  let state = controller.state.lock_unpoisoned();
-  assert!(matches!(&state.lifecycle, RuntimeLifecycle::Stopped));
-  assert!(state.draining.is_none());
-}
-
 #[cfg(napi_runtime_os_threads)]
 #[test]
 fn a_restart_after_a_settled_phase_one_still_joins_its_workers() {

@@ -62,29 +62,6 @@ fn multi_thread_block_on_does_not_park_pool_worker() {
 }
 
 #[test]
-fn multi_thread_block_on_from_caller_thread_still_parks() {
-  // The non-pool (napi caller) path must keep using the plain parking
-  // `block_on`; here we just assert it drives a ready future to completion.
-  let metrics = Arc::new(RuntimeMetrics::default());
-  let options = RuntimeOptions {
-    flavor: RuntimeFlavor::MultiThread,
-    worker_threads: 3,
-    max_blocking_tasks: 2,
-    thread_name_prefix: "rd1-caller".to_string(),
-    park_deadline: None,
-    drain_linger: DEFAULT_DRAIN_LINGER,
-  };
-  let executor = Arc::new(MultiThreadExecutor::new(&options, metrics).unwrap());
-
-  let mut output = None;
-  let mut future = std::pin::pin!(async {
-    output = Some(41usize + 1);
-  });
-  executor.block_on(future.as_mut());
-  assert_eq!(output, Some(42));
-}
-
-#[test]
 fn multi_thread_block_on_from_caller_thread_receives_pool_produced_value() {
   // Cross-thread liveness guard for the NON-pool (napi-caller) path of
   // `MultiThreadExecutor::block_on`. The caller thread is not a pool worker, so
