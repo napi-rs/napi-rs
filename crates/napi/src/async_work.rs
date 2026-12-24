@@ -246,16 +246,7 @@ pub fn run<'task, T: ScopedTask<'task>>(
     },
     "Create async work failed in async_work::run"
   ) {
-    // `env` is live on the owner thread here, so the lease releases its roots directly
-    // instead of leaking them on builds without the custom-GC delegate.
-    let borrow_lease = result.borrow_lease.take();
-    let mut work = unsafe { Box::from_raw(result) };
-    // The promise was never handed out: end its settle state, so its deferred is freed.
-    work.settler.discard();
-    drop(work);
-    if let Some(borrow_lease) = borrow_lease {
-      borrow_lease.release(env);
-    }
+    discard_unqueued(env, unsafe { Box::from_raw(result) });
     return Err(err);
   }
   // Read the status only now, right before the queue. JavaScript can abort the signal until
@@ -269,14 +260,7 @@ pub fn run<'task, T: ScopedTask<'task>>(
     "Queue async work failed in async_work::run"
   ) {
     unsafe { sys::napi_delete_async_work(env, result.napi_async_work) };
-    let borrow_lease = result.borrow_lease.take();
-    let mut work = unsafe { Box::from_raw(result) };
-    // The promise was never handed out: end its settle state, so its deferred is freed.
-    work.settler.discard();
-    drop(work);
-    if let Some(borrow_lease) = borrow_lease {
-      borrow_lease.release(env);
-    }
+    discard_unqueued(env, unsafe { Box::from_raw(result) });
     return Err(err);
   }
   let napi_async_work = result.napi_async_work;
@@ -297,6 +281,21 @@ pub fn run<'task, T: ScopedTask<'task>>(
     status: task_status,
     _phantom: PhantomData,
   })
+}
+
+/// Drops a work that was never queued. `env` is live on the owner thread here, so the lease
+/// releases its roots directly instead of leaking them on builds without the custom-GC delegate.
+fn discard_unqueued<'task, T: ScopedTask<'task>>(
+  env: sys::napi_env,
+  mut work: Box<AsyncWork<'task, T>>,
+) {
+  let borrow_lease = work.borrow_lease.take();
+  // The promise was never handed out: end its settle state, so its deferred is freed.
+  work.settler.discard();
+  drop(work);
+  if let Some(borrow_lease) = borrow_lease {
+    borrow_lease.release(env);
+  }
 }
 
 unsafe impl<'task, T: ScopedTask<'task> + Send> Send for AsyncWork<'task, T> {}

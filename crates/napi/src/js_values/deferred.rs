@@ -420,16 +420,7 @@ impl<Data: ToNapiValue, Resolver: FnOnce(Env) -> Result<Data>> JsDeferred<Data, 
         // alive; its finalize callback owns the boxed `DeferredHookData`, frees it, and — seeing
         // `hook_registered == false` — skips the unregister. Do NOT free the box here: that would
         // double-free against the finalize callback. No `JsDeferred` exists yet, so no `Drop` runs.
-        if let Some(tsfn) = handle
-          .pending_tsfn
-          .lock()
-          .expect("JsDeferred pending lock failed")
-          .take()
-        {
-          unsafe {
-            sys::napi_release_threadsafe_function(tsfn, sys::ThreadsafeFunctionReleaseMode::abort)
-          };
-        }
+        handle.abort_pending();
         // The promise is never handed out.
         target.release(env.0);
         return Err(err);
@@ -453,16 +444,7 @@ impl<Data: ToNapiValue, Resolver: FnOnce(Env) -> Result<Data>> JsDeferred<Data, 
         _ => Some(trace),
       },
       Err(err) => {
-        if let Some(tsfn) = handle
-          .pending_tsfn
-          .lock()
-          .expect("JsDeferred pending lock failed")
-          .take()
-        {
-          unsafe {
-            sys::napi_release_threadsafe_function(tsfn, sys::ThreadsafeFunctionReleaseMode::abort)
-          };
-        }
+        handle.abort_pending();
         target.release(env.0);
         return Err(err);
       }

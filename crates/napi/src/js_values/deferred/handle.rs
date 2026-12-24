@@ -99,6 +99,23 @@ pub(super) struct DeferredHookData {
 unsafe impl Send for DeferredHandle {}
 unsafe impl Sync for DeferredHandle {}
 
+impl DeferredHandle {
+  /// Aborts the threadsafe function this side still owns, on an error path of `new`.
+  #[cfg(any(not(target_family = "wasm"), feature = "deferred_trace"))]
+  pub(super) fn abort_pending(&self) {
+    if let Some(tsfn) = self
+      .pending_tsfn
+      .lock()
+      .expect("JsDeferred pending lock failed")
+      .take()
+    {
+      unsafe {
+        sys::napi_release_threadsafe_function(tsfn, sys::ThreadsafeFunctionReleaseMode::abort)
+      };
+    }
+  }
+}
+
 /// Aborts the deferred's threadsafe function when its environment starts tearing down, before
 /// Node finalizes it. Runs on the environment's thread; the `pending_tsfn` lock serializes it
 /// against settles on foreign threads.
