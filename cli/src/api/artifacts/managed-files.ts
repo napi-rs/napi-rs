@@ -10,7 +10,7 @@ import {
   readWasiArtifactMetadata,
   readdirAsync,
   type Target,
-  wasiLoaderSuffix,
+  wasiPackageLayout,
   wasiTargetHasThreads,
 } from '../../utils/index.js'
 
@@ -26,21 +26,11 @@ import {
 export const supportedArtifactTargets = AVAILABLE_TARGETS.map(parseTriple)
 
 export function requiredWasiFiles(binaryName: string, target: Target) {
-  const loaderSuffix = wasiLoaderSuffix(target.platformArchABI)
-  const files = [
-    `${binaryName}.${loaderSuffix}.cjs`,
-    `${binaryName}.${loaderSuffix}.d.cts`,
-    `${binaryName}.${loaderSuffix}-browser.js`,
-  ]
-  if (wasiTargetHasThreads(target)) {
-    files.push('wasi-worker.mjs', 'wasi-worker-browser.mjs')
-  } else {
-    files.push(
-      `${binaryName}.${loaderSuffix}-deferred.js`,
-      `${binaryName}.${loaderSuffix}-deferred.d.ts`,
-    )
-  }
-  return files
+  return wasiPackageLayout(
+    binaryName,
+    target.platformArchABI,
+    wasiTargetHasThreads(target),
+  ).loaderFiles
 }
 
 export async function findArtifactSource(
@@ -137,7 +127,10 @@ function targetDestinationPaths(
   ]
   if (target.platform === 'wasi') {
     const wasiDir = join(npmDir, target.platformArchABI)
-    for (const fileName of allManagedWasiFiles(binaryName, target)) {
+    for (const fileName of allManagedWasiFiles(
+      binaryName,
+      target.platformArchABI,
+    )) {
       paths.push(join(wasiDir, fileName))
     }
     for (const fileName of requiredWasiFiles(binaryName, target)) {
@@ -169,17 +162,14 @@ export async function collectStaleManagedDestinations(
     ),
   )
   const managedWasiFiles = new Set<string>()
-  for (const loaderSuffix of new Set([
-    'wasi',
-    'wasip1',
+  for (const platformArchABI of new Set([
+    'wasm32-wasi',
+    'wasm32-wasip1',
     ...targets
       .filter((target) => target.platform === 'wasi')
-      .map((target) => wasiLoaderSuffix(target.platformArchABI)),
+      .map((target) => target.platformArchABI),
   ])) {
-    for (const fileName of allManagedWasiFilesForSuffix(
-      binaryName,
-      loaderSuffix,
-    )) {
+    for (const fileName of allManagedWasiFiles(binaryName, platformArchABI)) {
       managedWasiFiles.add(fileName)
     }
   }
@@ -313,23 +303,10 @@ function allManagedEmscriptenFiles(
   return requiredEmscriptenFiles(binaryName, target, true)
 }
 
-function allManagedWasiFiles(binaryName: string, target: Target) {
-  return allManagedWasiFilesForSuffix(
-    binaryName,
-    wasiLoaderSuffix(target.platformArchABI),
-  )
-}
-
-function allManagedWasiFilesForSuffix(
-  binaryName: string,
-  loaderSuffix: string,
-) {
+/** The loader files of both flavors. */
+function allManagedWasiFiles(binaryName: string, platformArchABI: string) {
   return [
-    `${binaryName}.${loaderSuffix}.cjs`,
-    `${binaryName}.${loaderSuffix}.d.cts`,
-    `${binaryName}.${loaderSuffix}-browser.js`,
-    `${binaryName}.${loaderSuffix}-deferred.js`,
-    `${binaryName}.${loaderSuffix}-deferred.d.ts`,
+    ...wasiPackageLayout(binaryName, platformArchABI, false).loaderFiles,
     'wasi-worker.mjs',
     'wasi-worker-browser.mjs',
   ]

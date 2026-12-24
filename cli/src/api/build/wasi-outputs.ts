@@ -2,6 +2,7 @@ import {
   parseWasiArtifactMetadata,
   type Target,
   WASI_ARTIFACT_METADATA_PREFIX,
+  wasiPackageLayout,
   wasiTargetHasThreads,
 } from '../../utils/index.js'
 import { createWasiDeferredBrowserBindingTypeDef } from '../templates/load-wasi-template.js'
@@ -119,20 +120,15 @@ export function collectStaleWasiBuildOutputNames(
     if (!regenerated && retainedFlavors.has(flavor.platformArchABI)) {
       continue
     }
-    for (const suffix of [
-      `${flavor.loaderSuffix}.cjs`,
-      `${flavor.loaderSuffix}.d.cts`,
-      `${flavor.loaderSuffix}-browser.js`,
-      `${flavor.loaderSuffix}-deferred.js`,
-      `${flavor.loaderSuffix}-deferred.d.ts`,
+    // `false`: the deferred names count as stale for the threaded flavor too.
+    const layout = wasiPackageLayout(binaryName, flavor.platformArchABI, false)
+    for (const name of [
+      ...layout.loaderFiles,
       ...(!regenerated
-        ? [
-            `${flavor.platformArchABI}.wasm`,
-            `${flavor.platformArchABI}.debug.wasm`,
-          ]
+        ? [layout.wasm, `${binaryName}.${flavor.platformArchABI}.debug.wasm`]
         : []),
     ]) {
-      staleNames.add(`${binaryName}.${suffix}`)
+      staleNames.add(name)
     }
   }
   const regeneratesWorkers = wasiTargetHasThreads(buildTarget)

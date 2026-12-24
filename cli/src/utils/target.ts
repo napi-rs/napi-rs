@@ -495,6 +495,67 @@ export function wasiLoaderSuffix(platformArchABI: string): string {
 }
 
 /**
+ * The files of a WASI package and its `exports`. Only the threaded loaders
+ * reference the worker scripts. The deferred loader, which is safe for
+ * workerd, exists only without threads, and only that package has `exports`.
+ */
+export function wasiPackageLayout(
+  binaryName: string,
+  platformArchABI: string,
+  hasThreads: boolean,
+) {
+  const loaderStem = `${binaryName}.${wasiLoaderSuffix(platformArchABI)}`
+  const wasm = `${binaryName}.${platformArchABI}.wasm`
+  const wasmTypeDef = `${wasm}.d.ts`
+  const loader = `${loaderStem}.cjs`
+  const loaderTypeDef = `${loaderStem}.d.cts`
+  const browser = `${loaderStem}-browser.js`
+  const deferred = `${loaderStem}-deferred.js`
+  const deferredTypeDef = `${loaderStem}-deferred.d.ts`
+  /** What `napi build` writes next to the `.wasm`. */
+  const loaderFiles = [
+    loader,
+    loaderTypeDef,
+    browser,
+    ...(hasThreads
+      ? ['wasi-worker.mjs', 'wasi-worker-browser.mjs']
+      : [deferred, deferredTypeDef]),
+  ]
+  return {
+    wasm,
+    wasmTypeDef: hasThreads ? undefined : wasmTypeDef,
+    loader,
+    loaderTypeDef,
+    browser,
+    loaderFiles,
+    packageFiles: [wasm, ...loaderFiles, ...(hasThreads ? [] : [wasmTypeDef])],
+    exports: hasThreads
+      ? undefined
+      : {
+          '.': {
+            types: `./${loaderTypeDef}`,
+            browser: `./${browser}`,
+            require: `./${loader}`,
+            default: `./${loader}`,
+          },
+          './workerd': {
+            types: `./${deferredTypeDef}`,
+            default: `./${deferred}`,
+          },
+          './wasm': {
+            types: `./${wasmTypeDef}`,
+            default: `./${wasm}`,
+          },
+          './wasm.wasm': {
+            types: `./${wasmTypeDef}`,
+            default: `./${wasm}`,
+          },
+          './package.json': './package.json',
+        },
+  }
+}
+
+/**
  * The files of a `wasm32-unknown-emscripten` package and its `exports`.
  * `build`, `artifacts`, `create-npm-dirs` and `pre-publish` all take the
  * names from here. The browser loader exists only when `supportsBrowser`.

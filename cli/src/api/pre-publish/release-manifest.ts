@@ -7,7 +7,7 @@ import {
   asRecord,
   emscriptenPackageLayout,
   WASI_BUFFER_DEPENDENCY,
-  wasiLoaderSuffix,
+  wasiPackageLayout,
   wasiTargetHasThreads,
   type Target,
 } from '../../utils/index.js'
@@ -25,13 +25,17 @@ export function validateExpectedReleasePackageManifest(
   requireDirectBufferDependency: boolean,
   packagedRuntimeImports: Set<string>,
 ) {
-  const isWasm = target.arch === 'wasm32'
-  const artifactExtension = isWasm ? 'wasm' : 'node'
-  const artifact = `${binaryName}.${target.platformArchABI}.${artifactExtension}`
-  const expectedFiles = [artifact]
-  const expectedMain = isWasm
-    ? `${binaryName}.${wasiLoaderSuffix(target.platformArchABI)}.cjs`
-    : artifact
+  const layout =
+    target.arch === 'wasm32'
+      ? wasiPackageLayout(
+          binaryName,
+          target.platformArchABI,
+          wasiTargetHasThreads(target),
+        )
+      : undefined
+  const expectedMain =
+    layout?.loader ?? `${binaryName}.${target.platformArchABI}.node`
+  const expectedFiles = layout?.packageFiles ?? [expectedMain]
 
   if (packageJson.main !== expectedMain) {
     throw new Error(
@@ -39,16 +43,14 @@ export function validateExpectedReleasePackageManifest(
     )
   }
 
-  if (isWasm) {
+  if (layout) {
     validateWasiReleasePackageManifest(
       packageJson,
       requireDirectBufferDependency,
       packagedRuntimeImports,
     )
-    const loaderSuffix = wasiLoaderSuffix(target.platformArchABI)
-    const expectedTypes = `${binaryName}.${loaderSuffix}.d.cts`
-    const expectedBrowser = `${binaryName}.${loaderSuffix}-browser.js`
-    expectedFiles.push(expectedMain, expectedTypes, expectedBrowser)
+    const expectedTypes = layout.loaderTypeDef
+    const expectedBrowser = layout.browser
     if (packageJson.types !== expectedTypes) {
       throw new Error(
         `Release package ${packageJson.name} has stale types entry ${String(packageJson.types)}; expected ${expectedTypes}`,
@@ -59,47 +61,19 @@ export function validateExpectedReleasePackageManifest(
         `Release package ${packageJson.name} has stale browser entry ${String(packageJson.browser)}; expected ${expectedBrowser}`,
       )
     }
-    if (wasiTargetHasThreads(target)) {
-      expectedFiles.push('wasi-worker.mjs', 'wasi-worker-browser.mjs')
-      if (packageJson.exports !== undefined) {
-        throw new Error(
-          `Release package ${packageJson.name} must omit exports for its threaded WASI legacy entries`,
-        )
-      }
-    } else {
-      const deferredEntry = `${binaryName}.${loaderSuffix}-deferred.js`
-      const deferredTypeDef = `${binaryName}.${loaderSuffix}-deferred.d.ts`
-      const wasmTypeDef = `${artifact}.d.ts`
-      expectedFiles.push(deferredEntry, deferredTypeDef, wasmTypeDef)
+    if (layout.exports) {
       const exportsMap = asRecord(packageJson.exports)
-      const expectedExports = {
-        '.': {
-          types: `./${expectedTypes}`,
-          browser: `./${expectedBrowser}`,
-          require: `./${expectedMain}`,
-          default: `./${expectedMain}`,
-        },
-        './workerd': {
-          types: `./${deferredTypeDef}`,
-          default: `./${deferredEntry}`,
-        },
-        './wasm': {
-          types: `./${wasmTypeDef}`,
-          default: `./${artifact}`,
-        },
-        './wasm.wasm': {
-          types: `./${wasmTypeDef}`,
-          default: `./${artifact}`,
-        },
-        './package.json': './package.json',
-      }
-      for (const [subpath, expectedExport] of Object.entries(expectedExports)) {
+      for (const [subpath, expectedExport] of Object.entries(layout.exports)) {
         if (!isDeepStrictEqual(exportsMap?.[subpath], expectedExport)) {
           throw new Error(
             `Release package ${packageJson.name} has a stale or invalid ${subpath} export`,
           )
         }
       }
+    } else if (packageJson.exports !== undefined) {
+      throw new Error(
+        `Release package ${packageJson.name} must omit exports for its threaded WASI legacy entries`,
+      )
     }
   }
 

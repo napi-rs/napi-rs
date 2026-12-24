@@ -32,6 +32,7 @@ import {
   WASI_BUFFER_DEPENDENCY,
   wasiLoaderSuffix,
   wasiPackageCpu,
+  wasiPackageLayout,
   wasiTargetHasThreads,
   withFileSystemReconciliation,
   type FileSystemTransactionWrite,
@@ -223,8 +224,7 @@ async function inspectOwnedWasiPackage(
     return
   }
 
-  const loaderSuffix = wasiLoaderSuffix(directory.name)
-  const mainSuffix = `.${loaderSuffix}.cjs`
+  const mainSuffix = `.${wasiLoaderSuffix(directory.name)}.cjs`
   if (
     !manifest.main.endsWith(mainSuffix) ||
     manifest.main.length === mainSuffix.length
@@ -239,24 +239,16 @@ async function inspectOwnedWasiPackage(
   }
 
   const target = parseTriple(targetTriple)
-  const requiredFiles = [
-    `${binaryName}.${directory.name}.wasm`,
-    `${binaryName}.${loaderSuffix}.cjs`,
-    `${binaryName}.${loaderSuffix}.d.cts`,
-    `${binaryName}.${loaderSuffix}-browser.js`,
-    ...(wasiTargetHasThreads(target)
-      ? ['wasi-worker.mjs', 'wasi-worker-browser.mjs']
-      : [
-          `${binaryName}.${loaderSuffix}-deferred.js`,
-          `${binaryName}.${loaderSuffix}-deferred.d.ts`,
-          `${binaryName}.${directory.name}.wasm.d.ts`,
-        ]),
-  ]
+  const layout = wasiPackageLayout(
+    binaryName,
+    directory.name,
+    wasiTargetHasThreads(target),
+  )
   const files = new Set(manifest.files)
   if (
-    manifest.types !== `${binaryName}.${loaderSuffix}.d.cts` ||
-    manifest.browser !== `${binaryName}.${loaderSuffix}-browser.js` ||
-    !requiredFiles.every((file) => files.has(file))
+    manifest.types !== layout.loaderTypeDef ||
+    manifest.browser !== layout.browser ||
+    !layout.packageFiles.every((file) => files.has(file))
   ) {
     return
   }
@@ -498,57 +490,18 @@ async function createNpmDirsUnlocked(
           : {}),
       }
     } else {
-      const loaderSuffix = wasiLoaderSuffix(target.platformArchABI)
-      const entry = `${binaryName}.${loaderSuffix}.cjs`
-      const loaderTypeDef = `${binaryName}.${loaderSuffix}.d.cts`
-      scopedPackageJson.main = entry
-      scopedPackageJson.types = loaderTypeDef
-      scopedPackageJson.browser = `${binaryName}.${loaderSuffix}-browser.js`
-      scopedPackageJson.type = 'module'
-      scopedPackageJson.files?.push(
-        entry,
-        loaderTypeDef,
-        scopedPackageJson.browser,
+      const layout = wasiPackageLayout(
+        binaryName,
+        target.platformArchABI,
+        wasiTargetHasThreads(target),
       )
-      if (wasiTargetHasThreads(target)) {
-        // worker scripts are only referenced by the threaded loaders
-        scopedPackageJson.files?.push(
-          `wasi-worker.mjs`,
-          `wasi-worker-browser.mjs`,
-        )
-      } else {
-        const deferredEntry = `${binaryName}.${loaderSuffix}-deferred.js`
-        const deferredTypeDef = `${binaryName}.${loaderSuffix}-deferred.d.ts`
-        wasmModuleTypeDef = `${binaryFileName}.d.ts`
-        // the deferred workerd-safe loader is only emitted for non-threaded
-        // WASI builds (mirrors `hasThreads` in `writeWasiBinding`)
-        scopedPackageJson.files?.push(
-          deferredEntry,
-          deferredTypeDef,
-          wasmModuleTypeDef,
-        )
-        scopedPackageJson.exports = {
-          '.': {
-            types: `./${loaderTypeDef}`,
-            browser: `./${scopedPackageJson.browser}`,
-            require: `./${entry}`,
-            default: `./${entry}`,
-          },
-          './workerd': {
-            types: `./${deferredTypeDef}`,
-            default: `./${deferredEntry}`,
-          },
-          './wasm': {
-            types: `./${wasmModuleTypeDef}`,
-            default: `./${binaryFileName}`,
-          },
-          './wasm.wasm': {
-            types: `./${wasmModuleTypeDef}`,
-            default: `./${binaryFileName}`,
-          },
-          './package.json': './package.json',
-        }
-      }
+      wasmModuleTypeDef = layout.wasmTypeDef
+      scopedPackageJson.main = layout.loader
+      scopedPackageJson.types = layout.loaderTypeDef
+      scopedPackageJson.browser = layout.browser
+      scopedPackageJson.type = 'module'
+      scopedPackageJson.files = layout.packageFiles
+      scopedPackageJson.exports = layout.exports
       scopedPackageJson.engines = {
         ...scopedPackageJson.engines,
         node: scopedPackageJson.engines?.node

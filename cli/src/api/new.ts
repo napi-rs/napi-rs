@@ -24,6 +24,7 @@ import {
   parseTriple,
   readdirAsync,
   statAsync,
+  wasiPackageLayout,
   wasiTargetHasThreads,
   type SupportedPackageManager,
 } from '../utils/index.js'
@@ -372,16 +373,13 @@ async function updateGeneratedWasiAttributes(
     .filter((line) => !GENERATED_WASI_BINDING.test(line))
   const generatedFiles = new Set<string>()
   for (const target of wasiTargets) {
-    const suffix = target.platformArchABI.replace(/^wasm32-/, '')
-    generatedFiles.add(`${binaryName}.${suffix}.cjs`)
-    generatedFiles.add(`${binaryName}.${suffix}.d.cts`)
-    generatedFiles.add(`${binaryName}.${suffix}-browser.js`)
-    if (getWasiTarget(target)?.flavor === 'threads') {
-      generatedFiles.add('wasi-worker.mjs')
-      generatedFiles.add('wasi-worker-browser.mjs')
-    } else {
-      generatedFiles.add(`${binaryName}.${suffix}-deferred.js`)
-      generatedFiles.add(`${binaryName}.${suffix}-deferred.d.ts`)
+    const { loaderFiles } = wasiPackageLayout(
+      binaryName,
+      target.platformArchABI,
+      wasiTargetHasThreads(target),
+    )
+    for (const file of loaderFiles) {
+      generatedFiles.add(file)
     }
   }
   while (lines[lines.length - 1] === '') {
