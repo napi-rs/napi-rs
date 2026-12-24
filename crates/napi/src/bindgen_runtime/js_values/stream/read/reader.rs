@@ -323,10 +323,10 @@ impl<T: FromNapiValue + 'static> futures_core::Stream for Reader<T> {
                 Ok(())
               })?
               .catch(move |cx: CallbackContext<Unknown>| {
-                // Keep only the message. `Reader<T>` is `Send`, so the consumer may drop the
-                // yielded `Err` on another thread, and releasing a `napi_ref` there aborts
-                // the process. Call this before checking `done`: it also clears any pending
-                // exception, which a late rejection must not leave set.
+                // Keep only the message. `Reader<T>` is `Send`, so the consumer may get the
+                // yielded `Err` on another thread, where a `napi_ref` cannot be read. Call this
+                // before checking `done`: it also clears any pending exception, which a late
+                // rejection must not leave set.
                 let reason = rejection_message(cx.value);
                 let mut inner = state_in_catch.inner.lock().map_err(|_| {
                   Error::new(Status::InvalidArg, "Poisoned lock in Reader::poll_next")
@@ -364,8 +364,9 @@ impl<T: FromNapiValue + 'static> futures_core::Stream for Reader<T> {
             // - A thenable whose `then`/`catch`/`finally` throws leaves an exception pending.
             //   It would make every later napi call on this thread fail, the runtime's own
             //   promise resolution included, and hang the consumer.
-            // - `err` may own a reference to an exception (when `read()` itself threw), which
-            //   must be released on this thread, as in `catch` above.
+            // - `err` may own a reference to an exception (when `read()` itself threw). It
+            //   cannot be read on the consumer's thread, so only the message is kept, as in
+            //   `catch` above.
             let owned = into_owned_error(env.raw(), err, "ReadableStream read failed");
             let waker = {
               let mut inner = state_on_setup_err.inner.lock().map_err(|_| {

@@ -29,8 +29,8 @@ pub(super) fn take_exception_message(env: sys::napi_env) -> Option<String> {
 ///
 /// It clears any exception left pending (a throwing `then`/`catch` getter, for example),
 /// which would otherwise wedge later napi calls on this thread. `err` may own a reference
-/// to a JavaScript exception; it is dropped here, on the JavaScript thread, because
-/// releasing that reference on another thread aborts the process.
+/// to a JavaScript exception; it is dropped here, on the JavaScript thread, where the
+/// reference can be released at once.
 pub(super) fn into_owned_error(env: sys::napi_env, err: Error, context: &str) -> Error {
   let mut pending_exception = ptr::null_mut();
   unsafe {
