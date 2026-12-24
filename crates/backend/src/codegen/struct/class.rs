@@ -287,27 +287,17 @@ impl NapiStruct {
     let js_name_str = format!("{js_name_raw}\0");
     let iterator_implementation = self.gen_iterator_property(class, name);
     let async_iterator_implementation = self.gen_async_iterator_property(class, name);
-    let (object_finalize_impl, to_napi_value_impl, javascript_class_ext_impl) = if self.has_lifetime
-    {
-      let name = quote! { #name<'_javascript_function_scope> };
-      (
-        quote! { impl <'_javascript_function_scope> napi::bindgen_prelude::ObjectFinalize for #name {} },
-        quote! { impl <'_javascript_function_scope> napi::bindgen_prelude::ToNapiValue for #name },
-        quote! { impl <'_javascript_function_scope> napi::bindgen_prelude::JavaScriptClassExt for #name },
-      )
-    } else {
-      (
-        quote! { impl napi::bindgen_prelude::ObjectFinalize for #name {} },
-        quote! { impl napi::bindgen_prelude::ToNapiValue for #name },
-        quote! { impl napi::bindgen_prelude::JavaScriptClassExt for #name },
-      )
-    };
+    let to_napi_value_impl = self.gen_impl_header(quote! { napi::bindgen_prelude::ToNapiValue });
+    let javascript_class_ext_impl =
+      self.gen_impl_header(quote! { napi::bindgen_prelude::JavaScriptClassExt });
     let finalize_trait = if class.use_custom_finalize {
       quote! {}
     } else {
+      let object_finalize_impl =
+        self.gen_impl_header(quote! { napi::bindgen_prelude::ObjectFinalize });
       quote! {
         #[automatically_derived]
-        #object_finalize_impl
+        #object_finalize_impl {}
       }
     };
     let pin_disposable_instance = if class.disposable {
@@ -469,17 +459,13 @@ impl NapiStruct {
 
     let finalize_trait = if class.use_custom_finalize {
       quote! {}
-    } else if self.has_lifetime {
-      quote! { impl <'_javascript_function_scope> napi::bindgen_prelude::ObjectFinalize for #name<'_javascript_function_scope> {} }
     } else {
-      quote! { impl napi::bindgen_prelude::ObjectFinalize for #name {} }
+      let object_finalize_impl =
+        self.gen_impl_header(quote! { napi::bindgen_prelude::ObjectFinalize });
+      quote! { #object_finalize_impl {} }
     };
 
-    let to_napi_value_impl = if self.has_lifetime {
-      quote! { impl <'_javascript_function_scope> napi::bindgen_prelude::ToNapiValue for #name<'_javascript_function_scope> }
-    } else {
-      quote! { impl napi::bindgen_prelude::ToNapiValue for #name }
-    };
+    let to_napi_value_impl = self.gen_impl_header(quote! { napi::bindgen_prelude::ToNapiValue });
 
     quote! {
       #[automatically_derived]
