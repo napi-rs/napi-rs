@@ -55,10 +55,9 @@ struct Padded<T>(T);
 /// The largest `LOCAL_PAGES` any thread has stored.
 ///
 /// Every scheduler handoff reads it, and napi's allocator lock is taken all the time, so the
-/// two must not share a cache line. When they shared one (as in rolldown's first copy of this
-/// code), the handoff check cost 0.89 ns instead of 0.24 ns (3.7x) while another thread took
-/// the lock in a loop, and that thread ran 12% slower (node 24.21, arm64 with 128-byte lines).
-/// 128 bytes also covers x86, which prefetches 64-byte lines in pairs.
+/// two must not share a cache line: taking the lock would take the line away from the
+/// readers. 128 bytes covers arm64 CPUs with lines of that size, and x86, which prefetches
+/// 64-byte lines in pairs.
 static MAX_SEEN_PAGES: Padded<AtomicUsize> = Padded(AtomicUsize::new(0));
 
 /// Refreshes run by [`refresh_if_behind`]. Only written on its cold path.

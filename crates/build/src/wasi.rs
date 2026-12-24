@@ -20,21 +20,14 @@ fn wasi_sysroot_lib_dir(wasi_sdk_path: &Path, wasi_target: &str) -> PathBuf {
 }
 
 fn emnapi_link_library(has_threads: bool) -> &'static str {
-  // The `napi-rs` archive variants reference `napi_*` symbols through the
-  // default `env` wasm import module, matching the plain `extern "C"`
-  // declarations in `crates/sys` (only `napi_add_env_cleanup_hook` and
-  // `napi_remove_env_cleanup_hook` use the `napi` import module, see
-  // `crates/napi/src/lib.rs`). The plain `libemnapi(-mt).a` archives use the
-  // `napi` import module for every `napi_*` reference and do not link against
-  // the Rust objects.
+  // Only the `napi-rs` archives link against the Rust objects: they import `napi_*`
+  // from the `env` wasm module, as the plain `extern "C"` declarations in
+  // `crates/sys` do (the two env cleanup hook functions import from `napi`, see
+  // `crates/napi/src/lib.rs`). The plain `libemnapi(-mt).a` import all from `napi`.
   //
-  // The threaded archive (`emnapi-napi-rs-mt`) ships the FULL emnapi
-  // composition: the C `async_work.c` / `threadsafe_function.c`
-  // implementations backed by the uv threadpool, matching emscripten's
-  // `emnapi-mt`. The non-threaded archive (`emnapi-basic-napi-rs`) follows
-  // the "basic" model: async work and thread-safe functions stay wasm
-  // imports resolved by the `@emnapi/core/plugins` JavaScript
-  // implementations that every generated loader wires up.
+  // The threaded archive has async work and thread-safe functions in C, on the uv
+  // threadpool. In the "basic" one they stay wasm imports, which the generated
+  // loaders resolve with `@emnapi/core/plugins`.
   if has_threads {
     "emnapi-napi-rs-mt"
   } else {
@@ -221,32 +214,24 @@ pub fn setup(configured_stack_size: Option<u32>) {
   println!("cargo:rustc-link-arg=--export=emnapi_create_env");
   println!("cargo:rustc-link-arg=--export=emnapi_delete_env");
   println!("cargo:rustc-link-arg=--export=napi_register_wasm_v1");
-  // `napi` defines `napi_prepare_wasm_env_cleanup`, but `napi-build` and `napi`
-  // are versioned independently: a new `napi-build` can be unified with a `napi`
-  // that predates the symbol. Keep the export conditional so that combination
-  // still links instead of failing with an unresolved export. The generated
-  // loaders guard the call with `typeof … === 'function'` for the same reason,
-  // which is why `examples/napi/__tests__/wasi-env-cleanup-export.spec.ts`
-  // asserts the export really is present in the built artifact — a missing
-  // barrier is otherwise completely silent.
+  // The teardown exports of `napi` that the generated loaders call. `--export-if-defined`,
+  // because `napi-build` and `napi` are versioned independently, and an older `napi` without one
+  // of them must still link. The loaders check each with `typeof`, so a missing one is silent.
+  // `examples/napi/__tests__/wasi-env-cleanup-export.spec.ts` checks that the first two are there.
+  //
+  // The barrier to run before the environment is destroyed, and the count of the settles it
+  // queued that have not been dispatched yet.
   println!("cargo:rustc-link-arg=--export-if-defined=napi_prepare_wasm_env_cleanup");
-  // The settlement half of the same barrier: the loaders poll it to know when the settles the
-  // barrier queued have actually been dispatched, instead of destroying the environment while
-  // they are still in the threadsafe-function queue. Conditional for the same reason.
   println!("cargo:rustc-link-arg=--export-if-defined=napi_wasm_env_cleanup_pending");
-  // The async-work half of the same teardown handshake: `napi_async_work` is not covered by the
-  // barrier above, and a loader that destroys the environment — or terminates the pool threads —
-  // with one outstanding strands its promise and leaves the emnapi waiting-request counter above
-  // zero. The loaders cancel what has not started, then poll the count to zero before
-  // destroying. Conditional for the same reason as the two above.
+  // The barrier does not cover `napi_async_work`. Destroying the environment, or terminating the
+  // pool threads, with one outstanding strands its promise and leaves the emnapi waiting-request
+  // counter above zero. So the loaders cancel what has not started and wait for the rest.
   println!("cargo:rustc-link-arg=--export-if-defined=napi_wasm_async_work_pending");
   println!("cargo:rustc-link-arg=--export-if-defined=napi_wasm_cancel_pending_async_work");
-  // The two-phase form of the first barrier, for a loader that can yield: `…_begin` shuts the
-  // async runtime down without joining, `napi_wasm_runtime_work_pending` answers whether
-  // `…_finish` would still have to block, and `…_finish` joins and replays the cancellations.
-  // The loaders feature-detect the trio and fall back to the single blocking
-  // `napi_prepare_wasm_env_cleanup`, so these are conditional for the same reason as the ones
-  // above.
+  // The barrier in two phases, for a loader that can yield: `…_begin` shuts the async runtime
+  // down without joining, `napi_wasm_runtime_work_pending` tells whether `…_finish` would still
+  // block, and `…_finish` joins and replays the cancellations. The loaders use the three only
+  // together, and otherwise the single blocking call above.
   println!("cargo:rustc-link-arg=--export-if-defined=napi_prepare_wasm_env_cleanup_begin");
   println!("cargo:rustc-link-arg=--export-if-defined=napi_wasm_runtime_work_pending");
   println!("cargo:rustc-link-arg=--export-if-defined=napi_prepare_wasm_env_cleanup_finish");
