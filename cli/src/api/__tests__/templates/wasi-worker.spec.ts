@@ -16,8 +16,21 @@ import {
 import {
   assertValidJS,
   CRASH_DISPOSAL_MESSAGE,
+  CRASH_ERROR_FUNCTIONS,
+  crashLatchState,
   generatedFunction,
+  generatedFunctions,
+  installBrowserWorkerCrashHook,
+  sliceThrough,
 } from './helpers.js'
+
+/** The error in a shared crash report: three Int32 words, then the JSON. */
+function decodeCrashReport(report: SharedArrayBuffer) {
+  const length = Atomics.load(new Int32Array(report, 0, 3), 1)
+  return JSON.parse(
+    new TextDecoder().decode(new Uint8Array(report, 12, length).slice()),
+  )
+}
 
 test('Node WASI loader uses an accessible host root on Android', (t) => {
   const code = createWasiBinding('test', '@scope/test')
@@ -59,22 +72,27 @@ test('WASI worker template matches the CJS/ESM quote and semicolon dialect', (t)
 })
 
 /**
- * The column-zero `if` of the Node worker that wraps emnapi's
- * `beforeReportError`, with the helpers it calls: a function body over
- * `workerData`, `handler` and `threadId`.
+ * Runs the column-zero `if` of the Node worker that wraps emnapi's
+ * `beforeReportError`, with the helpers it calls.
  */
-function wasiWorkerCrashHook(): string {
-  const start =
-    WASI_WORKER_TEMPLATE.indexOf(
-      '\nif (workerData && workerData.crashFlag instanceof Int32Array) {\n',
-    ) + 1
-  return (
-    WASI_WORKER_TEMPLATE.slice(
-      start,
-      WASI_WORKER_TEMPLATE.indexOf('\n}\n', start) + 2,
-    ) +
-    generatedFunction(WASI_WORKER_TEMPLATE, '__raiseWasiThreadCrashFlags') +
-    generatedFunction(WASI_WORKER_TEMPLATE, '__writeCrashReport')
+function installWasiWorkerCrashHook(
+  workerData: object,
+  handler: object,
+  threadId = 1,
+) {
+  const hook = sliceThrough(
+    WASI_WORKER_TEMPLATE,
+    '\nif (workerData && workerData.crashFlag instanceof Int32Array) {\n',
+    '\n}\n',
+  )
+  const helpers = generatedFunctions(WASI_WORKER_TEMPLATE, [
+    '__raiseWasiThreadCrashFlags',
+    '__writeCrashReport',
+  ])
+  new Function('workerData', 'handler', 'threadId', hook + helpers)(
+    workerData,
+    handler,
+    threadId,
   )
 }
 
@@ -88,7 +106,6 @@ test('WASI worker sets the crash flag before emnapi reports the error', (t) => {
     start < WASI_WORKER_TEMPLATE.indexOf('globalThis.onmessage = function'),
     'the hook has to be in place before the first message is handled',
   )
-  const latch = wasiWorkerCrashHook()
 
   const run = (workerData: { crashFlag?: Int32Array } & object) => {
     const reports: string[] = []
@@ -104,11 +121,7 @@ test('WASI worker sets the crash flag before emnapi reports the error', (t) => {
       },
     }
     const original = handler.beforeReportError
-    new Function('workerData', 'handler', 'threadId', latch)(
-      workerData,
-      handler,
-      1,
-    )
+    installWasiWorkerCrashHook(workerData, handler)
     return { handler, original, reports }
   }
 
@@ -129,7 +142,6 @@ test('WASI worker sets the crash flag before emnapi reports the error', (t) => {
 // thread. The addon's flag makes those waits trap; the loader must already see
 // its own flag when the trap reaches it.
 test('WASI worker raises the addon crash flag after the loader flag', (t) => {
-  const latch = wasiWorkerCrashHook()
   const crash = (
     instance: unknown,
     workerData: { crashFlag: Int32Array; addonCrashFlag?: unknown },
@@ -141,11 +153,7 @@ test('WASI worker raises the addon crash flag after the loader flag', (t) => {
         calls.push(`emnapi flag=${Atomics.load(workerData.crashFlag, 0)}`)
       },
     }
-    new Function('workerData', 'handler', 'threadId', latch)(
-      workerData,
-      handler,
-      1,
-    )
+    installWasiWorkerCrashHook(workerData, handler)
     ;(handler.beforeReportError as (...args: unknown[]) => void)(
       new Error('trap'),
       'start',
@@ -266,8 +274,10 @@ test('WASI worker raises both crash flags when its setup throws', async (t) => {
       start,
       WASI_WORKER_TEMPLATE.indexOf('\n}\n', catchStart) + 2,
     ) +
-    generatedFunction(WASI_WORKER_TEMPLATE, '__raiseWasiThreadCrashFlags') +
-    generatedFunction(WASI_WORKER_TEMPLATE, '__writeCrashReport')
+    generatedFunctions(WASI_WORKER_TEMPLATE, [
+      '__raiseWasiThreadCrashFlags',
+      '__writeCrashReport',
+    ])
   t.true(
     setup.indexOf("await import('@napi-rs/wasm-runtime')") <
       setup.indexOf('handler = new MessageHandler('),
@@ -349,9 +359,7 @@ test('browser WASI worker writes crash report and raises loader + addon crash fl
     [true, true],
   ]) {
     const code = createWasiBrowserWorkerBinding(fs, errorEvent)
-    const start = code.indexOf('let __crashFlag\n')
-    t.true(start > 0)
-    const bridge = code.slice(start)
+    t.true(code.indexOf('let __crashFlag\n') > 0)
     const calls: string[] = []
     const { memory, word } = addonCrashFlagView(256)
     const crashFlag = new Int32Array(new SharedArrayBuffer(4))
@@ -371,20 +379,17 @@ test('browser WASI worker writes crash report and raises loader + addon crash fl
         calls.push(`handle ${JSON.stringify(event.data)}`)
       },
     }
-    const globals: { onmessage?: (event: { data: unknown }) => void } = {}
-    new Function('handler', 'globalThis', bridge)(handler, globals)
+    const postToWorker = installBrowserWorkerCrashHook(handler, code)
 
     // No control messages yet: emnapi's hook still runs, nothing is raised.
     handler.beforeReportError(new Error('early'), 'load')
     // Control messages are consumed, not forwarded to handler.handle.
-    globals.onmessage!({
-      data: {
-        __napiRsCrashFlag: crashFlag,
-        __napiRsCrashReport: crashReport,
-      },
+    postToWorker({
+      __napiRsCrashFlag: crashFlag,
+      __napiRsCrashReport: crashReport,
     })
-    globals.onmessage!({ data: { __napiRsAddonCrashFlag: word } })
-    globals.onmessage!({ data: { __emnapi__: { type: 'load' } } })
+    postToWorker({ __napiRsAddonCrashFlag: word })
+    postToWorker({ __emnapi__: { type: 'load' } })
     // A wasm thread that died writes report, raises loader flag, raises addon flag.
     const trapErr = new RangeError('trap in browser worker')
     handler.beforeReportError(trapErr, 'start')
@@ -399,11 +404,7 @@ test('browser WASI worker writes crash report and raises loader + addon crash fl
     t.is(Atomics.load(header, 0), 2)
     t.true(Atomics.load(header, 1) > 0)
     t.is(Atomics.load(header, 2), 0, 'browser workers record threadId 0')
-    const decoded = JSON.parse(
-      new TextDecoder().decode(
-        new Uint8Array(crashReport, 12, Atomics.load(header, 1)).slice(),
-      ),
-    )
+    const decoded = decodeCrashReport(crashReport)
     t.is(decoded.name, 'RangeError')
     t.is(decoded.message, 'trap in browser worker')
 
@@ -422,12 +423,7 @@ test('browser WASI worker writes crash report and raises loader + addon crash fl
       },
       handle() {},
     }
-    const fallbackGlobals: { onmessage?: (event: { data: unknown }) => void } =
-      {}
-    new Function('handler', 'globalThis', bridge)(
-      fallbackHandler,
-      fallbackGlobals,
-    )
+    installBrowserWorkerCrashHook(fallbackHandler, code)
     fallbackHandler.beforeReportError(new Error('trap'), 'start')
     t.deepEqual(fallbackCalls, ['export', 'emnapi'])
   }
@@ -439,22 +435,12 @@ test('browser WASI worker writes crash report and raises loader + addon crash fl
 // Error from the event must not become the crash error's cause.
 test('browser WASI loader keeps the worker report over a message-only error event', (t) => {
   const code = createWasiBrowserBinding('test-wasi', { threads: true })
-  const latchStart = code.indexOf('const __wasiThreadCrashFlag = ')
-  const latchState = code.slice(
-    latchStart,
-    code.indexOf('let __wasiThreadCrashed = false\n', latchStart) +
-      'let __wasiThreadCrashed = false\n'.length,
-  )
-  const listenerStart = code.indexOf(
+  const listener = sliceThrough(
+    code,
     "      worker.addEventListener('error', (event) => {\n",
+    '\n      })\n',
   )
-  t.true(listenerStart > 0)
-  const listener = code.slice(
-    listenerStart,
-    code.indexOf('\n      })\n', listenerStart) + '\n      })\n'.length,
-  )
-  const workerCode = createWasiBrowserWorkerBinding(false, false)
-  const bridge = workerCode.slice(workerCode.indexOf('let __crashFlag\n'))
+  t.true(listener.length > 0)
 
   type Loader = {
     report: SharedArrayBuffer
@@ -465,15 +451,11 @@ test('browser WASI loader keeps the worker report over a message-only error even
   }
   const makeLoader = () =>
     new Function(`
-${latchState}
+${crashLatchState(code)}
 function __getWasiThreadManager() {
   return undefined
 }
-${generatedFunction(code, '__getWasiThreadManagerFatalError')}
-${generatedFunction(code, '__readWasiThreadCrashReport')}
-${generatedFunction(code, '__recordWasiThreadCrashError')}
-${generatedFunction(code, '__getWasiThreadCrashError')}
-${generatedFunction(code, '__fillWasiThreadCrashError')}
+${generatedFunctions(code, CRASH_ERROR_FUNCTIONS)}
 const worker = {
   addEventListener(type, fn) {
     if (type === 'error') this.fire = fn
@@ -496,13 +478,10 @@ return {
       beforeReportError() {},
       handle() {},
     }
-    const globals: { onmessage?: (event: { data: unknown }) => void } = {}
-    new Function('handler', 'globalThis', bridge)(handler, globals)
-    globals.onmessage!({
-      data: {
-        __napiRsCrashFlag: loader.crashFlag,
-        __napiRsCrashReport: loader.report,
-      },
+    const postToWorker = installBrowserWorkerCrashHook(handler)
+    postToWorker({
+      __napiRsCrashFlag: loader.crashFlag,
+      __napiRsCrashReport: loader.report,
     })
     ;(handler.beforeReportError as (...args: unknown[]) => void)(error, 'start')
   }
@@ -558,22 +537,12 @@ return {
  */
 function createWasiCrashReportPair() {
   const code = createWasiBinding('test', '@scope/test')
-  const latchStart = code.indexOf('const __wasiThreadCrashFlag = ')
-  const latchState = code.slice(
-    latchStart,
-    code.indexOf('let __wasiThreadCrashed = false\n', latchStart) +
-      'let __wasiThreadCrashed = false\n'.length,
-  )
   const loader = new Function(`
-${latchState}
+${crashLatchState(code)}
 function __getWasiThreadManager() {
   return {}
 }
-${generatedFunction(code, '__readWasiThreadCrashReport')}
-${generatedFunction(code, '__recordWasiThreadCrashError')}
-${generatedFunction(code, '__getWasiThreadCrashError')}
-${generatedFunction(code, '__fillWasiThreadCrashError')}
-${generatedFunction(code, '__getWasiThreadManagerFatalError')}
+${generatedFunctions(code, CRASH_ERROR_FUNCTIONS)}
 return {
   workerData: {
     crashFlag: __wasiThreadCrashFlag,
@@ -587,7 +556,6 @@ return {
     crashError: () => any
     workerError: (error: unknown, threadId: number) => void
   }
-  const hook = wasiWorkerCrashHook()
   const reportStates: number[] = []
   const crashWorker = (error: unknown, threadId: number) => {
     const handler = {
@@ -597,11 +565,7 @@ return {
         )
       },
     }
-    new Function('workerData', 'handler', 'threadId', hook)(
-      loader.workerData,
-      handler,
-      threadId,
-    )
+    installWasiWorkerCrashHook(loader.workerData, handler, threadId)
     ;(handler.beforeReportError as (...args: unknown[]) => void)(error, 'start')
   }
   return { ...loader, crashWorker, reportStates }
@@ -755,9 +719,7 @@ test('WASI worker __writeCrashReport bounds oversized error.name and waits for a
     const length = Atomics.load(header, 1)
     t.true(length > 0 && length <= report.byteLength - 12)
     t.is(Atomics.load(header, 2), 11)
-    const parsed = JSON.parse(
-      new TextDecoder().decode(new Uint8Array(report, 12, length).slice()),
-    )
+    const parsed = decodeCrashReport(report)
     t.true(typeof parsed.name === 'string' && parsed.name.length <= 128)
     t.is(parsed.message, 'worker boom')
   }
@@ -775,9 +737,7 @@ test('WASI worker __writeCrashReport bounds oversized error.name and waits for a
     t.is(Atomics.load(header, 0), 2)
     const length = Atomics.load(header, 1)
     t.is(length, 43)
-    const parsed = JSON.parse(
-      new TextDecoder().decode(new Uint8Array(report, 12, length).slice()),
-    )
+    const parsed = decodeCrashReport(report)
     t.deepEqual(parsed, { name: 'Error', message: 'Worker crashed' })
   }
 
@@ -888,11 +848,7 @@ parentPort.postMessage({
     // Woken by the notify, or the state was already `2` when it started.
     t.not(result.waits[0].result, 'timed-out')
     t.is(Atomics.load(header, 2), 19)
-    const parsed = JSON.parse(
-      new TextDecoder().decode(
-        new Uint8Array(report, 12, Atomics.load(header, 1)).slice(),
-      ),
-    )
+    const parsed = decodeCrashReport(report)
     t.deepEqual(parsed, { name: 'Primary', message: 'first-writer' })
   }
 
@@ -1000,11 +956,7 @@ parentPort.postMessage({
     )
     t.is(Atomics.load(header, 0), 2)
     t.is(Atomics.load(header, 2), 42)
-    const parsed = JSON.parse(
-      new TextDecoder().decode(
-        new Uint8Array(report, 12, Atomics.load(header, 1)).slice(),
-      ),
-    )
+    const parsed = decodeCrashReport(report)
     t.is(parsed.name, 'Error')
     t.is(parsed.message, 'fast-worker-b')
   }
