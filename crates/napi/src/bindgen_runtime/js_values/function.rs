@@ -458,14 +458,11 @@ impl<
 pub struct FunctionRef<Args: JsValuesTupleIntoVec, Return> {
   pub(crate) inner: sys::napi_ref,
   pub(crate) env: sys::napi_env,
-  // The owning env's custom-GC handle, captured on the owning JS thread when
-  // `inner` is created. A `napi_ref` is thread-affine, so `napi_delete_reference`
-  // must run on the owning JS thread; releasing it elsewhere mutates V8's
-  // `GlobalHandles` concurrently with the JS thread and corrupts the heap. When
-  // the last drop happens off-thread (e.g. a rejected/cancelled `ReadableStream`
-  // pull future dropping its resolver — which owns the `enqueue`/`close`
-  // `FunctionRef`s — on a Tokio worker), the release is routed back through this
-  // TSFN instead, exactly like `Buffer`/`TypedArray`/`Error` refs.
+  // The custom-GC handle of the env that owns `inner`, captured when `inner` is created.
+  // `napi_delete_reference` must run on that env's JS thread: on another thread it changes
+  // V8's `GlobalHandles` under the JS thread and corrupts the heap. The last drop can happen
+  // on another thread (a cancelled `ReadableStream` pull future drops its `FunctionRef`s on a
+  // Tokio worker), so the release goes back through this handle.
   #[cfg(all(feature = "napi4", not(feature = "noop")))]
   custom_gc: Option<std::sync::Arc<crate::bindgen_prelude::CustomGcHandle>>,
   _args: std::marker::PhantomData<Args>,
@@ -507,8 +504,8 @@ impl<Args: JsValuesTupleIntoVec, Return> Drop for FunctionRef<Args, Return> {
       crate::bindgen_prelude::CustomGcHandle::release_ref(&handle, inner, delete);
       return;
     }
-    // No custom-GC handle captured (pre-napi4 / noop build, or the ref was created
-    // before module registration): previous behavior, correct on the owning thread.
+    // No custom-GC handle (no `napi4`, `noop`, or created before module registration): this
+    // is only correct on the owning thread.
     delete();
   }
 }

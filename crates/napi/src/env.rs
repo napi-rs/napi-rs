@@ -277,14 +277,7 @@ impl Env {
       )
     })?;
 
-    // Note: based on N-API docs, at this point, we have created an effective
-    // `&'static dyn Fn…` in Rust parlance, in that thanks to `Box::into_raw()`
-    // we are sure the context won't be freed, and thus the callback may use
-    // it to call the actual method thanks to the trampoline…
-    // But we thus have a data leak: there is nothing yet responsible for
-    // running the `drop(Box::from_raw(…))` cleanup code.
-    //
-    // To solve that, according to the docs, we need to attach a finalizer:
+    // The function only borrows the boxed closure. This finalizer frees it.
     check_status!(unsafe {
       sys::napi_add_finalizer(
         self.0,

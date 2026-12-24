@@ -103,8 +103,8 @@ pub(crate) fn is_registered_native_payload<Payload: 'static>(ptr: *const c_void)
 /// the payload is leaked, never dropped there or freed under the borrow. The one
 /// exception is an `ExternalRef<T>` that outlives its env on the env's thread (a
 /// `thread_local` dropped at thread exit): its drop cannot know that Node freed
-/// the env, so it drops the payload and calls Node-API on the freed env, as its
-/// `napi_delete_reference` did before #3748. That use is not supported.
+/// the env, so it drops the payload and calls Node-API on the freed env. That use
+/// is not supported.
 ///
 /// While the env runs, a borrowed external is never finalized: the borrow keeps
 /// its JS value alive. So a GC finalize, the common case, skips the borrow lookup

@@ -117,7 +117,7 @@ impl<T: 'static> Reference<T> {
   #[allow(clippy::not_unsafe_ptr_arg_deref)]
   pub fn add_ref(env: crate::sys::napi_env, t: *mut c_void, value: RefInformation) {
     // Callers outside the runtime may not pass the wrapped class as `T`, so no
-    // class is recorded and the class check accepts the entry as before.
+    // class is recorded and the class check accepts the entry.
     add_ref(env, t, value, Default::default());
   }
 

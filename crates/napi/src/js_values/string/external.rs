@@ -194,10 +194,8 @@ pub(super) unsafe fn from_external<'env, U: StringUnit, T: 'env, F: FnOnce(Env, 
     }
     check_status!(status, "{}", U::CREATE_EXTERNAL_ERROR)?;
 
-    // If V8 copied the units, the caller's `finalize_callback` already
-    // ran synchronously and the buffer at `data` may be freed. Exposing
-    // a slice into it would be use-after-free, so report an empty view
-    // in that case.
+    // As in `from_data`: if V8 copied the units, the caller's callback
+    // has already run and `data` may be freed.
     let buf: &'env [U] = if copied {
       &[]
     } else {

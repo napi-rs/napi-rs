@@ -136,12 +136,13 @@ pub(super) fn cancel_reason(reason: Option<String>) -> Either<String, Undefined>
   }
 }
 
-/// Binds `reader.cancel` to `reader`, wraps it in a weak threadsafe function like the bound
-/// `read` above, and keeps a reference to it for calls on the JavaScript thread.
+/// Binds `reader.cancel` to `reader`, wraps it in a weak threadsafe function as
+/// `ReadableStream::read` does with `read`, and keeps a reference to it for calls on the
+/// JavaScript thread.
 ///
 /// Returns `None` instead of an error when that is not possible (for example a custom
-/// reader without a `cancel` method), so `ReadableStream::read` behaves exactly as it did
-/// before cancel support; [`ReaderCancelHandle::cancel`] reports the missing method.
+/// reader without a `cancel` method), so that such a stream can still be read;
+/// [`ReaderCancelHandle::cancel`] reports the missing method.
 pub(super) fn bind_reader_cancel(
   env: sys::napi_env,
   reader: sys::napi_value,
@@ -239,11 +240,10 @@ impl CancelSignal {
 
 // `AtomicWaker` holds an `UnsafeCell`, so without this `CancelSignal` is not
 // `RefUnwindSafe`, and `Reader<T>` (through its `Arc`s) would lose `RefUnwindSafe` and
-// `UnwindSafe`, which it had before cancel support. A panic cannot leave a broken
+// `UnwindSafe` (see the check in `reader.rs`). A panic cannot leave a broken
 // `CancelSignal` behind for a later user: `cancelled` is an atomic, and `AtomicWaker`
 // guards its cell with its own atomic state. At worst a panicking `Waker::clone` inside
 // `register` makes later wakes do nothing, and `poll_next` still checks `cancelled`.
-// napi-rs does the same for `AbortSignal`.
 impl std::panic::RefUnwindSafe for CancelSignal {}
 
 /// The environment a [`Reader`] was made in, for the check in

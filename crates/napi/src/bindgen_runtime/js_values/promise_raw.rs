@@ -401,9 +401,7 @@ where
     },
     "Get callback info from finally callback failed"
   )?;
-  // The box is owned by the `napi_wrap` finalizer; only borrow it here and
-  // `take()` the FnOnce out, so a thenable invoking this callback more than
-  // once gets an error instead of a use-after-free.
+  // Only borrow the box, as `handle_settled_callback` does.
   let cb = unsafe { &mut *rust_cb.cast::<Option<Cb>>() };
   let Some(cb) = cb.take() else {
     return Err(Error::new(

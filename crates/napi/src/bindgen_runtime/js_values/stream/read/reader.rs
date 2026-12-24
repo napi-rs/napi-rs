@@ -186,9 +186,8 @@ pub struct Reader<T: FromNapiValue + 'static> {
   cancel: ReaderCancelHandle,
 }
 
-// `Reader<T>` was `RefUnwindSafe` and `UnwindSafe` (for a `T` that is) before cancel
-// support. Losing an auto trait is a breaking change, so this fails to compile if it
-// happens again.
+// Losing an auto trait is a breaking change, so this does not compile if `Reader<T>` stops
+// being `RefUnwindSafe` and `UnwindSafe` (for a `T` that is).
 const _: fn() = || {
   fn unwind_safe<T: std::panic::RefUnwindSafe + std::panic::UnwindSafe>() {}
   unwind_safe::<Reader<u32>>();
@@ -298,11 +297,9 @@ impl<T: FromNapiValue + 'static> futures_core::Stream for Reader<T> {
         Ok(()),
         ThreadsafeFunctionCallMode::NonBlocking,
         move |iterator, env| {
-          // Attach the promise handlers. `finally` is what clears `reading` and wakes
-          // the polling task; if any step below bails out early via `?` (the read()
-          // result failed to convert, or a handler could not be attached) that
-          // `finally` is never registered, so we MUST run the same cleanup ourselves —
-          // otherwise `reading` stays set and the task is parked forever.
+          // `finally` clears `reading` and wakes the polling task. If a step below returns
+          // early, `finally` is not registered, and the error path after this closure must
+          // do the same, or the task stays parked forever.
           let setup = (move || -> Result<()> {
             let iterator = iterator?;
             iterator
@@ -326,13 +323,10 @@ impl<T: FromNapiValue + 'static> futures_core::Stream for Reader<T> {
                 Ok(())
               })?
               .catch(move |cx: CallbackContext<Unknown>| {
-                // Convert the JS rejection into an OWNED Rust error *on the JS thread*
-                // (where this callback runs), carrying no `napi_ref`. `Reader<T>` is a
-                // `Send` stream, so a consumer may drop the yielded `Err` on a runtime
-                // thread; an `Error` holding a `napi_ref` would then release that
-                // reference off the JS thread, which aborts the process / is UB.
-                // Always call this (it also clears any pending exception) before
-                // checking `done`, so a late rejection never leaves one set.
+                // Keep only the message. `Reader<T>` is `Send`, so the consumer may drop the
+                // yielded `Err` on another thread, and releasing a `napi_ref` there aborts
+                // the process. Call this before checking `done`: it also clears any pending
+                // exception, which a late rejection must not leave set.
                 let reason = rejection_message(cx.value);
                 let mut inner = state_in_catch.inner.lock().map_err(|_| {
                   Error::new(Status::InvalidArg, "Poisoned lock in Reader::poll_next")
@@ -364,24 +358,14 @@ impl<T: FromNapiValue + 'static> futures_core::Stream for Reader<T> {
             Ok(())
           })();
           if let Err(err) = setup {
-            // Handlers may not have been attached, so `finally` may never fire.
-            // Terminate the stream with the error and release the parked task.
+            // End the stream with the error and wake the parked task.
             //
-            // A handler attachment that throws (e.g. a malicious thenable whose
-            // `then`/`catch`/`finally` throws) leaves a JS exception *pending* on the
-            // env. Left pending it wedges every subsequent napi call on this thread —
-            // including the runtime's own promise resolution — which hangs the
-            // consumer. `into_owned_error` clears it here, on the JS thread (a no-op
-            // when nothing is pending, e.g. the synchronous `read()` throw path).
-            //
-            // `err` can also own a JS exception reference (`maybe_raw`) — e.g. when the
-            // bound `read()` threw synchronously, the threadsafe call wraps the
-            // exception. `Reader<T>` is `Send`, so the stored error may be surfaced or
-            // dropped on the Tokio thread; dropping a `napi_ref` off the JS thread
-            // aborts the process / is UB (the same hazard the `catch` path avoids).
-            // `into_owned_error` rebuilds a reference-free OWNED error here on the JS
-            // thread and drops the original now, so any reference is released on this
-            // (JS) thread.
+            // `into_owned_error` must run here, on the JS thread, for two reasons:
+            // - A thenable whose `then`/`catch`/`finally` throws leaves an exception pending.
+            //   It would make every later napi call on this thread fail, the runtime's own
+            //   promise resolution included, and hang the consumer.
+            // - `err` may own a reference to an exception (when `read()` itself threw), which
+            //   must be released on this thread, as in `catch` above.
             let owned = into_owned_error(env.raw(), err, "ReadableStream read failed");
             let waker = {
               let mut inner = state_on_setup_err.inner.lock().map_err(|_| {
@@ -399,10 +383,8 @@ impl<T: FromNapiValue + 'static> futures_core::Stream for Reader<T> {
           Ok(())
         },
       );
-      // The threadsafe call itself can fail to schedule (runtime shutting down /
-      // `Status::Closing`, or a full queue). When it does, the callback above never
-      // runs, so `reading`/`waker` would be stuck. Recover synchronously: clear the
-      // flag, end the stream, and surface the error now.
+      // When the call cannot be queued (`Status::Closing` at shutdown, or a full queue), the
+      // callback above never runs, so end the stream here.
       if status != Status::Ok {
         let mut inner = self
           .state

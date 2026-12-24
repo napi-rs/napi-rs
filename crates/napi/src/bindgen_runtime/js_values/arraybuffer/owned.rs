@@ -402,13 +402,9 @@ macro_rules! impl_typed_array {
           };
           if status == napi_sys::Status::napi_no_external_buffers_allowed {
             let hint = unsafe { Box::from_raw(hint_ptr) };
-            // Reset copied_val since hint is being reclaimed and will be dropped
+            // `hint` owns the data again and frees it when dropped, also on an early return
+            // below, so nothing else may point to the data from here on.
             copied_val = None;
-            // Clear val's data fields IMMEDIATELY after reclaiming hint.
-            // hint now owns the data and will free it when dropped (including on early return).
-            // We must clear val's fields before any check_status! that could return early,
-            // otherwise val would have dangling pointers if we return with an error.
-            // Note: hint.data still has the valid pointer for the copy operation below.
             val.data = ptr::null_mut();
             val.length = 0;
             val.capacity = 0;
