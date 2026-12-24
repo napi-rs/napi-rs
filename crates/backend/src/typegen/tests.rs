@@ -2,12 +2,49 @@ use quote::ToTokens;
 
 use super::{
   add_alias, format_js_property_name,
+  r#struct::{ClassStructRef, CLASS_STRUCTS, TASK_STRUCTS},
   ts_type::handle_generic_type,
   ty_to_ts_type,
   type_def::{escape_json, BUFFER_TYPE_IMPORT_MARKER_BASE, BUFFER_TYPE_IMPORT_SENTINEL},
   type_refs::ALIAS,
   JSDoc, ToTypeDef, TypeDef, TypeRefs,
 };
+
+fn parse_ty(src: &str) -> syn::Type {
+  syn::parse_str(src).unwrap_or_else(|err| panic!("{src} must parse: {err}"))
+}
+
+/// The TypeScript text of a Rust type.
+fn render(src: &str, is_return_ty: bool) -> String {
+  ty_to_ts_type(&parse_ty(src), is_return_ty, false, false).0
+}
+
+fn ident(name: &str) -> syn::Ident {
+  syn::Ident::new(name, proc_macro2::Span::call_site())
+}
+
+fn type_def(item: crate::NapiItem) -> TypeDef {
+  crate::Napi { item }.to_type_def().expect("type def")
+}
+
+fn register_class(rust_name: &str, js_name: &str, js_mod: Option<&str>) {
+  let class = ClassStructRef {
+    js_name: js_name.to_owned(),
+    js_mod: js_mod.map(str::to_owned),
+  };
+  CLASS_STRUCTS.with(|classes| classes.borrow_mut().insert(rust_name.to_owned(), class));
+}
+
+/// Forgets the types a test registered: with `--test-threads=1` all tests share a thread.
+struct ForgetTypes;
+
+impl Drop for ForgetTypes {
+  fn drop(&mut self) {
+    ALIAS.with(|aliases| aliases.borrow_mut().clear());
+    CLASS_STRUCTS.with(|classes| classes.borrow_mut().clear());
+    TASK_STRUCTS.with(|tasks| tasks.borrow_mut().clear());
+  }
+}
 
 #[test]
 fn type_def_display_escapes_all_json_fields() {
@@ -111,70 +148,37 @@ fn type_def_display_chooses_a_structurally_unique_import_marker() {
 
 #[test]
 fn user_class_named_buffer_precedes_the_builtin_buffer_mapping() {
-  crate::typegen::r#struct::CLASS_STRUCTS.with(|classes| {
-    classes.borrow_mut().insert(
-      "Buffer".to_owned(),
-      crate::typegen::r#struct::ClassStructRef {
-        js_name: "UserBuffer".to_owned(),
-        js_mod: None,
-      },
-    );
-  });
-  let ty = syn::parse_str("Buffer").expect("Buffer must parse as a Rust type");
+  let _forget = ForgetTypes;
+  register_class("Buffer", "UserBuffer", None);
   assert_eq!(
-    ty_to_ts_type(&ty, false, false, false),
+    ty_to_ts_type(&parse_ty("Buffer"), false, false, false),
     ("UserBuffer".to_owned(), false)
   );
-  crate::typegen::r#struct::CLASS_STRUCTS.with(|classes| {
-    classes.borrow_mut().clear();
-  });
 }
 
 #[test]
 fn class_reference_across_namespaces_keeps_namespace_qualifier() {
-  // Regression test for napi-rs/napi-rs#3406 (symptom 2): a function
-  // referencing a namespaced class resolved to the bare `js_name`,
-  // dropping the namespace. Two classes sharing a `js_name` in different
-  // namespaces ("alpha"/"beta") must each resolve to their own
-  // `<namespace>.<js_name>`, not a dangling unqualified name.
-  crate::typegen::r#struct::CLASS_STRUCTS.with(|classes| {
-    let mut classes = classes.borrow_mut();
-    classes.insert(
-      "AlphaClient".to_owned(),
-      crate::typegen::r#struct::ClassStructRef {
-        js_name: "Client".to_owned(),
-        js_mod: Some("alpha".to_owned()),
-      },
-    );
-    classes.insert(
-      "BetaClient".to_owned(),
-      crate::typegen::r#struct::ClassStructRef {
-        js_name: "Client".to_owned(),
-        js_mod: Some("beta".to_owned()),
-      },
-    );
-  });
-
-  let alpha_ty: syn::Type = syn::parse_str("AlphaClient").expect("AlphaClient must parse");
-  let beta_ty: syn::Type = syn::parse_str("BetaClient").expect("BetaClient must parse");
+  // napi-rs/napi-rs#3406: a bare `js_name` dangles outside its namespace, and is
+  // ambiguous when two namespaces share it.
+  let _forget = ForgetTypes;
+  register_class("AlphaClient", "Client", Some("alpha"));
+  register_class("BetaClient", "Client", Some("beta"));
 
   assert_eq!(
-    ty_to_ts_type(&alpha_ty, false, false, false),
+    ty_to_ts_type(&parse_ty("AlphaClient"), false, false, false),
     ("alpha.Client".to_owned(), false)
   );
   assert_eq!(
-    ty_to_ts_type(&beta_ty, false, false, false),
+    ty_to_ts_type(&parse_ty("BetaClient"), false, false, false),
     ("beta.Client".to_owned(), false)
   );
-
-  crate::typegen::r#struct::CLASS_STRUCTS.with(|classes| classes.borrow_mut().clear());
 }
 
 #[test]
 fn non_class_alias_across_namespaces_keeps_namespace_qualifier() {
-  // Same underlying bug as #3406, but for the ALIAS-map path that enums,
-  // consts, and type aliases resolve through (CLASS_STRUCTS only covers
-  // classes/structs).
+  // #3406 again, for enums, consts and type aliases: they resolve through `ALIAS`,
+  // not `CLASS_STRUCTS`.
+  let _forget = ForgetTypes;
   add_alias("AlphaStatus".to_owned(), "Status".to_owned(), Some("alpha"));
   add_alias("BetaStatus".to_owned(), "Status".to_owned(), Some("beta"));
 
@@ -190,25 +194,18 @@ fn non_class_alias_across_namespaces_keeps_namespace_qualifier() {
 
 #[test]
 fn type_refs_record_the_napi_types_a_definition_names() {
-  // napi-rs/napi-rs#3476: the CLI needs to know which references napi-derive
-  // wrote (and which it could not resolve yet) to fix them up across
-  // namespaces, without touching hand-written `ts_type` text.
-  crate::typegen::r#struct::CLASS_STRUCTS.with(|classes| {
-    classes.borrow_mut().insert(
-      "RefsClass".to_owned(),
-      crate::typegen::r#struct::ClassStructRef {
-        js_name: "Client".to_owned(),
-        js_mod: Some("outer.inner".to_owned()),
-      },
-    );
-  });
+  // napi-rs/napi-rs#3476: the CLI fixes up the recorded references across namespaces, and
+  // leaves hand-written `ts_type` text alone.
+  let _forget = ForgetTypes;
+  register_class("RefsClass", "Client", Some("outer.inner"));
   add_alias("RefsStatus".to_owned(), "Status".to_owned(), None);
-  let ty: syn::Type = syn::parse_str("(Option<RefsClass>, Vec<RefsStatus>, RefsLater, Self, u32)")
-    .expect("tuple must parse");
 
   let type_def = super::collect_type_refs(|| {
     Some(TypeDef {
-      def: ty_to_ts_type(&ty, false, false, false).0,
+      def: render(
+        "(Option<RefsClass>, Vec<RefsStatus>, RefsLater, Self, u32)",
+        false,
+      ),
       js_mod: Some("outer".to_owned()),
       ..Default::default()
     })
@@ -241,43 +238,29 @@ fn type_refs_record_the_napi_types_a_definition_names() {
     serde_json::from_str(&top_level.to_string()).expect("type definition must be valid JSON");
   assert!(parsed.get("root_refs").is_none());
   assert_eq!(parsed["unresolved_refs"][0].as_str(), Some("RefsLater"));
-
-  crate::typegen::r#struct::CLASS_STRUCTS.with(|classes| classes.borrow_mut().remove("RefsClass"));
 }
 
 #[test]
 fn async_task_outputs_record_the_task_output_type_refs() {
   // A function returning `AsyncTask<T>` writes the text stored when the
   // `Task` impl was processed, so it must record that text's references too.
-  let ((output, _), task_refs) = super::with_type_refs(|| {
-    crate::typegen::r#struct::CLASS_STRUCTS.with(|classes| {
-      classes.borrow_mut().insert(
-        "TaskRefsOutput".to_owned(),
-        crate::typegen::r#struct::ClassStructRef {
-          js_name: "Output".to_owned(),
-          js_mod: Some("q".to_owned()),
-        },
-      );
-    });
-    let ty: syn::Type = syn::parse_str("TaskRefsOutput").expect("type must parse");
-    ty_to_ts_type(&ty, false, true, false)
-  });
+  let _forget = ForgetTypes;
+  register_class("TaskRefsOutput", "Output", Some("q"));
+  let ((output, _), task_refs) =
+    super::with_type_refs(|| ty_to_ts_type(&parse_ty("TaskRefsOutput"), false, true, false));
   assert_eq!(output, "q.Output");
-  crate::typegen::r#struct::TASK_STRUCTS.with(|tasks| {
+  TASK_STRUCTS.with(|tasks| {
     tasks
       .borrow_mut()
       .insert("TaskRefsTask".to_owned(), (output, task_refs));
   });
 
-  let ty: syn::Type = syn::parse_str("AsyncTask<TaskRefsTask>").expect("type must parse");
-  let ((def, _), type_refs) = super::with_type_refs(|| ty_to_ts_type(&ty, false, true, false));
+  let ((def, _), type_refs) = super::with_type_refs(|| {
+    ty_to_ts_type(&parse_ty("AsyncTask<TaskRefsTask>"), false, true, false)
+  });
 
   assert_eq!(def, "Promise<q.Output>");
   assert_eq!(type_refs.root, vec!["q.Output".to_owned()]);
-
-  crate::typegen::r#struct::TASK_STRUCTS.with(|tasks| tasks.borrow_mut().remove("TaskRefsTask"));
-  crate::typegen::r#struct::CLASS_STRUCTS
-    .with(|classes| classes.borrow_mut().remove("TaskRefsOutput"));
 }
 
 fn test_fn(name: &str, sig: &str, ts: &[(&str, &str)]) -> crate::NapiFn {
@@ -303,7 +286,7 @@ fn test_fn(name: &str, sig: &str, ts: &[(&str, &str)]) -> crate::NapiFn {
     syn::ReturnType::Type(_, ty) => Some(*ty),
   };
   crate::NapiFn {
-    name: syn::Ident::new(name, proc_macro2::Span::call_site()),
+    name: ident(name),
     js_name: name.to_owned(),
     symbol_for: None,
     well_known_symbol: None,
@@ -317,7 +300,7 @@ fn test_fn(name: &str, sig: &str, ts: &[(&str, &str)]) -> crate::NapiFn {
     fn_self: Some(crate::FnSelf::Ref),
     kind: crate::FnKind::Normal,
     vis: syn::Visibility::Inherited,
-    parent: Some(syn::Ident::new("OvHolder", proc_macro2::Span::call_site())),
+    parent: Some(ident("OvHolder")),
     parent_js_name: Some("Holder".to_owned()),
     strict: false,
     return_if_invalid: false,
@@ -335,18 +318,18 @@ fn test_fn(name: &str, sig: &str, ts: &[(&str, &str)]) -> crate::NapiFn {
     configurable: true,
     catch_unwind: false,
     unsafe_: false,
-    register_name: syn::Ident::new(name, proc_macro2::Span::call_site()),
+    register_name: ident(name),
     no_export: false,
   }
 }
 
 fn test_field(name: &str, ty: &str, ts_type: Option<&str>) -> crate::NapiStructField {
   crate::NapiStructField {
-    name: syn::Member::Named(syn::Ident::new(name, proc_macro2::Span::call_site())),
+    name: syn::Member::Named(ident(name)),
     js_name: name.to_owned(),
     symbol_for: None,
     well_known_symbol: None,
-    ty: syn::parse_str(ty).expect("type must parse"),
+    ty: parse_ty(ty),
     getter: true,
     setter: true,
     writable: true,
@@ -359,58 +342,93 @@ fn test_field(name: &str, ty: &str, ts_type: Option<&str>) -> crate::NapiStructF
   }
 }
 
+fn test_impl(name: &str) -> crate::NapiImpl {
+  crate::NapiImpl {
+    name: ident(name),
+    js_name: name.to_owned(),
+    has_lifetime: false,
+    items: vec![],
+    task_output_type: None,
+    iterator_yield_type: None,
+    iterator_next_type: None,
+    iterator_return_type: None,
+    async_iterator_yield_type: None,
+    async_iterator_next_type: None,
+    async_iterator_return_type: None,
+    js_mod: None,
+    comments: vec![],
+    register_name: ident(name),
+  }
+}
+
+fn test_struct(name: &str, kind: crate::NapiStructKind) -> crate::NapiStruct {
+  crate::NapiStruct {
+    name: ident(name),
+    js_name: name.to_owned(),
+    comments: vec![],
+    js_mod: None,
+    use_nullable: false,
+    register_name: ident(name),
+    kind,
+    has_lifetime: false,
+    is_generator: false,
+    is_async_generator: false,
+    type_tag: None,
+  }
+}
+
+fn test_alias(name: &str, type_params: &[&str], value: &str) -> crate::NapiType {
+  crate::NapiType {
+    name: ident(name),
+    js_name: name.to_owned(),
+    type_params: type_params.iter().map(|p| (*p).to_owned()).collect(),
+    value: parse_ty(value),
+    register_name: ident(name),
+    skip_typescript: false,
+    js_mod: None,
+    comments: vec![],
+  }
+}
+
 #[test]
 fn ts_overrides_do_not_record_the_inferred_type_refs() {
-  // napi-rs/napi-rs#3476 review: `#[napi(ts_arg_type = "Input")] x: Input`
-  // inside `namespace api` means `api.Input`; recording the Rust type's
-  // reference made the CLI rewrite it to the top-level `Input`.
+  // napi-rs/napi-rs#3476: `#[napi(ts_arg_type = "Input")] x: Input` inside
+  // `namespace api` means `api.Input`. If the Rust type's reference were recorded,
+  // the CLI would rewrite it to the top-level `Input`.
+  let _forget = ForgetTypes;
   add_alias("OvInput".to_owned(), "Input".to_owned(), None);
   add_alias("OvOther".to_owned(), "Other".to_owned(), None);
-  let napi = crate::Napi {
-    item: crate::NapiItem::Impl(crate::NapiImpl {
-      name: syn::Ident::new("OvHolder", proc_macro2::Span::call_site()),
-      js_name: "Holder".to_owned(),
-      has_lifetime: false,
-      items: vec![
-        test_fn("hand", "fn hand(x: OvInput)", &[("x", "Input")]),
-        test_fn(
-          "handRet",
-          "fn hand_ret() -> OvInput",
-          &[("ts_return_type", "Input")],
-        ),
-        test_fn(
-          "handArgs",
-          "fn hand_args(x: OvInput)",
-          &[("ts_args_type", "x: Input")],
-        ),
-        test_fn(
-          "handGeneric",
-          "fn hand_generic(x: u32)",
-          &[("ts_generic_types", "T extends Generic")],
-        ),
-        // The neighbouring method's own reference is still recorded.
-        test_fn("generated", "fn generated(y: OvOther)", &[]),
-      ],
-      task_output_type: None,
-      iterator_yield_type: None,
-      iterator_next_type: None,
-      iterator_return_type: None,
-      async_iterator_yield_type: None,
-      async_iterator_next_type: None,
-      async_iterator_return_type: None,
-      js_mod: Some("api".to_owned()),
-      comments: vec![],
-      register_name: syn::Ident::new("OvHolder", proc_macro2::Span::call_site()),
-    }),
-  };
-
-  let type_def = napi.to_type_def().expect("type def");
+  let methods = type_def(crate::NapiItem::Impl(crate::NapiImpl {
+    js_name: "Holder".to_owned(),
+    items: vec![
+      test_fn("hand", "fn hand(x: OvInput)", &[("x", "Input")]),
+      test_fn(
+        "handRet",
+        "fn hand_ret() -> OvInput",
+        &[("ts_return_type", "Input")],
+      ),
+      test_fn(
+        "handArgs",
+        "fn hand_args(x: OvInput)",
+        &[("ts_args_type", "x: Input")],
+      ),
+      test_fn(
+        "handGeneric",
+        "fn hand_generic(x: u32)",
+        &[("ts_generic_types", "T extends Generic")],
+      ),
+      // The neighbouring method's own reference is still recorded.
+      test_fn("generated", "fn generated(y: OvOther)", &[]),
+    ],
+    js_mod: Some("api".to_owned()),
+    ..test_impl("OvHolder")
+  }));
   assert_eq!(
-    type_def.def,
+    methods.def,
     " hand(x: Input): void\n handRet(): Input\n handArgs(x: Input): void\n handGeneric<T extends Generic>(x: number): void\n generated(y: Other): void"
   );
   assert_eq!(
-    type_def.type_refs,
+    methods.type_refs,
     TypeRefs {
       root: vec!["Other".to_owned()],
       ts_override_names: ["Input", "x", "T", "extends", "Generic"]
@@ -420,56 +438,35 @@ fn ts_overrides_do_not_record_the_inferred_type_refs() {
     }
   );
   let parsed: serde_json::Value =
-    serde_json::from_str(&type_def.to_string()).expect("type definition must be valid JSON");
+    serde_json::from_str(&methods.to_string()).expect("type definition must be valid JSON");
   assert_eq!(parsed["root_refs"][0].as_str(), Some("Other"));
   assert_eq!(parsed["ts_override_names"][0].as_str(), Some("Input"));
 
   // A field's `ts_type` too, while the field keeps its optional flag.
-  let napi = crate::Napi {
-    item: crate::NapiItem::Struct(crate::NapiStruct {
-      name: syn::Ident::new("OvHoldsInput", proc_macro2::Span::call_site()),
-      js_name: "HoldsInput".to_owned(),
-      comments: vec![],
-      js_mod: Some("api".to_owned()),
-      use_nullable: false,
-      register_name: syn::Ident::new("OvHoldsInput", proc_macro2::Span::call_site()),
-      kind: crate::NapiStructKind::Object(crate::NapiObject {
-        fields: vec![
-          test_field("hand", "Option<OvInput>", Some("Input")),
-          test_field("generated", "OvOther", None),
-        ],
-        object_from_js: true,
-        object_to_js: true,
-        is_tuple: false,
-      }),
-      has_lifetime: false,
-      is_generator: false,
-      is_async_generator: false,
-      type_tag: None,
-    }),
-  };
-  let type_def = napi.to_type_def().expect("type def");
-  assert_eq!(type_def.def, "hand?: Input\ngenerated: Other");
-  assert_eq!(type_def.type_refs.root, vec!["Other".to_owned()]);
-  assert_eq!(
-    type_def.type_refs.ts_override_names,
-    vec!["Input".to_owned()]
-  );
-
-  ALIAS.with(|aliases| {
-    let mut aliases = aliases.borrow_mut();
-    aliases.remove("OvInput");
-    aliases.remove("OvOther");
-    aliases.remove("OvHoldsInput");
+  let object = crate::NapiStructKind::Object(crate::NapiObject {
+    fields: vec![
+      test_field("hand", "Option<OvInput>", Some("Input")),
+      test_field("generated", "OvOther", None),
+    ],
+    object_from_js: true,
+    object_to_js: true,
+    is_tuple: false,
   });
-  crate::typegen::r#struct::CLASS_STRUCTS
-    .with(|classes| classes.borrow_mut().remove("OvHoldsInput"));
+  let fields = type_def(crate::NapiItem::Struct(crate::NapiStruct {
+    js_name: "HoldsInput".to_owned(),
+    js_mod: Some("api".to_owned()),
+    ..test_struct("OvHoldsInput", object)
+  }));
+  assert_eq!(fields.def, "hand?: Input\ngenerated: Other");
+  assert_eq!(fields.type_refs.root, vec!["Other".to_owned()]);
+  assert_eq!(fields.type_refs.ts_override_names, vec!["Input".to_owned()]);
 }
 
 #[test]
 fn type_params_are_not_recorded_as_type_refs() {
-  // napi-rs/napi-rs#3476 review: `type ItemList<Item> = Vec<Item>` names its
-  // own parameter, not a `#[napi]` type `Item` declared before or after it.
+  // napi-rs/napi-rs#3476: `type ItemList<Item> = Vec<Item>` names its own
+  // parameter, not a `#[napi]` type `Item` declared before or after it.
+  let _forget = ForgetTypes;
   add_alias("TpSeen".to_owned(), "TpSeen".to_owned(), None);
   add_alias("TpOther".to_owned(), "Other".to_owned(), None);
   // Registered under other JS names, so a substitution would show.
@@ -478,41 +475,20 @@ fn type_params_are_not_recorded_as_type_refs() {
     "JsRenamed".to_owned(),
     Some("models"),
   );
-  crate::typegen::r#struct::CLASS_STRUCTS.with(|classes| {
-    classes.borrow_mut().insert(
-      "TpClass".to_owned(),
-      crate::typegen::r#struct::ClassStructRef {
-        js_name: "TpClass".to_owned(),
-        js_mod: None,
-      },
-    );
-    classes.borrow_mut().insert(
-      "TpMoved".to_owned(),
-      crate::typegen::r#struct::ClassStructRef {
-        js_name: "Moved".to_owned(),
-        js_mod: Some("models".to_owned()),
-      },
-    );
-  });
-  let napi_type = |type_params: &[&str]| crate::Napi {
-    item: crate::NapiItem::Type(crate::NapiType {
-      name: syn::Ident::new("TpList", proc_macro2::Span::call_site()),
-      js_name: "TpList".to_owned(),
-      type_params: type_params.iter().map(|p| (*p).to_owned()).collect(),
-      value: syn::parse_str("(Vec<TpSeen>, TpClass, TpLater, TpOther)").expect("type must parse"),
-      register_name: syn::Ident::new("TpList", proc_macro2::Span::call_site()),
-      skip_typescript: false,
+  register_class("TpClass", "TpClass", None);
+  register_class("TpMoved", "Moved", Some("models"));
+  let alias_def = |name: &str, type_params: &[&str], value: &str| {
+    type_def(crate::NapiItem::Type(crate::NapiType {
       js_mod: Some("ns".to_owned()),
-      comments: vec![],
-    }),
+      ..test_alias(name, type_params, value)
+    }))
   };
 
-  let type_def = napi_type(&["TpSeen", "TpClass", "TpLater"])
-    .to_type_def()
-    .expect("type def");
-  assert_eq!(type_def.def, "[Array<TpSeen>, TpClass, TpLater, Other]");
+  let value = "(Vec<TpSeen>, TpClass, TpLater, TpOther)";
+  let list = alias_def("TpList", &["TpSeen", "TpClass", "TpLater"], value);
+  assert_eq!(list.def, "[Array<TpSeen>, TpClass, TpLater, Other]");
   assert_eq!(
-    type_def.type_refs,
+    list.type_refs,
     TypeRefs {
       root: vec!["Other".to_owned()],
       ..Default::default()
@@ -521,20 +497,11 @@ fn type_params_are_not_recorded_as_type_refs() {
 
   // A parameter named like a `#[napi]` type with another JS name or
   // namespace stays bare, not `models.JsRenamed` / `models.Moved`.
-  let shadowing = crate::Napi {
-    item: crate::NapiItem::Type(crate::NapiType {
-      name: syn::Ident::new("TpShadow", proc_macro2::Span::call_site()),
-      js_name: "TpShadow".to_owned(),
-      type_params: vec!["TpRenamed".to_owned(), "TpMoved".to_owned()],
-      value: syn::parse_str("(Vec<TpRenamed>, Option<TpMoved>)").expect("type must parse"),
-      register_name: syn::Ident::new("TpShadow", proc_macro2::Span::call_site()),
-      skip_typescript: false,
-      js_mod: Some("ns".to_owned()),
-      comments: vec![],
-    }),
-  }
-  .to_type_def()
-  .expect("type def");
+  let shadowing = alias_def(
+    "TpShadow",
+    &["TpRenamed", "TpMoved"],
+    "(Vec<TpRenamed>, Option<TpMoved>)",
+  );
   assert_eq!(
     shadowing.def,
     "[Array<TpRenamed>, TpMoved | undefined | null]"
@@ -542,29 +509,14 @@ fn type_params_are_not_recorded_as_type_refs() {
   assert_eq!(shadowing.type_refs, TypeRefs::default());
 
   // Without the parameters in scope, the same names are references.
-  let type_def = napi_type(&[]).to_type_def().expect("type def");
   assert_eq!(
-    type_def.type_refs,
+    alias_def("TpList", &[], value).type_refs,
     TypeRefs {
       root: ["TpSeen", "TpClass", "Other"].map(str::to_owned).to_vec(),
       unresolved: vec!["TpLater".to_owned()],
       ..Default::default()
     }
   );
-
-  ALIAS.with(|aliases| {
-    let mut aliases = aliases.borrow_mut();
-    aliases.remove("TpSeen");
-    aliases.remove("TpOther");
-    aliases.remove("TpList");
-    aliases.remove("TpRenamed");
-    aliases.remove("TpShadow");
-  });
-  crate::typegen::r#struct::CLASS_STRUCTS.with(|classes| {
-    let mut classes = classes.borrow_mut();
-    classes.remove("TpClass");
-    classes.remove("TpMoved");
-  });
 }
 
 #[test]
@@ -597,20 +549,12 @@ fn ts_override_names_are_the_dotted_names_of_the_text() {
 
 #[test]
 fn test_escape_json_escaped_quotes() {
-  // Test the specific case reported in issue #2502
+  // The case reported in issue #2502.
   let input = r#"\\"g+sx\\""#;
-  let result = escape_json(input);
-
-  // Verify the result can be parsed as JSON
-  let json_string = format!(r#"{{"comment": "{result}"}}"#);
+  let json_string = format!(r#"{{"comment": "{}"}}"#, escape_json(input));
   let parsed: serde_json::Value =
     serde_json::from_str(&json_string).expect("Should parse as valid JSON");
-
-  if let Some(comment) = parsed.get("comment").and_then(|v| v.as_str()) {
-    assert_eq!(comment, r#"\\"g+sx\\""#);
-  } else {
-    panic!("Failed to extract comment from parsed JSON");
-  }
+  assert_eq!(parsed["comment"].as_str(), Some(input));
 }
 
 #[test]
@@ -635,66 +579,51 @@ fn test_escape_json_trailing_backslash() {
   assert_eq!(escape_json(r#"test\"#), r#"test\\"#);
 }
 
-// Tests for format_js_property_name
 #[test]
 fn threadsafe_function_empty_args_omits_dangling_comma() {
-  let ty: syn::Type =
-    syn::parse_str("ThreadsafeFunction<(), ()>").expect("ThreadsafeFunction<(), ()> must parse");
-  let (ts, _) = ty_to_ts_type(&ty, false, false, false);
-  assert_eq!(ts, "((err: Error | null) => void)");
-  assert!(!ts.contains(", )"));
-  assert!(!ts.contains(",)"));
+  assert_eq!(
+    render("ThreadsafeFunction<(), ()>", false),
+    "((err: Error | null) => void)"
+  );
 }
 
 #[test]
 fn path_like_input_is_union_and_return_stays_string() {
   for rust_ty in ["PathBuf", "OsString"] {
-    let ty: syn::Type = syn::parse_str(rust_ty).expect("path type must parse");
-    let (arg, _) = ty_to_ts_type(&ty, false, false, false);
-    assert_eq!(arg, format!("string | {BUFFER_TYPE_IMPORT_SENTINEL} | URL"));
-    let (ret, _) = ty_to_ts_type(&ty, true, false, false);
-    assert_eq!(ret, "string");
+    assert_eq!(
+      render(rust_ty, false),
+      format!("string | {BUFFER_TYPE_IMPORT_SENTINEL} | URL")
+    );
+    assert_eq!(render(rust_ty, true), "string");
   }
 
-  let optional: syn::Type = syn::parse_str("Option<PathBuf>").expect("Option<PathBuf> must parse");
-  let (ret, _) = ty_to_ts_type(&optional, true, false, false);
-  assert_eq!(ret, "string | null");
-  let (arg, _) = ty_to_ts_type(&optional, false, false, false);
+  assert_eq!(render("Option<PathBuf>", true), "string | null");
   assert_eq!(
-    arg,
+    render("Option<PathBuf>", false),
     format!("string | {BUFFER_TYPE_IMPORT_SENTINEL} | URL | undefined | null")
   );
 
-  let nested: syn::Type =
-    syn::parse_str("Promise<Option<String>>").expect("Promise<Option<String>> must parse");
-  let (ret, _) = ty_to_ts_type(&nested, true, false, false);
-  assert_eq!(ret, "Promise<string | undefined | null>");
-
-  let nested_paths: syn::Type =
-    syn::parse_str("Result<Vec<PathBuf>, ()>").expect("Result<Vec<PathBuf>, ()> must parse");
-  let (ret, _) = ty_to_ts_type(&nested_paths, true, false, false);
-  assert_eq!(ret, "Array<string>");
-
-  let vec_of_paths: syn::Type = syn::parse_str("Vec<PathBuf>").expect("Vec<PathBuf> must parse");
-  let (arg, _) = ty_to_ts_type(&vec_of_paths, false, false, false);
   assert_eq!(
-    arg,
+    render("Promise<Option<String>>", true),
+    "Promise<string | undefined | null>"
+  );
+
+  assert_eq!(render("Result<Vec<PathBuf>, ()>", true), "Array<string>");
+
+  assert_eq!(
+    render("Vec<PathBuf>", false),
     format!("Array<string | {BUFFER_TYPE_IMPORT_SENTINEL} | URL>")
   );
 
-  let nested_option: syn::Type =
-    syn::parse_str("Promise<Option<PathBuf>>").expect("Promise<Option<PathBuf>> must parse");
-  let (ret, _) = ty_to_ts_type(&nested_option, true, false, false);
-  assert_eq!(ret, "Promise<string | undefined | null>");
+  assert_eq!(
+    render("Promise<Option<PathBuf>>", true),
+    "Promise<string | undefined | null>"
+  );
 }
 
 #[test]
 fn map_path_keys_are_strings() {
   let path_like = format!("string | {BUFFER_TYPE_IMPORT_SENTINEL} | URL");
-  let render = |ty: &str, is_return_ty: bool| {
-    let ty: syn::Type = syn::parse_str(ty).expect("map type must parse");
-    ty_to_ts_type(&ty, is_return_ty, false, false).0
-  };
   assert_eq!(
     render("HashMap<PathBuf, u32>", false),
     "Record<string, number>"
@@ -723,40 +652,36 @@ fn map_path_keys_are_strings() {
 #[test]
 fn function_path_buf_follows_callback_conversion_direction() {
   let path_like = format!("string | {BUFFER_TYPE_IMPORT_SENTINEL} | URL");
-  let parameter: syn::Type =
-    syn::parse_str("Function<'_, PathBuf, ()>").expect("Function<'_, PathBuf, ()> must parse");
-  let (ts, _) = ty_to_ts_type(&parameter, false, false, false);
-  assert_eq!(ts, "(arg: string) => void");
+  assert_eq!(
+    render("Function<'_, PathBuf, ()>", false),
+    "(arg: string) => void"
+  );
 
-  let result: syn::Type =
-    syn::parse_str("Function<'_, (), PathBuf>").expect("Function<'_, (), PathBuf> must parse");
-  let (ts, _) = ty_to_ts_type(&result, false, false, false);
-  assert_eq!(ts, format!("() => {path_like}"));
+  assert_eq!(
+    render("Function<'_, (), PathBuf>", false),
+    format!("() => {path_like}")
+  );
 
-  let number: syn::Type =
-    syn::parse_str("Function<'_, i32, i32>").expect("Function<'_, i32, i32> must parse");
-  let (ts, _) = ty_to_ts_type(&number, false, false, false);
-  assert_eq!(ts, "(arg: number) => number");
+  assert_eq!(
+    render("Function<'_, i32, i32>", false),
+    "(arg: number) => number"
+  );
 
-  let nested_parameter: syn::Type = syn::parse_str("Function<'_, Vec<PathBuf>, ()>")
-    .expect("Function<'_, Vec<PathBuf>, ()> must parse");
-  let (ts, _) = ty_to_ts_type(&nested_parameter, false, false, false);
-  assert_eq!(ts, "(arg: Array<string>) => void");
+  assert_eq!(
+    render("Function<'_, Vec<PathBuf>, ()>", false),
+    "(arg: Array<string>) => void"
+  );
 
-  let nested_result: syn::Type = syn::parse_str("Function<'_, (), Vec<PathBuf>>")
-    .expect("Function<'_, (), Vec<PathBuf>> must parse");
-  let (ts, _) = ty_to_ts_type(&nested_result, false, false, false);
-  assert_eq!(ts, format!("() => Array<{path_like}>"));
+  assert_eq!(
+    render("Function<'_, (), Vec<PathBuf>>", false),
+    format!("() => Array<{path_like}>")
+  );
 }
 
 #[test]
 fn output_function_path_buf_stays_string() {
   let path_like = format!("string | {BUFFER_TYPE_IMPORT_SENTINEL} | URL");
-  let render = |ty: &str, is_return_ty: bool| {
-    let ty: syn::Type = syn::parse_str(ty).expect("function type must parse");
-    ty_to_ts_type(&ty, is_return_ty, false, false).0
-  };
-  // Returned to JavaScript: both slots stay `string`, as before path inputs.
+  // Returned to JavaScript: both slots stay `string`.
   for ty in [
     "Function<'_, PathBuf, PathBuf>",
     "FunctionRef<PathBuf, PathBuf>",
@@ -798,26 +723,22 @@ fn output_function_path_buf_stays_string() {
 
 #[test]
 fn return_tuple_path_buf_is_string() {
-  let returned: syn::Type = syn::parse_str("(PathBuf, u32)").expect("(PathBuf, u32) must parse");
-  let (ret, _) = ty_to_ts_type(&returned, true, false, false);
-  assert_eq!(ret, "[string, number]");
+  assert_eq!(render("(PathBuf, u32)", true), "[string, number]");
 
-  let vec_of_paths: syn::Type = syn::parse_str("Vec<PathBuf>").expect("Vec<PathBuf> must parse");
-  let (ret, _) = ty_to_ts_type(&vec_of_paths, true, false, false);
-  assert_eq!(ret, "Array<string>");
+  assert_eq!(render("Vec<PathBuf>", true), "Array<string>");
 
   // A generic wrapper already selects the path form. The tuple must not
   // replace it, and a callback return stays `PathLike`.
-  let wrapped: syn::Type =
-    syn::parse_str("Result<(PathBuf, u32), ()>").expect("Result<(PathBuf, u32), ()> must parse");
-  let (ret, _) = ty_to_ts_type(&wrapped, true, false, false);
-  assert_eq!(ret, "[string, number]");
+  assert_eq!(
+    render("Result<(PathBuf, u32), ()>", true),
+    "[string, number]"
+  );
 
   let path_like = format!("string | {BUFFER_TYPE_IMPORT_SENTINEL} | URL");
-  let callback: syn::Type = syn::parse_str("Function<'_, (), (PathBuf, u32)>")
-    .expect("Function<'_, (), (PathBuf, u32)> must parse");
-  let (ts, _) = ty_to_ts_type(&callback, false, false, false);
-  assert_eq!(ts, format!("() => [{path_like}, number]"));
+  assert_eq!(
+    render("Function<'_, (), (PathBuf, u32)>", false),
+    format!("() => [{path_like}, number]")
+  );
 }
 
 #[test]
@@ -836,14 +757,13 @@ fn trait_callback_return_tuple_is_path_like() {
   callback.args = vec![crate::NapiFnArg {
     kind: crate::NapiFnArgKind::Callback(Box::new(crate::CallbackArg {
       pat,
-      args: vec![syn::parse_str("PathBuf").expect("PathBuf must parse")],
-      ret: Some(syn::parse_str("(PathBuf, u32)").expect("(PathBuf, u32) must parse")),
+      args: vec![parse_ty("PathBuf")],
+      ret: Some(parse_ty("(PathBuf, u32)")),
     })),
     ts_arg_type: None,
   }];
-  let def = callback.to_type_def().expect("type def").def;
   assert_eq!(
-    def,
+    type_def(crate::NapiItem::Fn(callback)).def,
     format!("function take(callback: (arg0: string) => [{path_like}, number]): void")
   );
 
@@ -852,94 +772,52 @@ fn trait_callback_return_tuple_is_path_like() {
   native.fn_self = None;
   native.parent_js_name = None;
   native.js_mod = None;
-  let def = native.to_type_def().expect("type def").def;
-  assert_eq!(def, "function give(): [string, number]");
+  assert_eq!(
+    type_def(crate::NapiItem::Fn(native)).def,
+    "function give(): [string, number]"
+  );
 }
 
 #[test]
 fn task_and_iterator_outputs_are_js_strings() {
   let path_like = format!("string | {BUFFER_TYPE_IMPORT_SENTINEL} | URL");
 
-  fn impl_item(name: &str) -> crate::NapiImpl {
-    crate::NapiImpl {
-      name: syn::Ident::new(name, proc_macro2::Span::call_site()),
-      js_name: name.to_owned(),
-      has_lifetime: false,
-      items: vec![],
-      task_output_type: None,
-      iterator_yield_type: None,
-      iterator_next_type: None,
-      iterator_return_type: None,
-      async_iterator_yield_type: None,
-      async_iterator_next_type: None,
-      async_iterator_return_type: None,
-      js_mod: None,
-      comments: vec![],
-      register_name: syn::Ident::new(name, proc_macro2::Span::call_site()),
-    }
-  }
-
-  let mut task = impl_item("PathTask");
-  task.task_output_type = Some(syn::parse_str("Option<PathBuf>").expect("Option must parse"));
-  let napi = crate::Napi {
-    item: crate::NapiItem::Impl(task),
+  let task_output = |task: &str, output: &str| {
+    type_def(crate::NapiItem::Impl(crate::NapiImpl {
+      task_output_type: Some(parse_ty(output)),
+      ..test_impl(task)
+    }));
+    let (stored, _) = TASK_STRUCTS
+      .with(|tasks| tasks.borrow_mut().remove(task))
+      .expect("task output");
+    stored
   };
-  napi.to_type_def().expect("type def");
-  let stored = crate::typegen::r#struct::TASK_STRUCTS.with(|tasks| {
-    tasks
-      .borrow()
-      .get("PathTask")
-      .map(|(ty, _)| ty.clone())
-      .expect("task output")
-  });
-  assert_eq!(stored, "string | null");
-  crate::typegen::r#struct::TASK_STRUCTS.with(|tasks| tasks.borrow_mut().remove("PathTask"));
-
-  let mut task = impl_item("PathTupleTask");
-  task.task_output_type = Some(syn::parse_str("(PathBuf, u32)").expect("tuple must parse"));
-  let napi = crate::Napi {
-    item: crate::NapiItem::Impl(task),
-  };
-  napi.to_type_def().expect("type def");
-  let stored = crate::typegen::r#struct::TASK_STRUCTS.with(|tasks| {
-    tasks
-      .borrow()
-      .get("PathTupleTask")
-      .map(|(ty, _)| ty.clone())
-      .expect("task output")
-  });
-  assert_eq!(stored, "[string, number]");
-  crate::typegen::r#struct::TASK_STRUCTS.with(|tasks| tasks.borrow_mut().remove("PathTupleTask"));
-
-  let mut generator = impl_item("PathGenerator");
-  generator.iterator_yield_type =
-    Some(syn::parse_str("Option<Vec<PathBuf>>").expect("Option<Vec<PathBuf>> must parse"));
-  generator.iterator_next_type = Some(syn::parse_str("PathBuf").expect("PathBuf must parse"));
-  generator.iterator_return_type =
-    Some(syn::parse_str("Vec<PathBuf>").expect("Vec<PathBuf> must parse"));
-  let napi = crate::Napi {
-    item: crate::NapiItem::Impl(generator),
-  };
-  let def = napi.to_type_def().expect("type def").def;
+  assert_eq!(task_output("PathTask", "Option<PathBuf>"), "string | null");
   assert_eq!(
-    def,
+    task_output("PathTupleTask", "(PathBuf, u32)"),
+    "[string, number]"
+  );
+
+  let generator = type_def(crate::NapiItem::Impl(crate::NapiImpl {
+    iterator_yield_type: Some(parse_ty("Option<Vec<PathBuf>>")),
+    iterator_next_type: Some(parse_ty("PathBuf")),
+    iterator_return_type: Some(parse_ty("Vec<PathBuf>")),
+    ..test_impl("PathGenerator")
+  }));
+  assert_eq!(
+    generator.def,
     format!("Iterator<Array<string>, Array<string>, {path_like}>")
   );
 
-  let mut async_generator = impl_item("PathAsyncGenerator");
-  async_generator.async_iterator_yield_type =
-    Some(syn::parse_str("(PathBuf, u32)").expect("tuple must parse"));
-  async_generator.async_iterator_next_type =
-    Some(syn::parse_str("Vec<PathBuf>").expect("Vec<PathBuf> must parse"));
-  // The return slot is also what `next()` and `return()` resolve to.
-  async_generator.async_iterator_return_type =
-    Some(syn::parse_str("PathBuf").expect("PathBuf must parse"));
-  let napi = crate::Napi {
-    item: crate::NapiItem::Impl(async_generator),
-  };
-  let def = napi.to_type_def().expect("type def").def;
+  let async_generator = type_def(crate::NapiItem::Impl(crate::NapiImpl {
+    async_iterator_yield_type: Some(parse_ty("(PathBuf, u32)")),
+    async_iterator_next_type: Some(parse_ty("Vec<PathBuf>")),
+    // The return slot is also what `next()` and `return()` resolve to.
+    async_iterator_return_type: Some(parse_ty("PathBuf")),
+    ..test_impl("PathAsyncGenerator")
+  }));
   assert_eq!(
-    def,
+    async_generator.def,
     format!(
       "[Symbol.asyncIterator](): AsyncGenerator<[string, number], string, Array<{path_like}>>"
     )
@@ -949,60 +827,29 @@ fn task_and_iterator_outputs_are_js_strings() {
 #[test]
 fn const_and_type_alias_paths_are_strings() {
   // JavaScript reads an exported constant, and an alias can name a return.
-  let constant = crate::Napi {
-    item: crate::NapiItem::Const(crate::NapiConst {
-      name: syn::Ident::new("PATH_CONST", proc_macro2::Span::call_site()),
-      js_name: "PATH_CONST".to_owned(),
-      type_name: syn::parse_str("PathBuf").expect("PathBuf must parse"),
-      value: syn::parse_str("PathBuf::new()").expect("value must parse"),
-      js_mod: None,
-      comments: vec![],
-      skip_typescript: false,
-      register_name: syn::Ident::new("PATH_CONST", proc_macro2::Span::call_site()),
-    }),
-  };
-  assert_eq!(
-    constant.to_type_def().expect("type def").def,
-    "export const PATH_CONST: string"
-  );
+  let constant = type_def(crate::NapiItem::Const(crate::NapiConst {
+    name: ident("PATH_CONST"),
+    js_name: "PATH_CONST".to_owned(),
+    type_name: parse_ty("PathBuf"),
+    value: syn::parse_str("PathBuf::new()").expect("value must parse"),
+    js_mod: None,
+    comments: vec![],
+    skip_typescript: false,
+    register_name: ident("PATH_CONST"),
+  }));
+  assert_eq!(constant.def, "export const PATH_CONST: string");
 
-  let alias = crate::Napi {
-    item: crate::NapiItem::Type(crate::NapiType {
-      name: syn::Ident::new("PathAlias", proc_macro2::Span::call_site()),
-      js_name: "PathAlias".to_owned(),
-      type_params: vec![],
-      value: syn::parse_str("Vec<OsString>").expect("Vec<OsString> must parse"),
-      register_name: syn::Ident::new("PathAlias", proc_macro2::Span::call_site()),
-      skip_typescript: false,
-      js_mod: None,
-      comments: vec![],
-    }),
-  };
-  assert_eq!(alias.to_type_def().expect("type def").def, "Array<string>");
+  let alias = type_def(crate::NapiItem::Type(test_alias(
+    "PathAlias",
+    &[],
+    "Vec<OsString>",
+  )));
+  assert_eq!(alias.def, "Array<string>");
 }
 
 fn path_struct_def(kind: crate::NapiStructKind) -> String {
-  let napi = crate::Napi {
-    item: crate::NapiItem::Struct(crate::NapiStruct {
-      name: syn::Ident::new("PathFields", proc_macro2::Span::call_site()),
-      js_name: "PathFields".to_owned(),
-      comments: vec![],
-      js_mod: None,
-      use_nullable: false,
-      register_name: syn::Ident::new("PathFields", proc_macro2::Span::call_site()),
-      kind,
-      has_lifetime: false,
-      is_generator: false,
-      is_async_generator: false,
-      type_tag: None,
-    }),
-  };
-  let def = napi.to_type_def().expect("type def").def;
-  ALIAS.with(|aliases| {
-    aliases.borrow_mut().remove("PathFields");
-  });
-  crate::typegen::r#struct::CLASS_STRUCTS.with(|classes| classes.borrow_mut().remove("PathFields"));
-  def
+  let _forget = ForgetTypes;
+  type_def(crate::NapiItem::Struct(test_struct("PathFields", kind))).def
 }
 
 fn path_fields() -> Vec<crate::NapiStructField> {
@@ -1069,7 +916,7 @@ fn class_enum_and_transparent_path_fields_are_strings() {
     path_struct_def(crate::NapiStructKind::StructuredEnum(
       crate::NapiStructuredEnum {
         variants: vec![crate::NapiStructuredEnumVariant {
-          name: syn::Ident::new("File", proc_macro2::Span::call_site()),
+          name: ident("File"),
           fields: vec![test_field("path", "PathBuf", None)],
           is_tuple: false,
         }],
@@ -1091,7 +938,7 @@ fn class_enum_and_transparent_path_fields_are_strings() {
 
   let transparent = |from_js: bool, to_js: bool| {
     path_struct_def(crate::NapiStructKind::Transparent(crate::NapiTransparent {
-      ty: syn::parse_str("PathBuf").expect("PathBuf must parse"),
+      ty: parse_ty("PathBuf"),
       object_from_js: from_js,
       object_to_js: to_js,
     }))
@@ -1103,10 +950,10 @@ fn class_enum_and_transparent_path_fields_are_strings() {
 
 #[test]
 fn threadsafe_function_in_either_is_parenthesized() {
-  let ty: syn::Type = syn::parse_str("Either<String, ThreadsafeFunction<i32, i32>>")
-    .expect("Either<String, ThreadsafeFunction<i32, i32>> must parse");
-  let (ts, _) = ty_to_ts_type(&ty, false, false, false);
-  assert_eq!(ts, "string | ((err: Error | null, arg: number) => number)");
+  assert_eq!(
+    render("Either<String, ThreadsafeFunction<i32, i32>>", false),
+    "string | ((err: Error | null, arg: number) => number)"
+  );
 }
 
 #[test]
@@ -1171,6 +1018,7 @@ fn test_format_js_property_name_special_chars() {
   assert_eq!(format_js_property_name("tilde~"), "'tilde~'");
   assert_eq!(format_js_property_name("backtick`"), "'backtick`'");
   assert_eq!(format_js_property_name("exclamation!"), "'exclamation!'");
+  assert_eq!(format_js_property_name("café-bar"), "'café-bar'");
 }
 
 #[test]
@@ -1186,16 +1034,4 @@ fn test_format_js_property_name_colon_namespace() {
   // Colons (common in XML/namespaced properties) should be quoted
   assert_eq!(format_js_property_name("xml:lang"), "'xml:lang'");
   assert_eq!(format_js_property_name("xlink:href"), "'xlink:href'");
-}
-
-#[test]
-fn test_format_js_property_name_mixed() {
-  // Mixed cases
-  assert_eq!(format_js_property_name("valid_name_123"), "valid_name_123");
-  assert_eq!(
-    format_js_property_name("invalid-name-123"),
-    "'invalid-name-123'"
-  );
-  assert_eq!(format_js_property_name("café_bar"), "café_bar");
-  assert_eq!(format_js_property_name("café-bar"), "'café-bar'");
 }
