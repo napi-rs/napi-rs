@@ -218,7 +218,7 @@ pub(crate) fn leave_wasm_env_cleanup_barrier() {
 
 /// Force the barrier on this thread back down, for the one caller that has no raise to pair with:
 /// module registration unwinding a wasm environment cleanup that began and never finished
-/// (`bindgen_runtime::module_register::unwind_abandoned_wasm_env_cleanup`).
+/// (`bindgen_runtime::module_register::wasm_exports::unwind_abandoned_wasm_env_cleanup`).
 ///
 /// A [`leave_wasm_env_cleanup_barrier`] would do here too — phase 1 raises the counter exactly
 /// once and a repeated phase 1 returns without raising it again — but this says what it means,

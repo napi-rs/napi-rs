@@ -94,7 +94,7 @@ pub(crate) struct EnvRegistration {
   /// `crate::async_work::promise`. Compiled at the first thenable-mode promise.
   promise_wrapper: PromiseWrapper,
   /// This env's custom-GC threadsafe function, see
-  /// `crate::bindgen_runtime::module_register::create_custom_gc`. The record
+  /// `crate::bindgen_runtime::module_register::custom_gc::create_custom_gc`. The record
   /// holds a strong `Arc`, so teardown can always reach the function to release
   /// it, even when no value captured the handle.
   #[cfg(all(feature = "napi4", not(feature = "noop")))]

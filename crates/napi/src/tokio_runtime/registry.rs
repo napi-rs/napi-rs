@@ -362,7 +362,7 @@ impl AsyncRuntimeRegistry {
   /// `WASM_ENV_DISPOSING`.
   ///
   /// Whether a phase 1 is outstanding is tracked by the caller (the cleanup exports in
-  /// `bindgen_runtime::module_register`), which is the one latch for it; this function does not
+  /// `bindgen_runtime::module_register::wasm_exports`), which is the one latch for it; this function does not
   /// second-guess it.
   ///
   /// [`shutdown_async_runtime`]: super::shutdown_async_runtime

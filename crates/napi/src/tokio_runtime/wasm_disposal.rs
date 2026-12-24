@@ -160,7 +160,7 @@ pub(crate) fn drain_wasm_cancel_mailbox() {
 ///
 /// Runs on: the JavaScript thread, from module registration, when a new environment takes over
 /// an image whose two-phase cleanup was begun and never finished
-/// (`bindgen_runtime::module_register::unwind_abandoned_wasm_env_cleanup`). Every parked callback
+/// (`bindgen_runtime::module_register::wasm_exports::unwind_abandoned_wasm_env_cleanup`). Every parked callback
 /// rejects a `JsDeferred` created by the environment that went away, so replaying them the way
 /// [`drain_wasm_cancel_mailbox`] does would call into an environment that may be destroyed.
 ///
