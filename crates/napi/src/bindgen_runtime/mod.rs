@@ -519,13 +519,6 @@ pub unsafe extern "C" fn drop_buffer(
   #[allow(unused)] finalize_data: *mut c_void,
   finalize_hint: *mut c_void,
 ) {
-  #[cfg(all(debug_assertions, not(windows), not(target_family = "wasm")))]
-  {
-    js_values::BUFFER_DATA.with(|buffer_data| {
-      let mut buffer = buffer_data.lock().expect("Unlock Buffer data failed");
-      buffer.remove(&(finalize_data as *mut u8));
-    });
-  }
   unsafe {
     drop(Box::from_raw(finalize_hint as *mut Buffer));
   }
@@ -541,13 +534,6 @@ pub unsafe extern "C" fn drop_buffer_slice(
   finalize_hint: *mut c_void,
 ) {
   let (len, cap): (usize, usize) = *unsafe { Box::from_raw(finalize_hint.cast()) };
-  #[cfg(all(debug_assertions, not(windows), not(target_family = "wasm")))]
-  {
-    js_values::BUFFER_DATA.with(|buffer_data| {
-      let mut buffer = buffer_data.lock().expect("Unlock Buffer data failed");
-      buffer.remove(&(finalize_data as *mut u8));
-    });
-  }
   if finalize_data.is_null() {
     return;
   }

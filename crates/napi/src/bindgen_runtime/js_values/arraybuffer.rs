@@ -223,16 +223,6 @@ impl<'env> ArrayBuffer<'env> {
     let mut buf = ptr::null_mut();
     let mut data = data.into();
     let mut inner_ptr = data.as_mut_ptr();
-    #[cfg(all(debug_assertions, not(windows), not(target_family = "wasm")))]
-    {
-      let is_existed = super::BUFFER_DATA.with(|buffer_data| {
-        let buffer = buffer_data.lock().expect("Unlock buffer data failed");
-        buffer.contains(&inner_ptr)
-      });
-      if is_existed {
-        panic!("Share the same data between different buffers is not allowed, see: https://github.com/nodejs/node/issues/32463#issuecomment-631974747");
-      }
-    }
     let len = data.len();
     let cap = data.capacity();
     let finalize_hint = Box::into_raw(Box::new((len, cap)));
@@ -309,16 +299,6 @@ impl<'env> ArrayBuffer<'env> {
         Status::InvalidArg,
         "Borrowed data should not be null".to_owned(),
       ));
-    }
-    #[cfg(all(debug_assertions, not(windows), not(target_family = "wasm")))]
-    {
-      let is_existed = super::BUFFER_DATA.with(|buffer_data| {
-        let buffer = buffer_data.lock().expect("Unlock buffer data failed");
-        buffer.contains(&data)
-      });
-      if is_existed {
-        panic!("Share the same data between different buffers is not allowed, see: https://github.com/nodejs/node/issues/32463#issuecomment-631974747");
-      }
     }
     let hint_ptr = Box::into_raw(Box::new((finalize_hint, finalize_callback)));
     let mut arraybuffer_value = ptr::null_mut();
@@ -1079,16 +1059,6 @@ macro_rules! impl_from_slice {
         let mut buf = ptr::null_mut();
         let mut data = data.into();
         let mut inner_ptr = data.as_mut_ptr();
-        #[cfg(all(debug_assertions, not(windows), not(target_family = "wasm")))]
-        {
-          let is_existed = super::BUFFER_DATA.with(|buffer_data| {
-            let buffer = buffer_data.lock().expect("Unlock buffer data failed");
-            buffer.contains(&inner_ptr.cast())
-          });
-          if is_existed {
-            panic!("Share the same data between different buffers is not allowed, see: https://github.com/nodejs/node/issues/32463#issuecomment-631974747");
-          }
-        }
         let len = data.len();
         let array_buffer_len = len * mem::size_of::<$rust_type>();
         let cap = data.capacity();
@@ -1189,16 +1159,6 @@ macro_rules! impl_from_slice {
             Status::InvalidArg,
             "Borrowed data should not be null".to_owned(),
           ));
-        }
-        #[cfg(all(debug_assertions, not(windows), not(target_family = "wasm")))]
-        {
-          let is_existed = super::BUFFER_DATA.with(|buffer_data| {
-            let buffer = buffer_data.lock().expect("Unlock buffer data failed");
-            buffer.contains(&data.cast())
-          });
-          if is_existed {
-            panic!("Share the same data between different buffers is not allowed, see: https://github.com/nodejs/node/issues/32463#issuecomment-631974747");
-          }
         }
         let hint_ptr = Box::into_raw(Box::new((finalize_hint, finalize_callback)));
         let mut arraybuffer_value = ptr::null_mut();
@@ -1790,16 +1750,6 @@ impl<'env> Uint8ClampedSlice<'env> {
     let mut buf = ptr::null_mut();
     let mut data: Vec<u8> = data.into();
     let mut inner_ptr = data.as_mut_ptr();
-    #[cfg(all(debug_assertions, not(windows), not(target_family = "wasm")))]
-    {
-      let is_existed = super::BUFFER_DATA.with(|buffer_data| {
-        let buffer = buffer_data.lock().expect("Unlock buffer data failed");
-        buffer.contains(&inner_ptr)
-      });
-      if is_existed {
-        panic!("Share the same data between different buffers is not allowed, see: https://github.com/nodejs/node/issues/32463#issuecomment-631974747");
-      }
-    }
     let len = data.len();
     let cap = data.capacity();
     let finalize_hint = Box::into_raw(Box::new((len, cap)));
@@ -1890,16 +1840,6 @@ impl<'env> Uint8ClampedSlice<'env> {
         Status::InvalidArg,
         "Borrowed data should not be null".to_owned(),
       ));
-    }
-    #[cfg(all(debug_assertions, not(windows), not(target_family = "wasm")))]
-    {
-      let is_existed = super::BUFFER_DATA.with(|buffer_data| {
-        let buffer = buffer_data.lock().expect("Unlock buffer data failed");
-        buffer.contains(&data)
-      });
-      if is_existed {
-        panic!("Share the same data between different buffers is not allowed, see: https://github.com/nodejs/node/issues/32463#issuecomment-631974747");
-      }
     }
     let hint_ptr = Box::into_raw(Box::new((finalize_hint, finalize_callback)));
     let mut arraybuffer_value = ptr::null_mut();

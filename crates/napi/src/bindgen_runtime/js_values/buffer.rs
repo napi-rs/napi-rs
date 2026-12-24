@@ -1,7 +1,5 @@
 #[cfg(target_family = "wasm")]
 use std::cell::Cell;
-#[cfg(all(debug_assertions, not(windows), not(target_family = "wasm")))]
-use std::collections::HashSet;
 use std::ffi::c_void;
 #[cfg(target_family = "wasm")]
 use std::marker::PhantomData;
@@ -9,19 +7,12 @@ use std::mem;
 use std::ops::{Deref, DerefMut};
 use std::ptr::{self, NonNull};
 use std::slice;
-#[cfg(all(debug_assertions, not(windows), not(target_family = "wasm")))]
-use std::sync::Mutex;
 
 #[cfg(all(feature = "napi4", not(feature = "noop")))]
 use crate::bindgen_prelude::{custom_gc_handle_for_env, CustomGcHandle};
 use crate::{
   bindgen_prelude::*, check_status, env::EMPTY_VEC, sys, JsValue, Result, Value, ValueType,
 };
-
-#[cfg(all(debug_assertions, not(windows), not(target_family = "wasm")))]
-thread_local! {
-  pub (crate) static BUFFER_DATA: Mutex<HashSet<*mut u8>> = Default::default();
-}
 
 /// Zero copy buffer slice shared between Rust and Node.js.
 ///
@@ -187,16 +178,6 @@ impl<'env> BufferSlice<'env> {
     let mut buf = ptr::null_mut();
     let mut data = data.into();
     let inner_ptr = data.as_mut_ptr();
-    #[cfg(all(debug_assertions, not(windows), not(target_family = "wasm")))]
-    {
-      let is_existed = BUFFER_DATA.with(|buffer_data| {
-        let buffer = buffer_data.lock().expect("Unlock buffer data failed");
-        buffer.contains(&inner_ptr)
-      });
-      if is_existed {
-        panic!("Share the same data between different buffers is not allowed, see: https://github.com/nodejs/node/issues/32463#issuecomment-631974747");
-      }
-    }
     let len = data.len();
     let cap = data.capacity();
     let finalize_hint = Box::into_raw(Box::new((len, cap)));
@@ -283,16 +264,6 @@ impl<'env> BufferSlice<'env> {
         Status::InvalidArg,
         "Borrowed data should not be null".to_owned(),
       ));
-    }
-    #[cfg(all(debug_assertions, not(windows), not(target_family = "wasm")))]
-    {
-      let is_existed = BUFFER_DATA.with(|buffer_data| {
-        let buffer = buffer_data.lock().expect("Unlock buffer data failed");
-        buffer.contains(&data)
-      });
-      if is_existed {
-        panic!("Share the same data between different buffers is not allowed, see: https://github.com/nodejs/node/issues/32463#issuecomment-631974747");
-      }
     }
     let hint_ptr = Box::into_raw(Box::new((finalize_hint, finalize_callback)));
     let mut status = unsafe {
@@ -575,16 +546,6 @@ impl Default for Buffer {
 impl From<Vec<u8>> for Buffer {
   fn from(mut data: Vec<u8>) -> Self {
     let inner_ptr = data.as_mut_ptr();
-    #[cfg(all(debug_assertions, not(windows), not(target_family = "wasm")))]
-    {
-      let is_existed = BUFFER_DATA.with(|buffer_data| {
-        let buffer = buffer_data.lock().expect("Unlock buffer data failed");
-        buffer.contains(&inner_ptr)
-      });
-      if is_existed {
-        panic!("Share the same data between different buffers is not allowed, see: https://github.com/nodejs/node/issues/32463#issuecomment-631974747");
-      }
-    }
     let len = data.len();
     let capacity = data.capacity();
     mem::forget(data);
