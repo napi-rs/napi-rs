@@ -1,0 +1,354 @@
+use super::*;
+#[cfg(not(target_family = "wasm"))]
+use crate::test_support::run_in_subprocess;
+
+// Three gates in here do NOT mean "can this build create OS threads?", so
+// the `napi_runtime_os_threads` rewrite deliberately does not reach them.
+// Each was verified by running the suite on `wasm32-wasip1-threads`:
+//
+// * `#[cfg(not(target_family = "wasm"))]` on a test that re-execs itself
+//   through `std::process::Command`: `std::env::current_exe()` is
+//   `Unsupported` on WASI (22 tests).
+// * `#[cfg(not(target_family = "wasm"))]` on a test that asserts the
+//   DEFAULT flavor is MultiThread: every wasm target keeps CurrentThread by
+//   default, which `RuntimeOptions::default` still decides with
+//   `cfg!(target_family = "wasm")` (2 tests).
+// * `panic = "unwind"` on a test that drives a panic through
+//   `catch_unwind`: both WASI targets are `panic = "abort"`, so every
+//   containment path this crate has is inert there and the panic takes the
+//   process down instead of becoming a `JoinError` (43 tests). The
+//   containment code itself still compiles and runs; only the tests that
+//   PROVE containment need an unwinding target.
+//
+// `napi_runtime_os_threads` itself is also the right gate for a test whose
+// HARNESS spawns a `std::thread` even though the code under test does not:
+// threadless WASI answers `thread_spawn` with `Os { code: 58, Unsupported }`
+// (13 tests).
+
+mod configuration;
+mod containment;
+mod current_thread_blocking;
+mod current_thread_dispatch_failure;
+mod current_thread_host_turns;
+mod current_thread_publication;
+mod current_thread_rejected_work;
+mod deadlock_detection;
+mod generation;
+mod host_sleep;
+mod join_handle;
+mod lifecycle;
+mod lifo_slot;
+mod metrics;
+mod multi_thread_block_on;
+mod multi_thread_pool;
+mod owner_lending;
+mod parked_drivers;
+mod shutdown;
+mod task_dependency;
+mod task_driver_registry;
+mod timer_driver_registry;
+mod timers;
+mod two_phase_shutdown;
+#[cfg(target_family = "wasm")]
+mod wasi_threads;
+
+thread_local! {
+  static CURRENT_THREAD_RECOVERY_HOST_DISPATCHES: std::cell::Cell<usize> =
+    const { std::cell::Cell::new(0) };
+}
+
+#[cfg(napi_runtime_os_threads)]
+struct StopPollProbe {
+  polls: Arc<AtomicUsize>,
+  first_poll: Option<std::sync::mpsc::Sender<()>>,
+}
+
+#[cfg(napi_runtime_os_threads)]
+impl Future for StopPollProbe {
+  type Output = ();
+
+  fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+    self.polls.fetch_add(1, Ordering::SeqCst);
+    if let Some(first_poll) = self.first_poll.take() {
+      first_poll.send(()).unwrap();
+    }
+    Poll::Pending
+  }
+}
+
+#[cfg(napi_runtime_os_threads)]
+fn wait_for_generation_parker_to_sleep(stop: &GenerationStop) {
+  wait_until("the block_on driver to sleep", || {
+    stop
+      .parkers
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .iter()
+      .filter_map(Weak::upgrade)
+      .any(|parker| parker.state.load(Ordering::SeqCst) == PARKER_SLEEPING)
+  });
+}
+
+fn accept_current_thread_host_dispatch(_dispatch: u64) -> CurrentThreadHostDispatchResult {
+  CurrentThreadHostDispatchResult::Accepted
+}
+
+fn count_current_thread_recovery_host_dispatch(_dispatch: u64) -> CurrentThreadHostDispatchResult {
+  CURRENT_THREAD_RECOVERY_HOST_DISPATCHES.with(|dispatches| dispatches.set(dispatches.get() + 1));
+  CurrentThreadHostDispatchResult::Accepted
+}
+
+fn reset_current_thread_recovery_host_dispatches() {
+  CURRENT_THREAD_RECOVERY_HOST_DISPATCHES.with(|dispatches| dispatches.set(0));
+}
+
+fn current_thread_recovery_host_dispatches() -> usize {
+  CURRENT_THREAD_RECOVERY_HOST_DISPATCHES.with(std::cell::Cell::get)
+}
+
+fn current_thread_dispatch(executor: &CurrentThreadExecutor) -> u64 {
+  let pending = executor.dispatch_pending.load(Ordering::Acquire);
+  if pending != 0 {
+    return pending;
+  }
+  let dispatch = next_current_thread_dispatch_id();
+  match executor
+    .dispatch_pending
+    .compare_exchange(0, dispatch, Ordering::AcqRel, Ordering::Acquire)
+  {
+    Ok(_) => dispatch,
+    Err(pending) => pending,
+  }
+}
+
+fn current_thread_dispatch_failure(dispatch: u64, epoch: u64) -> CurrentThreadTaskDispatchFailure {
+  CurrentThreadTaskDispatchFailure { dispatch, epoch }
+}
+
+fn controller_current_thread_dispatch(controller: &RuntimeController) -> u64 {
+  let executor = controller
+    .running_current_thread_executor()
+    .expect("the test controller must have a running CurrentThread executor");
+  current_thread_dispatch(&executor)
+}
+
+#[derive(Default)]
+struct ManualCurrentThreadTaskDriver {
+  deliveries: Mutex<Vec<CurrentThreadTaskDelivery>>,
+}
+
+impl ManualCurrentThreadTaskDriver {
+  fn deliveries(&self) -> Vec<CurrentThreadTaskDelivery> {
+    self.deliveries.lock().unwrap().clone()
+  }
+}
+
+impl CurrentThreadTaskDriver for ManualCurrentThreadTaskDriver {
+  fn dispatch(&self, delivery: CurrentThreadTaskDelivery) -> bool {
+    self.deliveries.lock().unwrap().push(delivery);
+    true
+  }
+}
+
+/// Spin (yielding) until `condition` holds, failing loudly on timeout.
+/// Used to observe executor-internal states (e.g. "both drivers are
+/// registered as parked") without sleeps. The bound is a HANG detector,
+/// not a latency assertion: starved CI runners can stall fresh threads for
+/// hundreds of milliseconds, so it is deliberately generous.
+#[cfg(napi_runtime_os_threads)]
+fn wait_until(what: &str, condition: impl Fn() -> bool) {
+  let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+  while !condition() {
+    assert!(
+      std::time::Instant::now() < deadline,
+      "timed out waiting for: {what}"
+    );
+    std::thread::yield_now();
+  }
+}
+
+/// Bounded join for harness threads that already signalled completion of
+/// their assertions: everything left on the thread is teardown (executor
+/// drop -- rayon pool release, `TimerHeap::drop`'s timekeeper join -- plus
+/// TLS destructors). An unbounded `join()` there turns a teardown wedge
+/// into a silent libtest-worker hang for the full CI step timeout (observed
+/// on Windows in run 29195160953: several park-deadline-family tests never
+/// completed while every in-test assertion had already passed). Fail loudly
+/// and NAME the awaited phase instead.
+#[cfg(napi_runtime_os_threads)]
+fn join_within(what: &str, handle: std::thread::JoinHandle<()>, timeout: Duration) {
+  let deadline = std::time::Instant::now() + timeout;
+  while !handle.is_finished() {
+    assert!(
+      std::time::Instant::now() < deadline,
+      "thread wedged past its {timeout:?} bound while: {what}"
+    );
+    std::thread::sleep(Duration::from_millis(10));
+  }
+  handle.join().unwrap();
+}
+
+fn current_thread_controller(thread_name_prefix: &str) -> RuntimeController {
+  let controller = RuntimeController::new();
+  controller
+    .configure(RuntimeOptions {
+      flavor: RuntimeFlavor::CurrentThread,
+      worker_threads: 1,
+      max_blocking_tasks: 1,
+      thread_name_prefix: thread_name_prefix.to_string(),
+      park_deadline: None,
+      drain_linger: DEFAULT_DRAIN_LINGER,
+    })
+    .expect("CurrentThread test configuration must be accepted");
+  controller
+}
+
+#[cfg(napi_runtime_os_threads)]
+fn multi_thread_controller(
+  thread_name_prefix: &str,
+  worker_threads: usize,
+  max_blocking_tasks: usize,
+) -> RuntimeController {
+  let controller = RuntimeController::new();
+  controller
+    .configure(RuntimeOptions {
+      flavor: RuntimeFlavor::MultiThread,
+      worker_threads,
+      max_blocking_tasks,
+      thread_name_prefix: thread_name_prefix.to_string(),
+      park_deadline: None,
+      drain_linger: DEFAULT_DRAIN_LINGER,
+    })
+    .expect("MultiThread test configuration must be accepted");
+  controller
+}
+
+/// A future that never completes and never wakes anyone: once its driver
+/// parks, no wake can ever arrive. The deadlock-detection probe shape.
+struct NeverReady;
+impl Future for NeverReady {
+  type Output = ();
+  fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+    Poll::Pending
+  }
+}
+
+/// Waker that only counts. For polling a raw `Sleep` without an executor.
+struct CountingWake(AtomicUsize);
+impl std::task::Wake for CountingWake {
+  fn wake(self: Arc<Self>) {
+    self.0.fetch_add(1, Ordering::SeqCst);
+  }
+}
+
+/// One armed stub timer: the latest waker plus a cancellation flag.
+type StubTimerCell = Arc<(Mutex<Waker>, AtomicBool)>;
+
+/// Manual stub for registry-lifetime tests: records `register`/`cancel`
+/// calls, keeps the binding-shaped pending-waker bookkeeping (latest waker
+/// per timer id), never fires on its own, and reports the controllable
+/// `live` flag (a killed stub plays a driver whose owning host context --
+/// napi env in the binding -- was torn down).
+struct ManualStubDriver {
+  live: AtomicBool,
+  registers: Mutex<Vec<(TimerId, Instant)>>,
+  cancels: Mutex<Vec<TimerId>>,
+  pending: Mutex<FxHashMap<TimerId, Waker>>,
+  swept: AtomicBool,
+}
+
+impl ManualStubDriver {
+  fn new() -> Arc<Self> {
+    Arc::new(Self {
+      live: AtomicBool::new(true),
+      registers: Mutex::new(Vec::new()),
+      cancels: Mutex::new(Vec::new()),
+      pending: Mutex::new(FxHashMap::default()),
+      swept: AtomicBool::new(false),
+    })
+  }
+
+  fn kill(&self) {
+    self.live.store(false, Ordering::SeqCst);
+  }
+}
+
+impl TimerDriver for ManualStubDriver {
+  fn register(&self, id: TimerId, deadline: Instant, waker: Waker) {
+    self.registers.lock().unwrap().push((id, deadline));
+    self.pending.lock().unwrap().insert(id, waker);
+  }
+
+  fn cancel(&self, id: TimerId) {
+    self.cancels.lock().unwrap().push(id);
+    self.pending.lock().unwrap().remove(&id);
+  }
+
+  fn is_live(&self) -> bool {
+    self.live.load(Ordering::SeqCst)
+  }
+
+  fn on_swept(&self) {
+    // The binding shape: drain the pending map and wake everything armed
+    // here so those sleeps re-poll onto the next live registrant.
+    self.swept.store(true, Ordering::SeqCst);
+    let wakers: Vec<Waker> = self
+      .pending
+      .lock()
+      .unwrap()
+      .drain()
+      .map(|(_, w)| w)
+      .collect();
+    for waker in wakers {
+      waker.wake();
+    }
+  }
+}
+
+struct PanickingCancelDropTimerDriver {
+  cancels: Arc<AtomicUsize>,
+  drops: Arc<AtomicUsize>,
+}
+
+impl TimerDriver for PanickingCancelDropTimerDriver {
+  fn register(&self, _id: TimerId, _deadline: Instant, _waker: Waker) {}
+
+  fn cancel(&self, _id: TimerId) {
+    self.cancels.fetch_add(1, Ordering::SeqCst);
+    panic!("intentional timer-driver cancel panic");
+  }
+}
+
+impl Drop for PanickingCancelDropTimerDriver {
+  fn drop(&mut self) {
+    self.drops.fetch_add(1, Ordering::SeqCst);
+    panic!("intentional timer-driver destructor panic");
+  }
+}
+
+#[cfg(napi_runtime_os_threads)]
+fn multi_thread_executor(
+  workers: usize,
+  park_deadline: Option<Duration>,
+  prefix: &str,
+) -> Arc<MultiThreadExecutor> {
+  let options = RuntimeOptions {
+    flavor: RuntimeFlavor::MultiThread,
+    worker_threads: workers,
+    max_blocking_tasks: workers,
+    thread_name_prefix: prefix.to_string(),
+    park_deadline,
+    drain_linger: DEFAULT_DRAIN_LINGER,
+  };
+  Arc::new(MultiThreadExecutor::new(&options, Arc::new(RuntimeMetrics::default())).unwrap())
+}
+
+#[cfg(napi_runtime_os_threads)]
+fn heap_sleep(executor: &Arc<MultiThreadExecutor>, deadline: Instant) -> Sleep {
+  // The MultiThread arm never touches the driver registry; empty is fine.
+  make_sleep(
+    &RuntimeBackend::from_executor(RuntimeExecutor::MultiThread(Arc::clone(executor))),
+    &Arc::new(TimerDriverRegistry::default()),
+    deadline,
+  )
+}
