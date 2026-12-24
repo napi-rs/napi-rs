@@ -1,14 +1,9 @@
-import { spawnSync } from 'node:child_process'
-import { dirname, join } from 'node:path'
-import { fileURLToPath } from 'node:url'
-
 import test from 'ava'
 
 // Imported for its side effect: it loads the addon that `loadedAddon` finds.
 import '../index.cjs'
+import { assertExit, readReport, runChild } from './child-process-helpers.js'
 import { loadedAddon } from './multi-env-helpers.js'
-
-const __dirname = dirname(fileURLToPath(import.meta.url))
 
 // napi-rs#3748: terminating a worker must not free a class instance that a pending
 // `#[napi] async fn` still borrows (`&self`, `&mut self`, a `&T` argument). The env teardown
@@ -18,25 +13,12 @@ const __dirname = dirname(fileURLToPath(import.meta.url))
 const N = 50
 
 function run(mode: string) {
-  const result = spawnSync(
-    process.execPath,
-    [
-      join(__dirname, 'issue-3748-worker-teardown.js'),
-      loadedAddon(),
-      mode,
-      String(N),
-    ],
-    { encoding: 'utf8', env: process.env, timeout: 60_000 },
+  const child = runChild(
+    'issue-3748-worker-teardown.js',
+    [loadedAddon(), mode, String(N)],
+    { timeout: 60_000 },
   )
-  const output = `${result.stdout}\n${result.stderr}`
-  const line = result.stdout
-    .split('\n')
-    .find((text) => text.startsWith('issue-3748 '))
-  return {
-    result,
-    output,
-    report: line ? JSON.parse(line.slice('issue-3748 '.length)) : undefined,
-  }
+  return { ...child, report: readReport(child.result, 'issue-3748') }
 }
 
 const NOTHING_RAN_AFTER = {
@@ -158,9 +140,7 @@ for (const [mode, expected] of Object.entries(EXPECTED)) {
     `worker teardown cancels async fns that borrow class instances or externals: ${mode}`,
     (t) => {
       const { result, output, report } = run(mode)
-      t.is(result.error, undefined, result.error?.stack)
-      t.is(result.signal, null, output)
-      t.is(result.status, 0, output)
+      assertExit(t, { result, output })
       if (mode === 'mid-poll' && report?.droppedAtTerminate === 0) {
         t.log('the poll ran past the teardown wait: the teardown gave up')
         const { futuresDroppedAtTerminate, ...rest } = report

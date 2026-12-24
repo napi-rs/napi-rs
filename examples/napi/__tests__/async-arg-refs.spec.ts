@@ -1,41 +1,21 @@
-import { spawnSync } from 'node:child_process'
-import { dirname, join } from 'node:path'
-import { fileURLToPath } from 'node:url'
-
 import test from 'ava'
 
 // Imported for its side effect: it loads the addon that `loadedAddon` finds.
 import '../index.cjs'
+import { assertExit, readReport, runChild } from './child-process-helpers.js'
 import { loadedAddon } from './multi-env-helpers.js'
-
-const __dirname = dirname(fileURLToPath(import.meta.url))
 
 // The references a `#[napi] async fn` holds to its `&T` arguments (`&T`, `&[u8]`, `&self`) must be
 // deleted when its task is dropped unsettled, so the values can be collected while the env lives.
 // Before the fix only the settle deleted them. Each case runs in a child process, because
 // `shutdown` stops the async runtime of the whole process.
 function run(kase: string, where: string, n: number) {
-  const result = spawnSync(
-    process.execPath,
-    [
-      '--expose-gc',
-      join(__dirname, 'async-arg-refs.js'),
-      loadedAddon(),
-      kase,
-      where,
-      String(n),
-    ],
-    { encoding: 'utf8', env: process.env, timeout: 60_000 },
+  const child = runChild(
+    'async-arg-refs.js',
+    [loadedAddon(), kase, where, String(n)],
+    { execArgv: ['--expose-gc'], timeout: 60_000 },
   )
-  const output = `${result.stdout}\n${result.stderr}`
-  const line = result.stdout
-    .split('\n')
-    .find((text) => text.startsWith('async-arg-refs '))
-  return {
-    result,
-    output,
-    report: line ? JSON.parse(line.slice('async-arg-refs '.length)) : undefined,
-  }
+  return { ...child, report: readReport(child.result, 'async-arg-refs') }
 }
 
 const N = 20
@@ -79,9 +59,7 @@ for (const [kase, expected] of Object.entries(EXPECTED)) {
       `async fn argument references are freed: ${kase} (${where})`,
       (t) => {
         const { result, output, report } = run(kase, where, N)
-        t.is(result.error, undefined, result.error?.stack)
-        t.is(result.signal, null, output)
-        t.is(result.status, 0, output)
+        assertExit(t, { result, output })
         t.deepEqual(
           report,
           where === 'main' ? expected : { ...expected, exitedByItself: true },

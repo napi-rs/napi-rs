@@ -1,8 +1,5 @@
 import { createHook } from 'node:async_hooks'
-import { spawnSync } from 'node:child_process'
 import { EventEmitter, getEventListeners } from 'node:events'
-import { dirname, join } from 'node:path'
-import { fileURLToPath } from 'node:url'
 
 import test from 'ava'
 
@@ -27,14 +24,13 @@ import {
   throwAsyncError,
 } from '../index.cjs'
 
+import { assertExit, readReport, runChild } from './child-process-helpers.js'
 import {
   LOAD_IN_WORKER,
   loadedAddon,
   runInWorker,
 } from './multi-env-helpers.js'
 import { noTokioAsync } from './test-env.js'
-
-const __dirname = dirname(fileURLToPath(import.meta.url))
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
@@ -328,15 +324,10 @@ for (const mode of [
   test.skipIf(Boolean(process.env.WASI_TEST))(
     `reaching an aborted signal or task again is safe (${mode})`,
     (t) => {
-      const result = spawnSync(
-        process.execPath,
-        [join(__dirname, 'abort-reentrancy.js'), mode],
-        { encoding: 'utf8', env: process.env, timeout: 60_000 },
-      )
-      const output = `${result.stdout}\n${result.stderr}`
-      t.is(result.error, undefined, result.error?.stack)
-      t.is(result.signal, null, output)
-      t.is(result.status, 0, output)
+      const { result, output } = runChild('abort-reentrancy.js', [mode], {
+        timeout: 60_000,
+      })
+      assertExit(t, { result, output })
       t.true(result.stdout.includes(`abort re-entrancy ok (${mode})`), output)
     },
   )
@@ -857,20 +848,15 @@ for (const [variant, expected] of [
   test.skipIf(Boolean(process.env.WASI_TEST))(
     `the settle mode follows process.versions (${variant})`,
     (t) => {
-      const result = spawnSync(
-        process.execPath,
-        [join(__dirname, 'async-task-settle-mode.js'), variant, loadedAddon()],
-        { encoding: 'utf8', env: process.env, timeout: 60_000 },
+      const { result, output } = runChild(
+        'async-task-settle-mode.js',
+        [variant, loadedAddon()],
+        { timeout: 60_000 },
       )
-      const output = `${result.stdout}\n${result.stderr}`
-      t.is(result.error, undefined, result.error?.stack)
-      t.is(result.signal, null, output)
-      t.is(result.status, 0, output)
-      const line = result.stdout
-        .split('\n')
-        .find((text) => text.startsWith('settle-mode '))
-      t.truthy(line, output)
-      t.deepEqual(JSON.parse(line!.slice('settle-mode '.length)), {
+      assertExit(t, { result, output })
+      const report = readReport(result, 'settle-mode')
+      t.truthy(report, output)
+      t.deepEqual(report, {
         mode: expected,
         value: 0,
         versionsRead: variant !== 'control' && variant !== 'deleted-bun',
@@ -891,15 +877,12 @@ for (const mode of ['proxy', 'throwing', 'constructor', 'then-accessors']) {
     test.skipIf(Boolean(process.env.WASI_TEST))(
       `AsyncTask promises ignore ${mode} Promise tampering (${thread})`,
       (t) => {
-        const result = spawnSync(
-          process.execPath,
-          [join(__dirname, 'async-task-wrapped-promise.js'), mode, thread],
-          { encoding: 'utf8', env: process.env, timeout: 60_000 },
+        const { result, output } = runChild(
+          'async-task-wrapped-promise.js',
+          [mode, thread],
+          { timeout: 60_000 },
         )
-        const output = `${result.stdout}\n${result.stderr}`
-        t.is(result.error, undefined, result.error?.stack)
-        t.is(result.signal, null, output)
-        t.is(result.status, 0, output)
+        assertExit(t, { result, output })
         t.regex(
           result.stdout,
           new RegExp(
@@ -920,15 +903,12 @@ for (const mode of ['blocked', 'then-ran']) {
   test.skipIf(Boolean(process.env.WASI_TEST))(
     `terminating a Worker with queued AsyncTasks drops every task and frees its promise state (${mode})`,
     (t) => {
-      const result = spawnSync(
-        process.execPath,
-        [join(__dirname, 'async-task-settle-terminate.js'), mode],
-        { encoding: 'utf8', env: process.env, timeout: 120_000 },
+      const { result, output } = runChild(
+        'async-task-settle-terminate.js',
+        [mode],
+        { timeout: 120_000 },
       )
-      const output = `${result.stdout}\n${result.stderr}`
-      t.is(result.error, undefined, result.error?.stack)
-      t.is(result.signal, null, output)
-      t.is(result.status, 0, output)
+      assertExit(t, { result, output })
       t.true(
         result.stdout.includes(
           `dropped every AsyncTask and freed its promise state on worker terminate (${mode})`,
@@ -947,15 +927,10 @@ for (const mode of ['settled', 'inflight', 'queued', 'blocked']) {
   test.skipIf(Boolean(process.env.WASI_TEST))(
     `terminating a Worker with async fns ${mode} frees every promise state`,
     (t) => {
-      const result = spawnSync(
-        process.execPath,
-        [join(__dirname, 'async-fn-terminate.js'), mode],
-        { encoding: 'utf8', env: process.env, timeout: 120_000 },
-      )
-      const output = `${result.stdout}\n${result.stderr}`
-      t.is(result.error, undefined, result.error?.stack)
-      t.is(result.signal, null, output)
-      t.is(result.status, 0, output)
+      const { result, output } = runChild('async-fn-terminate.js', [mode], {
+        timeout: 120_000,
+      })
+      assertExit(t, { result, output })
       t.true(
         result.stdout.includes(
           `freed every async fn promise state on worker terminate (${mode})`,

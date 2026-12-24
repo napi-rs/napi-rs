@@ -1,31 +1,20 @@
-import { spawnSync } from 'node:child_process'
-import { dirname, join } from 'node:path'
-import { fileURLToPath } from 'node:url'
-
 import test from 'ava'
 
+import { readReport, runChild } from './child-process-helpers.js'
 import { noTokioAsync } from './test-env.js'
-
-const __dirname = dirname(fileURLToPath(import.meta.url))
 
 // With `deferred_trace`, napi-rs puts the message and the code of a rejection on a trace error.
 // A polluted prototype must not leave the promise pending for ever with the exception reported
 // as uncaught. Each case runs in a child process, because it pollutes a prototype of the whole
 // realm. The child loads the same binding as this lane (native or WASI).
 function run(kind: string) {
-  const result = spawnSync(
-    process.execPath,
-    [join(__dirname, 'rejection-polluted-prototype.js'), kind],
-    { encoding: 'utf8', env: process.env, timeout: 60_000 },
-  )
-  const output = `${result.stdout}\n${result.stderr}`
-  const line = result.stdout
-    .split('\n')
-    .find((text) => text.startsWith('rejection '))
-  const report = line ? JSON.parse(line.slice('rejection '.length)) : undefined
+  const child = runChild('rejection-polluted-prototype.js', [kind], {
+    timeout: 60_000,
+  })
+  const report = readReport(child.result, 'rejection')
   // Not compared: 'native', or the WASI flavor of the lane.
   delete report?.target
-  return { result, output, report }
+  return { ...child, report }
 }
 
 const OWN_ERROR = {
