@@ -350,22 +350,12 @@ fn on_abort_impl(
     // the stack, and a `reason` getter can dispatch another `abort` event, which would reject the
     // tasks with the reason it reads. A repeated `abort` event finds nothing to do.
     let entries = std::mem::take(&mut (*stack).entries);
-    let reason = if entries.is_empty() {
-      None
-    } else {
-      abort_reason(&signal)
-    };
-    // Mark every entry aborted before any callback runs: a callback can register on another
-    // entry of the same signal, and that registration must run at once too.
+    // Cancel before reading `reason` or running a callback: either can take a while, and a task
+    // that is still queued could start in the meantime.
     for abort_controller in entries.iter() {
+      // Mark every entry aborted before any callback runs: a callback can register on another
+      // entry of the same signal, and that registration must run at once too.
       abort_controller.aborted.set(true);
-      abort_controller.reason.replace(reason.clone());
-    }
-    for abort_controller in entries.iter() {
-      // call abort callback
-      for cb in abort_controller.abort.borrow().iter() {
-        cb();
-      }
 
       // This entry's task has completed or is already cancelled, so there is nothing to cancel.
       // Cancelling a work again while its completion callback runs would complete it twice. Other
@@ -388,6 +378,19 @@ fn on_abort_impl(
       } else {
         // abort function must be called from JavaScript main thread, so Relaxed Ordering is ok.
         abort_controller.status.set(2);
+      }
+    }
+    // A cancelled task rejects on a later turn of the event loop, so the reason is there by then.
+    if !entries.is_empty() {
+      let reason = abort_reason(&signal);
+      for abort_controller in entries.iter() {
+        abort_controller.reason.replace(reason.clone());
+      }
+    }
+    for abort_controller in entries.iter() {
+      // call abort callback
+      for cb in abort_controller.abort.borrow().iter() {
+        cb();
       }
     }
     let mut undefined = ptr::null_mut();

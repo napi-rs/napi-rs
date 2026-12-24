@@ -285,6 +285,40 @@ test.serial(
   },
 )
 
+// The getter can run for a while, and a pool thread can become free in the meantime. The queued task
+// must be cancelled by then, or it starts and resolves although its signal has aborted.
+test.serial.skipIf(Boolean(process.env.WASI_TEST))(
+  'a queued AsyncTask does not start while the abort reason is read',
+  async (t) => {
+    const poolSize = Number(process.env.UV_THREADPOOL_SIZE) || 4
+    const blockers = Array.from({ length: poolSize }, () => spawnAsyncTask(1))
+    const before = asyncTaskAbortProbeComputes()
+    const controller = new AbortController()
+    Object.defineProperty(controller.signal, 'reason', {
+      get() {
+        blockers[0].task.release()
+        const until = Date.now() + 500
+        while (
+          Date.now() < until &&
+          asyncTaskAbortProbeComputes() === before
+        ) {}
+        return 'custom reason'
+      },
+    })
+    const queued = asyncTaskAbortProbe(controller.signal, false)
+    controller.abort()
+    await t.throwsAsync(settledWithin(queued), {
+      any: true,
+      is: 'custom reason',
+    })
+    t.is(asyncTaskAbortProbeComputes(), before)
+    const values = await settledWithin(
+      Promise.all(blockers.map(({ promise }) => promise)),
+    )
+    t.is(values.length, poolSize)
+  },
+)
+
 // The addon listens with `addEventListener`, so an `onabort` handler set by the caller is kept
 // and still runs.
 test.serial(
