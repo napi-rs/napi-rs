@@ -1637,6 +1637,15 @@ mod tests {
       .to_string();
     assert!(!visible_json.contains("has_hidden_constructor"));
 
+    let mut no_export_constructor = test_fn("new", "fn new()", &[]);
+    no_export_constructor.kind = crate::FnKind::Constructor;
+    no_export_constructor.no_export = true;
+    let no_export_json = impl_def(vec![no_export_constructor])
+      .to_type_def()
+      .expect("type def")
+      .to_string();
+    assert!(no_export_json.contains(r#""has_hidden_constructor": true"#));
+
     let mut hidden_method = test_fn("method", "fn method()", &[]);
     hidden_method.skip_typescript = true;
     let hidden_method_json = impl_def(vec![hidden_method])

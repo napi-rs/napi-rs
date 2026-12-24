@@ -221,10 +221,10 @@ impl ToTypeDef for NapiImpl {
           .join("\n"),
         js_mod: self.js_mod.to_owned(),
         js_doc: JSDoc::new::<Vec<String>, String>(Vec::default()),
-        has_hidden_constructor: self
-          .items
-          .iter()
-          .any(|item| item.kind == crate::FnKind::Constructor && item.skip_typescript),
+        has_hidden_constructor: self.items.iter().any(|item| {
+          item.kind == crate::FnKind::Constructor
+            && (item.skip_typescript || item.module_exports || item.no_export)
+        }),
         type_refs: Default::default(),
       })
     }

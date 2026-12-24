@@ -2586,32 +2586,86 @@ async function readIntermediateTypeFile(file: string) {
 }
 
 function hasConstructorMember(def: string): boolean {
+  let braceDepth = 0
   let inBlockComment = false
-  return def.split('\n').some((rawLine) => {
-    let line = rawLine.trim()
-    while (line) {
-      if (inBlockComment) {
-        const commentEnd = line.indexOf('*/')
-        if (commentEnd === -1) {
-          return false
-        }
-        inBlockComment = false
-        line = line.slice(commentEnd + 2).trimStart()
-      } else if (line.startsWith('//')) {
-        return false
-      } else if (line.startsWith('/*')) {
-        const commentEnd = line.indexOf('*/', 2)
-        if (commentEnd === -1) {
-          inBlockComment = true
-          return false
-        }
-        line = line.slice(commentEnd + 2).trimStart()
-      } else {
-        return line.startsWith('constructor(')
+  let inLineComment = false
+  let quote: "'" | '"' | '`' | undefined
+  let escaped = false
+  let atLineStart = true
+
+  for (let index = 0; index < def.length; index += 1) {
+    const character = def[index]
+    const nextCharacter = def[index + 1]
+
+    if (inLineComment) {
+      if (character === '\n') {
+        inLineComment = false
+        atLineStart = true
       }
+      continue
     }
-    return false
-  })
+
+    if (inBlockComment) {
+      if (character === '*' && nextCharacter === '/') {
+        inBlockComment = false
+        index += 1
+      } else if (character === '\n') {
+        atLineStart = true
+      }
+      continue
+    }
+
+    if (quote) {
+      if (escaped) {
+        escaped = false
+      } else if (character === '\\') {
+        escaped = true
+      } else if (character === quote) {
+        quote = undefined
+      }
+      continue
+    }
+
+    if (character === '/' && nextCharacter === '/') {
+      inLineComment = true
+      index += 1
+      continue
+    }
+    if (character === '/' && nextCharacter === '*') {
+      inBlockComment = true
+      index += 1
+      continue
+    }
+    if (character === "'" || character === '"' || character === '`') {
+      quote = character
+      atLineStart = false
+      continue
+    }
+    if (character === '\n') {
+      atLineStart = true
+      continue
+    }
+    if (/\s/.test(character)) {
+      continue
+    }
+
+    if (
+      atLineStart &&
+      braceDepth === 0 &&
+      /^constructor(?:\s|\/\*[\s\S]*?\*\/)*\(/.test(def.slice(index))
+    ) {
+      return true
+    }
+
+    atLineStart = false
+    if (character === '{') {
+      braceDepth += 1
+    } else if (character === '}') {
+      braceDepth = Math.max(0, braceDepth - 1)
+    }
+  }
+
+  return false
 }
 
 function preprocessTypeDef(defs: TypeDefLine[]): Map<string, TypeDefLine[]> {

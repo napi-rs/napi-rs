@@ -178,6 +178,40 @@ test('a constructor in a struct definition stays unchanged', async (t) => {
   t.is(dts.match(/constructor\(/g)?.length, 1)
 })
 
+test('a nested constructor signature does not count as a class constructor', async (t) => {
+  const { dts } = await processInlineTypeDef([
+    {
+      kind: 'struct',
+      name: 'NestedConstructor',
+      def: 'method(): {\nconstructor(): number\n}',
+    },
+  ])
+  t.true(dts.includes('protected constructor()'))
+  t.true(dts.includes('method(): {\n    constructor(): number\n  }'))
+})
+
+test('spaced and commented constructor declarations count as constructors', async (t) => {
+  const { dts } = await processInlineTypeDef([
+    {
+      kind: 'struct',
+      name: 'SpacedConstructor',
+      def: 'constructor ()',
+    },
+    {
+      kind: 'struct',
+      name: 'CommentedConstructor',
+      def: 'constructor /* c */ (value: number)',
+    },
+  ])
+  t.true(dts.includes('class SpacedConstructor {\n  constructor ()\n}'))
+  t.true(
+    dts.includes(
+      'class CommentedConstructor {\n  constructor /* c */ (value: number)\n}',
+    ),
+  )
+  t.false(dts.includes('protected constructor()'))
+})
+
 test('constructor mentions in comments do not count as constructors', async (t) => {
   const { dts } = await processInlineTypeDef([
     {
