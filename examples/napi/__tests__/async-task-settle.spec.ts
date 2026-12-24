@@ -234,6 +234,32 @@ test.serial(
   },
 )
 
+test.serial(
+  'a reason getter that throws does not keep an AsyncTask from being cancelled',
+  async (t) => {
+    const reason = {
+      get() {
+        throw new Error('reason getter')
+      },
+    }
+    const aborted = AbortSignal.abort()
+    Object.defineProperty(aborted, 'reason', reason)
+    await t.throwsAsync(settledWithin(asyncTaskAbortProbe(aborted, false)), {
+      name: 'AbortError',
+      message: 'AbortError',
+    })
+
+    const controller = new AbortController()
+    Object.defineProperty(controller.signal, 'reason', reason)
+    await t.throwsAsync(
+      settledWithin(
+        asyncTaskAbortProbeAfter(controller.signal, () => controller.abort()),
+      ),
+      { name: 'AbortError', message: 'AbortError' },
+    )
+  },
+)
+
 // The addon listens with `addEventListener`, so an `onabort` handler set by the caller is kept
 // and still runs.
 test.serial(

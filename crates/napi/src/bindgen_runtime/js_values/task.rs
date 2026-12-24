@@ -12,7 +12,9 @@ use crate::{
   bindgen_prelude::{
     FnArgs, FromNapiValue, Function, JsObjectValue, ToNapiValue, TypeName, Unknown,
   },
-  check_status, sys, type_of, Env, Error, JsError, JsValue, ScopedTask, Status, Value, ValueType,
+  check_status,
+  error::clear_pending_exception,
+  sys, type_of, Env, Error, JsError, JsValue, ScopedTask, Status, Value, ValueType,
 };
 
 use super::Object;
@@ -148,13 +150,17 @@ fn listen_for_abort(env: &Env, signal: Object) -> crate::Result<()> {
 }
 
 /// The `reason` of an aborted signal, retained as is: it can be any JavaScript value. `None` where
-/// signals have no `reason`, as before Node.js 17.2 and in some `AbortController` polyfills.
-fn abort_reason(signal: &Object) -> crate::Result<Option<Rc<Error>>> {
-  let reason = signal.get_named_property_unchecked::<Unknown>("reason")?;
-  if reason.get_type()? == ValueType::Undefined {
-    return Ok(None);
+/// signals have no `reason`, as before Node.js 17.2 and in some `AbortController` polyfills, and
+/// where reading it throws: the task must be cancelled even then.
+fn abort_reason(signal: &Object) -> Option<Rc<Error>> {
+  let Ok(reason) = signal.get_named_property_unchecked::<Unknown>("reason") else {
+    clear_pending_exception(signal.0.env);
+    return None;
+  };
+  match reason.get_type() {
+    Ok(ValueType::Undefined) | Err(_) => None,
+    Ok(_) => Some(Rc::new(Error::from_unknown_without_coercion(reason))),
   }
-  Ok(Some(Rc::new(Error::from_unknown_without_coercion(reason))))
 }
 
 impl FromNapiValue for AbortSignal {
@@ -249,7 +255,7 @@ impl FromNapiValue for AbortSignal {
       .get_named_property_unchecked::<Unknown>("aborted")?
       .coerce_to_bool()?
     {
-      reason.replace(abort_reason(&signal)?);
+      reason.replace(abort_reason(&signal));
       aborted.set(true);
       task_status.set(2);
     } else {
@@ -339,7 +345,7 @@ fn on_abort_impl(
       )?;
       return Ok(undefined);
     }
-    let reason = abort_reason(&signal)?;
+    let reason = abort_reason(&signal);
     // The signal aborts only once, so its entries are done after this. Take them out of the stack
     // before any callback runs: a callback can run JavaScript that converts this signal again,
     // which pushes onto the stack. A repeated `abort` event finds no callback to run twice.

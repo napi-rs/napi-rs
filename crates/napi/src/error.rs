@@ -1160,7 +1160,7 @@ fn owned_string_without_coercion(env: sys::napi_env, value: sys::napi_value) -> 
 /// The non-coercing capture path deliberately ignores failures — a hostile
 /// `get message()` must not become the reported error — but it must not hand a
 /// poisoned environment back to the caller either.
-fn clear_pending_exception(env: sys::napi_env) {
+pub(crate) fn clear_pending_exception(env: sys::napi_env) {
   let mut is_pending = false;
   if unsafe { sys::napi_is_exception_pending(env, &mut is_pending) } != sys::Status::napi_ok
     || !is_pending
