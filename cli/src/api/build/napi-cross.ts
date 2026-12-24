@@ -11,7 +11,7 @@ import { debug } from './log.js'
  * through the `@napi-rs/cross-toolchain` toolchain extracted at
  * `toolchainPath`.
  *
- * Follows the same rule as `Builder#setEnvIfNotExists`: a variable the user
+ * Follows the same rule as `env/set-env.ts`: a variable the user
  * already set in `env` wins and is not returned, and a present-but-empty
  * variable counts as unset (falsy semantics). The only exceptions are the
  * clang-specific `TARGET_CFLAGS`/`TARGET_CXXFLAGS` (in a host build:

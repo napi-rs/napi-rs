@@ -5496,7 +5496,7 @@ posixOnly(
       'wasi-stack-artifact',
     )
 
-    // Match the installed emnapi version so `Builder#setWasiEnv` passes its
+    // Match the installed emnapi version so `setWasiEnv` passes its
     // version consistency check against the temp project's node_modules.
     const cliRequire = createRequire(import.meta.url)
     const emnapiVersion: string = cliRequire('emnapi/package.json').version

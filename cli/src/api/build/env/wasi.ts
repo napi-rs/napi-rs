@@ -1,11 +1,20 @@
 import { existsSync } from 'node:fs'
-import { join } from 'node:path'
+import { createRequire } from 'node:module'
+import { join, resolve } from 'node:path'
 
 import {
+  type NapiConfig,
   rustBundledWasiLibc,
+  type Target,
   wasiLibcHasNewFutexAbi,
   wasiSdkMajorVersion,
+  wasiTargetHasThreads,
 } from '../../../utils/index.js'
+import { debug } from '../log.js'
+
+import { setEnvIfNotExists } from './set-env.js'
+
+const require = createRequire(import.meta.url)
 
 /**
  * Name of the emnapi archive directory built against the wasi-sdk 34 ABI.
@@ -127,7 +136,7 @@ function joinCompilerArguments(
     .join(' ')
 }
 
-export function envBoolean(value: string | undefined) {
+function envBoolean(value: string | undefined) {
   return (
     value !== undefined &&
     value !== '' &&
@@ -135,4 +144,120 @@ export function envBoolean(value: string | undefined) {
     value !== 'false' &&
     value !== 'no'
   )
+}
+
+export function setWasiEnv(
+  envs: Record<string, string>,
+  target: Target,
+  wasm: NapiConfig['wasm'],
+  cwd: string,
+) {
+  const hasThreads = wasiTargetHasThreads(target)
+  if (wasm?.stackSizeBytes !== undefined) {
+    setEnvIfNotExists(envs, 'NAPI_WASI_STACK_SIZE', String(wasm.stackSizeBytes))
+  }
+  const wasiTarget = hasThreads ? 'wasm32-wasip1-threads' : 'wasm32-wasip1'
+  const emnapiLibDir = join(require.resolve('emnapi'), '..', 'lib')
+  const emnapiVersion = require('emnapi/package.json').version
+  const { WASI_SDK_PATH } = process.env
+  // `wasiTarget` stays the real target triple, because it is what the clang
+  // driver is told to build for below. The emnapi archive directory is a
+  // separate choice: emnapi ships two archive sets for the threaded target,
+  // one per wasi-libc futex ABI. See `selectEmnapiLinkDir`.
+  const { linkDirName, wasiSdkMajor, needsWasiSdk34 } = selectEmnapiLinkDir(
+    emnapiLibDir,
+    wasiTarget,
+    hasThreads,
+    WASI_SDK_PATH,
+    { cwd },
+  )
+  const emnapi = join(emnapiLibDir, linkDirName)
+  // Keep this in sync with `emnapi_link_library` in `crates/build/src/wasi.rs`.
+  const emnapiArchive = join(
+    emnapi,
+    hasThreads ? 'libemnapi-napi-rs-mt.a' : 'libemnapi-basic-napi-rs.a',
+  )
+  const fellBackToLegacy =
+    needsWasiSdk34 && linkDirName !== EMNAPI_WASI_SDK_34_LINK_DIR
+  if (!existsSync(emnapiArchive)) {
+    throw new Error(
+      fellBackToLegacy
+        ? `emnapi@${emnapiVersion} does not ship the ${EMNAPI_WASI_SDK_34_LINK_DIR} archives that wasi-sdk ${wasiSdkMajor} requires, and the ${linkDirName} archive it fell back to is missing too at ${emnapiArchive}. Upgrade emnapi to a version that ships the wasi-sdk 34 archives.`
+        : needsWasiSdk34
+          ? `emnapi@${emnapiVersion} is missing the ${linkDirName} archive required by napi-rs at ${emnapiArchive}. wasi-sdk ${wasiSdkMajor} needs those archives, so upgrade emnapi to a version that ships them.`
+          : `emnapi@${emnapiVersion} is missing the ${linkDirName} archive required by napi-rs at ${emnapiArchive}. Install emnapi v2 with support for this target.`,
+    )
+  }
+  if (fellBackToLegacy) {
+    debug.warn(
+      `emnapi@${emnapiVersion} does not ship the ${EMNAPI_WASI_SDK_34_LINK_DIR} archives that wasi-sdk ${wasiSdkMajor} requires. Falling back to ${linkDirName}, which links the legacy wasi-libc futex ABI and may fail with \`wasm-ld: function signature mismatch\`. Upgrade emnapi to fix this.`,
+    )
+  }
+  envs.EMNAPI_LINK_DIR = emnapi
+  const projectRequire = createRequire(resolve(cwd, 'package.json'))
+  const projectPackageVersion = (name: string): string => {
+    try {
+      return projectRequire(`${name}/package.json`).version
+    } catch {
+      // emnapi v1 packages do not list `./package.json` in their export
+      // maps, so fall back to the module's own `version` export to keep the
+      // descriptive version-mismatch error below reachable for stale
+      // installs instead of a bare ERR_PACKAGE_PATH_NOT_EXPORTED.
+      return projectRequire(name).version
+    }
+  }
+  const emnapiCoreVersion = projectPackageVersion('@emnapi/core')
+  const emnapiRuntimeVersion = projectPackageVersion('@emnapi/runtime')
+
+  if (
+    emnapiVersion !== emnapiCoreVersion ||
+    emnapiVersion !== emnapiRuntimeVersion
+  ) {
+    throw new Error(
+      `emnapi version mismatch: emnapi@${emnapiVersion}, @emnapi/core@${emnapiCoreVersion}, @emnapi/runtime@${emnapiRuntimeVersion}. Please ensure all emnapi packages are the same version.`,
+    )
+  }
+
+  if (WASI_SDK_PATH && existsSync(WASI_SDK_PATH)) {
+    envs.CARGO_TARGET_WASM32_WASI_PREVIEW1_THREADS_LINKER = join(
+      WASI_SDK_PATH,
+      'bin',
+      'wasm-ld',
+    )
+    envs.CARGO_TARGET_WASM32_WASIP1_LINKER = join(
+      WASI_SDK_PATH,
+      'bin',
+      'wasm-ld',
+    )
+    envs.CARGO_TARGET_WASM32_WASIP1_THREADS_LINKER = join(
+      WASI_SDK_PATH,
+      'bin',
+      'wasm-ld',
+    )
+    envs.CARGO_TARGET_WASM32_WASIP2_LINKER = join(
+      WASI_SDK_PATH,
+      'bin',
+      'wasm-ld',
+    )
+    setEnvIfNotExists(envs, 'TARGET_CC', join(WASI_SDK_PATH, 'bin', 'clang'))
+    setEnvIfNotExists(envs, 'TARGET_CXX', join(WASI_SDK_PATH, 'bin', 'clang++'))
+    setEnvIfNotExists(envs, 'TARGET_AR', join(WASI_SDK_PATH, 'bin', 'ar'))
+    setEnvIfNotExists(
+      envs,
+      'TARGET_RANLIB',
+      join(WASI_SDK_PATH, 'bin', 'ranlib'),
+    )
+    const { compileFlags, linkerFlags } = createWasiCompilerFlags(
+      WASI_SDK_PATH,
+      wasiTarget,
+      hasThreads,
+      process.env.CC_SHELL_ESCAPED_FLAGS
+        ? envBoolean(process.env.CC_SHELL_ESCAPED_FLAGS)
+        : true,
+    )
+    setEnvIfNotExists(envs, 'CC_SHELL_ESCAPED_FLAGS', '1')
+    setEnvIfNotExists(envs, 'TARGET_CFLAGS', compileFlags)
+    setEnvIfNotExists(envs, 'TARGET_CXXFLAGS', compileFlags)
+    setEnvIfNotExists(envs, `TARGET_LDFLAGS`, linkerFlags)
+  }
 }

@@ -1,8 +1,12 @@
-import { createHash } from 'node:crypto'
-import { join } from 'node:path'
+import { createHash, randomUUID } from 'node:crypto'
+import { existsSync, readFileSync, statSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
 
 import {
   CLI_VERSION,
+  type Crate,
+  fileExists,
   readFileAsync,
   unlinkAsync,
   writeFileAtomic,
@@ -10,18 +14,20 @@ import {
 } from '../../utils/index.js'
 
 import {
+  canonicalizeNearestExistingPrefix,
   compareCodeUnits,
   toWorkspaceRelativePath,
 } from './cargo-fingerprint.js'
 import { debug } from './log.js'
+import { unlinkIfExists } from './output-paths.js'
 
-export type CargoConfigFingerprint = readonly [path: string, hash: string]
+type CargoConfigFingerprint = readonly [path: string, hash: string]
 
-export const FORCE_BUILD_TOKENS_FILE = '.napi-force-build.json'
-export const FORCE_BUILD_INVALIDATED_FILE = '.napi-type-def-invalidated.json'
-export const OBSERVED_EMITTED_CRATES_FILE = '.napi-observed-crates.json'
+const FORCE_BUILD_TOKENS_FILE = '.napi-force-build.json'
+const FORCE_BUILD_INVALIDATED_FILE = '.napi-type-def-invalidated.json'
+const OBSERVED_EMITTED_CRATES_FILE = '.napi-observed-crates.json'
 
-export async function readObservedEmittedCrates(
+async function readObservedEmittedCrates(
   typeDefTmpFolder: string,
 ): Promise<Set<string>> {
   const filePath = join(typeDefTmpFolder, OBSERVED_EMITTED_CRATES_FILE)
@@ -125,11 +131,11 @@ export function getTypeDefCacheFolder(options: {
   return join(options.targetDir, 'napi-rs', `${options.crateName}-${hash}`)
 }
 
-export function forceBuildEnvKey(crateName: string): string {
+function forceBuildEnvKey(crateName: string): string {
   return `NAPI_FORCE_BUILD_${crateName.replace(/-/g, '_').toUpperCase()}`
 }
 
-export async function readForceBuildTokens(typeDefTmpFolder: string): Promise<{
+async function readForceBuildTokens(typeDefTmpFolder: string): Promise<{
   tokens: Record<string, string>
   fileExists: boolean
   corrupt: boolean
@@ -172,9 +178,7 @@ export async function readForceBuildTokens(typeDefTmpFolder: string): Promise<{
   }
 }
 
-export async function readInvalidatedTypeDefCrates(
-  typeDefTmpFolder: string,
-): Promise<{
+async function readInvalidatedTypeDefCrates(typeDefTmpFolder: string): Promise<{
   crates: Set<string>
   invalidateAll: boolean
   fileExists: boolean
@@ -305,4 +309,225 @@ export async function restoreTypeDefFolder(
     await writeFileAtomic(join(folder, name), originalContent)
   }
   return toRestore.map(([name]) => name)
+}
+
+export function getCargoConfigFingerprints(
+  cwd: string,
+  cargoOptions: string[] = [],
+): CargoConfigFingerprint[] {
+  const configPaths = new Set<string>()
+  const addConfigIfPresent = (path: string) => {
+    if (existsSync(path) && statSync(path).isFile()) {
+      configPaths.add(canonicalizeNearestExistingPrefix(path))
+    }
+  }
+  const addConfigDirectory = (directory: string) => {
+    addConfigIfPresent(join(directory, 'config.toml'))
+    addConfigIfPresent(join(directory, 'config'))
+  }
+
+  let currentDirectory = canonicalizeNearestExistingPrefix(cwd)
+  while (true) {
+    addConfigDirectory(join(currentDirectory, '.cargo'))
+    const parentDirectory = dirname(currentDirectory)
+    if (parentDirectory === currentDirectory) {
+      break
+    }
+    currentDirectory = parentDirectory
+  }
+
+  addConfigDirectory(
+    process.env.CARGO_HOME
+      ? resolve(cwd, process.env.CARGO_HOME)
+      : join(homedir(), '.cargo'),
+  )
+
+  for (let index = 0; index < cargoOptions.length; index++) {
+    const option = cargoOptions[index]
+    if (option === '--') {
+      break
+    }
+    if (option === '--config') {
+      const value = cargoOptions[index + 1]
+      if (value) {
+        addConfigIfPresent(resolve(cwd, value))
+        index++
+      }
+    } else if (option.startsWith('--config=')) {
+      addConfigIfPresent(resolve(cwd, option.slice('--config='.length)))
+    }
+  }
+
+  return [...configPaths]
+    .sort(compareCodeUnits)
+    .map((path) => [
+      path,
+      createHash('sha256').update(readFileSync(path)).digest('hex'),
+    ])
+}
+
+export async function prepareForceBuildEnvs(
+  typeDefTmpFolder: string,
+  napiDeriveDependentCrates: Crate[],
+  useDtsCache: boolean,
+): Promise<{
+  envs: Record<string, string>
+  nextTokens: Record<string, string>
+  shouldPersistTokens: boolean
+  invalidatedFileExists: boolean
+  invalidatedCrateNames: string[]
+}> {
+  const {
+    tokens: existingTokens,
+    fileExists: tokenFileExists,
+    corrupt,
+  } = useDtsCache
+    ? await readForceBuildTokens(typeDefTmpFolder)
+    : { tokens: {}, fileExists: false, corrupt: false }
+  const {
+    crates: invalidatedCrates,
+    invalidateAll,
+    fileExists: invalidatedFileExists,
+  } = useDtsCache
+    ? await readInvalidatedTypeDefCrates(typeDefTmpFolder)
+    : { crates: new Set<string>(), invalidateAll: false, fileExists: false }
+  const observedExtraCrates = useDtsCache
+    ? await readObservedEmittedCrates(typeDefTmpFolder)
+    : new Set<string>()
+
+  const trackedCrateNames = new Set<string>(
+    napiDeriveDependentCrates.map((crate) => crate.name),
+  )
+  for (const crateName of observedExtraCrates) {
+    trackedCrateNames.add(crateName)
+  }
+
+  const envs: Record<string, string> = {}
+  const nextTokens: Record<string, string> = {}
+  const invalidatedCrateNames: string[] = []
+
+  for (const crateName of trackedCrateNames) {
+    const envKey = forceBuildEnvKey(crateName)
+    const typeDefFileExists = await fileExists(
+      join(typeDefTmpFolder, crateName),
+    )
+    const storedToken = existingTokens[crateName]
+    const isInvalidated = invalidateAll || invalidatedCrates.has(crateName)
+    if (isInvalidated) {
+      invalidatedCrateNames.push(crateName)
+    }
+
+    if (!typeDefFileExists || isInvalidated) {
+      let token = randomUUID()
+      while (token === storedToken || token === process.env[envKey]) {
+        token = randomUUID()
+      }
+      envs[envKey] = token
+      nextTokens[crateName] = token
+    } else if (process.env[envKey] !== undefined) {
+      if (storedToken !== undefined) {
+        nextTokens[crateName] = storedToken
+      }
+    } else if (storedToken !== undefined) {
+      envs[envKey] = storedToken
+      nextTokens[crateName] = storedToken
+    }
+  }
+
+  const existingKeys = Object.keys(existingTokens)
+  const nextKeys = Object.keys(nextTokens)
+  const tokensChanged =
+    corrupt ||
+    existingKeys.length !== nextKeys.length ||
+    nextKeys.some((key) => existingTokens[key] !== nextTokens[key])
+  const shouldPersistTokens =
+    useDtsCache && tokensChanged && (nextKeys.length > 0 || tokenFileExists)
+
+  return {
+    envs,
+    nextTokens,
+    shouldPersistTokens,
+    invalidatedFileExists,
+    invalidatedCrateNames,
+  }
+}
+
+export async function finalizeCachedTypeDefFolder(
+  typeDefTmpFolder: string,
+  napiDeriveDependentCrates: Crate[],
+  snapshot: Map<string, Buffer> | undefined,
+  nextTokens: Record<string, string>,
+  shouldPersistTokens: boolean,
+  invalidatedFileExists: boolean,
+) {
+  const expectedCrateNames = new Set(
+    napiDeriveDependentCrates.map((crate) => crate.name),
+  )
+  const observedExtraCrates = await readObservedEmittedCrates(typeDefTmpFolder)
+  let observedChanged = false
+  const entries = await readdirAsync(typeDefTmpFolder, {
+    withFileTypes: true,
+  })
+  const existingFiles = new Set<string>()
+  for (const entry of entries) {
+    if (!entry.isFile() || entry.name.startsWith('.')) {
+      continue
+    }
+    if (!expectedCrateNames.has(entry.name)) {
+      // Never prune a file freshly emitted by Cargo or previously observed as
+      // emitted into this cache folder, so warm builds preserve declarations
+      // from crates not predicted statically while genuinely stale files are
+      // still removed.
+      const filePath = join(typeDefTmpFolder, entry.name)
+      const preRunContent = snapshot?.get(entry.name)
+      const emittedThisRun =
+        preRunContent === undefined ||
+        !(await readFileAsync(filePath)).equals(preRunContent)
+      if (emittedThisRun || observedExtraCrates.has(entry.name)) {
+        if (!observedExtraCrates.has(entry.name)) {
+          observedExtraCrates.add(entry.name)
+          observedChanged = true
+        }
+        existingFiles.add(entry.name)
+        continue
+      }
+      await unlinkIfExists(filePath)
+    } else {
+      existingFiles.add(entry.name)
+    }
+  }
+
+  for (const crateName of new Set([
+    ...expectedCrateNames,
+    ...observedExtraCrates,
+  ])) {
+    if (!existingFiles.has(crateName)) {
+      await writeFileAtomic(join(typeDefTmpFolder, crateName), '', 'utf8')
+    }
+  }
+
+  if (observedChanged) {
+    await writeFileAtomic(
+      join(typeDefTmpFolder, OBSERVED_EMITTED_CRATES_FILE),
+      `${JSON.stringify([...observedExtraCrates].sort(compareCodeUnits), null, 2)}\n`,
+      'utf8',
+    )
+  }
+
+  if (shouldPersistTokens) {
+    const orderedTokens = Object.fromEntries(
+      Object.entries(nextTokens).sort(([left], [right]) =>
+        compareCodeUnits(left, right),
+      ),
+    )
+    await writeFileAtomic(
+      join(typeDefTmpFolder, FORCE_BUILD_TOKENS_FILE),
+      `${JSON.stringify(orderedTokens, null, 2)}\n`,
+      'utf8',
+    )
+  }
+
+  if (invalidatedFileExists) {
+    await unlinkIfExists(join(typeDefTmpFolder, FORCE_BUILD_INVALIDATED_FILE))
+  }
 }

@@ -1,7 +1,7 @@
 import { existsSync, statSync } from 'node:fs'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 
-import { type Target, readdirAsync } from '../../utils/index.js'
+import { type Target, readdirAsync, unlinkAsync } from '../../utils/index.js'
 
 export function createArtifactDestinationName(
   binaryName: string,
@@ -100,4 +100,14 @@ export async function collectFilesRecursively(root: string): Promise<string[]> {
     }
   }
   return files.sort()
+}
+
+export async function unlinkIfExists(path: string) {
+  try {
+    await unlinkAsync(path)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      throw error
+    }
+  }
 }

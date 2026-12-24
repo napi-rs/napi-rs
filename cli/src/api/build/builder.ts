@@ -1,6 +1,6 @@
-import { execFileSync, spawn } from 'node:child_process'
-import { createHash, randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs'
+import { spawn } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { mkdtemp as mkdtempAsync, rm } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { homedir } from 'node:os'
@@ -14,9 +14,6 @@ import {
   resolve,
   sep,
 } from 'node:path'
-
-import * as colors from 'colorette'
-import { gte } from 'semver'
 
 import {
   cargoTargetTriple,
@@ -44,12 +41,10 @@ import {
   type Target,
   targetToEnvVar,
   tryInstallCargoBinary,
-  unlinkAsync,
   wasiLoaderSuffix,
   wasiTargetHasThreads,
   writeFileAtomic,
   withFileSystemReconciliation,
-  readdirAsync,
   type CargoWorkspaceMetadata,
 } from '../../utils/index.js'
 import {
@@ -76,28 +71,23 @@ import {
   bindingTargetDeclarationPredicate,
   ensureBindingTargetDeclaration,
 } from './binding-target.js'
-import {
-  canonicalizeNearestExistingPrefix,
-  compareCodeUnits,
-  getCargoDependencyGraphFingerprint,
-} from './cargo-fingerprint.js'
+import { getCargoDependencyGraphFingerprint } from './cargo-fingerprint.js'
 import {
   hasCargoTargetSelection,
-  type RequiredFlag,
   resolveCargoTargetDir,
   resolveTarget,
-  withMissingFlags,
 } from './cargo-options.js'
 import {
   validateCrossCompileFlags,
   validateNapiCrossSupport,
 } from './cross-compile.js'
+import { setAndroidEnv } from './env/android.js'
 import {
-  createWasiCompilerFlags,
-  EMNAPI_WASI_SDK_34_LINK_DIR,
-  envBoolean,
-  selectEmnapiLinkDir,
-} from './env/wasi.js'
+  resolveEmscriptenSettings,
+  setEmscriptenEnv,
+} from './env/emscripten.js'
+import { setOpenHarmonyEnv } from './env/openharmony.js'
+import { setWasiEnv } from './env/wasi.js'
 import { writeJsBinding } from './js-binding.js'
 import { debug } from './log.js'
 import {
@@ -111,18 +101,14 @@ import {
   commonPathAncestor,
   createArtifactDestinationName,
   resolveManagedOutputPath,
+  unlinkIfExists,
 } from './output-paths.js'
 import {
-  type CargoConfigFingerprint,
-  FORCE_BUILD_INVALIDATED_FILE,
-  FORCE_BUILD_TOKENS_FILE,
-  forceBuildEnvKey,
+  finalizeCachedTypeDefFolder,
   getArtifactLockDir,
+  getCargoConfigFingerprints,
   getTypeDefCacheFolder,
-  OBSERVED_EMITTED_CRATES_FILE,
-  readForceBuildTokens,
-  readInvalidatedTypeDefCrates,
-  readObservedEmittedCrates,
+  prepareForceBuildEnvs,
   restoreTypeDefFolder,
   snapshotTypeDefFolder,
 } from './type-def-cache.js'
@@ -145,17 +131,12 @@ import {
 } from './wasm-binary.js'
 import {
   type ResolvedWasmStackSize,
-  resolveEmscriptenMemoryBytes,
   resolveWasmMemory,
   resolveWasmStackSize,
-  validateWasmStackSizeBytes,
 } from './wasm-memory.js'
 import { attachWatchStderr, createWatchStderrWriter } from './watch.js'
 
 const require = createRequire(import.meta.url)
-
-// Oldest emnapi whose Emscripten JS library links with current emcc.
-const MIN_EMSCRIPTEN_EMNAPI_VERSION = '2.0.0-beta.2'
 
 export class Builder {
   private readonly args: string[] = []
@@ -521,8 +502,9 @@ export class Builder {
         ? this.envs.NAPI_TYPE_DEF_TMP_FOLDER
         : undefined
       const forceBuild = typeDefTmpFolder
-        ? await this.prepareForceBuildEnvs(
+        ? await prepareForceBuildEnvs(
             typeDefTmpFolder,
+            this.napiDeriveDependentCrates,
             Boolean(this.options.dtsCache),
           )
         : undefined
@@ -544,7 +526,7 @@ export class Builder {
           // finalization creates an empty marker instead of keeping stale
           // restored declarations. (Snapshot still holds them for rollback.)
           for (const crateName of forceBuild.invalidatedCrateNames) {
-            await this.unlinkIfExists(join(sharedTypeDefFolder, crateName))
+            await unlinkIfExists(join(sharedTypeDefFolder, crateName))
           }
         }
         await runCargo(forceBuild?.envs)
@@ -573,8 +555,9 @@ export class Builder {
       }
 
       if (sharedTypeDefFolder) {
-        await this.finalizeCachedTypeDefFolder(
+        await finalizeCachedTypeDefFolder(
           sharedTypeDefFolder,
+          this.napiDeriveDependentCrates,
           snapshot,
           forceBuild?.nextTokens ?? {},
           forceBuild?.shouldPersistTokens ?? false,
@@ -676,16 +659,6 @@ export class Builder {
     }
 
     return stalePaths
-  }
-
-  private async unlinkIfExists(path: string) {
-    try {
-      await unlinkAsync(path)
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-        throw error
-      }
-    }
   }
 
   private async readManagedWasiRootEntries() {
@@ -900,19 +873,30 @@ export class Builder {
     }
 
     if (this.target.platform === 'android') {
-      this.setAndroidEnv()
+      setAndroidEnv(this.envs, this.target, this.options)
     }
 
     if (this.target.platform === 'wasi') {
-      this.setWasiEnv()
+      this.resolvedWasmStackSize = resolveWasmStackSize(
+        this.config.wasm,
+        wasiTargetHasThreads(this.target),
+        process.env.NAPI_WASI_STACK_SIZE,
+      )
+      setWasiEnv(this.envs, this.target, this.config.wasm, this.options.cwd)
     }
 
     if (this.target.platform === 'emscripten') {
-      this.setEmscriptenEnv()
+      setEmscriptenEnv(this.envs, {
+        wasm: this.config.wasm,
+        cwd: this.options.cwd,
+        crateName: this.crate.name,
+        cdyLibName: this.cdyLibName,
+        outDir: this.emscriptenOutDir(),
+      })
     }
 
     if (this.target.platform === 'openharmony') {
-      this.setOpenHarmonyEnv()
+      setOpenHarmonyEnv(this.envs, this.cargoTriple)
     }
 
     debug('Set envs: ')
@@ -925,173 +909,6 @@ export class Builder {
 
   private getArtifactProfile() {
     return this.options.profile ?? (this.options.release ? 'release' : 'debug')
-  }
-
-  private async prepareForceBuildEnvs(
-    typeDefTmpFolder: string,
-    useDtsCache: boolean,
-  ): Promise<{
-    envs: Record<string, string>
-    nextTokens: Record<string, string>
-    shouldPersistTokens: boolean
-    invalidatedFileExists: boolean
-    invalidatedCrateNames: string[]
-  }> {
-    const {
-      tokens: existingTokens,
-      fileExists: tokenFileExists,
-      corrupt,
-    } = useDtsCache
-      ? await readForceBuildTokens(typeDefTmpFolder)
-      : { tokens: {}, fileExists: false, corrupt: false }
-    const {
-      crates: invalidatedCrates,
-      invalidateAll,
-      fileExists: invalidatedFileExists,
-    } = useDtsCache
-      ? await readInvalidatedTypeDefCrates(typeDefTmpFolder)
-      : { crates: new Set<string>(), invalidateAll: false, fileExists: false }
-    const observedExtraCrates = useDtsCache
-      ? await readObservedEmittedCrates(typeDefTmpFolder)
-      : new Set<string>()
-
-    const trackedCrateNames = new Set<string>(
-      this.napiDeriveDependentCrates.map((crate) => crate.name),
-    )
-    for (const crateName of observedExtraCrates) {
-      trackedCrateNames.add(crateName)
-    }
-
-    const envs: Record<string, string> = {}
-    const nextTokens: Record<string, string> = {}
-    const invalidatedCrateNames: string[] = []
-
-    for (const crateName of trackedCrateNames) {
-      const envKey = forceBuildEnvKey(crateName)
-      const typeDefFileExists = await fileExists(
-        join(typeDefTmpFolder, crateName),
-      )
-      const storedToken = existingTokens[crateName]
-      const isInvalidated = invalidateAll || invalidatedCrates.has(crateName)
-      if (isInvalidated) {
-        invalidatedCrateNames.push(crateName)
-      }
-
-      if (!typeDefFileExists || isInvalidated) {
-        let token = randomUUID()
-        while (token === storedToken || token === process.env[envKey]) {
-          token = randomUUID()
-        }
-        envs[envKey] = token
-        nextTokens[crateName] = token
-      } else if (process.env[envKey] !== undefined) {
-        if (storedToken !== undefined) {
-          nextTokens[crateName] = storedToken
-        }
-      } else if (storedToken !== undefined) {
-        envs[envKey] = storedToken
-        nextTokens[crateName] = storedToken
-      }
-    }
-
-    const existingKeys = Object.keys(existingTokens)
-    const nextKeys = Object.keys(nextTokens)
-    const tokensChanged =
-      corrupt ||
-      existingKeys.length !== nextKeys.length ||
-      nextKeys.some((key) => existingTokens[key] !== nextTokens[key])
-    const shouldPersistTokens =
-      useDtsCache && tokensChanged && (nextKeys.length > 0 || tokenFileExists)
-
-    return {
-      envs,
-      nextTokens,
-      shouldPersistTokens,
-      invalidatedFileExists,
-      invalidatedCrateNames,
-    }
-  }
-
-  private async finalizeCachedTypeDefFolder(
-    typeDefTmpFolder: string,
-    snapshot: Map<string, Buffer> | undefined,
-    nextTokens: Record<string, string>,
-    shouldPersistTokens: boolean,
-    invalidatedFileExists: boolean,
-  ) {
-    const expectedCrateNames = new Set(
-      this.napiDeriveDependentCrates.map((crate) => crate.name),
-    )
-    const observedExtraCrates =
-      await readObservedEmittedCrates(typeDefTmpFolder)
-    let observedChanged = false
-    const entries = await readdirAsync(typeDefTmpFolder, {
-      withFileTypes: true,
-    })
-    const existingFiles = new Set<string>()
-    for (const entry of entries) {
-      if (!entry.isFile() || entry.name.startsWith('.')) {
-        continue
-      }
-      if (!expectedCrateNames.has(entry.name)) {
-        // Never prune a file freshly emitted by Cargo or previously observed as
-        // emitted into this cache folder, so warm builds preserve declarations
-        // from crates not predicted statically while genuinely stale files are
-        // still removed.
-        const filePath = join(typeDefTmpFolder, entry.name)
-        const preRunContent = snapshot?.get(entry.name)
-        const emittedThisRun =
-          preRunContent === undefined ||
-          !(await readFileAsync(filePath)).equals(preRunContent)
-        if (emittedThisRun || observedExtraCrates.has(entry.name)) {
-          if (!observedExtraCrates.has(entry.name)) {
-            observedExtraCrates.add(entry.name)
-            observedChanged = true
-          }
-          existingFiles.add(entry.name)
-          continue
-        }
-        await this.unlinkIfExists(filePath)
-      } else {
-        existingFiles.add(entry.name)
-      }
-    }
-
-    for (const crateName of new Set([
-      ...expectedCrateNames,
-      ...observedExtraCrates,
-    ])) {
-      if (!existingFiles.has(crateName)) {
-        await writeFileAtomic(join(typeDefTmpFolder, crateName), '', 'utf8')
-      }
-    }
-
-    if (observedChanged) {
-      await writeFileAtomic(
-        join(typeDefTmpFolder, OBSERVED_EMITTED_CRATES_FILE),
-        `${JSON.stringify([...observedExtraCrates].sort(compareCodeUnits), null, 2)}\n`,
-        'utf8',
-      )
-    }
-
-    if (shouldPersistTokens) {
-      const orderedTokens = Object.fromEntries(
-        Object.entries(nextTokens).sort(([left], [right]) =>
-          compareCodeUnits(left, right),
-        ),
-      )
-      await writeFileAtomic(
-        join(typeDefTmpFolder, FORCE_BUILD_TOKENS_FILE),
-        `${JSON.stringify(orderedTokens, null, 2)}\n`,
-        'utf8',
-      )
-    }
-
-    if (invalidatedFileExists) {
-      await this.unlinkIfExists(
-        join(typeDefTmpFolder, FORCE_BUILD_INVALIDATED_FILE),
-      )
-    }
   }
 
   private async cleanupEphemeralTypeDefFolder() {
@@ -1107,204 +924,6 @@ export class Builder {
     })
   }
 
-  private setAndroidEnv() {
-    // Native Android hosts, `cross`, and `cargo zigbuild` (`zig cc` links,
-    // no NDK involved) provide their own Android toolchains.
-    if (
-      process.platform === 'android' ||
-      this.options.useCross ||
-      this.options.crossCompile
-    ) {
-      return
-    }
-
-    const { ANDROID_NDK_LATEST_HOME } = process.env
-    if (!ANDROID_NDK_LATEST_HOME) {
-      throw new Error(
-        `${colors.red(
-          'ANDROID_NDK_LATEST_HOME',
-        )} environment variable is required when building an Android target from a non-Android host`,
-      )
-    }
-
-    const targetArch = this.target.arch === 'arm' ? 'armv7a' : 'aarch64'
-    const targetPlatform =
-      this.target.arch === 'arm' ? 'androideabi24' : 'android24'
-    const hostPlatform =
-      process.platform === 'darwin'
-        ? 'darwin'
-        : process.platform === 'win32'
-          ? 'windows'
-          : 'linux'
-    Object.assign(this.envs, {
-      CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER: `${ANDROID_NDK_LATEST_HOME}/toolchains/llvm/prebuilt/${hostPlatform}-x86_64/bin/${targetArch}-linux-android24-clang`,
-      CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER: `${ANDROID_NDK_LATEST_HOME}/toolchains/llvm/prebuilt/${hostPlatform}-x86_64/bin/${targetArch}-linux-androideabi24-clang`,
-      TARGET_CC: `${ANDROID_NDK_LATEST_HOME}/toolchains/llvm/prebuilt/${hostPlatform}-x86_64/bin/${targetArch}-linux-${targetPlatform}-clang`,
-      TARGET_CXX: `${ANDROID_NDK_LATEST_HOME}/toolchains/llvm/prebuilt/${hostPlatform}-x86_64/bin/${targetArch}-linux-${targetPlatform}-clang++`,
-      TARGET_AR: `${ANDROID_NDK_LATEST_HOME}/toolchains/llvm/prebuilt/${hostPlatform}-x86_64/bin/llvm-ar`,
-      TARGET_RANLIB: `${ANDROID_NDK_LATEST_HOME}/toolchains/llvm/prebuilt/${hostPlatform}-x86_64/bin/llvm-ranlib`,
-      ANDROID_NDK: ANDROID_NDK_LATEST_HOME,
-      PATH: `${ANDROID_NDK_LATEST_HOME}/toolchains/llvm/prebuilt/${hostPlatform}-x86_64/bin${process.platform === 'win32' ? ';' : ':'}${process.env.PATH}`,
-    })
-  }
-
-  private setWasiEnv() {
-    const hasThreads = wasiTargetHasThreads(this.target)
-    this.resolvedWasmStackSize = resolveWasmStackSize(
-      this.config.wasm,
-      hasThreads,
-      process.env.NAPI_WASI_STACK_SIZE,
-    )
-    if (this.config.wasm?.stackSizeBytes !== undefined) {
-      this.setEnvIfNotExists(
-        'NAPI_WASI_STACK_SIZE',
-        String(this.config.wasm.stackSizeBytes),
-      )
-    }
-    const wasiTarget = hasThreads ? 'wasm32-wasip1-threads' : 'wasm32-wasip1'
-    const emnapiLibDir = join(require.resolve('emnapi'), '..', 'lib')
-    const emnapiVersion = require('emnapi/package.json').version
-    const { WASI_SDK_PATH } = process.env
-    // `wasiTarget` stays the real target triple, because it is what the clang
-    // driver is told to build for below. The emnapi archive directory is a
-    // separate choice: emnapi ships two archive sets for the threaded target,
-    // one per wasi-libc futex ABI. See `selectEmnapiLinkDir`.
-    const { linkDirName, wasiSdkMajor, needsWasiSdk34 } = selectEmnapiLinkDir(
-      emnapiLibDir,
-      wasiTarget,
-      hasThreads,
-      WASI_SDK_PATH,
-      { cwd: this.options.cwd },
-    )
-    const emnapi = join(emnapiLibDir, linkDirName)
-    // Keep this in sync with `emnapi_link_library` in `crates/build/src/wasi.rs`.
-    const emnapiArchive = join(
-      emnapi,
-      hasThreads ? 'libemnapi-napi-rs-mt.a' : 'libemnapi-basic-napi-rs.a',
-    )
-    const fellBackToLegacy =
-      needsWasiSdk34 && linkDirName !== EMNAPI_WASI_SDK_34_LINK_DIR
-    if (!existsSync(emnapiArchive)) {
-      throw new Error(
-        fellBackToLegacy
-          ? `emnapi@${emnapiVersion} does not ship the ${EMNAPI_WASI_SDK_34_LINK_DIR} archives that wasi-sdk ${wasiSdkMajor} requires, and the ${linkDirName} archive it fell back to is missing too at ${emnapiArchive}. Upgrade emnapi to a version that ships the wasi-sdk 34 archives.`
-          : needsWasiSdk34
-            ? `emnapi@${emnapiVersion} is missing the ${linkDirName} archive required by napi-rs at ${emnapiArchive}. wasi-sdk ${wasiSdkMajor} needs those archives, so upgrade emnapi to a version that ships them.`
-            : `emnapi@${emnapiVersion} is missing the ${linkDirName} archive required by napi-rs at ${emnapiArchive}. Install emnapi v2 with support for this target.`,
-      )
-    }
-    if (fellBackToLegacy) {
-      debug.warn(
-        `emnapi@${emnapiVersion} does not ship the ${EMNAPI_WASI_SDK_34_LINK_DIR} archives that wasi-sdk ${wasiSdkMajor} requires. Falling back to ${linkDirName}, which links the legacy wasi-libc futex ABI and may fail with \`wasm-ld: function signature mismatch\`. Upgrade emnapi to fix this.`,
-      )
-    }
-    this.envs.EMNAPI_LINK_DIR = emnapi
-    const projectRequire = createRequire(
-      resolve(this.options.cwd, 'package.json'),
-    )
-    const projectPackageVersion = (name: string): string => {
-      try {
-        return projectRequire(`${name}/package.json`).version
-      } catch {
-        // emnapi v1 packages do not list `./package.json` in their export
-        // maps, so fall back to the module's own `version` export to keep the
-        // descriptive version-mismatch error below reachable for stale
-        // installs instead of a bare ERR_PACKAGE_PATH_NOT_EXPORTED.
-        return projectRequire(name).version
-      }
-    }
-    const emnapiCoreVersion = projectPackageVersion('@emnapi/core')
-    const emnapiRuntimeVersion = projectPackageVersion('@emnapi/runtime')
-
-    if (
-      emnapiVersion !== emnapiCoreVersion ||
-      emnapiVersion !== emnapiRuntimeVersion
-    ) {
-      throw new Error(
-        `emnapi version mismatch: emnapi@${emnapiVersion}, @emnapi/core@${emnapiCoreVersion}, @emnapi/runtime@${emnapiRuntimeVersion}. Please ensure all emnapi packages are the same version.`,
-      )
-    }
-
-    if (WASI_SDK_PATH && existsSync(WASI_SDK_PATH)) {
-      this.envs.CARGO_TARGET_WASM32_WASI_PREVIEW1_THREADS_LINKER = join(
-        WASI_SDK_PATH,
-        'bin',
-        'wasm-ld',
-      )
-      this.envs.CARGO_TARGET_WASM32_WASIP1_LINKER = join(
-        WASI_SDK_PATH,
-        'bin',
-        'wasm-ld',
-      )
-      this.envs.CARGO_TARGET_WASM32_WASIP1_THREADS_LINKER = join(
-        WASI_SDK_PATH,
-        'bin',
-        'wasm-ld',
-      )
-      this.envs.CARGO_TARGET_WASM32_WASIP2_LINKER = join(
-        WASI_SDK_PATH,
-        'bin',
-        'wasm-ld',
-      )
-      this.setEnvIfNotExists('TARGET_CC', join(WASI_SDK_PATH, 'bin', 'clang'))
-      this.setEnvIfNotExists(
-        'TARGET_CXX',
-        join(WASI_SDK_PATH, 'bin', 'clang++'),
-      )
-      this.setEnvIfNotExists('TARGET_AR', join(WASI_SDK_PATH, 'bin', 'ar'))
-      this.setEnvIfNotExists(
-        'TARGET_RANLIB',
-        join(WASI_SDK_PATH, 'bin', 'ranlib'),
-      )
-      const { compileFlags, linkerFlags } = createWasiCompilerFlags(
-        WASI_SDK_PATH,
-        wasiTarget,
-        hasThreads,
-        process.env.CC_SHELL_ESCAPED_FLAGS
-          ? envBoolean(process.env.CC_SHELL_ESCAPED_FLAGS)
-          : true,
-      )
-      this.setEnvIfNotExists('CC_SHELL_ESCAPED_FLAGS', '1')
-      this.setEnvIfNotExists('TARGET_CFLAGS', compileFlags)
-      this.setEnvIfNotExists('TARGET_CXXFLAGS', compileFlags)
-      this.setEnvIfNotExists(`TARGET_LDFLAGS`, linkerFlags)
-    }
-  }
-
-  /**
-   * Emscripten settings the CLI acts on. Each one is resolved in this one place
-   * (env var, then `napi.wasm.emscripten`, then default) and the same value is
-   * handed to napi-build, so the loaders and the link flags never disagree.
-   */
-  private resolveEmscriptenSettings() {
-    const config = this.config.wasm?.emscripten
-    const envFlag = (name: string) => {
-      const raw = process.env[name]?.trim()
-      if (!raw) return undefined
-      if (/^(?:1|true|yes)$/i.test(raw)) return true
-      if (/^(?:0|false|no)$/i.test(raw)) return false
-      return undefined
-    }
-    const configEnvironment = config?.environment?.trim() || 'node'
-    const envEnvironment = process.env.NAPI_EMSCRIPTEN_ENVIRONMENT?.trim()
-    // create-npm-dirs, artifacts and pre-publish only read the config, so an
-    // override must not change which loaders (`-browser.js`) the build emits.
-    if (
-      envEnvironment &&
-      emscriptenEnvironmentSupportsBrowser(envEnvironment) !==
-        emscriptenEnvironmentSupportsBrowser(configEnvironment)
-    ) {
-      throw new Error(
-        `NAPI_EMSCRIPTEN_ENVIRONMENT=${envEnvironment} changes browser support from napi.wasm.emscripten.environment (${configEnvironment}), so the release commands would package different files than this build emits. Set \`napi.wasm.emscripten.environment\` to ${JSON.stringify(envEnvironment)} in the NAPI-RS config instead.`,
-      )
-    }
-    return {
-      environment: envEnvironment || configEnvironment,
-      exnref: envFlag('NAPI_EMSCRIPTEN_EXNREF') ?? config?.exnref === true,
-      jspi: envFlag('NAPI_EMSCRIPTEN_JSPI') ?? config?.jspi === true,
-    }
-  }
-
   /** Where napi-build tells emcc to write `<lib>.mjs` and `<lib>.wasm`. */
   private emscriptenOutDir() {
     return join(
@@ -1313,256 +932,6 @@ export class Builder {
       this.getArtifactProfile(),
       'napi-emscripten',
     )
-  }
-
-  private probeEmcc(path: string) {
-    const env = { ...process.env, PATH: path }
-    const stdio: ['ignore', 'ignore', 'pipe'] = ['ignore', 'ignore', 'pipe']
-    try {
-      if (process.platform === 'win32') {
-        // Node >= 18.20.2 / 20.12.2 / 22.13 rejects spawning `.bat` files
-        // directly via execFileSync without cmd.exe (CVE-2024-27980).
-        execFileSync(
-          process.env.ComSpec || 'cmd.exe',
-          ['/d', '/s', '/c', 'emcc.bat --version'],
-          { env, stdio },
-        )
-      } else {
-        execFileSync('emcc', ['--version'], { env, stdio })
-      }
-      return undefined
-    } catch (error) {
-      const e = error as NodeJS.ErrnoException & {
-        status?: number | null
-        stderr?: Buffer | string
-      }
-      if (e.code === 'ENOENT') {
-        return 'emcc not found on PATH (and EMSDK is not configured). Install and activate the Emscripten SDK (https://emscripten.org/docs/getting_started/downloads.html) before building for wasm32-unknown-emscripten.'
-      }
-      const stderr = e.stderr?.toString().trim()
-      return `\`emcc --version\` failed (exit code ${String(e.status ?? e.code)})${stderr ? `:\n${stderr}` : ''}`
-    }
-  }
-
-  private setEmscriptenEnv() {
-    const emscriptenConfig = this.config.wasm?.emscripten
-    const settings = this.resolveEmscriptenSettings()
-    const emsdk = process.env.EMSDK
-    const currentPath = this.envs.PATH ?? process.env.PATH ?? ''
-    const pathSep = process.platform === 'win32' ? ';' : ':'
-    if (emsdk) {
-      const emsdkBins = [
-        join(emsdk, 'upstream', 'emscripten'),
-        join(emsdk, 'upstream', 'bin'),
-      ].filter((dir) => existsSync(dir))
-      if (emsdkBins.length > 0) {
-        const existingEntries = new Set(currentPath.split(pathSep))
-        const missing = emsdkBins.filter((dir) => !existingEntries.has(dir))
-        if (missing.length > 0) {
-          this.envs.PATH = [...missing, currentPath]
-            .filter(Boolean)
-            .join(pathSep)
-        }
-      }
-    }
-
-    const probeError = this.probeEmcc(this.envs.PATH ?? process.env.PATH ?? '')
-    if (probeError) {
-      if (
-        this.envs.CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_LINKER ||
-        process.env.CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_LINKER
-      ) {
-        // The configured linker may still work without emcc on PATH.
-        debug.warn(probeError)
-      } else {
-        throw new Error(probeError)
-      }
-    }
-
-    const emnapiPkgDir = dirname(require.resolve('emnapi/package.json'))
-    const emnapiVersion: string = require('emnapi/package.json').version
-    if (!gte(emnapiVersion, MIN_EMSCRIPTEN_EMNAPI_VERSION)) {
-      throw new Error(
-        `wasm32-unknown-emscripten requires emnapi >= ${MIN_EMSCRIPTEN_EMNAPI_VERSION}, found emnapi@${emnapiVersion}. Upgrade the emnapi dependency.`,
-      )
-    }
-    const emnapiLinkDir = join(emnapiPkgDir, 'lib', 'wasm32-emscripten')
-    const emnapiArchive = join(emnapiLinkDir, 'libemnapi.a')
-    if (!existsSync(emnapiArchive)) {
-      throw new Error(
-        `emnapi@${emnapiVersion} is missing the wasm32-emscripten archive at ${emnapiArchive}. Upgrade emnapi to a version that ships Emscripten archives.`,
-      )
-    }
-    // The loaders import `@emnapi/runtime`, which must be the release that the
-    // `.wasm` links, as on WASI. A custom `EMNAPI_LINK_DIR` is the caller's
-    // choice.
-    if (!this.envs.EMNAPI_LINK_DIR && !process.env.EMNAPI_LINK_DIR) {
-      const projectRequire = createRequire(
-        resolve(this.options.cwd, 'package.json'),
-      )
-      let runtimeVersion: string
-      try {
-        runtimeVersion = projectRequire('@emnapi/runtime/package.json').version
-      } catch {
-        throw new Error(
-          `wasm32-unknown-emscripten loaders import @emnapi/runtime. Add @emnapi/runtime@${emnapiVersion} to the dependencies.`,
-        )
-      }
-      if (runtimeVersion !== emnapiVersion) {
-        throw new Error(
-          `emnapi version mismatch: emnapi@${emnapiVersion}, @emnapi/runtime@${runtimeVersion}. Please ensure all emnapi packages are the same version.`,
-        )
-      }
-    }
-    this.setEnvIfNotExists('EMNAPI_LINK_DIR', emnapiLinkDir)
-    this.setEnvIfNotExists('EMNAPI_PACKAGE_DIR', emnapiPkgDir)
-
-    const { exnref } = settings
-    const readEnv = (name: string) =>
-      (this.envs[name] ?? process.env[name] ?? '').trim()
-    const requiredRustFlags: RequiredFlag[] = []
-    if (exnref) {
-      requiredRustFlags.push({
-        check: 'wasm-use-legacy-eh',
-        flag: '-Cllvm-args=-wasm-use-legacy-eh=false',
-      })
-    }
-    if (emscriptenConfig?.tokioHostedEventLoop === true) {
-      requiredRustFlags.push(
-        { check: 'tokio_unstable', flag: '--cfg=tokio_unstable' },
-        {
-          check: 'napi_unstable_emscripten_tokio',
-          flag: '--cfg=napi_unstable_emscripten_tokio',
-        },
-      )
-    }
-    if (requiredRustFlags.length > 0) {
-      // Cargo reads only the first of these that is set, so the flags go there
-      // (e.g. `RUSTFLAGS` when `--strip` or the user set it).
-      const sources = [
-        { name: 'CARGO_ENCODED_RUSTFLAGS', separator: '\x1f' },
-        { name: 'RUSTFLAGS', separator: ' ' },
-        {
-          name: 'CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUSTFLAGS',
-          separator: ' ',
-        },
-      ]
-      const source =
-        sources.find(({ name }) => readEnv(name)) ?? sources[sources.length - 1]
-      const existing = readEnv(source.name)
-      if (!existing) {
-        debug.warn(
-          `Setting ${source.name} for exnref / tokioHostedEventLoop; Cargo then ignores \`[build] rustflags\` for this target.`,
-        )
-      }
-      this.envs[source.name] = withMissingFlags(
-        existing,
-        requiredRustFlags,
-        source.separator,
-      )
-    }
-
-    if (exnref) {
-      this.envs.EMCC_CFLAGS = withMissingFlags(readEnv('EMCC_CFLAGS'), [
-        { check: '-fwasm-exceptions', flag: '-fwasm-exceptions' },
-        { check: 'WASM_LEGACY_EXCEPTIONS', flag: '-sWASM_LEGACY_EXCEPTIONS=0' },
-      ])
-    }
-
-    this.envs.NAPI_EMSCRIPTEN_EXNREF = exnref ? '1' : '0'
-    if (emscriptenConfig?.stackSizeBytes !== undefined) {
-      validateWasmStackSizeBytes(
-        emscriptenConfig.stackSizeBytes,
-        'napi.wasm.emscripten.stackSizeBytes',
-      )
-      this.setEnvIfNotExists(
-        'NAPI_EMSCRIPTEN_STACK_SIZE',
-        String(emscriptenConfig.stackSizeBytes),
-      )
-    }
-    this.envs.NAPI_EMSCRIPTEN_ENVIRONMENT = settings.environment
-    for (const [option, env] of [
-      ['nodeRawFs', 'NAPI_EMSCRIPTEN_NODERAWFS'],
-      ['nodeRawSockets', 'NAPI_EMSCRIPTEN_NODERAWSOCKETS'],
-      ['nodeHostEnv', 'NAPI_EMSCRIPTEN_NODE_HOST_ENV'],
-    ] as const) {
-      const value = emscriptenConfig?.[option]
-      if (value !== undefined) {
-        this.setEnvIfNotExists(env, value ? '1' : '0')
-      }
-    }
-    if (settings.jspi) {
-      debug.warn(
-        'napi.wasm.emscripten.jspi is experimental: pair with `-Cpanic=abort` (unwinding across suspended JSPI activations is untested), and note that concurrent suspended activations require per-activation C stacks.',
-      )
-    }
-    this.envs.NAPI_EMSCRIPTEN_JSPI = settings.jspi ? '1' : '0'
-    const { initialMemory, maximumMemory } = resolveEmscriptenMemoryBytes(
-      this.config.wasm,
-    )
-    if (initialMemory !== undefined) {
-      this.setEnvIfNotExists(
-        'NAPI_EMSCRIPTEN_INITIAL_MEMORY',
-        String(initialMemory),
-      )
-    }
-    if (maximumMemory !== undefined) {
-      this.setEnvIfNotExists(
-        'NAPI_EMSCRIPTEN_MAXIMUM_MEMORY',
-        String(maximumMemory),
-      )
-    }
-
-    // napi-build links `<lib>.mjs` + `<lib>.wasm` here; see copyArtifact.
-    if (this.cdyLibName) {
-      const outDir = this.emscriptenOutDir()
-      mkdirSync(outDir, { recursive: true })
-      this.envs.NAPI_EMSCRIPTEN_OUT_JS = join(
-        outDir,
-        `${this.cdyLibName.replace(/-/g, '_')}.mjs`,
-      )
-      this.envs.NAPI_EMSCRIPTEN_OUT_JS_PACKAGE = this.crate.name
-    }
-  }
-
-  private setOpenHarmonyEnv() {
-    const { OHOS_SDK_PATH, OHOS_SDK_NATIVE } = process.env
-    const ndkPath = OHOS_SDK_PATH ? `${OHOS_SDK_PATH}/native` : OHOS_SDK_NATIVE
-    // @ts-expect-error
-    if (!ndkPath && process.platform !== 'openharmony') {
-      debug.warn(
-        `${colors.red('OHOS_SDK_PATH')} or ${colors.red('OHOS_SDK_NATIVE')} environment variable is missing`,
-      )
-      return
-    }
-    const linkerName = `CARGO_TARGET_${this.cargoTriple.toUpperCase().replace(/-/g, '_')}_LINKER`
-    const ranPath = `${ndkPath}/llvm/bin/llvm-ranlib`
-    const arPath = `${ndkPath}/llvm/bin/llvm-ar`
-    const ccPath = `${ndkPath}/llvm/bin/${this.cargoTriple}-clang`
-    const cxxPath = `${ndkPath}/llvm/bin/${this.cargoTriple}-clang++`
-    const asPath = `${ndkPath}/llvm/bin/llvm-as`
-    const ldPath = `${ndkPath}/llvm/bin/ld.lld`
-    const stripPath = `${ndkPath}/llvm/bin/llvm-strip`
-    const objDumpPath = `${ndkPath}/llvm/bin/llvm-objdump`
-    const objCopyPath = `${ndkPath}/llvm/bin/llvm-objcopy`
-    const nmPath = `${ndkPath}/llvm/bin/llvm-nm`
-    const binPath = `${ndkPath}/llvm/bin`
-    const libPath = `${ndkPath}/llvm/lib`
-
-    this.setEnvIfNotExists('LIBCLANG_PATH', libPath)
-    this.setEnvIfNotExists('DEP_ATOMIC', 'clang_rt.builtins')
-    this.setEnvIfNotExists(linkerName, ccPath)
-    this.setEnvIfNotExists('TARGET_CC', ccPath)
-    this.setEnvIfNotExists('TARGET_CXX', cxxPath)
-    this.setEnvIfNotExists('TARGET_AR', arPath)
-    this.setEnvIfNotExists('TARGET_RANLIB', ranPath)
-    this.setEnvIfNotExists('TARGET_AS', asPath)
-    this.setEnvIfNotExists('TARGET_LD', ldPath)
-    this.setEnvIfNotExists('TARGET_STRIP', stripPath)
-    this.setEnvIfNotExists('TARGET_OBJDUMP', objDumpPath)
-    this.setEnvIfNotExists('TARGET_OBJCOPY', objCopyPath)
-    this.setEnvIfNotExists('TARGET_NM', nmPath)
-    this.envs.PATH = `${binPath}${process.platform === 'win32' ? ';' : ':'}${process.env.PATH}`
   }
 
   private setFeatures() {
@@ -1648,7 +1017,10 @@ export class Builder {
           name.startsWith('CARGO_PROFILE_'),
         ),
       ),
-      cargoConfig: this.getCargoConfigFingerprints(),
+      cargoConfig: getCargoConfigFingerprints(
+        this.options.cwd,
+        this.options.cargoOptions,
+      ),
       cargoDependencyGraph: getCargoDependencyGraphFingerprint(
         this.metadata,
         this.crate.id,
@@ -1664,61 +1036,6 @@ export class Builder {
     }
 
     return folder
-  }
-
-  private getCargoConfigFingerprints(): CargoConfigFingerprint[] {
-    const configPaths = new Set<string>()
-    const addConfigIfPresent = (path: string) => {
-      if (existsSync(path) && statSync(path).isFile()) {
-        configPaths.add(canonicalizeNearestExistingPrefix(path))
-      }
-    }
-    const addConfigDirectory = (directory: string) => {
-      addConfigIfPresent(join(directory, 'config.toml'))
-      addConfigIfPresent(join(directory, 'config'))
-    }
-
-    let currentDirectory = canonicalizeNearestExistingPrefix(this.options.cwd)
-    while (true) {
-      addConfigDirectory(join(currentDirectory, '.cargo'))
-      const parentDirectory = dirname(currentDirectory)
-      if (parentDirectory === currentDirectory) {
-        break
-      }
-      currentDirectory = parentDirectory
-    }
-
-    addConfigDirectory(
-      process.env.CARGO_HOME
-        ? resolve(this.options.cwd, process.env.CARGO_HOME)
-        : join(homedir(), '.cargo'),
-    )
-
-    const cargoOptions = this.options.cargoOptions ?? []
-    for (let index = 0; index < cargoOptions.length; index++) {
-      const option = cargoOptions[index]
-      if (option === '--') {
-        break
-      }
-      if (option === '--config') {
-        const value = cargoOptions[index + 1]
-        if (value) {
-          addConfigIfPresent(resolve(this.options.cwd, value))
-          index++
-        }
-      } else if (option.startsWith('--config=')) {
-        addConfigIfPresent(
-          resolve(this.options.cwd, option.slice('--config='.length)),
-        )
-      }
-    }
-
-    return [...configPaths]
-      .sort(compareCodeUnits)
-      .map((path) => [
-        path,
-        createHash('sha256').update(readFileSync(path)).digest('hex'),
-      ])
   }
 
   private postBuild() {
@@ -1891,7 +1208,7 @@ export class Builder {
         const glueDest = dest.replace(/\.wasm$/, '.mjs')
         const rawGlue = await readFileAsync(glueSrc, 'utf8')
         const supportsBrowser = emscriptenEnvironmentSupportsBrowser(
-          this.resolveEmscriptenSettings().environment,
+          resolveEmscriptenSettings(this.config.wasm).environment,
         )
         const patchedGlue = patchEmscriptenGlueJs(
           rawGlue,
@@ -1946,7 +1263,7 @@ export class Builder {
           debug.warn(
             `Failed to generate debug wasm module: ${(e as any).message ?? e}`,
           )
-          await this.unlinkIfExists(debugDest!)
+          await unlinkIfExists(debugDest!)
           hasDebugArtifact = false
           await copyFileAtomic(src, dest)
           artifactReplaced = true
@@ -2034,7 +1351,7 @@ export class Builder {
         await Promise.all(
           [dest, debugDest]
             .filter((path): path is string => path !== undefined)
-            .map((path) => this.unlinkIfExists(path)),
+            .map((path) => unlinkIfExists(path)),
         )
       }
       throw new Error('Failed to copy artifact', { cause: e })
@@ -2552,7 +1869,7 @@ export = binding
       this.config.binaryName,
       platformArchABI,
       emscriptenEnvironmentSupportsBrowser(
-        this.resolveEmscriptenSettings().environment,
+        resolveEmscriptenSettings(this.config.wasm).environment,
       ),
     )
 
@@ -2642,11 +1959,5 @@ export default binding
     ]
 
     return outputs
-  }
-
-  private setEnvIfNotExists(env: string, value: string) {
-    if (!process.env[env]) {
-      this.envs[env] = value
-    }
   }
 }
