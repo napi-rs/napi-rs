@@ -2692,19 +2692,6 @@ test('two tasks can share one AbortSignal', async (t) => {
   t.is(b, 7)
 })
 
-// schedule async task always start immediately, hard to create a case that async task is scheduled but not started
-test.skip('async task with abort controller', async (t) => {
-  const ctrl = new AbortController()
-  const promise = withAbortController(1, 2, ctrl.signal)
-  try {
-    ctrl.abort()
-    await promise
-    t.fail('Should throw AbortError')
-  } catch (err: unknown) {
-    t.is((err as Error).message, 'AbortError')
-  }
-})
-
 test('async task with an already aborted signal', async (t) => {
   const ctrl = new AbortController()
   ctrl.abort()
