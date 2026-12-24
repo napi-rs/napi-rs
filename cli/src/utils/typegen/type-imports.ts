@@ -6,6 +6,7 @@ import type {
 } from 'typescript'
 
 import {
+  applyReplacements,
   collectIdentifiers,
   createDeclarationProgram,
   endOfLine,
@@ -13,6 +14,7 @@ import {
   leadingDeclarationPreambleEnd,
   loadTypeScript,
   parseDeclarationSource,
+  type TextReplacement,
   type TypeScriptModule,
 } from './declaration-source.js'
 import type { TypeDefLine, TypeImport } from './intermediate.js'
@@ -202,11 +204,7 @@ export function rewriteTypeImportReferences(
     )
     return bufferHeritageAlias
   }
-  const replacements: Array<{
-    end: number
-    replacement: string
-    start: number
-  }> = []
+  const replacements: TextReplacement[] = []
 
   const visit = (node: import('typescript').Node) => {
     if (typeScript.isIdentifier(node)) {
@@ -247,22 +245,10 @@ export function rewriteTypeImportReferences(
   }
   visit(sourceFile)
 
-  let rewritten = source
-  for (const replacement of replacements.reverse()) {
-    rewritten =
-      rewritten.slice(0, replacement.start) +
-      replacement.replacement +
-      rewritten.slice(replacement.end)
-  }
-  if (bufferHeritageAlias) {
-    rewritten = appendAliasedImport(
-      rewritten,
-      'buffer',
-      'Buffer',
-      bufferHeritageAlias,
-    )
-  }
-  return rewritten
+  const rewritten = applyReplacements(source, replacements)
+  return bufferHeritageAlias
+    ? appendAliasedImport(rewritten, 'buffer', 'Buffer', bufferHeritageAlias)
+    : rewritten
 }
 
 function createCollisionSafeIdentifier(

@@ -1,14 +1,16 @@
 import {
+  applyReplacements,
   createDeclarationProgram,
   expandToDeclarationLine,
   loadTypeScript,
   parseDeclarationSource,
+  type TextReplacement,
 } from './declaration-source.js'
 
 export function removeNodeStreamWebTypeImports(source: string): string {
   const typeScript = loadTypeScript()
   const parsed = parseDeclarationSource(source)
-  const removals: Array<{ start: number; end: number }> = []
+  const removals: TextReplacement[] = []
 
   for (const statement of parsed.statements) {
     if (
@@ -35,20 +37,17 @@ export function removeNodeStreamWebTypeImports(source: string): string {
         'Threadless declaration headers may only import unaliased types from node:stream/web so DOM globals can replace them',
       )
     }
-    removals.push(
-      expandToDeclarationLine(
+    removals.push({
+      ...expandToDeclarationLine(
         source,
         statement.getStart(parsed),
         statement.end,
       ),
-    )
+      replacement: '',
+    })
   }
 
-  let result = source
-  for (const removal of removals.reverse()) {
-    result = result.slice(0, removal.start) + result.slice(removal.end)
-  }
-  return result
+  return applyReplacements(source, removals)
 }
 
 export function rewriteUnboundNodeGlobalTypeQueries(source: string): string {
@@ -58,7 +57,7 @@ export function rewriteUnboundNodeGlobalTypeQueries(source: string): string {
   const typeScript = loadTypeScript()
   const { program, sourceFile } = createDeclarationProgram(source)
   const checker = program.getTypeChecker()
-  const replacements: Array<{ start: number; end: number }> = []
+  const replacements: TextReplacement[] = []
   const visit = (node: import('typescript').Node) => {
     if (
       typeScript.isIdentifier(node) &&
@@ -75,18 +74,12 @@ export function rewriteUnboundNodeGlobalTypeQueries(source: string): string {
       replacements.push({
         start: node.getStart(sourceFile),
         end: node.end,
+        replacement: 'globalThis',
       })
     }
     typeScript.forEachChild(node, visit)
   }
   visit(sourceFile)
 
-  let rewritten = source
-  for (const replacement of replacements.reverse()) {
-    rewritten =
-      rewritten.slice(0, replacement.start) +
-      'globalThis' +
-      rewritten.slice(replacement.end)
-  }
-  return rewritten
+  return applyReplacements(source, replacements)
 }

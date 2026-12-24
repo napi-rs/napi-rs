@@ -3,7 +3,7 @@ import { dirname, parse, relative, resolve } from 'node:path'
 import type { Node } from 'typescript'
 
 import {
-  IN_MEMORY_DECLARATION_FILE,
+  applyReplacements,
   loadTypeScript,
   parseDeclarationFile,
 } from './declaration-source.js'
@@ -13,15 +13,10 @@ export function rebaseDeclarationSpecifiers(
   sourcePath: string,
   destinationPath: string,
 ): string {
-  const references = collectRelativeDeclarationSpecifierReferences(source)
-  const replacements: Array<{
-    end: number
-    replacement: string
-    start: number
-  }> = []
-
-  for (const reference of references) {
-    const absoluteTarget = resolve(dirname(sourcePath), reference.specifier)
+  const replacements = collectRelativeDeclarationSpecifierReferences(
+    source,
+  ).map(({ end, specifier, start }) => {
+    const absoluteTarget = resolve(dirname(sourcePath), specifier)
     let rebased = relative(dirname(destinationPath), absoluteTarget).replaceAll(
       '\\',
       '/',
@@ -29,30 +24,9 @@ export function rebaseDeclarationSpecifiers(
     if (!rebased.startsWith('.')) {
       rebased = `./${rebased}`
     }
-    replacements.push({
-      start: reference.start,
-      end: reference.end,
-      replacement: rebased,
-    })
-  }
-
-  let rebasedSource = source
-  for (const replacement of replacements
-    .filter(
-      (replacement, index, all) =>
-        all.findIndex(
-          (candidate) =>
-            candidate.start === replacement.start &&
-            candidate.end === replacement.end,
-        ) === index,
-    )
-    .sort((left, right) => right.start - left.start)) {
-    rebasedSource =
-      rebasedSource.slice(0, replacement.start) +
-      replacement.replacement +
-      rebasedSource.slice(replacement.end)
-  }
-  return rebasedSource
+    return { start, end, replacement: rebased }
+  })
+  return applyReplacements(source, replacements)
 }
 
 interface DeclarationSpecifierReference {
@@ -289,13 +263,7 @@ function collectRelativeDeclarationSpecifierReferences(
   source: string,
 ): DeclarationSpecifierReference[] {
   const typeScript = loadTypeScript()
-  const sourceFile = typeScript.createSourceFile(
-    IN_MEMORY_DECLARATION_FILE,
-    source,
-    typeScript.ScriptTarget.Latest,
-    true,
-    typeScript.ScriptKind.TS,
-  )
+  const sourceFile = parseDeclarationFile(source)
   const references: DeclarationSpecifierReference[] = []
   const addStringLiteral = (node: import('typescript').StringLiteralLike) => {
     if (!node.text.startsWith('.')) {

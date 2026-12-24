@@ -29,7 +29,7 @@ export function collectIdentifiers(
   return identifiers
 }
 
-export const IN_MEMORY_DECLARATION_FILE = '/__napi_rs_typegen__.d.ts'
+const IN_MEMORY_DECLARATION_FILE = '/__napi_rs_typegen__.d.ts'
 
 /**
  * A program over one already-parsed declaration file and nothing else.
@@ -210,6 +210,27 @@ export function insertDeclarationSource(
     after.length > 0 && !after.startsWith('\n') ? newline : ''
   const finalNewline = after.length === 0 ? newline : ''
   return `${before}${beforeSeparator}${inserted}${afterSeparator}${after}${finalNewline}`
+}
+
+export interface TextReplacement {
+  end: number
+  replacement: string
+  start: number
+}
+
+/** `source` with each of the given spans, which must not overlap, replaced. */
+export function applyReplacements(
+  source: string,
+  replacements: readonly TextReplacement[],
+): string {
+  let text = source
+  // From the last span to the first, so that the offsets still to come hold.
+  for (const { end, replacement, start } of [...replacements].sort(
+    (left, right) => right.start - left.start,
+  )) {
+    text = text.slice(0, start) + replacement + text.slice(end)
+  }
+  return text
 }
 
 export function expandToDeclarationLine(

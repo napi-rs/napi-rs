@@ -1,10 +1,12 @@
 import type { EntityName, Node, Statement } from 'typescript'
 
 import {
+  applyReplacements,
   collectIdentifiers,
   loadTypeScript,
   parseDeclarationFile,
   programOverDeclarationSource,
+  type TextReplacement,
   type TypeScriptModule,
 } from './declaration-source.js'
 import {
@@ -199,11 +201,7 @@ export function resolveNapiTypeReferences(
     return alias.name
   }
 
-  const replacements: Array<{
-    end: number
-    replacement: string
-    start: number
-  }> = []
+  const replacements: TextReplacement[] = []
   const resolveReference = (
     reference: import('typescript').TypeReferenceNode,
     key: string | undefined,
@@ -315,18 +313,13 @@ export function resolveNapiTypeReferences(
     return source
   }
   // `source` from `start` to `end`, with the replacements inside it applied.
-  const rewrite = (start: number, end: number) => {
-    let text = source.slice(start, end)
-    for (const replacement of replacements
-      .filter((r) => r.start >= start && r.end <= end)
-      .sort((a, b) => b.start - a.start)) {
-      text =
-        text.slice(0, replacement.start - start) +
-        replacement.replacement +
-        text.slice(replacement.end - start)
-    }
-    return text
-  }
+  const rewrite = (start: number, end: number) =>
+    applyReplacements(
+      source.slice(start, end),
+      replacements
+        .filter((r) => r.start >= start && r.end <= end)
+        .map((r) => ({ ...r, start: r.start - start, end: r.end - start })),
+    )
   const declarations = [...aliases.values()]
     .map(({ name, target, isNamespace, typeParameters }) => {
       if (isNamespace) {
