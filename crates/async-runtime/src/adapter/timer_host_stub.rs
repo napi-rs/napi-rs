@@ -5,7 +5,7 @@ use super::registration::{
   BindingHostRegistration, claim_host_registration_id, install_cleanup_hook_or_rollback,
   release_host_registration_id,
 };
-use super::task_host::contain_current_thread_task_host_unwind;
+use super::task_host::contain_host_unwind;
 
 /// Live `registerTimerHost` registrations for the record-only stub feature
 /// (`napi-timer-host-stub`, active only when `napi-timer-host` is not enabled).
@@ -58,7 +58,7 @@ fn register_timer_host_stub(
   install_cleanup_hook_or_rollback(
     || {
       env.add_env_cleanup_hook(id, |id| {
-        let _ = contain_current_thread_task_host_unwind(|| forget_timer_host_registration(id));
+        let _ = contain_host_unwind(|| forget_timer_host_registration(id));
       })
     },
     || forget_timer_host_registration(id),

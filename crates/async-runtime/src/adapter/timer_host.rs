@@ -6,6 +6,7 @@ use super::registration::{
   BindingHostRegistration, claim_host_registration_id, install_cleanup_hook_or_rollback,
   release_host_registration_id,
 };
+use super::task_host::contain_host_unwind;
 use crate::async_runtime::{
   TimerDriver, TimerDriverId, TimerId, register_timer_driver, try_spawn_detached,
   unregister_timer_driver,
@@ -436,18 +437,6 @@ fn take_pending_host_timer(
   }
 }
 
-fn run_host_timer_cleanup_safely(cleanup: impl FnOnce()) {
-  if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(cleanup))
-    && let Err(nested_payload) =
-      std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload)))
-  {
-    // The original unwind is contained. A hostile payload destructor may
-    // panic again; quarantine only that nested payload so its destructor
-    // cannot unwind through the napi env cleanup hook either.
-    std::mem::forget(nested_payload);
-  }
-}
-
 fn retire_pending_relay<T: PendingRelayState>(
   state: &std::sync::Arc<T>,
   mut pending: PendingHostTimer,
@@ -458,7 +447,7 @@ fn retire_pending_relay<T: PendingRelayState>(
   pending.signal_native_cancellation();
   if pending.schedule_state == RelayScheduleState::CallbackComplete {
     let relay_health = std::sync::Arc::clone(&pending.relay_health);
-    run_host_timer_cleanup_safely(|| state.cancel_relay(pending.relay_id, relay_health));
+    let _ = contain_host_unwind(|| state.cancel_relay(pending.relay_id, relay_health));
   }
   wake_host_timer_safely(pending.waker);
 }
@@ -484,12 +473,12 @@ fn complete_relay_schedule_callback<T: PendingRelayState, R>(
   // stack, after the schedule function has returned but before delivery wakes
   // the Rust relay future. A terminal runnable drop therefore sees
   // CallbackComplete, while cleanup that won earlier is completed here.
-  run_host_timer_cleanup_safely(|| {
+  let _ = contain_host_unwind(|| {
     if state.mark_relay_callback_complete(id, relay_id) {
       state.cancel_relay(relay_id, std::sync::Arc::clone(relay_health));
     }
   });
-  run_host_timer_cleanup_safely(|| deliver(result));
+  let _ = contain_host_unwind(|| deliver(result));
 }
 
 fn normalize_timer_schedule_result(
@@ -513,17 +502,17 @@ fn wake_host_timer_safely(waker: std::task::Waker) {
   // not unwind through that FFI boundary or abort the remaining timer drain.
   // Borrowing for the wake keeps a panicking wake and a panicking destructor
   // in separate containment boundaries.
-  run_host_timer_cleanup_safely(|| waker.wake_by_ref());
-  run_host_timer_cleanup_safely(|| drop(waker));
+  let _ = contain_host_unwind(|| waker.wake_by_ref());
+  let _ = contain_host_unwind(|| drop(waker));
 }
 
 fn drop_host_timer_waker_safely(waker: std::task::Waker) {
-  run_host_timer_cleanup_safely(|| drop(waker));
+  let _ = contain_host_unwind(|| drop(waker));
 }
 
 fn recover_host_timer_failure(recover: impl FnOnce(), diagnostic: std::fmt::Arguments<'_>) {
   recover();
-  run_host_timer_cleanup_safely(|| {
+  let _ = contain_host_unwind(|| {
     use std::io::Write as _;
     let _ = writeln!(std::io::stderr().lock(), "{diagnostic}");
   });
@@ -629,67 +618,6 @@ impl JsTimerHostInner {
     }
   }
 
-  fn cancel_relay(
-    self: &std::sync::Arc<Self>,
-    relay_id: u32,
-    relay_health: std::sync::Arc<HostTimerRelayHealth>,
-  ) {
-    let callback_inner = std::sync::Arc::clone(self);
-    let callback_health = std::sync::Arc::clone(&relay_health);
-    let status = self.cancel_callback.call_with_return_value(
-      FnArgs { data: (relay_id,) },
-      ThreadsafeFunctionCallMode::NonBlocking,
-      move |result, _| {
-        let error = match result {
-          Ok(napi::Either::A(())) => {
-            if callback_health.cancellation_accounting() == RelayCancellationAccounting::HostHealth
-            {
-              reset_host_timer_failures_after_success(
-                &callback_inner.transient_failures,
-                &callback_health,
-              );
-            }
-            return Ok(());
-          }
-          Ok(napi::Either::B(invalid)) => napi::Error::new(
-            napi::Status::InvalidArg,
-            format!(
-              "The timer cancellation callback returned `{}`, but expected `undefined`.",
-              invalid.value_type.to_string().to_ascii_lowercase()
-            ),
-          ),
-          Err(error) => error,
-        };
-        callback_inner.handle_cancellation_failure(relay_id, &callback_health, error, false);
-        Ok(())
-      },
-    );
-    if status != napi::Status::Ok {
-      let error = napi::Error::new(status, "Threadsafe timer cancellation callback call failed");
-      self.handle_cancellation_failure(relay_id, &relay_health, error, true);
-    }
-  }
-
-  fn mark_relay_callback_complete(&self, id: TimerId, relay_id: u32) -> bool {
-    let mut pending = self.lock_pending();
-    match pending.get_mut(&id) {
-      Some(slot) if slot.relay_id == relay_id => {
-        slot.schedule_state = RelayScheduleState::CallbackComplete;
-        false
-      }
-      _ => true,
-    }
-  }
-
-  fn take_pending_relay(
-    &self,
-    id: TimerId,
-    relay_id: u32,
-    accounting: RelayCancellationAccounting,
-  ) -> Option<PendingHostTimer> {
-    take_pending_host_timer(&self.pending, id, relay_id, accounting)
-  }
-
   async fn invoke_schedule_callback(
     self: &std::sync::Arc<Self>,
     id: TimerId,
@@ -764,11 +692,18 @@ impl PendingRelayState for JsTimerHostInner {
     relay_id: u32,
     accounting: RelayCancellationAccounting,
   ) -> Option<PendingHostTimer> {
-    JsTimerHostInner::take_pending_relay(self, id, relay_id, accounting)
+    take_pending_host_timer(&self.pending, id, relay_id, accounting)
   }
 
   fn mark_relay_callback_complete(&self, id: TimerId, relay_id: u32) -> bool {
-    JsTimerHostInner::mark_relay_callback_complete(self, id, relay_id)
+    let mut pending = self.lock_pending();
+    match pending.get_mut(&id) {
+      Some(slot) if slot.relay_id == relay_id => {
+        slot.schedule_state = RelayScheduleState::CallbackComplete;
+        false
+      }
+      _ => true,
+    }
   }
 
   fn cancel_relay(
@@ -776,7 +711,40 @@ impl PendingRelayState for JsTimerHostInner {
     relay_id: u32,
     relay_health: std::sync::Arc<HostTimerRelayHealth>,
   ) {
-    JsTimerHostInner::cancel_relay(self, relay_id, relay_health);
+    let callback_inner = std::sync::Arc::clone(self);
+    let callback_health = std::sync::Arc::clone(&relay_health);
+    let status = self.cancel_callback.call_with_return_value(
+      FnArgs { data: (relay_id,) },
+      ThreadsafeFunctionCallMode::NonBlocking,
+      move |result, _| {
+        let error = match result {
+          Ok(napi::Either::A(())) => {
+            if callback_health.cancellation_accounting() == RelayCancellationAccounting::HostHealth
+            {
+              reset_host_timer_failures_after_success(
+                &callback_inner.transient_failures,
+                &callback_health,
+              );
+            }
+            return Ok(());
+          }
+          Ok(napi::Either::B(invalid)) => napi::Error::new(
+            napi::Status::InvalidArg,
+            format!(
+              "The timer cancellation callback returned `{}`, but expected `undefined`.",
+              invalid.value_type.to_string().to_ascii_lowercase()
+            ),
+          ),
+          Err(error) => error,
+        };
+        callback_inner.handle_cancellation_failure(relay_id, &callback_health, error, false);
+        Ok(())
+      },
+    );
+    if status != napi::Status::Ok {
+      let error = napi::Error::new(status, "Threadsafe timer cancellation callback call failed");
+      self.handle_cancellation_failure(relay_id, &relay_health, error, true);
+    }
   }
 }
 
@@ -1067,10 +1035,12 @@ pub fn register_timer_host(
   install_cleanup_hook_or_rollback(
     || {
       env.add_env_cleanup_hook(hook_inner, |inner| {
-        run_host_timer_cleanup_safely(|| inner.evict());
+        let _ = contain_host_unwind(|| inner.evict());
       })
     },
-    || run_host_timer_cleanup_safely(|| inner.evict()),
+    || {
+      let _ = contain_host_unwind(|| inner.evict());
+    },
   )?;
   Ok(())
 }

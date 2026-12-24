@@ -25,14 +25,16 @@ fn current_thread_task_host_napi_result(
   }
 }
 
-pub(super) fn contain_current_thread_task_host_unwind<T>(
-  operation: impl FnOnce() -> T,
-) -> Option<T> {
+/// Runs `operation` in an unwind boundary of its own, so that a panic neither
+/// reaches Node-API nor skips the steps after it. `None` means that it panicked.
+pub(super) fn contain_host_unwind<T>(operation: impl FnOnce() -> T) -> Option<T> {
   match std::panic::catch_unwind(std::panic::AssertUnwindSafe(operation)) {
     Ok(value) => Some(value),
     Err(payload) => {
       if let Err(nested) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload)))
       {
+        // The payload's destructor panicked too. Dropping what it threw could
+        // panic again, so leak it.
         std::mem::forget(nested);
       }
       None
@@ -74,7 +76,7 @@ unsafe extern "C" fn finalize_native_current_thread_task_host(
   if finalize_data.is_null() {
     return;
   }
-  let _ = contain_current_thread_task_host_unwind(|| {
+  let _ = contain_host_unwind(|| {
     let weak = unsafe {
       std::sync::Weak::<NativeCurrentThreadTaskHostInner>::from_raw(finalize_data.cast())
     };
@@ -99,7 +101,7 @@ unsafe extern "C" fn call_native_current_thread_task_host(
   let callback_lease = if env.is_null() {
     None
   } else {
-    contain_current_thread_task_host_unwind(|| {
+    contain_host_unwind(|| {
       let lease = drive_current_thread_tasks(delivery.capability());
       #[cfg(test)]
       if lease.is_some() {
@@ -110,7 +112,7 @@ unsafe extern "C" fn call_native_current_thread_task_host(
     .flatten()
   };
   let claimed = callback_lease.is_some();
-  let completed = contain_current_thread_task_host_unwind(|| {
+  let completed = contain_host_unwind(|| {
     if claimed {
       acknowledge_current_thread_task_delivery(delivery);
     } else {
@@ -118,14 +120,14 @@ unsafe extern "C" fn call_native_current_thread_task_host(
     }
   });
   if completed.is_none() {
-    let _ = contain_current_thread_task_host_unwind(|| {
+    let _ = contain_host_unwind(|| {
       fail_current_thread_task_delivery(delivery);
     });
   }
-  let _ = contain_current_thread_task_host_unwind(|| drop(payload));
+  let _ = contain_host_unwind(|| drop(payload));
   #[cfg(test)]
   run_native_task_host_after_payload_drop_test_hook();
-  let _ = contain_current_thread_task_host_unwind(|| drop(callback_lease));
+  let _ = contain_host_unwind(|| drop(callback_lease));
 }
 
 struct NativeCurrentThreadTaskHostPayload {
@@ -309,31 +311,23 @@ impl NativeCurrentThreadTaskHostInner {
   fn dispatch(&self, delivery: CurrentThreadTaskDelivery) -> bool {
     let data: *mut std::ffi::c_void =
       Box::into_raw(Box::new(NativeCurrentThreadTaskHostPayload::new(delivery))).cast();
-    let Some(status) =
-      self.call_threadsafe_function_with(data, |threadsafe_function, data| unsafe {
-        napi::sys::napi_call_threadsafe_function(
-          threadsafe_function,
-          data,
-          napi::sys::ThreadsafeFunctionCallMode::nonblocking,
-        )
-      })
-    else {
-      unsafe {
-        drop(Box::<NativeCurrentThreadTaskHostPayload>::from_raw(
-          data.cast(),
-        ));
-      }
-      return false;
-    };
-    if status != napi::sys::Status::napi_ok {
-      unsafe {
-        drop(Box::<NativeCurrentThreadTaskHostPayload>::from_raw(
-          data.cast(),
-        ));
-      }
-      return false;
+    let status = self.call_threadsafe_function_with(data, |threadsafe_function, data| unsafe {
+      napi::sys::napi_call_threadsafe_function(
+        threadsafe_function,
+        data,
+        napi::sys::ThreadsafeFunctionCallMode::nonblocking,
+      )
+    });
+    if status == Some(napi::sys::Status::napi_ok) {
+      return true;
     }
-    true
+    // The payload was not queued, so it is still this call's to free.
+    unsafe {
+      drop(Box::<NativeCurrentThreadTaskHostPayload>::from_raw(
+        data.cast(),
+      ));
+    }
+    false
   }
 
   fn finalized(&self) {
@@ -357,7 +351,7 @@ impl NativeCurrentThreadTaskHostInner {
     // Cleanup is registered after the TSFN's own cleanup hook, so it normally
     // runs first. Keep owner retirement independent from registry eviction:
     // even a contained eviction panic must not retain the initial acquisition.
-    let _ = contain_current_thread_task_host_unwind(|| self.evict_inner(true, false));
+    let _ = contain_host_unwind(|| self.evict_inner(true, false));
     self.release_threadsafe_function(napi::sys::ThreadsafeFunctionReleaseMode::release);
   }
 
@@ -491,7 +485,7 @@ pub fn register_current_thread_task_host(
   install_cleanup_hook_or_rollback(
     || {
       env.add_env_cleanup_hook(hook_inner, |inner| {
-        let _ = contain_current_thread_task_host_unwind(|| inner.environment_cleanup());
+        let _ = contain_host_unwind(|| inner.environment_cleanup());
       })
     },
     || inner.rollback(),
