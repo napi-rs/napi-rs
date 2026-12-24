@@ -3,6 +3,8 @@ import { access } from 'node:fs/promises'
 import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
 
+import { runNode } from './run-node.mjs'
+
 export async function testCombinedTokioHelpers(combinedWasiDirectory) {
   // A combined `async-runtime` + `tokio_rt` build is the configuration in which
   // napi's Tokio compatibility helpers (`napi::spawn`, `napi::block_on`,
@@ -56,8 +58,7 @@ export async function testCombinedTokioHelpers(combinedWasiDirectory) {
     // have panicked on the empty slot anyway; the latch has to reach that case
     // too, with the same diagnostic.
     for (const warmth of ['cold', 'warm']) {
-      const helperDuringDrain = spawnSync(
-        process.execPath,
+      const helperOutput = runNode(
         [
           '-e',
           `
@@ -97,16 +98,8 @@ export async function testCombinedTokioHelpers(combinedWasiDirectory) {
         )
       `,
         ],
-        { encoding: 'utf8', timeout: 60_000 },
+        { timeout: 60_000 },
       )
-      const helperOutput = `${helperDuringDrain.stdout}\n${helperDuringDrain.stderr}`
-      assert.equal(
-        helperDuringDrain.error,
-        undefined,
-        helperDuringDrain.error?.stack,
-      )
-      assert.equal(helperDuringDrain.signal, null, helperOutput)
-      assert.equal(helperDuringDrain.status, 0, helperOutput)
       // The handler has to have run at all, otherwise everything below is
       // vacuous.
       assert.match(

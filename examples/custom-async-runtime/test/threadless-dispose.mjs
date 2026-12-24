@@ -4,6 +4,8 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { spawnSync } from 'node:child_process'
 
+import { runNode } from './run-node.mjs'
+
 export async function testThreadlessDispose() {
   // The drain is the one part of disposal that can fail on its own: it yields
   // real event-loop turns, and scheduling a macrotask is a host call. A
@@ -54,8 +56,7 @@ export async function testThreadlessDispose() {
         const binding = instance.exports
         const dispose = () => instance.dispose()
       `
-    const poisonedDrain = spawnSync(
-      process.execPath,
+    const poisonedDrainOutput = runNode(
       [
         '--input-type=module',
         '-e',
@@ -120,12 +121,8 @@ export async function testThreadlessDispose() {
         process.exit(0)
       `,
       ],
-      { encoding: 'utf8', timeout: 60_000 },
+      { timeout: 60_000 },
     )
-    const poisonedDrainOutput = `${poisonedDrain.stdout}\n${poisonedDrain.stderr}`
-    assert.equal(poisonedDrain.error, undefined, poisonedDrain.error?.stack)
-    assert.equal(poisonedDrain.signal, null, poisonedDrainOutput)
-    assert.equal(poisonedDrain.status, 0, poisonedDrainOutput)
     // The first disposal has to have failed *in the drain*, otherwise the retry
     // below never exercises the flag and everything after it is vacuous.
     assert.match(
@@ -182,8 +179,7 @@ export async function testThreadlessDispose() {
         const binding = instance.exports
         const dispose = () => instance.dispose()
       `
-    const stuckPending = spawnSync(
-      process.execPath,
+    const stuckPendingOutput = runNode(
       [
         '--input-type=module',
         '-e',
@@ -274,12 +270,8 @@ export async function testThreadlessDispose() {
         process.exit(0)
       `,
       ],
-      { encoding: 'utf8', timeout: 60_000 },
+      { timeout: 60_000 },
     )
-    const stuckPendingOutput = `${stuckPending.stdout}\n${stuckPending.stderr}`
-    assert.equal(stuckPending.error, undefined, stuckPending.error?.stack)
-    assert.equal(stuckPending.signal, null, stuckPendingOutput)
-    assert.equal(stuckPending.status, 0, stuckPendingOutput)
     // Direction one: nonzero at the bound must reject as retryable, not count
     // as finished — with the shipped behavior the first dispose() RESOLVES here
     // and the context is destroyed over the (apparently) still-queued
@@ -320,8 +312,7 @@ export async function testThreadlessDispose() {
   // that skips `napi_prepare_wasm_env_cleanup` strands exactly the promises the
   // barrier exists to cancel and deliver. The generated loader must run the
   // barrier from the context's own `destroy`, not only from its disposal chain.
-  const rawDestroy = spawnSync(
-    process.execPath,
+  const rawDestroyOutput = runNode(
     [
       '--input-type=module',
       '-e',
@@ -379,15 +370,11 @@ export async function testThreadlessDispose() {
       })()
       `,
     ],
-    { encoding: 'utf8', timeout: 60_000 },
-  )
-  const rawDestroyOutput = `${rawDestroy.stdout}\n${rawDestroy.stderr}`
-  assert.equal(rawDestroy.error, undefined, rawDestroy.error?.stack)
-  assert.equal(rawDestroy.signal, null, rawDestroyOutput)
-  assert.equal(
-    rawDestroy.status,
-    0,
-    `a raw Context.destroy() must run the loader's teardown barrier: the promise of a task it cancels has to be settled, not discarded with the threadsafe-function queue:\n${rawDestroyOutput}`,
+    {
+      timeout: 60_000,
+      statusReason:
+        "a raw Context.destroy() must run the loader's teardown barrier: the promise of a task it cancels has to be settled, not discarded with the threadsafe-function queue",
+    },
   )
   assert.match(rawDestroyOutput, /RAW_DESTROY_OUTCOME REJECTED: /)
 
@@ -546,8 +533,7 @@ export async function testThreadlessDispose() {
   // the counter below counts exactly the calls that reached emnapi. The ESM
   // entry is resolved from the package manifest so it is the same module
   // instance the loader imported, not the `require` condition's CJS twin.
-  const reentrantDispose = spawnSync(
-    process.execPath,
+  const reentrantDisposeOutput = runNode(
     [
       '--input-type=module',
       '-e',
@@ -631,12 +617,8 @@ export async function testThreadlessDispose() {
       process.exit(0)
       `,
     ],
-    { encoding: 'utf8', timeout: 60_000 },
+    { timeout: 60_000 },
   )
-  const reentrantDisposeOutput = `${reentrantDispose.stdout}\n${reentrantDispose.stderr}`
-  assert.equal(reentrantDispose.error, undefined, reentrantDispose.error?.stack)
-  assert.equal(reentrantDispose.signal, null, reentrantDisposeOutput)
-  assert.equal(reentrantDispose.status, 0, reentrantDisposeOutput)
   // Without this the rest is vacuous: nothing reentered dispose().
   assert.match(
     reentrantDisposeOutput,

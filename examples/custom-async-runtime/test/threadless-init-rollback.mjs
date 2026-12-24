@@ -2,7 +2,8 @@ import assert from 'node:assert/strict'
 import { access } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { spawnSync } from 'node:child_process'
+
+import { runNode } from './run-node.mjs'
 
 export async function testThreadlessInitRollback() {
   // Initialization rollback has to drain too, and it is easy to convince
@@ -57,8 +58,7 @@ export async function testThreadlessInitRollback() {
           loadError = error
         }
       `
-    const rollbackDrain = spawnSync(
-      process.execPath,
+    const rollbackDrainOutput = runNode(
       [
         '--input-type=module',
         '-e',
@@ -109,15 +109,10 @@ export async function testThreadlessInitRollback() {
         process.exit(outcome.startsWith('REJECTED: ') ? 0 : 48)
       `,
       ],
-      { encoding: 'utf8', timeout: 60_000 },
-    )
-    const rollbackDrainOutput = `${rollbackDrain.stdout}\n${rollbackDrain.stderr}`
-    assert.equal(rollbackDrain.error, undefined, rollbackDrain.error?.stack)
-    assert.equal(rollbackDrain.signal, null, rollbackDrainOutput)
-    assert.equal(
-      rollbackDrain.status,
-      0,
-      `the ${flavor} loader's initialization rollback must settle the promise of a task its teardown barrier cancelled, not destroy the environment out from under it:\n${rollbackDrainOutput}`,
+      {
+        timeout: 60_000,
+        statusReason: `the ${flavor} loader's initialization rollback must settle the promise of a task its teardown barrier cancelled, not destroy the environment out from under it`,
+      },
     )
     assert.match(rollbackDrainOutput, /ROLLBACK_DRAIN_OUTCOME REJECTED: /)
   }
@@ -216,8 +211,7 @@ export async function testThreadlessInitRollback() {
         console.error('ROLLBACK_POISONED_RETRY ' + retry)
         console.error('ROLLBACK_POISONED_RETAINED ' + held())
       `
-    const poisonedRollback = spawnSync(
-      process.execPath,
+    const poisonedRollbackOutput = runNode(
       [
         '--input-type=module',
         '-e',
@@ -287,16 +281,8 @@ export async function testThreadlessInitRollback() {
         process.exit(0)
       `,
       ],
-      { encoding: 'utf8', timeout: 60_000 },
+      { timeout: 60_000 },
     )
-    const poisonedRollbackOutput = `${poisonedRollback.stdout}\n${poisonedRollback.stderr}`
-    assert.equal(
-      poisonedRollback.error,
-      undefined,
-      poisonedRollback.error?.stack,
-    )
-    assert.equal(poisonedRollback.signal, null, poisonedRollbackOutput)
-    assert.equal(poisonedRollback.status, 0, poisonedRollbackOutput)
     // The barrier still has to have run, otherwise the rest is vacuous: only a
     // barrier that reached the cancelled task proves the poison hit the drain
     // rather than something earlier.

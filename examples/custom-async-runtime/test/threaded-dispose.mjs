@@ -4,6 +4,8 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { spawnSync } from 'node:child_process'
 
+import { runNode } from './run-node.mjs'
+
 export async function testThreadedDispose() {
   // The threaded counterpart of the raw-`Context.destroy()` case in
   // threadless-dispose.mjs.
@@ -30,8 +32,7 @@ export async function testThreadedDispose() {
   )
   await access(threadedLoaderPath)
 
-  const rawDestroy = spawnSync(
-    process.execPath,
+  const rawDestroyOutput = runNode(
     [
       '--input-type=module',
       '-e',
@@ -106,15 +107,11 @@ export async function testThreadedDispose() {
       })()
       `,
     ],
-    { encoding: 'utf8', timeout: 120_000 },
-  )
-  const rawDestroyOutput = `${rawDestroy.stdout}\n${rawDestroy.stderr}`
-  assert.equal(rawDestroy.error, undefined, rawDestroy.error?.stack)
-  assert.equal(rawDestroy.signal, null, rawDestroyOutput)
-  assert.equal(
-    rawDestroy.status,
-    0,
-    `a raw Context.destroy() must settle the promise of a task the backend cancelled on one of its own worker threads: the rejection has to be replayed on the JavaScript thread while the cleanup barrier is still up, not left in the threadsafe-function queue for the null-env drain to discard:\n${rawDestroyOutput}`,
+    {
+      timeout: 120_000,
+      statusReason:
+        'a raw Context.destroy() must settle the promise of a task the backend cancelled on one of its own worker threads: the rejection has to be replayed on the JavaScript thread while the cleanup barrier is still up, not left in the threadsafe-function queue for the null-env drain to discard',
+    },
   )
   assert.match(rawDestroyOutput, /THREADED_RAW_DESTROY_OUTCOME REJECTED: /)
 
@@ -136,8 +133,7 @@ export async function testThreadedDispose() {
   // itself the proof that the loader yielded between the halves: without those
   // turns the timer never fires, the join never returns and this subprocess is
   // killed on its spawn timeout.
-  const handshake = spawnSync(
-    process.execPath,
+  const handshakeOutput = runNode(
     [
       '--input-type=module',
       '-e',
@@ -212,16 +208,12 @@ export async function testThreadedDispose() {
       process.exit(0)
       `,
     ],
-    { encoding: 'utf8', timeout: 120_000 },
+    {
+      timeout: 120_000,
+      signalReason:
+        'dispose() must not join backend work from inside one synchronous export: the loader has to call napi_prepare_wasm_env_cleanup_begin, yield event-loop turns while napi_wasm_runtime_work_pending reports work, and only then call …_finish. A killed subprocess here means it blocked instead',
+    },
   )
-  const handshakeOutput = `${handshake.stdout}\n${handshake.stderr}`
-  assert.equal(handshake.error, undefined, handshake.error?.stack)
-  assert.equal(
-    handshake.signal,
-    null,
-    `dispose() must not join backend work from inside one synchronous export: the loader has to call napi_prepare_wasm_env_cleanup_begin, yield event-loop turns while napi_wasm_runtime_work_pending reports work, and only then call …_finish. A killed subprocess here means it blocked instead:\n${handshakeOutput}`,
-  )
-  assert.equal(handshake.status, 0, handshakeOutput)
   assert.match(
     handshakeOutput,
     /HANDSHAKE_RELEASED_BEFORE_DISPOSAL true/,
@@ -385,8 +377,7 @@ export async function testThreadedDispose() {
   // only a JavaScript turn can release would block here forever — the single
   // call's behaviour, kept on purpose. The report listener is registered after
   // the load, so reaching it at all is the proof that the teardown returned.
-  const exitInWindow = spawnSync(
-    process.execPath,
+  const exitInWindowOutput = runNode(
     [
       '--input-type=module',
       '-e',
@@ -467,16 +458,12 @@ export async function testThreadedDispose() {
       }, 10)
       `,
     ],
-    { encoding: 'utf8', timeout: 120_000 },
+    {
+      timeout: 120_000,
+      signalReason:
+        "the 'exit' teardown must close a parked cleanup handshake and return, not hang",
+    },
   )
-  const exitInWindowOutput = `${exitInWindow.stdout}\n${exitInWindow.stderr}`
-  assert.equal(exitInWindow.error, undefined, exitInWindow.error?.stack)
-  assert.equal(
-    exitInWindow.signal,
-    null,
-    `the 'exit' teardown must close a parked cleanup handshake and return, not hang:\n${exitInWindowOutput}`,
-  )
-  assert.equal(exitInWindow.status, 0, exitInWindowOutput)
   assert.match(
     exitInWindowOutput,
     /EXIT_WINDOW_EXITING/,
@@ -500,8 +487,7 @@ export async function testThreadedDispose() {
   // be the deadlock the two-phase split exists to avoid, so napi refuses the
   // registration instead, leaving the owed `…_finish` and the disposal latch
   // standing so the host can still recover.
-  const abandonedPending = spawnSync(
-    process.execPath,
+  const abandonedPendingOutput = runNode(
     [
       '--input-type=module',
       '-e',
@@ -640,12 +626,8 @@ export async function testThreadedDispose() {
       process.exit(0)
       `,
     ],
-    { encoding: 'utf8', timeout: 120_000 },
+    { timeout: 120_000 },
   )
-  const abandonedPendingOutput = `${abandonedPending.stdout}\n${abandonedPending.stderr}`
-  assert.equal(abandonedPending.error, undefined, abandonedPending.error?.stack)
-  assert.equal(abandonedPending.signal, null, abandonedPendingOutput)
-  assert.equal(abandonedPending.status, 0, abandonedPendingOutput)
   assert.match(
     abandonedPendingOutput,
     /ABANDONED_PENDING_POLL 1/,

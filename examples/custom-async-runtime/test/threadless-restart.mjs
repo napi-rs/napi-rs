@@ -2,7 +2,8 @@ import assert from 'node:assert/strict'
 import { access } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { spawnSync } from 'node:child_process'
+
+import { runNode } from './run-node.mjs'
 
 export async function testRestartDuringDispose() {
   // The drain is an event loop, and that is the part that bites: between its
@@ -29,8 +30,7 @@ export async function testRestartDuringDispose() {
   )
   await access(generatedEagerLoader)
 
-  const restartDuringDrain = spawnSync(
-    process.execPath,
+  const restartDuringDrainOutput = runNode(
     [
       '-e',
       `
@@ -96,16 +96,8 @@ export async function testRestartDuringDispose() {
         )
       `,
     ],
-    { encoding: 'utf8', timeout: 60_000 },
+    { timeout: 60_000 },
   )
-  const restartDuringDrainOutput = `${restartDuringDrain.stdout}\n${restartDuringDrain.stderr}`
-  assert.equal(
-    restartDuringDrain.error,
-    undefined,
-    restartDuringDrain.error?.stack,
-  )
-  assert.equal(restartDuringDrain.signal, null, restartDuringDrainOutput)
-  assert.equal(restartDuringDrain.status, 0, restartDuringDrainOutput)
   // The handler has to have run at all, otherwise everything below is vacuous.
   assert.match(
     restartDuringDrainOutput,

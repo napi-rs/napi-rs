@@ -9,6 +9,7 @@ import { spawnSync } from 'node:child_process'
 import { Worker } from 'node:worker_threads'
 
 import { testCombinedTokioHelpers } from './test/combined-tokio-helpers.mjs'
+import { runNode } from './test/run-node.mjs'
 import { testThreadedDispose } from './test/threaded-dispose.mjs'
 import { testThreadlessDispose } from './test/threadless-dispose.mjs'
 import { testThreadlessInitRollback } from './test/threadless-init-rollback.mjs'
@@ -497,8 +498,7 @@ if (mode === 'native') {
         stopped: join(probeDirectory, 'start-error-stopped'),
       },
     ]) {
-      const result = spawnSync(
-        process.execPath,
+      const output = runNode(
         [
           '-e',
           `
@@ -516,15 +516,10 @@ if (mode === 'native') {
           `,
         ],
         {
-          encoding: 'utf8',
           env: { ...process.env, ...scenario.env },
           timeout: 20_000,
         },
       )
-      const output = `${result.stdout}\n${result.stderr}`
-      assert.equal(result.error, undefined, result.error?.stack)
-      assert.equal(result.signal, null, output)
-      assert.equal(result.status, 0, output)
       assert.doesNotMatch(output, /UNEXPECTED_RESOLVE/)
       assert.match(output, scenario.pattern)
       await access(scenario.started)
@@ -615,8 +610,7 @@ if (disposeBinding) {
   // nothing awaited in between. Run it in its own process so a promise that
   // never settles shows up as a stranded promise here and not as a hang
   // somewhere else.
-  const ordinaryDispose = spawnSync(
-    process.execPath,
+  const ordinaryDisposeOutput = runNode(
     [
       '-e',
       `
@@ -649,15 +643,11 @@ if (disposeBinding) {
         )
       `,
     ],
-    { encoding: 'utf8', timeout: 60_000 },
-  )
-  const ordinaryDisposeOutput = `${ordinaryDispose.stdout}\n${ordinaryDispose.stderr}`
-  assert.equal(ordinaryDispose.error, undefined, ordinaryDispose.error?.stack)
-  assert.equal(ordinaryDispose.signal, null, ordinaryDisposeOutput)
-  assert.equal(
-    ordinaryDispose.status,
-    0,
-    `dispose() must settle the promise of a task its teardown barrier cancelled, without the caller driving the barrier by hand:\n${ordinaryDisposeOutput}`,
+    {
+      timeout: 60_000,
+      statusReason:
+        'dispose() must settle the promise of a task its teardown barrier cancelled, without the caller driving the barrier by hand',
+    },
   )
   assert.match(ordinaryDisposeOutput, /ORDINARY_DISPOSE_OUTCOME REJECTED: /)
 
@@ -668,8 +658,7 @@ if (disposeBinding) {
   // barrier has to *deliver* the settlements it produces on this thread rather
   // than leave them in a queue @emnapi/core would dispatch two macrotasks later
   // and `destroy()` would discard with a null env.
-  const synchronousDispose = spawnSync(
-    process.execPath,
+  const synchronousDisposeOutput = runNode(
     [
       '-e',
       `
@@ -703,19 +692,11 @@ if (disposeBinding) {
         })()
       `,
     ],
-    { encoding: 'utf8', timeout: 60_000 },
-  )
-  const synchronousDisposeOutput = `${synchronousDispose.stdout}\n${synchronousDispose.stderr}`
-  assert.equal(
-    synchronousDispose.error,
-    undefined,
-    synchronousDispose.error?.stack,
-  )
-  assert.equal(synchronousDispose.signal, null, synchronousDisposeOutput)
-  assert.equal(
-    synchronousDispose.status,
-    0,
-    `the barrier must deliver its settlements, not queue them: a barrier followed by a synchronous Context.destroy() in the same turn must still settle the promise of a task it cancelled:\n${synchronousDisposeOutput}`,
+    {
+      timeout: 60_000,
+      statusReason:
+        'the barrier must deliver its settlements, not queue them: a barrier followed by a synchronous Context.destroy() in the same turn must still settle the promise of a task it cancelled',
+    },
   )
   assert.match(synchronousDisposeOutput, /SYNC_DISPOSE_QUEUED 0/)
   assert.match(synchronousDisposeOutput, /SYNC_DISPOSE_OUTCOME REJECTED: /)
