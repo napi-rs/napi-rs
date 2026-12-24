@@ -29,23 +29,42 @@ import {
 import {
   isValidProcessIdentityPart,
   isValidProcessIncarnation,
+  type ProcessExecutionIdentity,
 } from './process-identity.js'
 
-export const reconciliationLockKind = 'napi-rs-filesystem-reconciliation-lock'
-export const reconciliationReclaimKind =
-  'napi-rs-filesystem-reconciliation-reclaim'
-export const reconciliationStateVersion = 1
+const reconciliationStateVersion = 1
 export const reconciliationLockCleanupTimeout = 5_000
 export const reconciliationLockCleanupRetryInterval = 250
 
-export interface ReconciliationLockOwner {
+// A lock and the guard that serializes its reclamation share one file format.
+// `kind` is stored in the file; the other two name it in error messages.
+export interface ReconciliationRole {
+  kind:
+    | 'napi-rs-filesystem-reconciliation-lock'
+    | 'napi-rs-filesystem-reconciliation-reclaim'
+  label: string
+  noun: string
+}
+
+export const reconciliationLockRole: ReconciliationRole = {
+  kind: 'napi-rs-filesystem-reconciliation-lock',
+  label: 'lock-state',
+  noun: 'lock state',
+}
+export const reconciliationReclaimRole: ReconciliationRole = {
+  kind: 'napi-rs-filesystem-reconciliation-reclaim',
+  label: 'reclaim-state',
+  noun: 'reclaim state',
+}
+
+export interface ReconciliationOwner {
   candidate: string
   createdAt: number
   boot?: string | null
   bootSession?: string | null
   incarnation?: string | null
   key: string
-  kind: typeof reconciliationLockKind
+  kind: ReconciliationRole['kind']
   machine?: string | null
   namespace?: string | null
   pid: number
@@ -53,24 +72,30 @@ export interface ReconciliationLockOwner {
   version: typeof reconciliationStateVersion
 }
 
-export interface ReconciliationReclaimOwner {
-  candidate: string
-  createdAt: number
-  boot?: string | null
-  bootSession?: string | null
-  incarnation?: string | null
-  key: string
-  kind: typeof reconciliationReclaimKind
-  machine?: string | null
-  namespace?: string | null
-  pid: number
-  token: string
-  version: typeof reconciliationStateVersion
+export function createReconciliationOwner(
+  { kind }: ReconciliationRole,
+  path: string,
+  key: string,
+  token: string,
+  incarnation: string | null,
+  executionIdentity: ProcessExecutionIdentity,
+): ReconciliationOwner {
+  // Serialized to disk as is, so the key order is part of the format.
+  return {
+    candidate: reconciliationCandidateName(path, token),
+    createdAt: Date.now(),
+    boot: executionIdentity.boot,
+    bootSession: executionIdentity.bootSession,
+    incarnation,
+    key,
+    kind,
+    machine: executionIdentity.machine,
+    namespace: executionIdentity.namespace,
+    pid: process.pid,
+    token,
+    version: reconciliationStateVersion,
+  }
 }
-
-export type ReconciliationMetadataOwner =
-  | ReconciliationLockOwner
-  | ReconciliationReclaimOwner
 
 export async function readReconciliationMetadata(path: string, label: string) {
   let handle
@@ -128,7 +153,7 @@ export async function readReconciliationMetadata(path: string, label: string) {
 export async function createExclusiveReconciliationMetadata(
   identity: ReconciliationLockIdentity,
   path: string,
-  owner: ReconciliationMetadataOwner,
+  owner: ReconciliationOwner,
 ) {
   const candidatePath = reconciliationCandidatePath(path, owner.token)
   if (owner.candidate !== basename(candidatePath)) {
@@ -217,17 +242,18 @@ export async function createExclusiveReconciliationMetadata(
   return createdStats
 }
 
-export function isReconciliationLockOwner(
+export function isReconciliationOwner(
   owner: unknown,
   key: string,
   path: string,
-): owner is ReconciliationLockOwner {
+  role: ReconciliationRole,
+): owner is ReconciliationOwner {
   if (typeof owner !== 'object' || owner === null) {
     return false
   }
-  const candidate = owner as Partial<ReconciliationLockOwner>
+  const candidate = owner as Partial<ReconciliationOwner>
   return (
-    candidate.kind === reconciliationLockKind &&
+    candidate.kind === role.kind &&
     candidate.version === reconciliationStateVersion &&
     candidate.key === key &&
     isValidReconciliationOwner(candidate) &&
@@ -242,34 +268,7 @@ export function isReconciliationLockOwner(
   )
 }
 
-export function isReconciliationReclaimOwner(
-  owner: unknown,
-  key: string,
-  path: string,
-): owner is ReconciliationReclaimOwner {
-  if (typeof owner !== 'object' || owner === null) {
-    return false
-  }
-  const candidate = owner as Partial<ReconciliationReclaimOwner>
-  return (
-    candidate.kind === reconciliationReclaimKind &&
-    candidate.version === reconciliationStateVersion &&
-    candidate.key === key &&
-    isValidReconciliationOwner(candidate) &&
-    isReconciliationLockToken(candidate.token) &&
-    candidate.candidate ===
-      reconciliationCandidateName(path, candidate.token) &&
-    isValidProcessIncarnation(candidate.incarnation) &&
-    isValidProcessIdentityPart(candidate.boot) &&
-    isValidProcessIdentityPart(candidate.bootSession) &&
-    isValidProcessIdentityPart(candidate.machine) &&
-    isValidProcessIdentityPart(candidate.namespace)
-  )
-}
-
-function isValidReconciliationOwner(
-  owner: Partial<ReconciliationLockOwner | ReconciliationReclaimOwner>,
-) {
+function isValidReconciliationOwner(owner: Partial<ReconciliationOwner>) {
   return (
     Number.isSafeInteger(owner.createdAt) &&
     (owner.createdAt ?? 0) > 0 &&
@@ -402,6 +401,27 @@ export async function retireReconciliationPathIfMatches(
     )
   }
   return true
+}
+
+export function retireOwnedReconciliationMetadata(
+  identity: ReconciliationLockIdentity,
+  path: string,
+  role: ReconciliationRole,
+  expectedStats: BigIntStats,
+  token: string,
+) {
+  return retireReconciliationPathIfMatches(
+    identity,
+    path,
+    expectedStats,
+    async (retiredPath) => {
+      const owner: unknown = JSON.parse(await readFile(retiredPath, 'utf8'))
+      return (
+        isReconciliationOwner(owner, identity.key, path, role) &&
+        owner.token === token
+      )
+    },
+  )
 }
 
 async function unlinkReconciliationPathWithRetry(path: string) {

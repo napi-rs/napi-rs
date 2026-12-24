@@ -19,7 +19,6 @@ import {
   assertReconciliationRequestedPathUnchanged,
   isReconciliationAnchorChangedError,
   isReconciliationPathCollisionError,
-  reconciliationCandidateName,
   reconciliationCandidatePath,
   type ReconciliationLockIdentity,
   reconciliationLockPath,
@@ -27,30 +26,26 @@ import {
 } from './lock-identity.js'
 import {
   createExclusiveReconciliationMetadata,
+  createReconciliationOwner,
   isReconciliationCandidateCollisionError,
-  isReconciliationLockOwner,
-  isReconciliationReclaimOwner,
   reconciliationLockCleanupRetryInterval,
   reconciliationLockCleanupTimeout,
-  reconciliationLockKind,
-  type ReconciliationLockOwner,
+  reconciliationLockRole,
   reconciliationMetadataAlreadyExists,
-  reconciliationReclaimKind,
-  type ReconciliationReclaimOwner,
-  reconciliationStateVersion,
+  reconciliationReclaimRole,
   removeReconciliationCandidateBestEffort,
+  retireOwnedReconciliationMetadata,
   retireReconciliationPathIfMatches,
 } from './lock-metadata.js'
 import {
-  inspectReconciliationLock,
-  reconciliationLockIsOwnedBy,
-  type ReconciliationLockState,
-  reconciliationLockStatesMatch,
-  reconciliationReclaimIsOwnedBy,
+  inspectReconciliationMetadata,
+  reconciliationMetadataIsOwnedBy,
+  type ReconciliationMetadataState,
+  reconciliationMetadataStatesMatch,
   removeStaleReconciliationCandidates,
   removeStaleReconciliationReclaim,
   waitForReconciliationReclaim,
-  waitForUnverifiableReconciliationLock,
+  waitForUnverifiableReconciliationOwner,
 } from './lock-state.js'
 import {
   clearDegradedProcessExecutionIdentityMemo,
@@ -81,13 +76,13 @@ export async function acquireReconciliationLock(
   await removeStaleReconciliationCandidates(
     identity,
     lockPath,
-    isReconciliationLockOwner,
+    reconciliationLockRole,
     acquisitionDeadline.signal,
   )
   await removeStaleReconciliationCandidates(
     identity,
     reconciliationReclaimPath(identity),
-    isReconciliationReclaimOwner,
+    reconciliationReclaimRole,
     acquisitionDeadline.signal,
   )
 
@@ -103,9 +98,10 @@ export async function acquireReconciliationLock(
     while (true) {
       acquisitionDeadline.signal?.throwIfAborted()
       await waitForReconciliationReclaim(identity, acquisitionDeadline)
-      const state = await inspectReconciliationLock(
+      const state = await inspectReconciliationMetadata(
         identity,
         lockPath,
+        reconciliationLockRole,
         acquisitionDeadline.signal,
       )
       if (state === undefined) {
@@ -154,20 +150,14 @@ export async function acquireReconciliationLock(
     await waitForReconciliationReclaim(identity, acquisitionDeadline)
 
     const token = randomUUID()
-    const owner: ReconciliationLockOwner = {
-      candidate: reconciliationCandidateName(lockPath, token),
-      createdAt: Date.now(),
-      boot: executionIdentity.boot,
-      bootSession: executionIdentity.bootSession,
-      incarnation,
+    const owner = createReconciliationOwner(
+      reconciliationLockRole,
+      lockPath,
       key,
-      kind: reconciliationLockKind,
-      machine: executionIdentity.machine,
-      namespace: executionIdentity.namespace,
-      pid: process.pid,
       token,
-      version: reconciliationStateVersion,
-    }
+      incarnation,
+      executionIdentity,
+    )
     let lockStats: BigIntStats
     try {
       lockStats = await createExclusiveReconciliationMetadata(
@@ -182,23 +172,24 @@ export async function acquireReconciliationLock(
       if (!(await reconciliationMetadataAlreadyExists(lockPath, error))) {
         throw error
       }
-      const state = await inspectReconciliationLock(
+      const state = await inspectReconciliationMetadata(
         identity,
         lockPath,
+        reconciliationLockRole,
         acquisitionDeadline.signal,
       )
       if (state?.unverifiableReason) {
-        await waitForUnverifiableReconciliationLock(
+        await waitForUnverifiableReconciliationOwner(
           identity,
           lockPath,
+          reconciliationLockRole,
           state,
           acquisitionDeadline,
         )
         continue
       }
       if (
-        state?.owner &&
-        state.stale &&
+        state?.stale &&
         (await tryReclaimStaleReconciliationLock(
           identity,
           lockPath,
@@ -217,9 +208,10 @@ export async function acquireReconciliationLock(
     try {
       await waitForReconciliationReclaim(identity, acquisitionDeadline)
       if (
-        !(await reconciliationLockIsOwnedBy(
+        !(await reconciliationMetadataIsOwnedBy(
           identity,
           lockPath,
+          reconciliationLockRole,
           lockStats,
           token,
         ))
@@ -462,41 +454,34 @@ async function removeOwnedReconciliationLock(
   lockStats: BigIntStats,
   token: string,
 ): Promise<'blocked' | 'not-owned' | 'removed'> {
+  const ownsLock = () =>
+    reconciliationMetadataIsOwnedBy(
+      identity,
+      lockPath,
+      reconciliationLockRole,
+      lockStats,
+      token,
+    )
   await assertReconciliationLockRootUnchanged(identity)
   if (await pathExistsAsync(reconciliationReclaimPath(identity))) {
     return 'blocked'
   }
-  if (
-    !(await reconciliationLockIsOwnedBy(identity, lockPath, lockStats, token))
-  ) {
+  if (!(await ownsLock())) {
     return 'not-owned'
   }
   if (await pathExistsAsync(reconciliationReclaimPath(identity))) {
     return 'blocked'
   }
-  if (
-    !(await reconciliationLockIsOwnedBy(identity, lockPath, lockStats, token))
-  ) {
+  if (!(await ownsLock())) {
     return 'not-owned'
   }
 
-  const retired = await retireReconciliationPathIfMatches(
+  const retired = await retireOwnedReconciliationMetadata(
     identity,
     lockPath,
+    reconciliationLockRole,
     lockStats,
-    async (retiredPath) => {
-      try {
-        const owner = JSON.parse(
-          await readFile(retiredPath, 'utf8'),
-        ) as ReconciliationLockOwner
-        return (
-          isReconciliationLockOwner(owner, identity.key, lockPath) &&
-          owner.token === token
-        )
-      } catch {
-        return false
-      }
-    },
+    token,
   )
   if (!retired) {
     return 'not-owned'
@@ -512,7 +497,7 @@ async function removeOwnedReconciliationLock(
 async function tryReclaimStaleReconciliationLock(
   identity: ReconciliationLockIdentity,
   lockPath: string,
-  expectedState: ReconciliationLockState,
+  expectedState: ReconciliationMetadataState,
   getProcessExecutionIdentity: () => Promise<ProcessExecutionIdentity>,
   getProcessIncarnation: () => Promise<string | null>,
   acquisitionDeadline: ReconciliationLockDeadline,
@@ -536,21 +521,14 @@ async function tryReclaimStaleReconciliationLock(
   if (!identityResolution.complete) {
     return false
   }
-  const executionIdentity = identityResolution.identity
-  const reclaimOwner: ReconciliationReclaimOwner = {
-    candidate: reconciliationCandidateName(reclaimPath, token),
-    createdAt: Date.now(),
-    boot: executionIdentity.boot,
-    bootSession: executionIdentity.bootSession,
-    incarnation,
-    key: identity.key,
-    kind: reconciliationReclaimKind,
-    machine: executionIdentity.machine,
-    namespace: executionIdentity.namespace,
-    pid: process.pid,
+  const reclaimOwner = createReconciliationOwner(
+    reconciliationReclaimRole,
+    reclaimPath,
+    identity.key,
     token,
-    version: reconciliationStateVersion,
-  }
+    incarnation,
+    identityResolution.identity,
+  )
   let reclaimStats: BigIntStats
   try {
     reclaimStats = await createExclusiveReconciliationMetadata(
@@ -569,48 +547,39 @@ async function tryReclaimStaleReconciliationLock(
     return false
   }
 
+  const ownsReclaim = () =>
+    reconciliationMetadataIsOwnedBy(
+      identity,
+      reclaimPath,
+      reconciliationReclaimRole,
+      reclaimStats,
+      token,
+    )
+  const inspectLock = () =>
+    inspectReconciliationMetadata(
+      identity,
+      lockPath,
+      reconciliationLockRole,
+      acquisitionDeadline.signal,
+    )
   try {
+    if (!(await ownsReclaim())) {
+      return false
+    }
+    const currentState = await inspectLock()
     if (
-      !(await reconciliationReclaimIsOwnedBy(
-        identity,
-        reclaimPath,
-        reclaimStats,
-        token,
-      ))
+      !currentState?.stale ||
+      !reconciliationMetadataStatesMatch(expectedState, currentState)
     ) {
       return false
     }
-    const currentState = await inspectReconciliationLock(
-      identity,
-      lockPath,
-      acquisitionDeadline.signal,
-    )
-    if (
-      !currentState?.owner ||
-      !currentState.stale ||
-      !reconciliationLockStatesMatch(expectedState, currentState)
-    ) {
+    if (!(await ownsReclaim())) {
       return false
     }
+    const finalState = await inspectLock()
     if (
-      !(await reconciliationReclaimIsOwnedBy(
-        identity,
-        reclaimPath,
-        reclaimStats,
-        token,
-      ))
-    ) {
-      return false
-    }
-    const finalState = await inspectReconciliationLock(
-      identity,
-      lockPath,
-      acquisitionDeadline.signal,
-    )
-    if (
-      !finalState?.owner ||
-      !finalState.stale ||
-      !reconciliationLockStatesMatch(currentState, finalState)
+      !finalState?.stale ||
+      !reconciliationMetadataStatesMatch(currentState, finalState)
     ) {
       return false
     }
@@ -618,16 +587,9 @@ async function tryReclaimStaleReconciliationLock(
     const retired = await retireReconciliationPathIfMatches(
       identity,
       lockPath,
-      finalState.lockStats,
-      async (retiredPath) => {
-        try {
-          return (
-            (await readFile(retiredPath, 'utf8')) === finalState.ownerContent
-          )
-        } catch {
-          return false
-        }
-      },
+      finalState.stats,
+      async (retiredPath) =>
+        (await readFile(retiredPath, 'utf8')) === finalState.ownerContent,
     )
     if (!retired) {
       return false
@@ -635,39 +597,18 @@ async function tryReclaimStaleReconciliationLock(
     await removeReconciliationCandidateBestEffort(
       identity,
       reconciliationCandidatePath(lockPath, currentState.owner.token),
-      currentState.lockStats,
+      currentState.stats,
     )
     return true
   } finally {
     try {
-      if (
-        await reconciliationReclaimIsOwnedBy(
+      if (await ownsReclaim()) {
+        await retireOwnedReconciliationMetadata(
           identity,
           reclaimPath,
+          reconciliationReclaimRole,
           reclaimStats,
           token,
-        )
-      ) {
-        await retireReconciliationPathIfMatches(
-          identity,
-          reclaimPath,
-          reclaimStats,
-          async (retiredPath) => {
-            try {
-              const owner = JSON.parse(
-                await readFile(retiredPath, 'utf8'),
-              ) as ReconciliationReclaimOwner
-              return (
-                isReconciliationReclaimOwner(
-                  owner,
-                  identity.key,
-                  reclaimPath,
-                ) && owner.token === token
-              )
-            } catch {
-              return false
-            }
-          },
         )
         await removeReconciliationCandidateBestEffort(
           identity,
