@@ -34,6 +34,7 @@ macro_rules! impl_from_slice {
 
     impl <'env> $slice_type<'env> {
       /// `data` is the address of the first of the `length` elements of `arraybuffer`.
+      #[inline]
       fn over_arraybuffer(
         env: sys::napi_env,
         arraybuffer: sys::napi_value,
@@ -393,6 +394,7 @@ impl Deref for Uint8ClampedSlice<'_> {
 
 impl<'env> Uint8ClampedSlice<'env> {
   /// `data` is the address of the first of the `length` elements of `arraybuffer`.
+  #[inline]
   fn over_arraybuffer(
     env: sys::napi_env,
     arraybuffer: sys::napi_value,

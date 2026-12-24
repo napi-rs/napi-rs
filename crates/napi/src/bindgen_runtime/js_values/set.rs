@@ -114,6 +114,7 @@ where
   }
 }
 
+#[inline]
 fn values_to_set<V: ToNapiValue>(
   raw_env: sys::napi_env,
   values: impl IntoIterator<Item = V>,
@@ -127,6 +128,7 @@ fn values_to_set<V: ToNapiValue>(
 }
 
 /// Passes the values of `set`, a JavaScript `Set`, to `insert`.
+#[inline]
 fn for_each_value<V: FromNapiValue>(set: Object, mut insert: impl FnMut(V)) -> Result<()> {
   let iter_creator: Function<'_, (), Object> = set.get_named_property("values")?;
   let iter = iter_creator.apply(set, ())?;

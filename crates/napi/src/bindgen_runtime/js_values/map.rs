@@ -149,6 +149,7 @@ where
 }
 
 #[cfg(not(feature = "noop"))]
+#[inline]
 fn entries_to_object<K: AsRef<str>, V: ToNapiValue>(
   raw_env: sys::napi_env,
   entries: impl IntoIterator<Item = (K, V)>,
