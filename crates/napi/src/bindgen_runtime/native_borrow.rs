@@ -313,6 +313,12 @@ fn complete_pending_dispose(
   }
 }
 
+fn complete_single_dispose(pending: PendingDispose, mode: ReleaseMode) {
+  let mut batch = crate::bindgen_runtime::DeferredDisposeBatch::new(true);
+  complete_pending_dispose(pending, mode, &mut batch, false);
+  batch.finish();
+}
+
 fn finish_release_work(work: TakenReleaseWork, mode: ReleaseMode) {
   if work.roots.is_empty() && work.pending_disposals.is_empty() {
     return;
@@ -1204,9 +1210,7 @@ impl Drop for NativeBorrowGuard {
       } else {
         ReleaseMode::LiveEnv(self.release_env)
       };
-      let mut batch = crate::bindgen_runtime::DeferredDisposeBatch::new(true);
-      complete_pending_dispose(pending, mode, &mut batch, false);
-      batch.finish();
+      complete_single_dispose(pending, mode);
     }
   }
 }
@@ -1260,9 +1264,7 @@ impl Drop for DisposePinGuard {
       "native dispose pin guard must have a registered state",
     );
     if let Some(pending) = pending {
-      let mut batch = crate::bindgen_runtime::DeferredDisposeBatch::new(true);
-      complete_pending_dispose(pending, ReleaseMode::Abandon, &mut batch, false);
-      batch.finish();
+      complete_single_dispose(pending, ReleaseMode::Abandon);
     }
   }
 }
@@ -1641,9 +1643,7 @@ pub(crate) fn release_disposable_ref_count(env: sys::napi_env, ptr: *mut c_void)
     }
   };
   if let Some(pending) = pending {
-    let mut batch = crate::bindgen_runtime::DeferredDisposeBatch::new(true);
-    complete_pending_dispose(pending, ReleaseMode::LiveEnv(env), &mut batch, false);
-    batch.finish();
+    complete_single_dispose(pending, ReleaseMode::LiveEnv(env));
   }
 }
 

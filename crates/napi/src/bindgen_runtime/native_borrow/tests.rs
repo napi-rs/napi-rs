@@ -1170,9 +1170,7 @@ fn wrap_finalizer_waits_for_the_last_borrow_or_pin() {
   let pending = pin
     .release_inner()
     .expect("the pin release runs the finalize");
-  let mut batch = crate::bindgen_runtime::DeferredDisposeBatch::new(true);
-  complete_pending_dispose(pending, ReleaseMode::LiveEnv(env), &mut batch, false);
-  batch.finish();
+  complete_single_dispose(pending, ReleaseMode::LiveEnv(env));
   assert_eq!(counter.load(Ordering::SeqCst), 3);
   assert!(!native_borrows(key).contains_key(&key));
 }
