@@ -35,6 +35,7 @@ mod string;
 mod symbol;
 mod task;
 mod value_ref;
+pub(crate) mod value_ref_macro;
 
 pub use crate::js_values::Unknown;
 #[cfg(feature = "napi5")]
