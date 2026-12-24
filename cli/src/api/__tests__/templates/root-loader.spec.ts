@@ -56,8 +56,66 @@ for (const { name, code } of cjsBindingCases) {
   })
 }
 
-// Runs the generated CJS loader against a fake host, so platform branches can
-// be exercised without the matching OS or a built `.node` file.
+/**
+ * A `require` that has `modules`, by specifier, and an `fs` that reads nothing.
+ * Its `resolve` finds only `resolvable`.
+ */
+function createFakeRequire(
+  modules: Record<string, () => unknown>,
+  resolvable: string[] = [],
+) {
+  const notFound = (id: string) =>
+    Object.assign(new Error(`Cannot find module '${id}'`), {
+      code: 'MODULE_NOT_FOUND',
+    })
+  return Object.assign(
+    (id: string) => {
+      if (id === 'fs') {
+        return {
+          readFileSync: () => {
+            throw new Error('ENOENT')
+          },
+        }
+      }
+      if (!(id in modules)) {
+        throw notFound(id)
+      }
+      return modules[id]()
+    },
+    {
+      resolve: (id: string) => {
+        if (!resolvable.includes(id)) {
+          throw notFound(id)
+        }
+        return id
+      },
+    },
+  )
+}
+
+interface LoadedBinding {
+  sum: () => number
+  __napiBindingTarget?: string
+}
+
+/** Runs a generated CJS loader against a fake host and returns its exports. */
+function runCjsLoader(
+  code: string,
+  fakeRequire: (id: string) => unknown,
+  process: object,
+): LoadedBinding {
+  const module = { exports: {} as LoadedBinding }
+  new Function('require', 'module', 'exports', 'process', code)(
+    fakeRequire,
+    module,
+    module.exports,
+    process,
+  )
+  return module.exports
+}
+
+// Platform branches can be exercised without the matching OS or a built
+// `.node` file.
 function loadCjsBindingOn(
   code: string,
   platform: string,
@@ -66,28 +124,20 @@ function loadCjsBindingOn(
 ) {
   const attempted: string[] = []
   const binding = { sum: () => 3 }
-  const fakeRequire = (id: string) => {
-    if (id === 'fs') {
-      return {
-        readFileSync: () => {
-          throw new Error('ENOENT')
-        },
+  const fakeRequire = createFakeRequire(
+    Object.fromEntries(available.map((id) => [id, () => binding])),
+  )
+  const exports = runCjsLoader(
+    code,
+    (id) => {
+      if (id !== 'fs') {
+        attempted.push(id)
       }
-    }
-    attempted.push(id)
-    if (available.includes(id)) {
-      return binding
-    }
-    throw new Error(`Cannot find module '${id}'`)
-  }
-  const module = { exports: {} as Record<string, unknown> }
-  new Function('require', 'module', 'exports', 'process', code)(
-    fakeRequire,
-    module,
-    module.exports,
+      return fakeRequire(id)
+    },
     { platform, arch, env: {} },
   )
-  return { exports: module.exports, attempted }
+  return { exports, attempted }
 }
 
 for (const arch of ['x64', 'arm64']) {
@@ -98,7 +148,7 @@ for (const arch of ['x64', 'arm64']) {
       `./test.freebsd-${arch}.node`,
     ])
     t.deepEqual(attempted, [`./test.freebsd-${arch}.node`])
-    t.is((exports.sum as () => number)(), 3)
+    t.is(exports.sum(), 3)
     t.is(exports.__napiBindingTarget, 'native')
   })
 
@@ -110,7 +160,7 @@ for (const arch of ['x64', 'arm64']) {
       `./test.freebsd-${arch}.node`,
       `@scope/test-freebsd-${arch}`,
     ])
-    t.is((exports.sum as () => number)(), 3)
+    t.is(exports.sum(), 3)
   })
 }
 
@@ -372,78 +422,32 @@ test('generated loaders ignore semver +build metadata in NAPI_RS_ENFORCE_VERSION
     )
     assertValidJS(t, code, `native ${bakedVersion} vs ${bindingPackageVersion}`)
     const binding = { sum: () => 42 }
-    const fakeRequire = Object.assign(
-      (id: string) => {
-        if (id === 'fs') {
-          return {
-            readFileSync: () => {
-              throw new Error('ENOENT')
-            },
-          }
-        }
-        if (id === '@scope/test-darwin-arm64') {
-          return binding
-        }
-        if (id === '@scope/test-darwin-arm64/package.json') {
+    const fakeRequire = createFakeRequire(
+      {
+        '@scope/test-darwin-arm64': () => binding,
+        '@scope/test-darwin-arm64/package.json': () => {
           packageJsonReads++
           return { version: bindingPackageVersion }
-        }
-        if (id === '@scope/test-wasm32-wasip1') {
-          return binding
-        }
-        if (id === '@scope/test-wasm32-wasip1/package.json') {
-          return { version: bindingPackageVersion }
-        }
-        const error = new Error(`Cannot find module '${id}'`) as Error & {
-          code: string
-        }
-        error.code = 'MODULE_NOT_FOUND'
-        throw error
-      },
-      {
-        resolve: (id: string) => {
-          if (
-            id === '@scope/test-wasm32-wasip1' ||
-            id === '@scope/test-wasm32-wasip1/package.json'
-          ) {
-            return id
-          }
-          const error = new Error(`Cannot find module '${id}'`) as Error & {
-            code: string
-          }
-          error.code = 'MODULE_NOT_FOUND'
-          throw error
         },
+        '@scope/test-wasm32-wasip1': () => binding,
+        '@scope/test-wasm32-wasip1/package.json': () => ({
+          version: bindingPackageVersion,
+        }),
       },
+      ['@scope/test-wasm32-wasip1', '@scope/test-wasm32-wasip1/package.json'],
     )
-    const mod = { exports: {} as Record<string, unknown> }
-    new Function('require', 'module', 'exports', 'process', code)(
-      fakeRequire,
-      mod,
-      mod.exports,
-      { platform: 'darwin', arch: 'arm64', env },
-    )
-    return mod.exports
+    return runCjsLoader(code, fakeRequire, {
+      platform: 'darwin',
+      arch: 'arm64',
+      env,
+    })
   }
 
   // Native: build metadata on expected, installed, or both matches
+  t.is(runNativeLoader('1.2.3-rc.1+commit.abc', '1.2.3-rc.1').sum(), 42)
+  t.is(runNativeLoader('1.2.3-rc.1', '1.2.3-rc.1+commit.def').sum(), 42)
   t.is(
-    (
-      runNativeLoader('1.2.3-rc.1+commit.abc', '1.2.3-rc.1').sum as () => number
-    )(),
-    42,
-  )
-  t.is(
-    (
-      runNativeLoader('1.2.3-rc.1', '1.2.3-rc.1+commit.def').sum as () => number
-    )(),
-    42,
-  )
-  t.is(
-    (
-      runNativeLoader('1.2.3-rc.1+commit.abc', '1.2.3-rc.1+commit.def')
-        .sum as () => number
-    )(),
+    runNativeLoader('1.2.3-rc.1+commit.abc', '1.2.3-rc.1+commit.def').sum(),
     42,
   )
   // Native: real prerelease mismatch still throws (check the error chain)
@@ -473,17 +477,11 @@ test('generated loaders ignore semver +build metadata in NAPI_RS_ENFORCE_VERSION
     NAPI_RS_FORCE_WASI: 'error',
   }
   t.is(
-    (
-      runNativeLoader('1.2.3-rc.1+commit.abc', '1.2.3-rc.1', wasiEnv)
-        .sum as () => number
-    )(),
+    runNativeLoader('1.2.3-rc.1+commit.abc', '1.2.3-rc.1', wasiEnv).sum(),
     42,
   )
   t.is(
-    (
-      runNativeLoader('1.2.3-rc.1', '1.2.3-rc.1+commit.def', wasiEnv)
-        .sum as () => number
-    )(),
+    runNativeLoader('1.2.3-rc.1', '1.2.3-rc.1+commit.def', wasiEnv).sum(),
     42,
   )
   const wasiMismatch = t.throws(() =>
@@ -496,7 +494,7 @@ test('generated loaders ignore semver +build metadata in NAPI_RS_ENFORCE_VERSION
 
   // Without the env var the binding's package.json is never read
   packageJsonReads = 0
-  t.is((runNativeLoader('1.2.3', '9.9.9', {}).sum as () => number)(), 42)
+  t.is(runNativeLoader('1.2.3', '9.9.9', {}).sum(), 42)
   t.is(packageJsonReads, 0)
 
   // ESM loader bakes stripped version and includes the runtime strip helper
@@ -614,42 +612,16 @@ test('declarative fallbackBinding supports string shorthand, processVersion guar
       typeof fallbackBinding === 'string'
         ? fallbackBinding
         : fallbackBinding.specifier
-    const fakeRequire = Object.assign(
-      (id: string) => {
-        if (id === 'fs') {
-          return {
-            readFileSync: () => {
-              throw new Error('ENOENT')
-            },
-          }
-        }
-        if (id === specifier) {
-          return fallbackImpl()
-        }
-        const error = new Error(`Cannot find module '${id}'`) as Error & {
-          code: string
-        }
-        error.code = 'MODULE_NOT_FOUND'
-        throw error
-      },
+    return runCjsLoader(
+      code,
+      createFakeRequire({ [specifier]: fallbackImpl }),
       {
-        resolve: (id: string) => {
-          const error = new Error(`Cannot find module '${id}'`) as Error & {
-            code: string
-          }
-          error.code = 'MODULE_NOT_FOUND'
-          throw error
-        },
+        platform: 'darwin',
+        arch: 'arm64',
+        env: {},
+        versions,
       },
     )
-    const mod = { exports: {} as Record<string, unknown> }
-    new Function('require', 'module', 'exports', 'process', code)(
-      fakeRequire,
-      mod,
-      mod.exports,
-      { platform: 'darwin', arch: 'arm64', env: {}, versions },
-    )
-    return mod.exports
   }
 
   // String shorthand runs unconditionally when native/WASI fail and adopts __napiBindingTarget.
@@ -660,7 +632,7 @@ test('declarative fallbackBinding supports string shorthand, processVersion guar
       __napiBindingTarget: 'wasm32-wasip1',
     }),
   })
-  t.is((loadedFromString.sum as () => number)(), 99)
+  t.is(loadedFromString.sum(), 99)
   t.is(loadedFromString.__napiBindingTarget, 'wasm32-wasip1')
 
   // processVersion guard skips fallback when version is missing and runs it when truthy.
@@ -693,7 +665,7 @@ test('declarative fallbackBinding supports string shorthand, processVersion guar
     versions: { webcontainer: '1.0.0' },
   })
   t.is(called, 1)
-  t.is((loadedFromWc.sum as () => number)(), 7)
+  t.is(loadedFromWc.sum(), 7)
   t.is(loadedFromWc.__napiBindingTarget, 'wasm32-wasi')
 
   // Fallback returning null falls through to load failure; throwing records into loadErrors.
@@ -734,34 +706,12 @@ test('declarative fallbackBinding supports string shorthand, processVersion guar
       'return { sum: nativeBinding.sum, __napiBindingTarget: __napiLoadedBindingTarget }\n',
     )
   const esmOut = new Function('require', 'process', esmBody)(
-    Object.assign(
-      (id: string) => {
-        if (id === 'fs') {
-          return {
-            readFileSync: () => {
-              throw new Error('ENOENT')
-            },
-          }
-        }
-        if (id === './wc-fallback.cjs') {
-          return { sum: () => 123, __napiBindingTarget: 'wasm32-wasip1' }
-        }
-        const error = new Error(`Cannot find module '${id}'`) as Error & {
-          code: string
-        }
-        error.code = 'MODULE_NOT_FOUND'
-        throw error
-      },
-      {
-        resolve: (id: string) => {
-          const error = new Error(`Cannot find module '${id}'`) as Error & {
-            code: string
-          }
-          error.code = 'MODULE_NOT_FOUND'
-          throw error
-        },
-      },
-    ),
+    createFakeRequire({
+      './wc-fallback.cjs': () => ({
+        sum: () => 123,
+        __napiBindingTarget: 'wasm32-wasip1',
+      }),
+    }),
     {
       platform: 'darwin',
       arch: 'arm64',
