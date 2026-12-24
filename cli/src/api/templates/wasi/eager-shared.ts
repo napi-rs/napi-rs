@@ -43,9 +43,8 @@ export const createEmnapiContextOptions = (threads: boolean) =>
 // there. They are passed in both modes because only the archive knows which
 // applies, and a plugin nothing imports costs nothing.
 //
-// This is why the async-work drain on the disposal path cannot live here:
-// with threads there is no JavaScript seam at all, so `__drainWasiAsyncWork`
-// asks the addon instead.
+// So no plugin can drain async work on the disposal path: with threads it
+// never passes through JavaScript. `__drainWasiAsyncWork` asks the addon.
 export const EMNAPI_PLUGIN_OPTION = `    plugins: [
       __captureWasiThreadManager,
       __emnapiAsyncWorkPlugin,

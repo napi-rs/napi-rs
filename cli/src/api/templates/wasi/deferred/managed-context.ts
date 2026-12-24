@@ -50,7 +50,7 @@ function __attachCleanupError(__error, __cleanupError) {
 export const createManagedContexts = (asyncRuntime: boolean) => {
   // `__createManagedEmnapiContext` calls `__prepareEnvCleanup?.()` on EVERY
   // destroy path (dispose(), managed beforeExit, module lifecycle), so a second
-  // hook next to it covers them all with one edit.
+  // hook next to it covers them all.
   const managedHostDisposeParam = asyncRuntime ? '  __disposeHosts,\n' : ''
   const managedHostDisposeCall = asyncRuntime
     ? `      __disposeHosts?.()\n`

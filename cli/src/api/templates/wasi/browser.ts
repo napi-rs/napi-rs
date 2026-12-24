@@ -23,8 +23,7 @@ export const createWasiBrowserBinding = (
     buffer = false,
     errorEvent = false,
     threads = true,
-    // `platformArchABI` of the flavor this loader belongs to. Defaults from
-    // `threads` so callers that predate the parameter keep their identity.
+    // The flavor this loader belongs to.
     platformArchABI = threads ? 'wasm32-wasi' : 'wasm32-wasip1',
     asyncRuntime = false,
   }: {
@@ -114,14 +113,11 @@ const __wasi = new __WASI({
   // pool: the async reservation must be included or async-work
   // initialization can starve the reuse pool before addon threads spawn.
   //
-  // `strict` is deliberately NOT set. Review suggested it so exhaustion
-  // errors instead of allocating a fresh worker, but it breaks
-  // spawn-and-return workloads (e.g. `testWorkers` in examples/napi, which
-  // spawns workers and joins them on a helper thread): at exhaustion their
-  // `std::thread::spawn` panics on EAGAIN. Without `strict` the fallback
-  // allocates a fresh worker, which boots normally once the spawning
-  // parent returns to its event loop — and for joins inside a blocked
-  // call, the pre-created pool is what those calls draw from anyway.
+  // `strict` is deliberately NOT set. With it, `std::thread::spawn` panics
+  // on EAGAIN once the pool is empty, which breaks spawn-and-return
+  // workloads (e.g. `testWorkers` in examples/napi, which spawns workers and
+  // joins them on a helper thread). Without it, the spawn allocates a fresh
+  // worker, which boots once the parent returns to its event loop.
   const workerPoolSizeBinding = threads
     ? `const __asyncWorkPoolSize = 4
 const __workerPoolSize = Math.max(
