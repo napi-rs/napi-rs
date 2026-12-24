@@ -354,6 +354,48 @@ impl Drop for PanickingCancelDropTimerDriver {
   }
 }
 
+/// The two executors, for `task_on` and `spawn_on`.
+trait ScheduleRunnable: Send + Sync + 'static {
+  fn schedule_runnable(self: &Arc<Self>, runnable: Runnable);
+}
+
+impl ScheduleRunnable for CurrentThreadExecutor {
+  fn schedule_runnable(self: &Arc<Self>, runnable: Runnable) {
+    self.schedule(runnable);
+  }
+}
+
+#[cfg(napi_runtime_os_threads)]
+impl ScheduleRunnable for MultiThreadExecutor {
+  fn schedule_runnable(self: &Arc<Self>, runnable: Runnable) {
+    self.schedule(runnable);
+  }
+}
+
+/// A task whose wakes schedule it on `executor`; the caller schedules it first.
+fn task_on<E, F>(executor: &Arc<E>, future: F) -> (Runnable, Task<F::Output>)
+where
+  E: ScheduleRunnable,
+  F: Future + Send + 'static,
+  F::Output: Send + 'static,
+{
+  let scheduler = Arc::clone(executor);
+  async_task::spawn(future, move |runnable| {
+    scheduler.schedule_runnable(runnable)
+  })
+}
+
+fn spawn_on<E, F>(executor: &Arc<E>, future: F) -> Task<F::Output>
+where
+  E: ScheduleRunnable,
+  F: Future + Send + 'static,
+  F::Output: Send + 'static,
+{
+  let (runnable, task) = task_on(executor, future);
+  executor.schedule_runnable(runnable);
+  task
+}
+
 type HostDispatch = fn(u64) -> CurrentThreadHostDispatchResult;
 
 fn current_thread_executor(

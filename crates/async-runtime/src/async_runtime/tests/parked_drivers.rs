@@ -775,14 +775,9 @@ fn cooperative_panic_flushes_lifo_slot() {
 
     fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
       let ran = Arc::clone(&self.ran);
-      let scheduler = Arc::clone(&self.executor);
-      let (runnable, task) = async_task::spawn(
-        async move {
-          ran.store(true, Ordering::SeqCst);
-        },
-        move |runnable| scheduler.schedule(runnable),
-      );
-      self.executor.schedule(runnable);
+      let task = spawn_on(&self.executor, async move {
+        ran.store(true, Ordering::SeqCst);
+      });
       task.detach();
       panic!("intentional cooperative driver panic with a populated LIFO slot");
     }
@@ -873,13 +868,9 @@ fn cooperative_panic_compensates_absorbed_queue_wake() {
 
   let ran = Arc::new(AtomicBool::new(false));
   let ran_task = Arc::clone(&ran);
-  let scheduler = Arc::clone(&executor);
-  let (runnable, task) = async_task::spawn(
-    async move {
-      ran_task.store(true, Ordering::SeqCst);
-    },
-    move |runnable| scheduler.schedule(runnable),
-  );
+  let (runnable, task) = task_on(&executor, async move {
+    ran_task.store(true, Ordering::SeqCst);
+  });
   task.detach();
   executor.metrics.runnable_scheduled();
   executor.push_fifo_raw(runnable);

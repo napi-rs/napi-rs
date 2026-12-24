@@ -128,14 +128,9 @@ fn wasi_threads_current_thread_task_polls_refresh_the_memory_size() {
     RuntimeMetrics::default(),
   )));
   let (seen_tx, seen_rx) = mpsc::channel();
-  let wake_executor = Arc::clone(&executor);
-  let (runnable, task) = async_task::spawn(
-    async move {
-      let _ = seen_tx.send(napi_sys::wasi_heap_sync::local_pages());
-    },
-    move |runnable| wake_executor.schedule(runnable),
-  );
-  executor.schedule(runnable);
+  let task = spawn_on(&executor, async move {
+    let _ = seen_tx.send(napi_sys::wasi_heap_sync::local_pages());
+  });
   let pages = grow_one_page_elsewhere();
   executor.drive_host_turn();
   let seen = seen_rx

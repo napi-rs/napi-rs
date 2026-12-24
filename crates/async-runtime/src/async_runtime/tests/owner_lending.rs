@@ -28,12 +28,8 @@ fn multi_thread_hot_runnable_yields_to_exact_blocking_dependency() {
   let owner_executor = Arc::clone(&executor);
   let owner_stop = Arc::clone(&stop);
   let owner = executor.schedule_blocking(move || {
-    let scheduler = Arc::clone(&owner_executor);
     let hot_stop = Arc::clone(&owner_stop);
-    let (runnable, hot_task) = async_task::spawn(HotFuture { stop: hot_stop }, move |runnable| {
-      scheduler.schedule(runnable);
-    });
-    owner_executor.schedule(runnable);
+    let hot_task = spawn_on(&owner_executor, HotFuture { stop: hot_stop });
 
     let exact_stop = Arc::clone(&owner_stop);
     let exact = owner_executor.schedule_blocking(move || {
@@ -103,17 +99,15 @@ fn multi_thread_exact_dependency_precedes_last_slot_fifo_admission() {
   let (blocker_started_tx, blocker_started_rx) = mpsc::channel();
   let mut blockers = Vec::new();
   for _ in 0..2 {
-    let scheduler = Arc::clone(&executor);
     let blocker_released = Arc::clone(&released);
     let started = blocker_started_tx.clone();
-    let (runnable, task) = async_task::spawn(
+    let task = spawn_on(
+      &executor,
       BlockingPoll {
         started: Some(started),
         released: blocker_released,
       },
-      move |runnable| scheduler.schedule(runnable),
     );
-    executor.schedule(runnable);
     blockers.push(task);
   }
   drop(blocker_started_tx);
@@ -245,13 +239,9 @@ fn blocking_saturation_preserves_a_runnable_execution_lane() {
   );
 
   let (runnable_tx, runnable_rx) = mpsc::sync_channel(1);
-  let scheduler = Arc::clone(&executor);
-  let (runnable, task) = async_task::spawn(
-    async move {
-      runnable_tx.send(()).unwrap();
-    },
-    move |r| scheduler.schedule(r),
-  );
+  let (runnable, task) = task_on(&executor, async move {
+    runnable_tx.send(()).unwrap();
+  });
   task.detach();
   executor.schedule(runnable);
   runnable_rx
@@ -1098,9 +1088,7 @@ fn multi_thread_block_on_respects_blocking_cap_for_non_owner_driver() {
         });
         exec.block_on(inner.as_mut());
       };
-      let scheduler = Arc::clone(&executor);
-      let (runnable, task) = async_task::spawn(body, move |r| scheduler.schedule(r));
-      executor.schedule(runnable);
+      let task = spawn_on(&executor, body);
       driver_tasks.push(task);
     }
 
@@ -1188,9 +1176,7 @@ fn multi_thread_block_on_runnable_driven_by_owner_respects_cap() {
         });
         r_exec.block_on(inner.as_mut());
       };
-      let sched = Arc::clone(&o_exec);
-      let (runnable, task) = async_task::spawn(body, move |r| sched.schedule(r));
-      o_exec.schedule(runnable);
+      let task = spawn_on(&o_exec, body);
 
       let mut wait_r = std::pin::pin!(async move {
         task.await;
@@ -1720,8 +1706,7 @@ fn multi_thread_block_on_cooperative_branch_is_executor_scoped() {
   // Push one already-resolvable runnable directly onto `target`'s queue (no
   // `schedule`, so no drainer is spawned) and detach its task.
   fn enqueue_runnable(target: &Arc<MultiThreadExecutor>) {
-    let scheduler = Arc::clone(target);
-    let (runnable, task) = async_task::spawn(async {}, move |r| scheduler.schedule(r));
+    let (runnable, task) = task_on(target, async {});
     target.push_fifo_raw(runnable);
     task.detach();
   }
@@ -1793,20 +1778,11 @@ fn multi_thread_rd2_long_lived_blocking_consumer_does_not_starve_async_producers
   ) {
     for i in 0..count {
       let tx = tx.clone();
-      let scheduler = Arc::clone(executor);
-      let (runnable, task) =
-        async_task::spawn(async move { tx.send(Some(i)).unwrap() }, move |r| {
-          scheduler.schedule(r);
-        });
-      executor.schedule(runnable);
+      let task = spawn_on(executor, async move { tx.send(Some(i)).unwrap() });
       task.detach();
     }
     let tx = tx.clone();
-    let scheduler = Arc::clone(executor);
-    let (runnable, task) = async_task::spawn(async move { tx.send(None).unwrap() }, move |r| {
-      scheduler.schedule(r)
-    });
-    executor.schedule(runnable);
+    let task = spawn_on(executor, async move { tx.send(None).unwrap() });
     task.detach();
   }
 

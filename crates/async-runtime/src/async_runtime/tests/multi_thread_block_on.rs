@@ -32,9 +32,7 @@ fn multi_thread_block_on_does_not_park_pool_worker() {
         // Synchronous `block_on` from inside a pool-worker task: the vector.
         exec.block_on(inner.as_mut());
       };
-      let scheduler = Arc::clone(&executor);
-      let (runnable, task) = async_task::spawn(body, move |runnable| scheduler.schedule(runnable));
-      executor.schedule(runnable);
+      let task = spawn_on(&executor, body);
       tasks.push(task);
     }
 
@@ -111,14 +109,9 @@ fn multi_thread_block_on_from_caller_thread_receives_pool_produced_value() {
     // on `gate_tx`, the gate's wake reschedules the task (via `schedule` ->
     // `ensure_drainer`) onto a pool worker, where it resolves to 42.
     let (gate_tx, gate_rx) = oneshot::channel::<usize>();
-    let scheduler = Arc::clone(&executor);
-    let (runnable, task) = async_task::spawn(
-      async move { gate_rx.await.expect("gate sender dropped") },
-      move |r| {
-        scheduler.schedule(r);
-      },
-    );
-    executor.schedule(runnable);
+    let task = spawn_on(&executor, async move {
+      gate_rx.await.expect("gate sender dropped")
+    });
 
     // Releaser thread: opens the gate ONLY after the caller has parked (registered
     // its waker on the task). This enforces caller-parked HAPPENS-BEFORE pool-task
@@ -192,20 +185,13 @@ fn multi_thread_block_on_wakes_parked_driver_after_workers_park() {
         barrier.wait();
         // Child task whose wake routes through `schedule()`: the oneshot
         // receiver's waker -> child runnable -> `schedule` -> `ensure_drainer`.
-        let child_exec = Arc::clone(&exec);
-        let (child_runnable, child_task) =
-          async_task::spawn(async move { rx.await.unwrap() }, move |r| {
-            child_exec.schedule(r)
-          });
-        exec.schedule(child_runnable);
+        let child_task = spawn_on(&exec, async move { rx.await.unwrap() });
         let mut inner = std::pin::pin!(async move {
           assert_eq!(child_task.await, 9usize);
         });
         exec.block_on(inner.as_mut());
       };
-      let scheduler = Arc::clone(&executor);
-      let (runnable, task) = async_task::spawn(body, move |r| scheduler.schedule(r));
-      executor.schedule(runnable);
+      let task = spawn_on(&executor, body);
       tasks.push(task);
     }
 
@@ -258,9 +244,7 @@ fn multi_thread_future_wake_targets_its_own_parked_driver() {
       t1_exec.block_on(inner.as_mut());
       t1_flag.store(true, Ordering::SeqCst);
     };
-    let sched1 = Arc::clone(&executor);
-    let (runnable1, task1) = async_task::spawn(t1_body, move |r| sched1.schedule(r));
-    executor.schedule(runnable1);
+    let task1 = spawn_on(&executor, t1_body);
     wait_until("driver 1 parked", || {
       executor.parked_drivers.count.load(Ordering::SeqCst) == 1
     });
@@ -277,8 +261,7 @@ fn multi_thread_future_wake_targets_its_own_parked_driver() {
       t2_exec.block_on(inner.as_mut());
       t2_flag.store(true, Ordering::SeqCst);
     };
-    let sched2 = Arc::clone(&executor);
-    let (runnable2, task2) = async_task::spawn(t2_body, move |r| sched2.schedule(r));
+    let (runnable2, task2) = task_on(&executor, t2_body);
     executor.metrics.runnable_scheduled(); // keep the raw push's accounting balanced
     executor.push_fifo_raw(runnable2);
     executor.ensure_drainer();
@@ -370,9 +353,7 @@ fn multi_thread_cooperative_exit_hands_absorbed_wake_to_parked_driver() {
       });
       td_exec.block_on(inner.as_mut());
     };
-    let sched = Arc::clone(&executor);
-    let (td_runnable, td_task) = async_task::spawn(td_body, move |r| sched.schedule(r));
-    executor.schedule(td_runnable);
+    let td_task = spawn_on(&executor, td_body);
     wait_until("the sole driver parked", || {
       executor.parked_drivers.count.load(Ordering::SeqCst) == 1
     });
@@ -380,13 +361,9 @@ fn multi_thread_cooperative_exit_hands_absorbed_wake_to_parked_driver() {
     // Strand a runnable: pushed RAW, so no wake accompanies it, and the
     // sole worker is parked-as-drainer, so `ensure_drainer` cannot help.
     let (ran_tx, ran_rx) = mpsc::channel::<()>();
-    let sched_stranded = Arc::clone(&executor);
-    let (stranded_runnable, stranded_task) = async_task::spawn(
-      async move {
-        ran_tx.send(()).unwrap();
-      },
-      move |r| sched_stranded.schedule(r),
-    );
+    let (stranded_runnable, stranded_task) = task_on(&executor, async move {
+      ran_tx.send(()).unwrap();
+    });
     executor.metrics.runnable_scheduled(); // keep the raw push's accounting balanced
     executor.push_fifo_raw(stranded_runnable);
     stranded_task.detach();
@@ -448,20 +425,15 @@ fn cooperative_exit_compensates_blocking_only_residue() {
   let (release_tx, release_rx) = mpsc::channel();
   let task_exec = Arc::clone(&executor);
   let task_ready = Arc::clone(&ready);
-  let scheduler = Arc::clone(&executor);
-  let (runnable, task) = async_task::spawn(
-    async move {
-      let mut future = std::pin::pin!(Controlled {
-        ready: task_ready,
-        entered: Some(entered_tx)
-      });
-      task_exec.block_on(future.as_mut());
-      returned_tx.send(()).unwrap();
-      release_rx.recv().unwrap();
-    },
-    move |runnable| scheduler.schedule(runnable),
-  );
-  executor.schedule(runnable);
+  let task = spawn_on(&executor, async move {
+    let mut future = std::pin::pin!(Controlled {
+      ready: task_ready,
+      entered: Some(entered_tx)
+    });
+    task_exec.block_on(future.as_mut());
+    returned_tx.send(()).unwrap();
+    release_rx.recv().unwrap();
+  });
   entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
 
   // The cooperative frame must be PARKED (registered) before the timer task
@@ -478,14 +450,9 @@ fn cooperative_exit_compensates_blocking_only_residue() {
   });
 
   let timer_exec = Arc::clone(&executor);
-  let timer_scheduler = Arc::clone(&executor);
-  let (timer_runnable, timer_task) = async_task::spawn(
-    async move {
-      heap_sleep(&timer_exec, Instant::now() + Duration::from_secs(120)).await;
-    },
-    move |runnable| timer_scheduler.schedule(runnable),
-  );
-  executor.schedule(timer_runnable);
+  let timer_task = spawn_on(&executor, async move {
+    heap_sleep(&timer_exec, Instant::now() + Duration::from_secs(120)).await;
+  });
   wait_until("the dedicated timekeeper parked", || {
     executor
       .timers

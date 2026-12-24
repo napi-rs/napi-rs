@@ -106,14 +106,13 @@ fn multi_thread_shutdown_does_not_drop_in_flight_rejected_runnable_inline() {
       .work
       .try_register_async()
       .expect("the backend must accept work");
-    let scheduler_a = Arc::clone(&executor);
-    let (runnable_a, task_a) = async_task::spawn(
+    let (runnable_a, task_a) = task_on(
+      &executor,
       RegisteredTaskFuture::new(
         Abortable::new(std::future::pending::<()>(), abort_a),
         guard_a,
         generation,
       ),
-      move |runnable| scheduler_a.schedule(runnable),
     );
     let shared = async move { task_a.fallible().await.is_some() }
       .boxed()

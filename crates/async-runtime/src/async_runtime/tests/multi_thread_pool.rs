@@ -76,9 +76,7 @@ fn lingering_drainer_periodic_work_does_not_starve_rayon_jobs() {
         std::hint::spin_loop();
       }
     };
-    let t1_scheduler = Arc::clone(&executor);
-    let (t1_runnable, t1_task) = async_task::spawn(t1_body, move |r| t1_scheduler.schedule(r));
-    executor.schedule(t1_runnable);
+    let t1_task = spawn_on(&executor, t1_body);
     wait_until("the worker-pinning task to start", || {
       t1_started.load(Ordering::SeqCst)
     });
@@ -123,9 +121,7 @@ fn lingering_drainer_periodic_work_does_not_starve_rayon_jobs() {
       let cadence = Duration::from_micros(200);
       let mut next_tick = Instant::now();
       while !producer_r_done.load(Ordering::SeqCst) && !producer_give_up.load(Ordering::SeqCst) {
-        let scheduler = Arc::clone(&producer_executor);
-        let (runnable, task) = async_task::spawn(async {}, move |r| scheduler.schedule(r));
-        producer_executor.schedule(runnable);
+        let task = spawn_on(&producer_executor, async {});
         task.detach();
         next_tick += cadence;
         while Instant::now() < next_tick {
@@ -309,14 +305,9 @@ fn multi_thread_drain_budget_completes_large_runnable_batch() {
     let mut tasks = Vec::new();
     for _ in 0..task_count {
       let completed = Arc::clone(&completed);
-      let scheduler = Arc::clone(&executor);
-      let (runnable, task) = async_task::spawn(
-        async move {
-          completed.fetch_add(1, Ordering::Relaxed);
-        },
-        move |r| scheduler.schedule(r),
-      );
-      executor.schedule(runnable);
+      let task = spawn_on(&executor, async move {
+        completed.fetch_add(1, Ordering::Relaxed);
+      });
       tasks.push(task);
     }
     for task in tasks {

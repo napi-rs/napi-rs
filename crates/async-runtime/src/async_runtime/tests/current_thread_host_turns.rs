@@ -4,12 +4,7 @@ use super::*;
 fn current_thread_executor_drives_spawned_tasks() {
   let metrics = Arc::new(RuntimeMetrics::default());
   let executor = Arc::new(CurrentThreadExecutor::new(Arc::clone(&metrics)));
-  let scheduler = Arc::clone(&executor);
-  let (runnable, task) = async_task::spawn(async { 42 }, move |runnable| {
-    scheduler.schedule(runnable);
-  });
-
-  executor.schedule(runnable);
+  let task = spawn_on(&executor, async { 42 });
 
   let mut output = None;
   {
@@ -248,10 +243,7 @@ fn current_thread_stopped_dispatch_publication_is_rejected_under_scheduler_lock(
         publication_blocked_tx.send(()).unwrap();
       }));
     });
-    let scheduler = Arc::clone(&scheduling_executor);
-    let (runnable, task) = async_task::spawn(std::future::pending::<()>(), move |runnable| {
-      scheduler.schedule(runnable);
-    });
+    let (runnable, task) = task_on(&scheduling_executor, std::future::pending::<()>());
     task.detach();
     scheduling_executor.schedule(runnable);
   });
@@ -279,7 +271,6 @@ fn current_thread_host_dispatch_does_not_poll_inline_from_shared_wake() {
   use std::{sync::mpsc, time::Duration};
 
   let (executor, metrics) = current_thread_executor(accept_current_thread_host_dispatch);
-  let scheduler = Arc::clone(&executor);
   let completed = Arc::new(AtomicBool::new(false));
   let completed_task = Arc::clone(&completed);
   let (wake_tx, wake_rx) = futures::channel::oneshot::channel::<()>();
@@ -288,15 +279,10 @@ fn current_thread_host_dispatch_does_not_poll_inline_from_shared_wake() {
   }
   .boxed()
   .shared();
-  let (runnable, task) = async_task::spawn(
-    async move {
-      shared.await;
-      completed_task.store(true, Ordering::SeqCst);
-    },
-    move |runnable| scheduler.schedule(runnable),
-  );
-
-  executor.schedule(runnable);
+  let task = spawn_on(&executor, async move {
+    shared.await;
+    completed_task.store(true, Ordering::SeqCst);
+  });
   assert!(
     !completed.load(Ordering::SeqCst),
     "accepted host dispatch must defer the first poll"
@@ -354,17 +340,15 @@ fn current_thread_hostless_wake_is_enqueue_only() {
   let gate = Arc::new(Mutex::new(()));
   let completed = Arc::new(AtomicBool::new(false));
   let (waker_tx, waker_rx) = mpsc::channel();
-  let scheduler = Arc::clone(&executor);
-  let (runnable, task) = async_task::spawn(
+  let task = spawn_on(
+    &executor,
     LockOnSecondPoll {
       gate: Arc::clone(&gate),
       first: true,
       waker: Some(waker_tx),
       completed: Arc::clone(&completed),
     },
-    move |runnable| scheduler.schedule(runnable),
   );
-  executor.schedule(runnable);
   executor.drive_host_turn();
   let waker = waker_rx.recv_timeout(Duration::from_secs(1)).unwrap();
 
@@ -510,13 +494,9 @@ fn current_thread_submission_wakes_older_driver_when_newer_is_blocked_in_poll() 
     .recv_timeout(Duration::from_secs(1))
     .expect("the newer driver must be blocked inside its poll");
 
-  let scheduler = Arc::clone(&executor);
-  let (runnable, task) = async_task::spawn(
-    async move {
-      value_tx.send(41usize).unwrap();
-    },
-    move |runnable| scheduler.schedule(runnable),
-  );
+  let (runnable, task) = task_on(&executor, async move {
+    value_tx.send(41usize).unwrap();
+  });
   task.detach();
   executor.schedule(runnable);
 
@@ -544,18 +524,12 @@ fn current_thread_shutdown_cancels_host_queued_task() {
   }
 
   let (executor, metrics) = current_thread_executor(accept_current_thread_host_dispatch);
-  let scheduler = Arc::clone(&executor);
   let (dropped_tx, dropped_rx) = mpsc::channel();
   let signal = DropSignal(dropped_tx);
-  let (runnable, task) = async_task::spawn(
-    async move {
-      let _signal = signal;
-      futures::future::pending::<()>().await;
-    },
-    move |runnable| scheduler.schedule(runnable),
-  );
-
-  executor.schedule(runnable);
+  let task = spawn_on(&executor, async move {
+    let _signal = signal;
+    futures::future::pending::<()>().await;
+  });
   assert_eq!(metrics.queued_runnables.load(Ordering::Relaxed), 1);
   executor.begin_shutdown();
 
@@ -573,17 +547,11 @@ fn current_thread_shutdown_cancels_host_queued_task() {
 fn current_thread_new_host_republishes_the_existing_dispatch_capability() {
   reset_current_thread_recovery_host_dispatches();
   let (executor, metrics) = current_thread_executor(count_current_thread_recovery_host_dispatch);
-  let scheduler = Arc::clone(&executor);
   let completed = Arc::new(AtomicBool::new(false));
   let completed_task = Arc::clone(&completed);
-  let (runnable, task) = async_task::spawn(
-    async move {
-      completed_task.store(true, Ordering::SeqCst);
-    },
-    move |runnable| scheduler.schedule(runnable),
-  );
-
-  executor.schedule(runnable);
+  let task = spawn_on(&executor, async move {
+    completed_task.store(true, Ordering::SeqCst);
+  });
   assert_eq!(current_thread_recovery_host_dispatches(), 1);
   let lost_dispatch = current_thread_dispatch(&executor);
 
@@ -604,14 +572,9 @@ fn current_thread_new_host_republishes_the_existing_dispatch_capability() {
 
   let second_completed = Arc::new(AtomicBool::new(false));
   let second_completed_task = Arc::clone(&second_completed);
-  let second_scheduler = Arc::clone(&executor);
-  let (second_runnable, second_task) = async_task::spawn(
-    async move {
-      second_completed_task.store(true, Ordering::SeqCst);
-    },
-    move |runnable| second_scheduler.schedule(runnable),
-  );
-  executor.schedule(second_runnable);
+  let second_task = spawn_on(&executor, async move {
+    second_completed_task.store(true, Ordering::SeqCst);
+  });
   assert_eq!(
     current_thread_recovery_host_dispatches(),
     3,
@@ -627,10 +590,7 @@ fn current_thread_new_host_republishes_the_existing_dispatch_capability() {
   futures::executor::block_on(second_task);
   assert!(second_completed.load(Ordering::SeqCst));
 
-  let third_scheduler = Arc::clone(&executor);
-  let (third_runnable, third_task) =
-    async_task::spawn(async {}, move |runnable| third_scheduler.schedule(runnable));
-  executor.schedule(third_runnable);
+  let third_task = spawn_on(&executor, async {});
   assert_eq!(
     current_thread_recovery_host_dispatches(),
     4,
@@ -643,12 +603,7 @@ fn current_thread_new_host_republishes_the_existing_dispatch_capability() {
 #[test]
 fn current_thread_new_host_joins_an_existing_recovery_dispatch() {
   let (executor, metrics) = current_thread_executor(accept_current_thread_host_dispatch);
-  let scheduler = Arc::clone(&executor);
-  let (runnable, task) = async_task::spawn(async { 17usize }, move |runnable| {
-    scheduler.schedule(runnable)
-  });
-
-  executor.schedule(runnable);
+  let task = spawn_on(&executor, async { 17usize });
   let failed_dispatch = current_thread_dispatch(&executor);
   executor.cancel_host_dispatch_for_test(failed_dispatch);
   let recovery_dispatch = current_thread_dispatch(&executor);
@@ -681,9 +636,7 @@ fn current_thread_host_admission_serializes_dispatch_publication() {
     HOST_DISPATCHES.fetch_add(1, Ordering::SeqCst);
     CurrentThreadHostDispatchResult::Accepted
   });
-  let first_scheduler = Arc::clone(&executor);
-  let (first_runnable, first_task) =
-    async_task::spawn(async {}, move |runnable| first_scheduler.schedule(runnable));
+  let (first_runnable, first_task) = task_on(&executor, async {});
   first_task.detach();
   executor.schedule(first_runnable);
   let dispatch = current_thread_dispatch(&executor);
@@ -714,13 +667,9 @@ fn current_thread_host_admission_serializes_dispatch_publication() {
         publication_blocked_tx.send(()).unwrap();
       }));
     });
-    let scheduler = Arc::clone(&scheduling_executor);
-    let (runnable, task) = async_task::spawn(
-      async move {
-        second_ran_task.store(true, Ordering::SeqCst);
-      },
-      move |runnable| scheduler.schedule(runnable),
-    );
+    let (runnable, task) = task_on(&scheduling_executor, async move {
+      second_ran_task.store(true, Ordering::SeqCst);
+    });
     task.detach();
     scheduling_executor.schedule(runnable);
     scheduled_tx.send(()).unwrap();
@@ -775,15 +724,12 @@ fn current_thread_host_turn_yields_after_runnable_budget() {
     HOST_DISPATCHES.fetch_add(1, Ordering::SeqCst);
     CurrentThreadHostDispatchResult::Accepted
   });
-  let scheduler = Arc::clone(&executor);
-  let (runnable, task) = async_task::spawn(
+  let task = spawn_on(
+    &executor,
     SelfWakingFuture {
       remaining: CurrentThreadExecutor::HOST_TURN_RUNNABLE_BUDGET + 1,
     },
-    move |runnable| scheduler.schedule(runnable),
   );
-
-  executor.schedule(runnable);
   executor.drive_host_turn();
 
   assert_eq!(
@@ -816,49 +762,43 @@ fn current_thread_host_turn_yields_after_inline_blocking_releases_queued_fifo() 
   let observed = Arc::new(Mutex::new(Vec::new()));
 
   let task_executor = Arc::clone(&executor);
-  let wake_executor = Arc::clone(&executor);
   let producer_executor = Arc::clone(&executor);
   let producer_work = Arc::clone(&work);
   let producer_observed = Arc::clone(&observed);
   let outer_registration = work
     .try_register_work()
     .expect("the outer blocking job must be accepted");
-  let (runnable, task) = async_task::spawn(
-    async move {
-      let queued = task_executor
-        .schedule_blocking(
-          move || {
-            std::thread::spawn(move || {
-              (0..QUEUED_BLOCKING_JOBS)
-                .map(|index| {
-                  let registration = producer_work
-                    .try_register_work()
-                    .expect("queued blocking work must be accepted");
-                  let observed = Arc::clone(&producer_observed);
-                  producer_executor.schedule_blocking(
-                    move || {
-                      observed.lock_unpoisoned().push(index);
-                    },
-                    registration,
-                  )
-                })
-                .collect::<Vec<_>>()
-            })
-            .join()
-            .expect("the blocking producer must finish")
-          },
-          outer_registration,
-        )
-        .await
-        .expect("the inline blocking job must finish");
-      for handle in queued {
-        handle.await.expect("queued blocking work must finish");
-      }
-    },
-    move |runnable| wake_executor.schedule(runnable),
-  );
-
-  executor.schedule(runnable);
+  let task = spawn_on(&executor, async move {
+    let queued = task_executor
+      .schedule_blocking(
+        move || {
+          std::thread::spawn(move || {
+            (0..QUEUED_BLOCKING_JOBS)
+              .map(|index| {
+                let registration = producer_work
+                  .try_register_work()
+                  .expect("queued blocking work must be accepted");
+                let observed = Arc::clone(&producer_observed);
+                producer_executor.schedule_blocking(
+                  move || {
+                    observed.lock_unpoisoned().push(index);
+                  },
+                  registration,
+                )
+              })
+              .collect::<Vec<_>>()
+          })
+          .join()
+          .expect("the blocking producer must finish")
+        },
+        outer_registration,
+      )
+      .await
+      .expect("the inline blocking job must finish");
+    for handle in queued {
+      handle.await.expect("queued blocking work must finish");
+    }
+  });
   executor.drive_host_turn();
 
   let first_turn = observed.lock_unpoisoned().clone();

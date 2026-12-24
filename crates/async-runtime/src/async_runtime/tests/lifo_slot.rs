@@ -11,13 +11,9 @@ fn lifo_slot_same_worker_schedule_runs_before_older_fifo_work() {
   // Older work, pushed RAW onto the FIFO (so no drainer is spawned that
   // could race the manual `run_one` calls below).
   let old_order = Arc::clone(&order);
-  let sched = Arc::clone(&executor);
-  let (old_runnable, old_task) = async_task::spawn(
-    async move {
-      old_order.lock().unwrap().push("old");
-    },
-    move |r| sched.schedule(r),
-  );
+  let (old_runnable, old_task) = task_on(&executor, async move {
+    old_order.lock().unwrap().push("old");
+  });
   executor.metrics.runnable_scheduled(); // keep the raw push's accounting balanced
   executor.push_fifo_raw(old_runnable);
   old_task.detach();
@@ -26,14 +22,9 @@ fn lifo_slot_same_worker_schedule_runs_before_older_fifo_work() {
   // take the slot path (which never touches the FIFO nor spawns a drainer).
   let _on_pool = OnPoolWorkerGuard::enter(executor.id);
   let new_order = Arc::clone(&order);
-  let sched = Arc::clone(&executor);
-  let (new_runnable, new_task) = async_task::spawn(
-    async move {
-      new_order.lock().unwrap().push("new");
-    },
-    move |r| sched.schedule(r),
-  );
-  executor.schedule(new_runnable);
+  let new_task = spawn_on(&executor, async move {
+    new_order.lock().unwrap().push("new");
+  });
   new_task.detach();
   assert_eq!(
     executor.injector.len(),
@@ -102,14 +93,9 @@ fn lifo_slot_drain_runs_slot_before_older_fifo_work() {
       p_order.lock().unwrap().push("P");
       // Scheduled from the pool worker mid-drain: must land in the slot.
       let c_order = Arc::clone(&p_order);
-      let sched = Arc::clone(&p_exec);
-      let (c_runnable, c_task) = async_task::spawn(
-        async move {
-          c_order.lock().unwrap().push("C");
-        },
-        move |r| sched.schedule(r),
-      );
-      p_exec.schedule(c_runnable);
+      let c_task = spawn_on(&p_exec, async move {
+        c_order.lock().unwrap().push("C");
+      });
       c_task.detach();
     };
 
@@ -117,20 +103,15 @@ fn lifo_slot_drain_runs_slot_before_older_fifo_work() {
     // mirroring the `runnable_scheduled` accounting a real schedule does so
     // the queued-runnables counter stays balanced.
     let mut tasks = Vec::new();
-    let sched = Arc::clone(&executor);
-    let (p_runnable, p_task) = async_task::spawn(p_body, move |r| sched.schedule(r));
+    let (p_runnable, p_task) = task_on(&executor, p_body);
     executor.metrics.runnable_scheduled();
     executor.push_fifo_raw(p_runnable);
     tasks.push(p_task);
     for name in ["T1", "T2"] {
       let t_order = Arc::clone(&order);
-      let sched = Arc::clone(&executor);
-      let (t_runnable, t_task) = async_task::spawn(
-        async move {
-          t_order.lock().unwrap().push(name);
-        },
-        move |r| sched.schedule(r),
-      );
+      let (t_runnable, t_task) = task_on(&executor, async move {
+        t_order.lock().unwrap().push(name);
+      });
       executor.metrics.runnable_scheduled();
       executor.push_fifo_raw(t_runnable);
       tasks.push(t_task);
@@ -173,14 +154,9 @@ fn lifo_slot_displaced_occupant_falls_back_to_fifo() {
   let _on_pool = OnPoolWorkerGuard::enter(executor.id);
   for name in ["a", "b"] {
     let n_order = Arc::clone(&order);
-    let sched = Arc::clone(&executor);
-    let (runnable, task) = async_task::spawn(
-      async move {
-        n_order.lock().unwrap().push(name);
-      },
-      move |r| sched.schedule(r),
-    );
-    executor.schedule(runnable);
+    let task = spawn_on(&executor, async move {
+      n_order.lock().unwrap().push(name);
+    });
     task.detach();
   }
   assert_eq!(
@@ -224,14 +200,9 @@ fn lifo_slot_is_executor_scoped() {
   // As exec1's worker: r1 goes to the slot, tagged exec1.
   let _on_pool1 = OnPoolWorkerGuard::enter(exec1.id);
   let r1_order = Arc::clone(&order);
-  let sched = Arc::clone(&exec1);
-  let (r1, t1) = async_task::spawn(
-    async move {
-      r1_order.lock().unwrap().push("one");
-    },
-    move |r| sched.schedule(r),
-  );
-  exec1.schedule(r1);
+  let t1 = spawn_on(&exec1, async move {
+    r1_order.lock().unwrap().push("one");
+  });
   t1.detach();
   assert!(
     exec1.injector.is_empty(),
@@ -243,14 +214,9 @@ fn lifo_slot_is_executor_scoped() {
     // slot. exec2 must not displace the foreign entry; r2 goes to its FIFO.
     let _on_pool2 = OnPoolWorkerGuard::enter(exec2.id);
     let r2_order = Arc::clone(&order);
-    let sched = Arc::clone(&exec2);
-    let (r2, t2) = async_task::spawn(
-      async move {
-        r2_order.lock().unwrap().push("two");
-      },
-      move |r| sched.schedule(r),
-    );
-    exec2.schedule(r2);
+    let t2 = spawn_on(&exec2, async move {
+      r2_order.lock().unwrap().push("two");
+    });
     t2.detach();
     assert_eq!(
       exec2.injector.len(),
@@ -302,9 +268,7 @@ fn lifo_slot_flushed_on_budget_exhaustion_completes_long_chains() {
         done.send(()).unwrap();
       }
     };
-    let sched = Arc::clone(executor);
-    let (runnable, task) = async_task::spawn(body, move |r| sched.schedule(r));
-    executor.schedule(runnable);
+    let task = spawn_on(executor, body);
     task.detach();
   }
 
@@ -354,14 +318,9 @@ fn lifo_slot_flush_moves_slot_runnable_to_shared_fifo() {
 
   let _on_pool = OnPoolWorkerGuard::enter(executor.id);
   let ran_flag = Arc::clone(&ran);
-  let sched = Arc::clone(&executor);
-  let (runnable, task) = async_task::spawn(
-    async move {
-      ran_flag.store(true, Ordering::SeqCst);
-    },
-    move |r| sched.schedule(r),
-  );
-  executor.schedule(runnable);
+  let task = spawn_on(&executor, async move {
+    ran_flag.store(true, Ordering::SeqCst);
+  });
   task.detach();
   assert!(
     executor.injector.is_empty(),
@@ -401,14 +360,9 @@ fn lifo_slot_runnable_does_not_inherit_blocking_owner() {
   // only context that may use the slot because schedules issued under an
   // owner frame are diverted to the shared FIFO.
   let observed_slot = Arc::clone(&observed);
-  let sched = Arc::clone(&executor);
-  let (runnable, task) = async_task::spawn(
-    async move {
-      *observed_slot.lock().unwrap() = Some(BLOCKING_OWNER.with(std::cell::Cell::get));
-    },
-    move |r| sched.schedule(r),
-  );
-  executor.schedule(runnable);
+  let task = spawn_on(&executor, async move {
+    *observed_slot.lock().unwrap() = Some(BLOCKING_OWNER.with(std::cell::Cell::get));
+  });
   task.detach();
   assert!(
     executor.injector.is_empty(),
@@ -478,15 +432,13 @@ fn spawn_ping_pong_pair(
 ) -> Vec<Task<()>> {
   let mut tasks = Vec::new();
   for me in 0..2 {
-    let sched = Arc::clone(executor);
-    let (runnable, task) = async_task::spawn(
+    let task = spawn_on(
+      executor,
       PingPong {
         shared: Arc::clone(shared),
         me,
       },
-      move |r| sched.schedule(r),
     );
-    executor.schedule(runnable);
     tasks.push(task);
   }
   tasks
@@ -517,14 +469,9 @@ fn lifo_slot_ping_pong_does_not_starve_queued_fifo_task() {
 
     // T3: queued on the shared FIFO behind the hot pair.
     let (t3_tx, t3_rx) = mpsc::channel::<()>();
-    let sched = Arc::clone(&executor);
-    let (t3_runnable, t3_task) = async_task::spawn(
-      async move {
-        t3_tx.send(()).unwrap();
-      },
-      move |r| sched.schedule(r),
-    );
-    executor.schedule(t3_runnable);
+    let t3_task = spawn_on(&executor, async move {
+      t3_tx.send(()).unwrap();
+    });
 
     t3_rx
       .recv_timeout(Duration::from_secs(10))
@@ -631,12 +578,11 @@ fn infinite_hot_runnable_yields_to_blocking_fifo() {
 
   let executor = multi_thread_executor("blocking-fairness", 2, 1);
   let stop = Arc::new(AtomicBool::new(false));
-  let scheduler = Arc::clone(&executor);
-  let (runnable, task) = async_task::spawn(
+  let (runnable, task) = task_on(
+    &executor,
     HotFuture {
       stop: Arc::clone(&stop),
     },
-    move |r| scheduler.schedule(r),
   );
   task.detach();
   let (blocking_tx, blocking_rx) = mpsc::sync_channel(1);
@@ -683,15 +629,10 @@ fn cooperative_exit_flushes_slot_work_spawned_by_final_poll() {
     type Output = ();
     fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
       let child_tx = self.child_tx.take().expect("polled once");
-      let sched = Arc::clone(&self.executor);
-      let (runnable, task) = async_task::spawn(
-        async move {
-          child_tx.send(21).unwrap();
-        },
-        move |r| sched.schedule(r),
-      );
       // On-pool + same executor + no ambient owner: lands in the slot.
-      self.executor.schedule(runnable);
+      let task = spawn_on(&self.executor, async move {
+        child_tx.send(21).unwrap();
+      });
       task.detach();
       Poll::Ready(())
     }
@@ -745,9 +686,7 @@ fn spawn_hot_chain(
     hops.fetch_add(1, Ordering::SeqCst);
     spawn_hot_chain(&link_exec, stop, hops);
   };
-  let sched = Arc::clone(executor);
-  let (runnable, task) = async_task::spawn(body, move |r| sched.schedule(r));
-  executor.schedule(runnable);
+  let task = spawn_on(executor, body);
   task.detach();
 }
 
@@ -780,14 +719,9 @@ fn cooperative_block_on_budget_prevents_slot_chain_starving_fifo() {
     let m_body = async move {
       let (tx, rx) = oneshot::channel::<u64>();
       // Schedule F first: it takes the slot momentarily...
-      let sched_f = Arc::clone(&m_exec);
-      let (f_runnable, f_task) = async_task::spawn(
-        async move {
-          let _ = tx.send(7);
-        },
-        move |r| sched_f.schedule(r),
-      );
-      m_exec.schedule(f_runnable);
+      let f_task = spawn_on(&m_exec, async move {
+        let _ = tx.send(7);
+      });
       f_task.detach();
       // ...then the chain starter displaces it to the FIFO and keeps the
       // slot hot from here on.
@@ -803,9 +737,7 @@ fn cooperative_block_on_budget_prevents_slot_chain_starving_fifo() {
       m_exec.block_on(inner.as_mut());
       m_stop.store(true, Ordering::SeqCst);
     };
-    let sched_m = Arc::clone(&executor);
-    let (m_runnable, m_task) = async_task::spawn(m_body, move |r| sched_m.schedule(r));
-    executor.schedule(m_runnable);
+    let m_task = spawn_on(&executor, m_body);
 
     futures::executor::block_on(m_task);
     assert!(
@@ -839,10 +771,7 @@ fn cooperative_budget_forces_fifo_after_future_refills_lifo_slot() {
       if self.fifo_ran.load(Ordering::SeqCst) {
         return Poll::Ready(());
       }
-      let scheduler = Arc::clone(&self.executor);
-      let (runnable, task) =
-        async_task::spawn(async {}, move |runnable| scheduler.schedule(runnable));
-      self.executor.schedule(runnable);
+      let task = spawn_on(&self.executor, async {});
       task.detach();
       Poll::Pending
     }
@@ -857,13 +786,9 @@ fn cooperative_budget_forces_fifo_after_future_refills_lifo_slot() {
 
     let fifo_ran = Arc::new(AtomicBool::new(false));
     let fifo_flag = Arc::clone(&fifo_ran);
-    let scheduler = Arc::clone(&executor);
-    let (fifo, task) = async_task::spawn(
-      async move {
-        fifo_flag.store(true, Ordering::SeqCst);
-      },
-      move |runnable| scheduler.schedule(runnable),
-    );
+    let (fifo, task) = task_on(&executor, async move {
+      fifo_flag.store(true, Ordering::SeqCst);
+    });
     task.detach();
     executor.metrics.runnable_scheduled();
     executor.push_fifo_raw(fifo);
@@ -907,14 +832,9 @@ fn blocking_closure_spawn_is_not_stranded_in_slot() {
     let blk_exec = Arc::clone(&executor);
     let handle = executor.schedule_blocking(move || {
       let (tx, rx) = mpsc::channel::<u64>();
-      let sched = Arc::clone(&blk_exec);
-      let (runnable, task) = async_task::spawn(
-        async move {
-          tx.send(21).unwrap();
-        },
-        move |r| sched.schedule(r),
-      );
-      blk_exec.schedule(runnable);
+      let task = spawn_on(&blk_exec, async move {
+        tx.send(21).unwrap();
+      });
       task.detach();
       rx.recv_timeout(Duration::from_secs(5))
         .expect("child spawned by a blocking closure was stranded in the worker's LIFO slot")
@@ -926,14 +846,9 @@ fn blocking_closure_spawn_is_not_stranded_in_slot() {
     let (v_tx, v_rx) = mpsc::channel::<u64>();
     let v_exec = Arc::clone(&executor);
     let v_handle = executor.schedule_blocking(move || {
-      let sched = Arc::clone(&v_exec);
-      let (runnable, task) = async_task::spawn(
-        async move {
-          v_tx.send(42).unwrap();
-        },
-        move |r| sched.schedule(r),
-      );
-      v_exec.schedule(runnable);
+      let task = spawn_on(&v_exec, async move {
+        v_tx.send(42).unwrap();
+      });
       task.detach();
       1u64
     });

@@ -336,14 +336,9 @@ fn current_thread_dispatch_races_all_live_hosts_with_one_capability() {
   let (executor, _) = current_thread_executor(accept_current_thread_host_dispatch);
   let polls = Arc::new(AtomicUsize::new(0));
   let task_polls = Arc::clone(&polls);
-  let scheduler = Arc::clone(&executor);
-  let (runnable, task) = async_task::spawn(
-    async move {
-      task_polls.fetch_add(1, Ordering::SeqCst);
-    },
-    move |runnable| scheduler.schedule(runnable),
-  );
-  executor.schedule(runnable);
+  let task = spawn_on(&executor, async move {
+    task_polls.fetch_add(1, Ordering::SeqCst);
+  });
   let dispatch = current_thread_dispatch(&executor);
 
   let registry = CurrentThreadTaskDriverRegistry::default();

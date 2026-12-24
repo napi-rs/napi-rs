@@ -240,14 +240,9 @@ fn current_thread_synchronous_dispatch_failure_does_not_sweep_on_the_waker_stack
     let (tx, rx) = futures::channel::oneshot::channel::<()>();
     let shared = rx.map(|_| ()).boxed().shared();
     let shared_for_b = shared.clone();
-    let scheduler_b = Arc::clone(&executor);
-    let (runnable_b, task_b) = async_task::spawn(
-      async move {
-        shared_for_b.await;
-      },
-      move |runnable| scheduler_b.schedule(runnable),
-    );
-    executor.schedule(runnable_b);
+    let task_b = spawn_on(&executor, async move {
+      shared_for_b.await;
+    });
 
     // Service the accepted delivery the way `drive_current_thread_tasks`
     // and `acknowledge_current_thread_task_delivery` do.
@@ -397,14 +392,9 @@ fn current_thread_submission_after_waker_stack_failure_is_delivered_to_a_healthy
     let (tx, rx) = futures::channel::oneshot::channel::<()>();
     let shared = rx.map(|_| ()).boxed().shared();
     let shared_for_b = shared.clone();
-    let scheduler_b = Arc::clone(&executor);
-    let (runnable_b, task_b) = async_task::spawn(
-      async move {
-        shared_for_b.await;
-      },
-      move |runnable| scheduler_b.schedule(runnable),
-    );
-    executor.schedule(runnable_b);
+    let task_b = spawn_on(&executor, async move {
+      shared_for_b.await;
+    });
     service(0);
     assert_eq!(metrics.queued_runnables.load(Ordering::Relaxed), 0);
 
@@ -426,11 +416,7 @@ fn current_thread_submission_after_waker_stack_failure_is_delivered_to_a_healthy
     // The host is healthy again and still registered. A later submission
     // must publish a delivery on its own.
     driver.fail.store(false, Ordering::SeqCst);
-    let scheduler_later = Arc::clone(&executor);
-    let (runnable_later, task_later) = async_task::spawn(async { 42usize }, move |runnable| {
-      scheduler_later.schedule(runnable)
-    });
-    executor.schedule(runnable_later);
+    let task_later = spawn_on(&executor, async { 42usize });
     assert_eq!(
       driver.deliveries().len(),
       AFTER_WAKE + 1,
@@ -531,14 +517,9 @@ fn current_thread_waker_stack_failure_publishes_its_own_retirement_turn() {
     let (tx, rx) = futures::channel::oneshot::channel::<()>();
     let shared = rx.map(|_| ()).boxed().shared();
     let shared_for_b = shared.clone();
-    let scheduler_b = Arc::clone(&executor);
-    let (runnable_b, task_b) = async_task::spawn(
-      async move {
-        shared_for_b.await;
-      },
-      move |runnable| scheduler_b.schedule(runnable),
-    );
-    executor.schedule(runnable_b);
+    let task_b = spawn_on(&executor, async move {
+      shared_for_b.await;
+    });
     service(0);
     assert_eq!(
       metrics.queued_runnables.load(Ordering::Relaxed),
@@ -678,14 +659,9 @@ fn current_thread_nested_retirement_failure_keeps_its_continuation() {
     let (tx, rx) = futures::channel::oneshot::channel::<()>();
     let shared = rx.map(|_| ()).boxed().shared();
     let shared_for_b = shared.clone();
-    let scheduler_b = Arc::clone(&executor);
-    let (runnable_b, task_b) = async_task::spawn(
-      async move {
-        shared_for_b.await;
-      },
-      move |runnable| scheduler_b.schedule(runnable),
-    );
-    executor.schedule(runnable_b);
+    let task_b = spawn_on(&executor, async move {
+      shared_for_b.await;
+    });
     service(0);
     assert_eq!(
       metrics.queued_runnables.load(Ordering::Relaxed),
@@ -697,10 +673,7 @@ fn current_thread_nested_retirement_failure_keeps_its_continuation() {
     // publication. The executor is reopened by then, so C lands in
     // `queue.runnables`; the publication already owns `dispatch_pending`, so
     // C's own drain request coalesces and adds no delivery of its own.
-    let scheduler_c = Arc::clone(&executor);
-    let (runnable_c, task_c) = async_task::spawn(async {}, move |runnable| {
-      scheduler_c.schedule(runnable);
-    });
+    let (runnable_c, task_c) = task_on(&executor, async {});
     let (gate_tx, gate_rx) = mpsc::channel::<Runnable>();
     let (queued_tx, queued_rx) = mpsc::channel::<()>();
     let producer_executor = Arc::clone(&executor);
@@ -911,10 +884,7 @@ fn current_thread_rejected_work_retirement_is_bounded_under_a_sustained_producer
     let producer = std::thread::spawn(move || {
       let mut submissions = 0usize;
       while queue_one_rx.recv().is_ok() {
-        let scheduler = Arc::clone(&producer_executor);
-        let (runnable, task) = async_task::spawn(std::future::pending::<()>(), move |runnable| {
-          scheduler.schedule(runnable);
-        });
+        let (runnable, task) = task_on(&producer_executor, std::future::pending::<()>());
         task.detach();
         producer_executor.schedule(runnable);
         submissions += 1;
@@ -1120,10 +1090,7 @@ fn current_thread_final_retirement_offer_outlives_a_producer_that_spends_the_bud
     let producer = std::thread::spawn(move || {
       let mut submissions = 0usize;
       while queue_one_rx.recv().is_ok() {
-        let scheduler = Arc::clone(&producer_executor);
-        let (runnable, task) = async_task::spawn(std::future::pending::<()>(), move |runnable| {
-          scheduler.schedule(runnable);
-        });
+        let (runnable, task) = task_on(&producer_executor, std::future::pending::<()>());
         task.detach();
         producer_executor.schedule(runnable);
         submissions += 1;

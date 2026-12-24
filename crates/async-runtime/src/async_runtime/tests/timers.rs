@@ -232,15 +232,10 @@ fn pending_timer_does_not_reduce_single_worker_scheduler_capacity() {
     let sleep_exec = Arc::clone(&executor);
     let sleep_done = Arc::new(AtomicBool::new(false));
     let sleep_flag = Arc::clone(&sleep_done);
-    let sched = Arc::clone(&executor);
-    let (sleep_runnable, sleep_task) = async_task::spawn(
-      async move {
-        heap_sleep(&sleep_exec, Instant::now() + Duration::from_secs(60)).await;
-        sleep_flag.store(true, Ordering::SeqCst);
-      },
-      move |r| sched.schedule(r),
-    );
-    executor.schedule(sleep_runnable);
+    let sleep_task = spawn_on(&executor, async move {
+      heap_sleep(&sleep_exec, Instant::now() + Duration::from_secs(60)).await;
+      sleep_flag.store(true, Ordering::SeqCst);
+    });
     wait_until("the timekeeper parked on the 60s deadline", || {
       executor
         .timers
@@ -256,14 +251,9 @@ fn pending_timer_does_not_reduce_single_worker_scheduler_capacity() {
     let mut tasks = Vec::new();
     for _ in 0..32 {
       let counter = Arc::clone(&counter);
-      let sched = Arc::clone(&executor);
-      let (runnable, task) = async_task::spawn(
-        async move {
-          counter.fetch_add(1, Ordering::SeqCst);
-        },
-        move |r| sched.schedule(r),
-      );
-      executor.schedule(runnable);
+      let task = spawn_on(&executor, async move {
+        counter.fetch_add(1, Ordering::SeqCst);
+      });
       tasks.push(task);
     }
     for task in tasks {
@@ -585,15 +575,10 @@ fn nested_block_on_services_timer_wake_while_other_worker_is_blocked() {
 
   let timer_exec = Arc::clone(&executor);
   let (timer_tx, timer_rx) = mpsc::channel();
-  let timer_scheduler = Arc::clone(&executor);
-  let (timer_runnable, timer_task) = async_task::spawn(
-    async move {
-      heap_sleep(&timer_exec, Instant::now() + Duration::from_millis(150)).await;
-      timer_tx.send(()).unwrap();
-    },
-    move |runnable| timer_scheduler.schedule(runnable),
-  );
-  executor.schedule(timer_runnable);
+  let timer_task = spawn_on(&executor, async move {
+    heap_sleep(&timer_exec, Instant::now() + Duration::from_millis(150)).await;
+    timer_tx.send(()).unwrap();
+  });
   wait_until(
     "the dedicated timekeeper parked before nested block_on",
     || {
@@ -609,21 +594,16 @@ fn nested_block_on_services_timer_wake_while_other_worker_is_blocked() {
 
   let (entered_tx, entered_rx) = mpsc::channel();
   let nested_exec = Arc::clone(&executor);
-  let nested_scheduler = Arc::clone(&executor);
-  let (nested_runnable, nested_task) = async_task::spawn(
-    async move {
-      let mut pending = Box::pin(PendingEntered(Some(entered_tx)));
-      let outcome = nested_exec.block_on(pending.as_mut());
-      drop(pending);
-      assert_eq!(
-        outcome,
-        BlockOnOutcome::Stopped,
-        "shutdown must stop the raw nested block_on driver"
-      );
-    },
-    move |runnable| nested_scheduler.schedule(runnable),
-  );
-  executor.schedule(nested_runnable);
+  let nested_task = spawn_on(&executor, async move {
+    let mut pending = Box::pin(PendingEntered(Some(entered_tx)));
+    let outcome = nested_exec.block_on(pending.as_mut());
+    drop(pending);
+    assert_eq!(
+      outcome,
+      BlockOnOutcome::Stopped,
+      "shutdown must stop the raw nested block_on driver"
+    );
+  });
   entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
 
   let (blocking_started_tx, blocking_started_rx) = mpsc::channel();
@@ -663,15 +643,10 @@ fn multi_thread_rearming_to_earlier_deadline_rewakes_timekeeper() {
     let long_exec = Arc::clone(&executor);
     let long_done = Arc::new(AtomicBool::new(false));
     let long_flag = Arc::clone(&long_done);
-    let sched = Arc::clone(&executor);
-    let (long_runnable, long_task) = async_task::spawn(
-      async move {
-        heap_sleep(&long_exec, Instant::now() + Duration::from_secs(60)).await;
-        long_flag.store(true, Ordering::SeqCst);
-      },
-      move |r| sched.schedule(r),
-    );
-    executor.schedule(long_runnable);
+    let long_task = spawn_on(&executor, async move {
+      heap_sleep(&long_exec, Instant::now() + Duration::from_secs(60)).await;
+      long_flag.store(true, Ordering::SeqCst);
+    });
     wait_until("the timekeeper parked on the 60s sentinel", || {
       executor
         .timers
@@ -1025,9 +1000,7 @@ fn multi_thread_pending_timer_longer_than_park_deadline_does_not_panic() {
       task_exec.block_on(inner.as_mut());
       assert!(started.elapsed() >= Duration::from_millis(250));
     };
-    let sched = Arc::clone(&executor);
-    let (runnable, task) = async_task::spawn(body, move |r| sched.schedule(r));
-    executor.schedule(runnable);
+    let task = spawn_on(&executor, body);
 
     // A spurious BlockOnDeadlock panic would unwind the task body (swallowed
     // by run_runnable's catch_unwind), so the task would never complete and

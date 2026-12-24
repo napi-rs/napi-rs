@@ -220,12 +220,8 @@ fn current_thread_hot_runnable_yields_to_exact_blocking_dependency() {
     });
     let _owner = executor.enter_blocking_owner(owner, false);
 
-    let scheduler = Arc::clone(&executor);
     let hot_stop = Arc::clone(&runner_stop);
-    let (runnable, hot_task) = async_task::spawn(HotFuture { stop: hot_stop }, move |runnable| {
-      scheduler.schedule(runnable);
-    });
-    executor.schedule(runnable);
+    let hot_task = spawn_on(&executor, HotFuture { stop: hot_stop });
     ready_tx.send(()).unwrap();
 
     let mut value = None;
@@ -1065,31 +1061,25 @@ fn current_thread_queues_concurrent_blocking_admission() {
   let concurrent_work = Arc::clone(&work);
   let concurrent_executor = Arc::clone(&executor);
   let task_executor = Arc::clone(&executor);
-  let wake_executor = Arc::clone(&executor);
-  let (runnable, task) = async_task::spawn(
-    async move {
-      let concurrent = task_executor
-        .schedule_blocking(
-          move || {
-            std::thread::spawn(move || {
-              let registration = concurrent_work
-                .try_register_work()
-                .expect("the concurrent blocking job must be accepted");
-              concurrent_executor.schedule_blocking(|| 7usize, registration)
-            })
-            .join()
-            .expect("the concurrent submitter thread must finish")
-          },
-          owner_registration,
-        )
-        .await
-        .expect("the lane owner's blocking job must finish");
-      let _ = outcome_tx.send(concurrent.await);
-    },
-    move |runnable| wake_executor.schedule(runnable),
-  );
-
-  executor.schedule(runnable);
+  let task = spawn_on(&executor, async move {
+    let concurrent = task_executor
+      .schedule_blocking(
+        move || {
+          std::thread::spawn(move || {
+            let registration = concurrent_work
+              .try_register_work()
+              .expect("the concurrent blocking job must be accepted");
+            concurrent_executor.schedule_blocking(|| 7usize, registration)
+          })
+          .join()
+          .expect("the concurrent submitter thread must finish")
+        },
+        owner_registration,
+      )
+      .await
+      .expect("the lane owner's blocking job must finish");
+    let _ = outcome_tx.send(concurrent.await);
+  });
   let mut turns = 0usize;
   let outcome = loop {
     executor.drive_host_turn();

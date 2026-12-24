@@ -5,11 +5,7 @@ fn current_thread_cancelled_host_dispatch_recovers_without_a_later_wake() {
   reset_current_thread_recovery_host_dispatches();
   let (executor, metrics) = current_thread_executor(count_current_thread_recovery_host_dispatch);
 
-  let scheduler = Arc::clone(&executor);
-  let (runnable, task) = async_task::spawn(async { 1usize }, move |runnable| {
-    scheduler.schedule(runnable)
-  });
-  executor.schedule(runnable);
+  let task = spawn_on(&executor, async { 1usize });
   assert_eq!(current_thread_recovery_host_dispatches(), 1);
   let failed_dispatch = current_thread_dispatch(&executor);
 
@@ -109,22 +105,14 @@ fn current_thread_failed_dispatch_cancellation_does_not_drop_rejected_runnable_i
     let (executor, metrics) = current_thread_executor(accept_current_thread_host_dispatch);
 
     // Task A: its JoinHandle is shared, exactly like a watcher close handle.
-    let scheduler_a = Arc::clone(&executor);
-    let (runnable_a, task_a) = async_task::spawn(std::future::pending::<()>(), move |runnable| {
-      scheduler_a.schedule(runnable)
-    });
+    let (runnable_a, task_a) = task_on(&executor, std::future::pending::<()>());
     let shared = async move { task_a.fallible().await }.boxed().shared();
     let shared_for_b = shared.clone();
 
     // Task B: awaits a clone of that Shared and parks after one poll.
-    let scheduler_b = Arc::clone(&executor);
-    let (runnable_b, task_b) = async_task::spawn(
-      async move {
-        shared_for_b.await;
-      },
-      move |runnable| scheduler_b.schedule(runnable),
-    );
-    executor.schedule(runnable_b);
+    let task_b = spawn_on(&executor, async move {
+      shared_for_b.await;
+    });
     executor.drive_host_turn();
     assert_eq!(
       metrics.queued_runnables.load(Ordering::Relaxed),
@@ -186,14 +174,13 @@ fn current_thread_shutdown_does_not_drop_in_flight_rejected_runnable_inline() {
       .work
       .try_register_async()
       .expect("the backend must accept work");
-    let scheduler_a = Arc::clone(&executor);
-    let (runnable_a, task_a) = async_task::spawn(
+    let (runnable_a, task_a) = task_on(
+      &executor,
       RegisteredTaskFuture::new(
         Abortable::new(std::future::pending::<()>(), abort_a),
         guard_a,
         generation,
       ),
-      move |runnable| scheduler_a.schedule(runnable),
     );
     let shared = async move { task_a.fallible().await.is_some() }
       .boxed()
@@ -506,11 +493,7 @@ fn current_thread_unavailable_recovery_dispatch_cancels_original_work() {
       },
     );
 
-  let scheduler = Arc::clone(&executor);
-  let (runnable, task) = async_task::spawn(std::future::pending::<()>(), move |runnable| {
-    scheduler.schedule(runnable)
-  });
-  executor.schedule(runnable);
+  let task = spawn_on(&executor, std::future::pending::<()>());
   let failed_dispatch = current_thread_dispatch(&executor);
 
   executor.cancel_host_dispatch_for_test(failed_dispatch);

@@ -332,9 +332,7 @@ fn multi_thread_cooperative_park_deadline_resets_on_executor_progress() {
       td_exec.block_on(inner.as_mut());
       td_flag.store(true, Ordering::SeqCst);
     };
-    let sched = Arc::clone(&executor);
-    let (td_runnable, td_task) = async_task::spawn(td_body, move |r| sched.schedule(r));
-    executor.schedule(td_runnable);
+    let td_task = spawn_on(&executor, td_body);
     wait_until("the sole driver parked", || {
       executor.parked_drivers.count.load(Ordering::SeqCst) == 1
     });
