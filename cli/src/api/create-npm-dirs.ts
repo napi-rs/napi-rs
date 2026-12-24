@@ -16,6 +16,7 @@ import {
 } from '../def/create-npm-dirs.js'
 import { lstatIfExists } from '../utils/fs.js'
 import {
+  asRecord,
   commitFileSystemTransaction,
   createWasmModuleTypeDef,
   emscriptenEnvironmentSupportsBrowser,
@@ -27,6 +28,8 @@ import {
   resolvePackageReconciliationPaths,
   restrictWasiNodeEngine,
   serializeJson,
+  targetPackageReadme,
+  WASI_BUFFER_DEPENDENCY,
   wasiLoaderSuffix,
   wasiPackageCpu,
   wasiTargetHasThreads,
@@ -42,17 +45,14 @@ import {
   resolveRuntimePackageVersion,
   WASM_RUNTIME_PACKAGE_NAME,
 } from './create-npm-dirs/runtime-versions.js'
-import { asJsonRecord, debug } from './create-npm-dirs/shared.js'
+import { debug } from './create-npm-dirs/shared.js'
 
 export {
-  type PackageMeta,
   type ResolvedRuntimePackage,
   formatWasmRuntimeDependencyVersion,
 } from './create-npm-dirs/runtime-versions.js'
 
 const require = createRequire(import.meta.url)
-
-const directBufferDependency = '^6.0.3'
 
 const MANAGED_WASI_PACKAGE_TARGETS = new Map([
   ['wasm32-wasi', 'wasm32-wasip1-threads'],
@@ -202,7 +202,7 @@ async function inspectOwnedWasiPackage(
 
   let manifest: Record<string, unknown> | undefined
   try {
-    manifest = asJsonRecord(JSON.parse(await readFile(manifestPath, 'utf8')))
+    manifest = asRecord(JSON.parse(await readFile(manifestPath, 'utf8')))
   } catch {
     return
   }
@@ -313,7 +313,7 @@ async function collectStaleWasiPackageRemovals(
     if (
       entriesByName.get('README.md')?.isFile() &&
       (await readFile(readmePath, 'utf8')) ===
-        readme(owner.packageName, owner.target)
+        targetPackageReadme(owner.packageName, owner.target)
     ) {
       removals.push(readmePath)
     }
@@ -572,7 +572,7 @@ async function createNpmDirsUnlocked(
           : {}),
         ...(wasm?.browser?.buffer === true &&
         (wasm.browser.fs !== true || !wasiTargetHasThreads(target))
-          ? { buffer: directBufferDependency }
+          ? { buffer: WASI_BUFFER_DEPENDENCY }
           : {}),
       }
     }
@@ -596,7 +596,7 @@ async function createNpmDirsUnlocked(
     }
     const targetReadme = join(targetDir, 'README.md')
     pendingWrites.push({
-      content: readme(packageName, target),
+      content: targetPackageReadme(packageName, target),
       destination: targetReadme,
     })
 
@@ -637,11 +637,4 @@ export async function createNpmDirs(userOptions: CreateNpmDirsOptions) {
   return withFileSystemReconciliation(resolvedPaths.boundary, () =>
     createNpmDirsUnlocked(options, resolvedPaths),
   )
-}
-
-function readme(packageName: string, target: Target) {
-  return `# \`${packageName}-${target.platformArchABI}\`
-
-This is the **${target.triple}** binary for \`${packageName}\`
-`
 }

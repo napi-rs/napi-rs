@@ -1,11 +1,11 @@
-import type {
-  CommonPackageJsonFields,
-  RootPublisher,
+import {
+  asRecord,
+  type CommonPackageJsonFields,
+  type RootPublisher,
 } from '../../utils/index.js'
 
 import { normalizePackageTarget } from './legacy-exports.js'
 import { rootPublisherRewritesRootExports } from './root-publisher.js'
-import { asRecord } from './shared.js'
 
 const THREADLESS_WASI_ROOT_SUBPATHS = new Set([
   './workerd',

@@ -7,6 +7,7 @@ import { isNil, omitBy, pick } from 'es-toolkit'
 
 import { applyDefaultRenameOptions, type RenameOptions } from '../def/rename.js'
 import {
+  asRecord,
   readConfig,
   readFileAsync,
   resolvePackageReconciliationPaths,
@@ -17,11 +18,7 @@ import {
   withPackageFileSystemReconciliation,
 } from '../utils/index.js'
 
-import {
-  asJsonRecord,
-  createJsonRecord,
-  defineJsonProperty,
-} from './rename/json.js'
+import { createJsonRecord, defineJsonProperty } from './rename/json.js'
 import {
   collectManagedFileRenames,
   createManagedWasiFiles,
@@ -155,7 +152,7 @@ async function renameProjectUnlocked(
   const packageJsonMode = fileMode(packageJsonPath, 'package.json')
   const packageJsonContent = await readFileAsync(packageJsonPath, 'utf8')
   const parsedPackageJson = JSON.parse(packageJsonContent)
-  const packageJsonData = asJsonRecord(parsedPackageJson)
+  const packageJsonData = asRecord(parsedPackageJson)
   if (!packageJsonData) {
     throw new Error(
       `package.json must contain a JSON object: ${packageJsonPath}`,
@@ -200,12 +197,12 @@ async function renameProjectUnlocked(
     defineJsonProperty(packageJsonData, key, value)
   }
   if (options.binaryName !== undefined || options.packageName !== undefined) {
-    const napi = asJsonRecord(packageJsonData.napi) ?? createJsonRecord()
+    const napi = asRecord(packageJsonData.napi) ?? createJsonRecord()
     updateNapiConfigRecord(napi, options)
     defineJsonProperty(packageJsonData, 'napi', napi)
   }
   if (options.repository) {
-    const repository = asJsonRecord(packageJsonData.repository)
+    const repository = asRecord(packageJsonData.repository)
     if (repository) {
       defineJsonProperty(repository, 'url', options.repository)
     } else {
@@ -229,7 +226,7 @@ async function renameProjectUnlocked(
   if (configPath) {
     const configMode = fileMode(configPath, 'NAPI config')
     const configContent = await readFileAsync(configPath, 'utf8')
-    const configData = asJsonRecord(JSON.parse(configContent))
+    const configData = asRecord(JSON.parse(configContent))
     if (!configData) {
       throw new Error(`NAPI config must contain a JSON object: ${configPath}`)
     }
@@ -310,7 +307,7 @@ async function renameProjectUnlocked(
           'Managed package manifest',
         )
         const content = await readFileAsync(targetPackageJsonPath, 'utf8')
-        const manifest = asJsonRecord(JSON.parse(content))
+        const manifest = asRecord(JSON.parse(content))
         if (!manifest) {
           throw new Error(
             `Managed package manifest must contain a JSON object: ${targetPackageJsonPath}`,

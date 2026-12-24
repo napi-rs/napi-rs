@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, relative, resolve, sep } from 'node:path'
 
 import {
+  asRecord,
   managedPackagePathIsWithin as pathIsWithin,
   readFileAsync,
   mkdirAsync,
@@ -17,10 +18,9 @@ import {
   serializeJson,
 } from '../../utils/index.js'
 
-import {
-  asRecord,
-  type ReleasePackageManifest,
-  type ReleasePackageMaterializationPlan,
+import type {
+  ReleasePackageManifest,
+  ReleasePackageMaterializationPlan,
 } from './shared.js'
 import { removePreparedSnapshot } from './temporary-tree.js'
 

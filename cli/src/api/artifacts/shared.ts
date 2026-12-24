@@ -1,10 +1,10 @@
 import { stat } from 'node:fs/promises'
-import { isAbsolute, relative, resolve, sep } from 'node:path'
 
 import {
   canonicalizeManagedPackagePath,
   debugFactory,
   managedPackagePathIsWithin,
+  resolveArtifactRelativePath,
 } from '../../utils/index.js'
 
 export const debug = debugFactory('artifacts')
@@ -25,29 +25,6 @@ export async function regularFileExists(path: string) {
   } catch {
     return false
   }
-}
-
-export function resolveArtifactRelativePath(
-  root: string,
-  entry: string,
-  description: string,
-) {
-  if (!entry || isAbsolute(entry)) {
-    throw new Error(
-      `${description} must be a non-empty relative path: ${entry}`,
-    )
-  }
-  const absolute = resolve(root, entry)
-  const relativePath = relative(root, absolute)
-  if (
-    relativePath === '' ||
-    relativePath === '..' ||
-    relativePath.startsWith(`..${sep}`) ||
-    isAbsolute(relativePath)
-  ) {
-    throw new Error(`${description} escapes its output directory: ${entry}`)
-  }
-  return { absolute, relative: relativePath }
 }
 
 // Root entry names come from `package.json#main` or WASI loader metadata and

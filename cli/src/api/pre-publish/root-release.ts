@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 
 import {
+  asRecord,
   readFileAsync,
   commitFileSystemTransaction,
   mkdirAsync,
@@ -20,7 +21,7 @@ import {
 
 import { readNpmPackFiles, validateRootFacadePacklist } from './npm-pack.js'
 import { collectRootPackagePathReferences } from './package-references.js'
-import { asRecord, type ReleasePackageMaterializationPlan } from './shared.js'
+import type { ReleasePackageMaterializationPlan } from './shared.js'
 import {
   copyOwnedTemporaryPath,
   removeOwnedTemporaryTree,

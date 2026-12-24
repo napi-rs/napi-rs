@@ -5,6 +5,7 @@ import {
   isWasmTarget,
   readFileAsync,
   readWasiArtifactMetadata,
+  resolveArtifactRelativePath,
   type Target,
   wasiLoaderSuffix,
   wasiTargetHasThreads,
@@ -16,7 +17,6 @@ import {
   addPendingWrite,
   type PendingWrite,
   regularFileExists,
-  resolveArtifactRelativePath,
   resolvePackageRootEntry,
   type WasiArtifactSource,
 } from './shared.js'

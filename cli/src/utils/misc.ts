@@ -1,6 +1,9 @@
+import { isAbsolute, relative, resolve } from 'node:path'
+
 import pkgJson from '../../package.json' with { type: 'json' }
 import { fileExists, readFileAsync, writeFileAsync } from './fs.js'
 import { debug } from './log.js'
+import { managedPackagePathIsWithin } from './reconciliation/paths.js'
 import { serializeJson } from './serialize.js'
 
 export {
@@ -59,6 +62,11 @@ function isPlainObject(value: unknown): value is Record<string, any> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
 
+/** `value` when it is a JSON object, otherwise `undefined`. */
+export function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return isPlainObject(value) ? value : undefined
+}
+
 function mergePackageJson(
   old: Record<string, any>,
   partial: Record<string, any>,
@@ -87,6 +95,25 @@ export async function updatePackageJson(
   }
   const old = JSON.parse(await readFileAsync(path, 'utf8'))
   await writeFileAsync(path, serializeJson(mergePackageJson(old, partial)))
+}
+
+/** Resolve `entry` inside `root` and reject an entry that leaves it. */
+export function resolveArtifactRelativePath(
+  root: string,
+  entry: string,
+  description: string,
+) {
+  if (!entry || isAbsolute(entry)) {
+    throw new Error(
+      `${description} must be a non-empty relative path: ${entry}`,
+    )
+  }
+  const absolute = resolve(root, entry)
+  const relativePath = relative(root, absolute)
+  if (relativePath === '' || !managedPackagePathIsWithin(root, absolute)) {
+    throw new Error(`${description} escapes its output directory: ${entry}`)
+  }
+  return { absolute, relative: relativePath }
 }
 
 export const CLI_VERSION = pkgJson.version

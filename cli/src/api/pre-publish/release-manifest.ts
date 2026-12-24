@@ -4,18 +4,18 @@ import { isDeepStrictEqual } from 'node:util'
 import { Range } from 'semver'
 
 import {
+  asRecord,
   emscriptenPackageLayout,
+  WASI_BUFFER_DEPENDENCY,
   wasiLoaderSuffix,
   wasiTargetHasThreads,
   type Target,
 } from '../../utils/index.js'
 
 import { wasiRuntimeDependencies } from './runtime-imports.js'
-import { asRecord, type ReleasePackageManifest } from './shared.js'
+import type { ReleasePackageManifest } from './shared.js'
 
 const require = createRequire(import.meta.url)
-
-const directBufferDependency = '^6.0.3'
 
 export function validateExpectedReleasePackageManifest(
   packageJson: ReleasePackageManifest,
@@ -302,9 +302,9 @@ function validateWasiReleasePackageManifest(
       dependencies,
       'buffer',
     )
-    if (bufferVersion !== directBufferDependency) {
+    if (bufferVersion !== WASI_BUFFER_DEPENDENCY) {
       throw new Error(
-        `Release package ${packageJson.name} must declare buffer ${directBufferDependency}; found ${bufferVersion}`,
+        `Release package ${packageJson.name} must declare buffer ${WASI_BUFFER_DEPENDENCY}; found ${bufferVersion}`,
       )
     }
   } else if (dependencies.buffer !== undefined) {

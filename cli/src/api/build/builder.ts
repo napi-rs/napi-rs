@@ -29,6 +29,7 @@ import {
   readFileAsync,
   rebaseDeclarationSpecifiers,
   removeNodeStreamWebTypeImports,
+  resolveArtifactRelativePath,
   checkSelfsign,
   signFileAtomic,
   type Target,
@@ -93,7 +94,6 @@ import {
   collectFilesRecursively,
   commonPathAncestor,
   createArtifactDestinationName,
-  resolveManagedOutputPath,
 } from './output-paths.js'
 import {
   finalizeCachedTypeDefFolder,
@@ -635,7 +635,8 @@ export class Builder {
     }
     for (const entry of managedRootEntries) {
       stalePaths.add(
-        resolveManagedOutputPath(this.outputDir, entry, 'WASI root entry'),
+        resolveArtifactRelativePath(this.outputDir, entry, 'WASI root entry')
+          .absolute,
       )
     }
     if (this.target.platform === 'emscripten') {

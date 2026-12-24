@@ -2,10 +2,9 @@ import { execSync } from 'node:child_process'
 import { existsSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 
-import type { RootPublisher } from '../../utils/index.js'
+import { asRecord, type RootPublisher } from '../../utils/index.js'
 
 import { rootPublisherHint } from './root-publisher.js'
-import { asRecord } from './shared.js'
 
 interface PackagePath {
   path: string

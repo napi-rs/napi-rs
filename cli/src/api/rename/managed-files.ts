@@ -3,6 +3,7 @@ import {
   parseWasiArtifactMetadata,
   readFileAsync,
   type Target,
+  targetPackageReadme,
   wasiLoaderSuffix,
   wasiTargetHasThreads,
 } from '../../utils/index.js'
@@ -263,13 +264,6 @@ export async function prepareManagedTextWrite(
   }
 }
 
-function managedPackageReadme(packageName: string, target: Target) {
-  return `# \`${packageName}-${target.platformArchABI}\`
-
-This is the **${target.triple}** binary for \`${packageName}\`
-`
-}
-
 export async function prepareManagedPackageReadme(
   plan: RenameTransactionPlan,
   directory: string,
@@ -287,8 +281,8 @@ export async function prepareManagedPackageReadme(
   }
   const mode = fileMode(path, 'Managed package README')
   const content = await readFileAsync(path, 'utf8')
-  if (content === managedPackageReadme(oldPackageName, target)) {
-    plan.addWrite(path, managedPackageReadme(newPackageName, target), mode)
+  if (content === targetPackageReadme(oldPackageName, target)) {
+    plan.addWrite(path, targetPackageReadme(newPackageName, target), mode)
   }
 }
 

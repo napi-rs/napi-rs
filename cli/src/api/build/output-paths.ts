@@ -1,5 +1,5 @@
 import { existsSync, statSync } from 'node:fs'
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 
 import {
   managedPackagePathIsWithin,
@@ -22,30 +22,6 @@ export function createArtifactDestinationName(
     destinationName += `.${target.platformArchABI}`
   }
   return `${destinationName}.${sourceName.endsWith('.wasm') ? 'wasm' : 'node'}`
-}
-
-export function resolveManagedOutputPath(
-  outputDir: string,
-  entry: string,
-  description: string,
-) {
-  if (!entry || isAbsolute(entry)) {
-    throw new Error(
-      `${description} must be a non-empty relative path: ${entry}`,
-    )
-  }
-  const outputRoot = resolve(outputDir)
-  const path = resolve(outputRoot, entry)
-  const relativePath = relative(outputRoot, path)
-  if (
-    relativePath === '' ||
-    relativePath === '..' ||
-    relativePath.startsWith(`..${sep}`) ||
-    isAbsolute(relativePath)
-  ) {
-    throw new Error(`${description} escapes its output directory: ${entry}`)
-  }
-  return path
 }
 
 export function assertWritableOutputDestination(path: string) {

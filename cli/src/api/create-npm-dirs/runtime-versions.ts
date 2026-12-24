@@ -4,9 +4,11 @@ import { dirname, join, resolve } from 'node:path'
 
 import { prerelease, satisfies } from 'semver'
 
-import { asJsonRecord, debug } from './shared.js'
+import { asRecord } from '../../utils/index.js'
 
-export interface PackageMeta {
+import { debug } from './shared.js'
+
+interface PackageMeta {
   'dist-tags': { [index: string]: string }
 }
 
@@ -73,9 +75,7 @@ async function readLocalPackageManifest(
   expectedPackageName: string,
 ): Promise<LocalPackageManifest | undefined> {
   try {
-    const manifest = asJsonRecord(
-      JSON.parse(await readFile(manifestPath, 'utf8')),
-    )
+    const manifest = asRecord(JSON.parse(await readFile(manifestPath, 'utf8')))
     if (
       manifest &&
       manifest.name === expectedPackageName &&
@@ -87,7 +87,7 @@ async function readLocalPackageManifest(
           resolve(manifestPath),
         ),
         version: manifest.version.trim(),
-        peerDependencies: asJsonRecord(manifest.peerDependencies),
+        peerDependencies: asRecord(manifest.peerDependencies),
       }
     }
   } catch {

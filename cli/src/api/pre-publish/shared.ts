@@ -22,12 +22,6 @@ export interface PreparedPrePublish {
   workspaceRoot?: string
 }
 
-export function asRecord(value: unknown): Record<string, unknown> | undefined {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined
-}
-
 export interface ReleasePackageValidationOptions {
   pkgDir: string
   rootDir: string

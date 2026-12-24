@@ -229,6 +229,9 @@ export function wasiPackageCpu(
     : ['wasm32']
 }
 
+/** The `buffer` range of a WASI package whose loaders import `buffer`. */
+export const WASI_BUFFER_DEPENDENCY = '^6.0.3'
+
 function readTextFileOrNull(path: string): string | null {
   try {
     return readFileSync(path, 'utf8')
@@ -566,6 +569,17 @@ export function emscriptenPackageLayout(
       './package.json': './package.json',
     },
   }
+}
+
+/**
+ * The README `create-npm-dirs` writes for a target package. `create-npm-dirs`
+ * and `rename` compare a README with this text to tell whether they own it.
+ */
+export function targetPackageReadme(packageName: string, target: Target) {
+  return `# \`${packageName}-${target.platformArchABI}\`
+
+This is the **${target.triple}** binary for \`${packageName}\`
+`
 }
 
 export function targetToEnvVar(target: string): string {

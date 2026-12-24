@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 
 import {
+  asRecord,
   createWasmModuleTypeDef,
   copyFileAtomic,
   writeFileAtomic,
@@ -15,7 +16,6 @@ import {
   createLegacyDeepImportExports,
   createLegacyRootExport,
 } from './legacy-exports.js'
-import { asRecord } from './shared.js'
 
 const WASI_ROOT_FACADE_MARKER_PREFIX = '// napi-rs-wasi-root-facade:'
 
