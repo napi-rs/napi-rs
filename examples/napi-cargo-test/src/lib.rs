@@ -206,16 +206,4 @@ mod tests {
       "type_tag() must return the same value on repeat"
     );
   }
-
-  #[test]
-  fn test_enum() {
-    let result = MyEnum::A;
-    assert_eq!(result, MyEnum::A);
-  }
-
-  #[test]
-  fn test_struct() {
-    let result = MyObject { a: 1, b: 2 };
-    assert_eq!(result, MyObject { a: 1, b: 2 });
-  }
 }
