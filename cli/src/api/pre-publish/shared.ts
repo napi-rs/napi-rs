@@ -24,6 +24,7 @@ export interface PreparedPrePublish {
   packageName: string
   packageVersion: string
   releasePackages: PreparedReleasePackage[]
+  snapshotRoot?: string
   workspaceRoot?: string
 }
 

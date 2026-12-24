@@ -48,6 +48,7 @@ import {
   type PreparedPrePublish,
   type ReleasePackageMaterializationPlan,
   type ReleasePackageValidationOptions,
+  type ResolvedPrePublishOptions,
 } from './pre-publish/shared.js'
 import { removePreparedSnapshot } from './pre-publish/temporary-tree.js'
 import {
@@ -75,12 +76,9 @@ export {
   commitPrePublishFileSystemTransaction,
 } from './pre-publish/root-release.js'
 
-export async function prePublish(userOptions: PrePublishOptions) {
-  debug('Receive pre-publish options:')
-  debug('  %O', userOptions)
-
-  const options = applyDefaultPrePublishOptions(userOptions)
-
+async function preparePrePublish(
+  options: ResolvedPrePublishOptions,
+): Promise<PreparedPrePublish> {
   const resolvedPaths = resolvePackageReconciliationPaths(
     options.cwd,
     options.packageJsonPath,
@@ -92,230 +90,222 @@ export async function prePublish(userOptions: PrePublishOptions) {
     packageRoot: rootDir,
   } = resolvedPaths
   const npmDir = resolvedPaths.managedPaths[0]
-  let preparedSnapshotRoot: string | undefined
-  let prepared: PreparedPrePublish
+  let snapshotRoot: string | undefined
   try {
-    prepared = await withFileSystemReconciliation(
-      reconciliationRoot,
-      async () => {
-        const {
-          packageJson,
-          targets,
+    return await withFileSystemReconciliation(reconciliationRoot, async () => {
+      const {
+        packageJson,
+        targets,
+        packageName,
+        binaryName,
+        npmClient,
+        rootPublisher: configuredRootPublisher,
+        wasm,
+      } = await readNapiConfig(
+        packageJsonPath,
+        options.configPath
+          ? resolve(options.cwd, options.configPath)
+          : undefined,
+      )
+      const rootPublisher = resolveRootPublisher(
+        options.rootPublisher,
+        configuredRootPublisher,
+      )
+      const threadlessWasiTarget = targets.find(
+        (target) => target.platform === 'wasi' && !wasiTargetHasThreads(target),
+      )
+
+      let preparedWorkspaceRoot: string | undefined
+      if (!options.dryRun) {
+        snapshotRoot = await mkdtemp(
+          join(tmpdir(), 'napi-rs-pre-publish-stage-'),
+        )
+        preparedWorkspaceRoot = join(snapshotRoot, 'workspace')
+      }
+      const releasePackagePlans: ReleasePackageMaterializationPlan[] = []
+      for (const target of targets) {
+        const pkgDir = join(npmDir, target.platformArchABI)
+        const validationOptions: ReleasePackageValidationOptions = {
+          pkgDir,
+          rootDir,
           packageName,
           binaryName,
-          npmClient,
-          rootPublisher: configuredRootPublisher,
-          wasm,
-        } = await readNapiConfig(
-          packageJsonPath,
-          options.configPath
-            ? resolve(options.cwd, options.configPath)
-            : undefined,
-        )
-        const rootPublisher = resolveRootPublisher(
-          options.rootPublisher,
-          configuredRootPublisher,
-        )
-        const threadlessWasiTarget = targets.find(
-          (target) =>
-            target.platform === 'wasi' && !wasiTargetHasThreads(target),
-        )
-
-        let preparedWorkspaceRoot: string | undefined
-        if (!options.dryRun) {
-          preparedSnapshotRoot = await mkdtemp(
-            join(tmpdir(), 'napi-rs-pre-publish-stage-'),
-          )
-          preparedWorkspaceRoot = join(preparedSnapshotRoot, 'workspace')
-        }
-        const releasePackagePlans: ReleasePackageMaterializationPlan[] = []
-        for (const target of targets) {
-          const pkgDir = join(npmDir, target.platformArchABI)
-          const validationOptions: ReleasePackageValidationOptions = {
-            pkgDir,
-            rootDir,
-            packageName,
-            binaryName,
-            target,
-            requireDirectBufferDependency:
-              wasm?.browser?.buffer === true &&
-              (wasm.browser.fs !== true || !wasiTargetHasThreads(target)),
-            emscriptenSupportsBrowser: emscriptenEnvironmentSupportsBrowser(
-              wasm?.emscripten?.environment,
-            ),
-          }
-          releasePackagePlans.push(
-            preparedWorkspaceRoot
-              ? await stageReleasePackage(
-                  preparedWorkspaceRoot,
-                  reconciliationRoot,
-                  packageJson.version,
-                  target.platform === 'emscripten'
-                    ? undefined
-                    : wasiPackageCpu(targets, wasm),
-                  validationOptions,
-                )
-              : await validateReleasePackage(validationOptions),
-          )
-        }
-        const rootFacadeReconciliation = reconcileThreadlessWasiRootFacade(
-          packageJson,
-          rootDir,
-          npmDir,
-          packageName,
-        )
-        let reconciledPackageJson = rootFacadeReconciliation.packageJson
-        let rootFacade: ThreadlessWasiRootFacade | undefined
-        if (threadlessWasiTarget) {
-          rootFacade = planThreadlessWasiRootFacade({
-            packageJsonPath,
-            packageJson: reconciledPackageJson,
-            packageName,
-            binaryName,
-            target: threadlessWasiTarget,
-            npmDir,
-            managedGeneratedFiles: rootFacadeReconciliation.staleGeneratedFiles,
-          })
-          const stagedThreadlessPackage = releasePackagePlans.find(
-            (plan) =>
-              plan.target.platformArchABI ===
-              threadlessWasiTarget.platformArchABI,
-          )?.stagedPkgDir
-          if (stagedThreadlessPackage) {
-            const stagedWasmSourcePath = join(
-              stagedThreadlessPackage,
-              `${binaryName}.${threadlessWasiTarget.platformArchABI}.wasm`,
-            )
-            rootFacade = {
-              ...rootFacade,
-              marker: createThreadlessWasiRootFacadeMarker(
-                `${packageName}-${threadlessWasiTarget.platformArchABI}`,
-                readFileSync(stagedWasmSourcePath),
-              ),
-              wasmSourcePath: stagedWasmSourcePath,
-            }
-          }
-          reconciledPackageJson = applyThreadlessWasiRootFacade(
-            reconciledPackageJson,
-            rootFacade,
-          )
-        }
-        const managedPackageNames = new Set([packageName])
-        for (const flavorPackage of rootFacadeReconciliation.managedFlavorPackages) {
-          for (const suffix of MANAGED_OPTIONAL_DEPENDENCY_SUFFIXES) {
-            const ending = `-${suffix}`
-            if (flavorPackage.endsWith(ending)) {
-              managedPackageNames.add(flavorPackage.slice(0, -ending.length))
-            }
-          }
-        }
-        const optionalDependencies = resolveRootOptionalDependencies({
-          existing: packageJson.optionalDependencies,
-          managedPackageNames,
-          packageName,
-          targets,
-          version: packageJson.version,
-          wasm,
-        })
-        const nodeEngine = onlyWasmTargets(targets)
-          ? restrictWasiNodeEngine(
-              packageJson.engines?.node ?? MINIMUM_WASI_NODE_VERSION,
-            )
-          : undefined
-        const rootReleasePlan: RootReleaseMaterializationPlan = {
-          packageJson: reconciledPackageJson,
-          optionalDependencies,
-          nodeEngine,
-          facade: rootFacade,
-          staleGeneratedFiles: rootFacadeReconciliation.staleGeneratedFiles,
-          rootPublisher,
-        }
-        if (preparedWorkspaceRoot) {
-          const stagedTransactionRoot = join(
-            preparedSnapshotRoot!,
-            'transaction-root',
-          )
-          const stagedRootDir = publicationContextPath(
-            preparedWorkspaceRoot,
-            reconciliationRoot,
-            rootDir,
-          )
-          await stageRootReleasePlan(
-            packageJsonPath,
-            rootDir,
-            stagedRootDir,
-            rootReleasePlan,
-          )
-          await mkdirAsync(stagedTransactionRoot, { recursive: true })
-          const stagedRootManifestPath = join(
-            stagedTransactionRoot,
-            'package.json',
-          )
-          await copyFile(
-            join(stagedRootDir, 'package.json'),
-            stagedRootManifestPath,
-            constants.COPYFILE_FICLONE,
-          )
-          if (releasePackagePlans.length > 0) {
-            await stagePublicationContext(
-              reconciliationRoot,
-              preparedWorkspaceRoot,
-              rootDir,
-              releasePackagePlans,
-            )
-            await registerPublicationWorkspaces(
-              reconciliationRoot,
-              preparedWorkspaceRoot,
-              releasePackagePlans.map(({ pkgDir }) => pkgDir),
-            )
-          }
-          await commitPrePublishFileSystemTransaction({
-            packageJsonPath,
-            transactionRoot: reconciliationRoot,
-            releasePackagePlans,
-            rootDir,
-            rootReleasePlan,
-            stagedRootManifestPath,
-            stagedRootDir,
-          })
-        } else if (rootFacade) {
-          await validateRootReleasePlan(
-            packageJsonPath,
-            rootDir,
-            rootReleasePlan,
-          )
-        }
-
-        return {
-          npmClient,
-          packageName,
-          packageVersion: packageJson.version,
-          releasePackages: releasePackagePlans.map((plan) =>
-            prepareReleasePackage(plan, binaryName),
+          target,
+          requireDirectBufferDependency:
+            wasm?.browser?.buffer === true &&
+            (wasm.browser.fs !== true || !wasiTargetHasThreads(target)),
+          emscriptenSupportsBrowser: emscriptenEnvironmentSupportsBrowser(
+            wasm?.emscripten?.environment,
           ),
-          workspaceRoot: preparedWorkspaceRoot,
         }
-      },
-    )
-  } catch (error) {
-    if (preparedSnapshotRoot) {
-      await removePreparedSnapshot(
-        preparedSnapshotRoot,
-        'preparation',
-        true,
-        error,
+        releasePackagePlans.push(
+          preparedWorkspaceRoot
+            ? await stageReleasePackage(
+                preparedWorkspaceRoot,
+                reconciliationRoot,
+                packageJson.version,
+                target.platform === 'emscripten'
+                  ? undefined
+                  : wasiPackageCpu(targets, wasm),
+                validationOptions,
+              )
+            : await validateReleasePackage(validationOptions),
+        )
+      }
+      const rootFacadeReconciliation = reconcileThreadlessWasiRootFacade(
+        packageJson,
+        rootDir,
+        npmDir,
+        packageName,
       )
+      let reconciledPackageJson = rootFacadeReconciliation.packageJson
+      let rootFacade: ThreadlessWasiRootFacade | undefined
+      if (threadlessWasiTarget) {
+        rootFacade = planThreadlessWasiRootFacade({
+          packageJsonPath,
+          packageJson: reconciledPackageJson,
+          packageName,
+          binaryName,
+          target: threadlessWasiTarget,
+          npmDir,
+          managedGeneratedFiles: rootFacadeReconciliation.staleGeneratedFiles,
+        })
+        const stagedThreadlessPackage = releasePackagePlans.find(
+          (plan) =>
+            plan.target.platformArchABI ===
+            threadlessWasiTarget.platformArchABI,
+        )?.stagedPkgDir
+        if (stagedThreadlessPackage) {
+          const stagedWasmSourcePath = join(
+            stagedThreadlessPackage,
+            `${binaryName}.${threadlessWasiTarget.platformArchABI}.wasm`,
+          )
+          rootFacade = {
+            ...rootFacade,
+            marker: createThreadlessWasiRootFacadeMarker(
+              `${packageName}-${threadlessWasiTarget.platformArchABI}`,
+              readFileSync(stagedWasmSourcePath),
+            ),
+            wasmSourcePath: stagedWasmSourcePath,
+          }
+        }
+        reconciledPackageJson = applyThreadlessWasiRootFacade(
+          reconciledPackageJson,
+          rootFacade,
+        )
+      }
+      const managedPackageNames = new Set([packageName])
+      for (const flavorPackage of rootFacadeReconciliation.managedFlavorPackages) {
+        for (const suffix of MANAGED_OPTIONAL_DEPENDENCY_SUFFIXES) {
+          const ending = `-${suffix}`
+          if (flavorPackage.endsWith(ending)) {
+            managedPackageNames.add(flavorPackage.slice(0, -ending.length))
+          }
+        }
+      }
+      const optionalDependencies = resolveRootOptionalDependencies({
+        existing: packageJson.optionalDependencies,
+        managedPackageNames,
+        packageName,
+        targets,
+        version: packageJson.version,
+        wasm,
+      })
+      const nodeEngine = onlyWasmTargets(targets)
+        ? restrictWasiNodeEngine(
+            packageJson.engines?.node ?? MINIMUM_WASI_NODE_VERSION,
+          )
+        : undefined
+      const rootReleasePlan: RootReleaseMaterializationPlan = {
+        packageJson: reconciledPackageJson,
+        optionalDependencies,
+        nodeEngine,
+        facade: rootFacade,
+        staleGeneratedFiles: rootFacadeReconciliation.staleGeneratedFiles,
+        rootPublisher,
+      }
+      if (preparedWorkspaceRoot) {
+        const stagedTransactionRoot = join(snapshotRoot!, 'transaction-root')
+        const stagedRootDir = publicationContextPath(
+          preparedWorkspaceRoot,
+          reconciliationRoot,
+          rootDir,
+        )
+        await stageRootReleasePlan(
+          packageJsonPath,
+          rootDir,
+          stagedRootDir,
+          rootReleasePlan,
+        )
+        await mkdirAsync(stagedTransactionRoot, { recursive: true })
+        const stagedRootManifestPath = join(
+          stagedTransactionRoot,
+          'package.json',
+        )
+        await copyFile(
+          join(stagedRootDir, 'package.json'),
+          stagedRootManifestPath,
+          constants.COPYFILE_FICLONE,
+        )
+        if (releasePackagePlans.length > 0) {
+          await stagePublicationContext(
+            reconciliationRoot,
+            preparedWorkspaceRoot,
+            rootDir,
+            releasePackagePlans,
+          )
+          await registerPublicationWorkspaces(
+            reconciliationRoot,
+            preparedWorkspaceRoot,
+            releasePackagePlans.map(({ pkgDir }) => pkgDir),
+          )
+        }
+        await commitPrePublishFileSystemTransaction({
+          packageJsonPath,
+          transactionRoot: reconciliationRoot,
+          releasePackagePlans,
+          rootDir,
+          rootReleasePlan,
+          stagedRootManifestPath,
+          stagedRootDir,
+        })
+      } else if (rootFacade) {
+        await validateRootReleasePlan(packageJsonPath, rootDir, rootReleasePlan)
+      }
+
+      return {
+        npmClient,
+        packageName,
+        packageVersion: packageJson.version,
+        releasePackages: releasePackagePlans.map((plan) =>
+          prepareReleasePackage(plan, binaryName),
+        ),
+        snapshotRoot,
+        workspaceRoot: preparedWorkspaceRoot,
+      }
+    })
+  } catch (error) {
+    if (snapshotRoot) {
+      await removePreparedSnapshot(snapshotRoot, 'preparation', true, error)
     }
     throw error
   }
+}
+
+export async function prePublish(userOptions: PrePublishOptions) {
+  debug('Receive pre-publish options:')
+  debug('  %O', userOptions)
+
+  const options = applyDefaultPrePublishOptions(userOptions)
 
   const {
     npmClient,
     packageName,
     packageVersion,
     releasePackages,
+    snapshotRoot,
     workspaceRoot,
-  } = prepared
+  } = await preparePrePublish(options)
 
   let publicationFailed = false
   let publicationError: unknown
@@ -439,9 +429,9 @@ export async function prePublish(userOptions: PrePublishOptions) {
     publicationFailed = true
     publicationError = error
   }
-  if (preparedSnapshotRoot) {
+  if (snapshotRoot) {
     await removePreparedSnapshot(
-      preparedSnapshotRoot,
+      snapshotRoot,
       'publication',
       publicationFailed,
       publicationError,
