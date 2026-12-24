@@ -117,7 +117,7 @@ impl AbandonReason {
 pub(super) struct DeferredData<Data: ToNapiValue, Resolver: FnOnce(Env) -> Result<Data>> {
   pub(super) outcome: Outcome<Resolver>,
   pub(super) target: SettleTarget,
-  /// `None` when the promise's slot keeps the trace reference (see [`JsDeferred::trace`]).
+  /// `None` when the promise's slot keeps the trace reference (see [`DeferredInner::trace`]).
   #[cfg(feature = "deferred_trace")]
   pub(super) trace: Option<DeferredTrace>,
   pub(super) tsfn: sys::napi_threadsafe_function,
@@ -161,14 +161,6 @@ pub(super) extern "C" fn napi_resolve_deferred<
   settle_deferred::<Data, Resolver>(env, *deferred_data);
 }
 
-/// Settles the promise this deferred owns, releasing the threadsafe function's thread count on
-/// the way.
-///
-/// Reached two ways, doing the same thing both times: dispatched out of the threadsafe-function
-/// queue by the host (`napi_resolve_deferred`), or called straight from `call_tsfn` on wasm when
-/// the environment cleanup barrier is running on the owning thread and the queue would not be
-/// dispatched in time. It must therefore assume nothing about which one it is: `env` is a live
-/// environment on the owning thread in both.
 /// Whether `err` is an env's refusal to run JavaScript, not an exception: the status of a
 /// refused call (`napi_pending_exception`, or `napi_cannot_run_js` for a Node-API 10 module,
 /// which has no [`Status`](crate::Status) of its own) with no exception pending.
@@ -181,6 +173,14 @@ fn refused_by_env(env: sys::napi_env, err: &Error) -> bool {
     && !pending
 }
 
+/// Settles the promise this deferred owns, releasing the threadsafe function's thread count on
+/// the way.
+///
+/// Reached two ways, doing the same thing both times: dispatched out of the threadsafe-function
+/// queue by the host (`napi_resolve_deferred`), or called straight from `call_tsfn` on wasm when
+/// the environment cleanup barrier is running on the owning thread and the queue would not be
+/// dispatched in time. It must therefore assume nothing about which one it is: `env` is a live
+/// environment on the owning thread in both.
 pub(super) fn settle_deferred<Data: ToNapiValue, Resolver: FnOnce(Env) -> Result<Data>>(
   env: sys::napi_env,
   deferred_data: DeferredData<Data, Resolver>,

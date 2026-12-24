@@ -163,9 +163,8 @@ macro_rules! impl_object_methods {
         }
         // `napi_throw` refuses to run while the environment is tearing down
         // (Worker exit): `napi_pending_exception` for module API < 10,
-        // `napi_cannot_run_js` for API >= 10. Neither is deliverable — the
-        // statuses are tolerated here and asserted against only in debug, where
-        // this used to throw twice and panic on the first call's status.
+        // `napi_cannot_run_js` for API >= 10. Neither is deliverable, so both
+        // are tolerated here, and only debug builds assert on any other status.
         #[cfg(debug_assertions)]
         let throw_status = unsafe { sys::napi_throw(env, js_error) };
         #[cfg(not(debug_assertions))]
@@ -205,10 +204,9 @@ macro_rules! impl_object_methods {
         }
         // Nothing to reuse — the error was built in Rust, or is being converted
         // off the thread that captured it. Synthesize through `into_value`,
-        // which uses `$kind`, deliberately NOT `ToNapiValue for Error`: that
-        // delegation lost the subclass, so a `JsTypeError` with no retained
-        // value came back as a plain `Error` (its fallback is
-        // `JsError::into_value`).
+        // which uses `$kind`, deliberately NOT `ToNapiValue for Error`: its
+        // fallback is `JsError::into_value`, so a `JsTypeError` with no retained
+        // value would come back as a plain `Error`.
         Ok(unsafe { val.into_value(env) })
       }
     }

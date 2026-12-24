@@ -9,8 +9,8 @@ use crate::raw::{exception_pending, take_pending_exception};
 use crate::sys;
 
 /// The deferred of a promise settled at completion ([`SettleMode::Deferred`]). Dropping it
-/// settles nothing: a deferred nobody settled stays with the env, as before #3689. Deferred mode
-/// is only picked where that env dies with its process or realm.
+/// settles nothing: a deferred nobody settled stays with the env. Deferred mode is only picked
+/// where that env dies with its process or realm.
 pub(in crate::async_work) struct DeferredSettler {
   pub(super) env: sys::napi_env,
   /// `None` once a settling call ran: Node frees the deferred inside that call.
@@ -74,8 +74,7 @@ impl DeferredSettler {
 /// that does nothing: the engine reads `then` without a getter and queues a job that calls it,
 /// which never calls the resolving functions. The promise stays pending (its awaiters never
 /// resume or throw) and nothing holds it any more. No user code runs and no exception is
-/// reported. When the env refuses (an exception pending, or teardown), nothing is freed, as
-/// before.
+/// reported. When the env refuses (an exception pending, or teardown), nothing is freed.
 #[cfg(all(feature = "napi4", not(target_family = "wasm")))]
 pub(crate) fn release_deferred_pending(env: sys::napi_env, deferred: sys::napi_deferred) {
   // Never touch an exception that is not ours.
@@ -98,7 +97,7 @@ pub(crate) fn release_deferred_pending(env: sys::napi_env, deferred: sys::napi_d
     && define_own_data_property(env, thenable, c"then", then) == sys::Status::napi_ok;
   if made {
     // Exactly once, status ignored: the call frees the deferred even when it fails, and a refused
-    // call frees nothing (as before).
+    // call frees nothing.
     unsafe { sys::napi_resolve_deferred(env, deferred, thenable) };
   }
   // None was pending above: any exception now is from these calls.

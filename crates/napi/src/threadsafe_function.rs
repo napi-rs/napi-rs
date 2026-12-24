@@ -833,26 +833,21 @@ fn call_js_cb_raw(
           status = sys::Status::napi_ok;
 
           // JavaScript can throw *anything*, so capture the exception the same
-          // way a promise rejection is captured. The previous code did two things
-          // that broke on a non-`Error`:
+          // way a promise rejection is captured. `from_unknown_without_coercion`:
           //
-          // * `napi_create_reference` rejects every non-object below Node-API 10
-          //   — and a module without `node_api_module_get_api_version_v1` is
-          //   version 8 — so `throw 'oops'` lost the thrown value outright.
-          // * building `reason` from `napi_coerce_to_string` plus a `[[Get]]` of
-          //   `stack` runs `toString`/`Symbol.toPrimitive` and V8's lazy stack
-          //   formatter while the error is unwinding, and *throws* on a symbol,
-          //   leaving that second exception pending in an env Node has already
-          //   been told is clean.
+          // * retains the value behind a private holder object, because
+          //   `napi_create_reference` rejects every non-object below Node-API 10
+          //   (a module without `node_api_module_get_api_version_v1` is version 8);
+          // * reads `reason`/`cause` as data properties only, because
+          //   `napi_coerce_to_string` and a `[[Get]]` run user code while the
+          //   error is unwinding. One that throws (coercing a symbol does) would
+          //   leave a second exception pending in an env Node has already been
+          //   told is clean.
           //
-          // `from_unknown_without_coercion` does neither: the value is retained
-          // behind a private holder object every type can be referenced through,
-          // and `reason`/`cause` are read as data properties only.
-          //
-          // The cost is that `reason` no longer carries the stack trace: `stack`
-          // is an own *accessor* on every V8 error, so there is no way to read it
-          // without running a getter. JavaScript is unaffected — it now receives
-          // the original exception object, stack and all.
+          // The cost is that `reason` carries no stack trace: `stack` is an own
+          // *accessor* on every V8 error, so there is no way to read it without
+          // running a getter. JavaScript receives the original exception object,
+          // stack and all.
           //
           // `call_js_cb_raw` runs on the env's JS thread, so the `ErrorRef` inside
           // captures the owning env, its thread and its custom-GC handle; the

@@ -325,9 +325,9 @@ fn execute_erased_future(
       }
       // Both spawns under ONE read guard: `shutdown_async_runtime` takes the runtime under the
       // write lock, so once `inner` is accepted the watcher spawn cannot fail. With two guards a
-      // shutdown on another thread could slip between them: the watcher spawn panicked,
-      // JavaScript got an exception instead of the promise, and `inner`, dropped later on a
-      // worker, rejected the promise no one held (an unhandled rejection).
+      // shutdown on another thread could slip between them: the watcher spawn would panic,
+      // JavaScript would get an exception instead of the promise, and `inner`, dropped later on a
+      // worker, would reject the promise no one holds (an unhandled rejection).
       let guard = RT.read().ok();
       let rt = guard
         .as_ref()
@@ -370,11 +370,10 @@ fn execute_erased_future(
       ))
     ))]
     {
-      // Plain single-threaded wasm targets have no background Tokio worker threads, so the old
-      // `std::thread::spawn(|| block_on(inner))` fallback would trap. Instead drop the future
-      // without running it and reject the deferred with a friendly diagnostic. A registered
-      // custom `AsyncRuntime` backend (`async-runtime` builds) is selected above and returns
-      // before reaching here.
+      // Plain single-threaded wasm targets have no background Tokio worker threads, and
+      // `std::thread::spawn(|| block_on(inner))` would trap. So drop the future without running
+      // it and reject the deferred with a friendly diagnostic. A registered custom `AsyncRuntime`
+      // backend (`async-runtime` builds) is selected above and returns before reaching here.
       drop(inner);
       #[cfg(target_os = "emscripten")]
       let message = "Built-in Tokio async tasks on wasm32-unknown-emscripten require the experimental hosted Tokio LocalEventLoop (needs a Tokio with tokio-rs/tokio#8479, plus --cfg=tokio_unstable --cfg=napi_unstable_emscripten_tokio), or enable async-runtime and register a custom AsyncRuntime backend.";

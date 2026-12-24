@@ -11,12 +11,12 @@
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum SettleMode {
   /// `napi_create_promise`, then `napi_resolve_deferred` / `napi_reject_deferred` when the task
-  /// completes. The cheap way, as before #3689. Chosen only where the env dies with its process
-  /// (the main env of Node and Bun) or with its realm (wasm). Some hosts are not told apart: an
-  /// embedder that links `libnode.so` and creates and frees several envs on the default loop
-  /// gets this mode too, and leaks one deferred per task in flight at each teardown, as before.
-  /// So does a host that is not Bun but fakes `process.versions.bun` before the env's first
-  /// task, on its main OS thread.
+  /// completes. The cheap way. Chosen only where the env dies with its process (the main env of
+  /// Node and Bun) or with its realm (wasm). Some hosts are not told apart: an embedder that
+  /// links `libnode.so` and creates and frees several envs on the default loop gets this mode
+  /// too, and leaks one deferred per task in flight at each teardown. So does a host that is
+  /// not Bun but fakes `process.versions.bun` before the env's first task, on its main OS
+  /// thread.
   Deferred,
   /// The deferred is settled at once with a thenable (see `promise.rs`). Costs more main-thread
   /// CPU per task, but a task still in flight when the env is torn down leaks nothing.
@@ -58,8 +58,8 @@ impl SettleMode {
 ///    default loop: the main env of Node. Workers give `Thenable`.
 ///
 /// A faked `process.versions` can only move an env to the other mode: `Thenable` costs CPU,
-/// `Deferred` leaks one 16 B deferred per task in flight at teardown, as before #3689. It can
-/// never crash the process or settle a promise wrongly.
+/// `Deferred` leaks one 16 B deferred per task in flight at teardown. It can never crash
+/// the process or settle a promise wrongly.
 #[cfg(not(feature = "noop"))]
 pub(crate) fn detect(env: crate::sys::napi_env) -> SettleMode {
   #[cfg(target_family = "wasm")]
@@ -336,7 +336,7 @@ mod host {
 
     use super::{GetUvEventLoop, UvDefaultLoop};
 
-    /// Windows: always, as before. Node, Electron and Bun all have a real libuv there, so the
+    /// Windows: always. Node, Electron and Bun all have a real libuv there, so the
     /// call cannot abort, and Deno does not export `uv_default_loop`.
     pub(super) fn may_call_default_loop() -> bool {
       true

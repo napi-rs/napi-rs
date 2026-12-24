@@ -44,20 +44,19 @@ impl DeferredTrace {
     // Reject with the exact value the error retained. JavaScript may reject with
     // *anything*, and a value that reached Rust has to come back as itself — not
     // as a synthetic `Error` built around whatever message could be scraped off
-    // it. Probing the retained value for a `message` used to decide this, which
-    // both replaced every non-`Error` rejection and, for `null`/`undefined`, left
-    // the `napi_has_named_property` type error pending so the promise never
-    // settled at all. Only an error carrying no retained value — created in Rust,
-    // or converted off the owning thread — falls back to the trace object. The
-    // shared `napi_ref` is released when `err` drops at the end of the call.
+    // it. Do not probe the value either: a probe of `null` or `undefined` leaves a
+    // type error pending, and the promise would never settle. Only an error
+    // carrying no retained value — created in Rust, or converted off the owning
+    // thread — falls back to the trace object. The shared `napi_ref` is released
+    // when `err` drops at the end of the call.
     let err_value = (|| -> Result<sys::napi_value> {
       if let Some(err_raw_value) = unsafe { err.referenced_value(raw_env) } {
         return Ok(err_raw_value);
       }
       // Own data properties, never an assignment. An assignment of `code` runs a setter that
-      // JavaScript put on `Error.prototype` or `Object.prototype`, and one that throws left the
-      // rejection unbuilt: the promise stayed pending for ever, and the exception was reported
-      // as uncaught. `message` keeps the attributes `napi_create_error` gave it (not
+      // JavaScript put on `Error.prototype` or `Object.prototype`, and one that throws would leave
+      // the rejection unbuilt: the promise pending for ever, and the exception reported as
+      // uncaught. `message` keeps the attributes `napi_create_error` gave it (not
       // enumerable); `code` gets the attributes an assignment gave it.
       let message = env.create_string(&err.reason)?;
       let code = env.create_string_from_std(format!("{}", err.status))?;
@@ -81,9 +80,8 @@ impl DeferredTrace {
       )?;
       Ok(raw)
     })();
-    // Delete the trace reference unconditionally. `self` is consumed here and
-    // `DeferredTrace` has no `Drop`, so an early `?` out of the fallback above
-    // used to be the last chance to release it — and leaked it instead.
+    // Delete the trace reference unconditionally, also when the fallback above
+    // failed: `self` is consumed here and `DeferredTrace` has no `Drop`.
     let delete_status = unsafe { sys::napi_delete_reference(raw_env, self.0) };
     // A failure building the rejection value is the more informative one, so it
     // wins over a failure to delete the reference.

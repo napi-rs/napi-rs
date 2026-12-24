@@ -232,7 +232,7 @@ impl DeferredDisposeBatch {
   pub(crate) fn finish(self) {
     if let Some((env, Some(exc))) = self.first_env {
       // The exception that was pending before the batch wins over the
-      // finalizers' errors, as it did when it was left in place.
+      // finalizers' errors.
       unsafe { sys::napi_throw(env, exc) };
       return;
     }
@@ -429,7 +429,7 @@ pub(crate) unsafe extern "C" fn raw_finalize_unchecked<T: ObjectFinalize>(
     // `REFERENCE_MAP` (a `WeakReference<T>` sees it as dead), its `object_ref` is
     // deleted, and the map's `finalize_callbacks` `Arc` is dropped, so a
     // `Reference<T>` that outlives the env (in a thread local) finds itself the
-    // last owner and makes no Node-API call, as before the deferral existed.
+    // last owner and makes no Node-API call.
     if let Some(ref_val) = ref_val {
       delete_class_object_ref(env, ref_val);
     }

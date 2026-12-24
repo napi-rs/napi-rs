@@ -661,13 +661,12 @@ impl Clone for DeferredInner {
 /// function is released. Unreleased, it is ref'd and keeps the event loop alive for ever, and
 /// Node >= 24.13.1 / 25.4 / 26 leaks it at env teardown.
 ///
-/// The settle-time callback is dropped here, on this thread, without running, as before the
-/// abandon existed, and before the item is queued: a rejection handler must not find the borrows
-/// it releases still held. It is taken only while the slot still holds the threadsafe function
-/// (no settle was queued, and none can be: this is the last clone), and dropped with the lock
-/// released. Between that check and the take the env teardown hook may run: it takes the
-/// threadsafe function, and the task cancel it runs may take the callback first (one take wins,
-/// under the callback's lock).
+/// The settle-time callback is dropped here, on this thread, without running, and before the item
+/// is queued: a rejection handler must not find the borrows it releases still held. It is taken
+/// only while the slot still holds the threadsafe function (no settle was queued, and none can be:
+/// this is the last clone), and dropped with the lock released. Between that check and the take the
+/// env teardown hook may run: it takes the threadsafe function, and the task cancel it runs may
+/// take the callback first (one take wins, under the callback's lock).
 ///
 /// Nothing user-owned goes into the item (a rejection carries a tag, its error is built on the
 /// JavaScript thread): no host promises to deliver an item queued after its env stopped running.
@@ -716,8 +715,8 @@ impl Drop for DeferredInner {
       .take();
     // A capture whose `Drop` panics must not skip the abandon below: the threadsafe function would
     // stay ref'd for ever. Its panic is caught here and resumed when this guard drops, after the
-    // abandon, as when the callback dropped with the field. Declared before `pending`, so it drops
-    // after the unlock (the lock is not poisoned), on every return below.
+    // abandon. Declared before `pending`, so it drops after the unlock (the lock is not poisoned),
+    // on every return below.
     struct ResumeUnwind(Option<Box<dyn std::any::Any + Send>>);
     impl Drop for ResumeUnwind {
       fn drop(&mut self) {

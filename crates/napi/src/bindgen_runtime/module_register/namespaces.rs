@@ -125,7 +125,7 @@ impl Namespaces {
         let full_name = format!("{path}.{}", strip_nul(member));
         // A member must not replace a property of a function, such as a class static or
         // `prototype` (TypeScript rejects it too, TS2300). A repeat of a member replaces the
-        // earlier one, as it always did.
+        // earlier one.
         if is_function && !members[..i].iter().any(|(earlier, _)| *earlier == member) {
           let member_key = unsafe { property_key(env, strip_nul(member)) }?;
           if unsafe { has_own(env, object, member_key, &full_name) }? {

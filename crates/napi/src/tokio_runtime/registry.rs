@@ -27,7 +27,7 @@ pub(super) struct AsyncRuntimeRegistry {
   /// check, window check, and publication in [`Self::try_register`]; the backend read and
   /// freeze in [`Self::commit_selection`] and [`Self::activate`]; every
   /// [`RegistryState::phase`] transition) runs under this single lock, so the transitions are
-  /// linearized: a freeze can no longer slip between registration's checks and its
+  /// linearized: a freeze cannot slip between registration's checks and its
   /// publication, and a commit cannot interleave with a late registration.
   /// Backend hooks (`start`/`spawn`/`shutdown`) are never called while the lock is held.
   state: Mutex<RegistryState>,

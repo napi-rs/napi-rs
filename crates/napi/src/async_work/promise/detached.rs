@@ -22,12 +22,11 @@ pub(crate) struct DetachedPromise {
 }
 
 /// The promise of a `JsDeferred` made in `env`, in thenable mode: `Ok(None)` when the caller
-/// must use `napi_create_promise` as before, that is on wasm, in deferred mode, without a
+/// must use `napi_create_promise`, that is on wasm, in deferred mode, without a
 /// registration record (no sweep would free the slot), or when the wrapper cannot be used for
 /// this one promise (see [`create_wrapped`] and the module docs).
 ///
-/// The first call in an env may pick its settle mode (see the module docs): until now only an
-/// `AsyncTask` did that.
+/// The first call in an env may pick its settle mode (see the module docs).
 pub(crate) fn create_detached(
   env: sys::napi_env,
 ) -> Result<Option<(sys::napi_value, DetachedPromise)>> {

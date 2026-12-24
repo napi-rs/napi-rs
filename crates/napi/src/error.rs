@@ -411,11 +411,8 @@ impl<S: AsRef<str> + Clone> Error<S> {
 /// Outlined helper for `#[napi(object)]` deserialization: decorate a field-getter
 /// error with its `Struct.field` location.
 ///
-/// The `#[napi]` derive used to inline this `format!` into every generated
-/// `FromNapiValue` impl, once per field — hundreds of identical copies in a large
-/// addon. Keeping it non-generic and out-of-line collapses all of them to a single
-/// shared function on the (cold) error path. The produced message is byte-for-byte
-/// identical to the previous inline version.
+/// Non-generic and out-of-line for code size: generated `FromNapiValue` impls call
+/// it once per field, on the (cold) error path.
 #[cold]
 #[inline(never)]
 #[doc(hidden)]
@@ -426,7 +423,7 @@ pub fn decorate_field_error(mut err: Error, struct_name: &str, field: &str) -> E
 
 /// Outlined helper for `#[napi(object)]` deserialization: build the error returned
 /// when a required field is missing. Non-generic and out-of-line for the same
-/// code-size reason as [`decorate_field_error`]; the message is unchanged.
+/// code-size reason as [`decorate_field_error`].
 #[cold]
 #[inline(never)]
 #[doc(hidden)]

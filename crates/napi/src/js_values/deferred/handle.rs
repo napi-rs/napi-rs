@@ -50,9 +50,9 @@ pub(super) struct DeferredHandle {
   /// (see [`CancelOnTeardown`]). Set once, on the JavaScript thread, right after the deferred
   /// is made, so before the hook can run.
   ///
-  /// In `AssertUnwindSafe` so `JsDeferred` stays `UnwindSafe` and `RefUnwindSafe`, as it was
-  /// before this field: the task (`TaskSlot`) holds `UnsafeCell`s. Only the env teardown hook
-  /// reads the slot; no `catch_unwind` caller can see a half-updated task through it.
+  /// In `AssertUnwindSafe` so `JsDeferred` stays `UnwindSafe` and `RefUnwindSafe`: the task
+  /// (`TaskSlot`) holds `UnsafeCell`s. Only the env teardown hook reads the slot; no
+  /// `catch_unwind` caller can see a half-updated task through it.
   #[cfg(not(target_family = "wasm"))]
   pub(super) teardown_cancel:
     std::sync::OnceLock<std::panic::AssertUnwindSafe<Arc<dyn CancelOnTeardown>>>,
@@ -211,7 +211,7 @@ pub(super) fn js_deferred_new_raw(
   crate::bindgen_runtime::retain_current_module_for_unload_safety();
 
   // Thenable mode: a promise without a `napi_deferred`, so an env torn down before the settle
-  // comes back leaks nothing (see `crate::async_work::promise`). Else, as before.
+  // comes back leaks nothing (see `crate::async_work::promise`).
   let (raw_promise, target) = match crate::async_work::create_detached(env.0)? {
     Some((promise, detached)) => (promise, SettleTarget::Thenable(detached)),
     None => {

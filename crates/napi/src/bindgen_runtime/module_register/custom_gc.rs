@@ -18,7 +18,7 @@
 //! whose `uv_run(UV_RUN_ONCE)` still delivers queued TSFN items (up to 999 per dispatch) with a
 //! live env. Only then do the cleanup hooks run, and the TSFN's own hook hands every item still
 //! queued to the callback with a null env, where nothing can be deleted. One reference per item
-//! leaked all of that overflow (48 B each on Node). Now only a wake token can be queued, and the
+//! would leak all of that overflow (48 B each on Node). So only a wake token is queued, and the
 //! record's hook, which runs before the TSFN's, deletes what is pending.
 //!
 //! The late sentinel is for references released after the hook, while Node finalizes the env's
@@ -31,10 +31,10 @@
 //! class instance finalizer, and before Node resets the plain references, so deleting them is
 //! still allowed. Bun runs its finalizers last first too (`NapiEnv::runFinalizers`). That order
 //! is not documented. If a runtime runs the sentinel earlier, or never, the references released
-//! after it leak, as they did before: nothing is ever deleted twice, or after the env is gone, so
-//! it is the old leak, never a crash. It is a wrapped object kept by a strong reference, not an
-//! external: Node frees an external's `ExternalWrapper` only from a GC weak callback, which never
-//! runs for an external still alive at env teardown, so an external would leak 48 B per env.
+//! after it leak: nothing is ever deleted twice, or after the env is gone, so it is a leak, never
+//! a crash. The sentinel is a wrapped object kept by a strong reference, not an external: Node
+//! frees an external's `ExternalWrapper` only from a GC weak callback, which never runs for an
+//! external still alive at env teardown, so an external would leak 48 B per env.
 //!
 //! What still leaks, 48 B per reference on Node:
 //! * a value still held when its env is freed (an `async fn` future still running, a static
@@ -56,12 +56,12 @@
 //! hook runs. After that, the first reference that waits for the sentinel hands one to the handle
 //! itself (`teardown_keep_alive`), which the sentinel takes back, so the handle and `pending`
 //! outlive every class instance finalizer. The sentinel's wrap data (`CustomGcSentinel`) holds
-//! only a `Weak` of the handle, and nothing waits for a sentinel that never runs unless a
-//! reference was released after the hook, so on Deno nothing keeps the handle alive longer than
-//! before. The wrap data also shares the sentinel's strong reference with the handle, so the
-//! finalizer deletes that reference even when the handle is already gone, which is the usual
-//! case: no value holds the handle after the hook. Otherwise every env would leak that reference
-//! (48 B on Node), because Node never frees a reference the addon created, not even at teardown.
+//! only a `Weak` of the handle, and nothing waits for a sentinel that never runs (Deno) unless a
+//! reference was released after the hook. The wrap data also shares the sentinel's strong reference
+//! with the handle, so the finalizer deletes that reference even when the handle is already gone,
+//! which is the usual case: no value holds the handle after the hook. Otherwise every env would
+//! leak that reference (48 B on Node), because Node never frees a reference the addon created, not
+//! even at teardown.
 
 #[cfg(all(feature = "napi4", not(feature = "noop")))]
 use std::ptr;
@@ -709,7 +709,7 @@ unsafe extern "C" fn custom_gc_sentinel_finalize(
     return;
   }
   let sentinel = unsafe { Box::from_raw(data.cast::<CustomGcSentinel>()) };
-  // Taken first, as before the phase change: a drop that finds no sentinel leaks its reference
+  // Taken before the phase change: a drop that finds no sentinel leaks its reference
   // instead of waiting. Null when the sentinel was given up at registration and then collected
   // as an ordinary object, or never got its reference: nothing to do.
   let sentinel_ref = sentinel

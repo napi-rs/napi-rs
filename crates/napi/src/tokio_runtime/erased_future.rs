@@ -119,9 +119,9 @@ mod fut_then_settle_tests {
 type ErasedSettle = Box<dyn FnOnce(sys::napi_env) -> Result<sys::napi_value> + Send>;
 
 /// The resolver of a future that resolved to an error, uncalled. It travels next to the error so
-/// that the bridge drops it after it queued the rejection, as it did before the erasure: a
-/// resolver whose drop panics does not replace the error the promise rejects with. `None` when the
-/// resolver needs no drop glue, avoiding both a heap allocation and a `dyn Send` vtable.
+/// that the bridge drops it after it queued the rejection: a resolver whose drop panics then
+/// does not replace the error the promise rejects with. `None` when the resolver needs no drop
+/// glue, avoiding both a heap allocation and a `dyn Send` vtable.
 type UnusedResolver = Option<Box<dyn Send>>;
 
 /// What an [`ErasedFuture`] resolves to.
@@ -154,7 +154,7 @@ pub(super) type ErasedFuture = std::pin::Pin<Box<dyn Future<Output = ErasedOutpu
 ///   bridge drops it once the rejection is queued.
 ///
 /// `resolver` is not `Send`. It is called on the JavaScript thread only, and dropped uncalled on
-/// the thread that drops the future or completes it with an error, as it was before the erasure.
+/// the thread that drops the future or completes it with an error.
 pub(super) fn erase_future<
   Data: 'static + Send,
   Fut: 'static + Send + Future<Output = std::result::Result<Data, impl Into<Error>>>,

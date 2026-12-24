@@ -428,15 +428,15 @@ pub unsafe extern "C" fn napi_register_module_v1(
   // callback below (the export-register callbacks, `module_register_hook_callback`,
   // and the compat `MODULE_EXPORTS` callbacks). Those callbacks can capture a
   // `Buffer`/`TypedArray` via `from_napi_value`, which looks up this env's handle
-  // in its registration record. If the handle were stored afterwards (as it was
-  // originally), such a value would record `None`; because `Buffer`/`TypedArray`
-  // are `Send`, dropping it later on a non-JS thread would fall through to a direct
-  // `napi_reference_unref(env, ..)` on the WRONG thread — the cross-isolate
-  // use-after-free this change exists to prevent. `create_custom_gc` only needs a
-  // valid `env` (it creates the per-env TSFN with no JS callback and never reads
-  // `exports`), so running it this early is safe. It must also run BEFORE
-  // `env_registration::begin` below, so the record's cleanup hook (added later)
-  // runs before Node's own cleanup for the TSFN (added by its creation).
+  // in its registration record. If the handle were stored afterwards, such a
+  // value would record `None`; because `Buffer`/`TypedArray` are `Send`,
+  // dropping it later on a non-JS thread would fall through to a direct
+  // `napi_reference_unref(env, ..)` on the WRONG thread, a cross-isolate
+  // use-after-free. `create_custom_gc` only needs a valid `env` (it creates the
+  // per-env TSFN with no JS callback and never reads `exports`), so running it
+  // this early is safe. It must also run BEFORE `env_registration::begin`
+  // below, so the record's cleanup hook (added later) runs before Node's own
+  // cleanup for the TSFN (added by its creation).
   #[cfg(feature = "napi4")]
   let custom_gc = create_custom_gc(env);
 
@@ -566,8 +566,8 @@ pub unsafe extern "C" fn napi_register_module_v1(
     }
     let mut classes = crate::bindgen_runtime::env_registration::ClassConstructors::default();
     for (js_name, ctor_ref) in ctor_refs {
-      // Two classes under one JS name: the last one wins the lookup, as it always
-      // did, and the reference nothing can find any more is deleted.
+      // Two classes under one JS name: the last one wins the lookup, and the
+      // reference nothing can find any more is deleted.
       if let Some(superseded) = classes.insert(js_name, ctor_ref) {
         unsafe { sys::napi_delete_reference(env, superseded) };
       }
@@ -627,9 +627,6 @@ pub unsafe extern "C" fn napi_register_module_v1(
 
   #[cfg(feature = "napi4")]
   {
-    // NOTE: `create_custom_gc(env)` is intentionally NOT called here. It now runs
-    // earlier in `register` (before any module-init callback) so a value captured
-    // during a hook gets a real per-env handle instead of `None` (#3357).
     #[cfg(any(feature = "tokio_rt", feature = "async-runtime"))]
     {
       crate::tokio_runtime::start_async_runtime();
@@ -638,11 +635,9 @@ pub unsafe extern "C" fn napi_register_module_v1(
         // `MODULE_COUNT` is incremented on every `napi_register_module_v1` call and
         // `thread_cleanup` decrements it once per env teardown, shutting the shared
         // async runtime down only when the count reaches zero (the last live env).
-        // A process-wide one-shot gate used to install the hook for the first
-        // registration only, so additional or recreated envs (`worker_threads`,
-        // Electron renderer reload) bumped the count with no matching cleanup hook:
-        // the count never returned to zero and `shutdown_async_runtime` was never
-        // called, leaking backend threads/tasks that outlived the addon image.
+        // A registration without its own hook (`worker_threads`, Electron renderer
+        // reload) would keep the count above zero for good, leaking backend
+        // threads/tasks that outlive the addon image.
         //
         // Each registration gets a distinct cookie so repeated loads of the same
         // addon into one env (`unload.spec.js`) don't collide on Node's unique

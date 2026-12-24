@@ -237,16 +237,10 @@ unsafe extern "C" fn probe_accessor_getter(
 /// detection, and no pristine reference to `napi_strict_equals` against —
 /// obtaining one is the very problem. Any "is this native code" check via
 /// `Function.prototype.toString` is itself a call through a patchable callable.
-/// So the candidate is *trusted the way the module's own exports are trusted*:
-/// code that runs before the addon loads sits inside the addon's trust boundary
-/// — it can wrap `require`, replace the loader, or interpose every export — and
-/// no addon can defend against it. What this probe adds is a *defined moment of
-/// failure* for a candidate that is broken (a buggy shim, a crude interposer):
-/// it is caught here, at registration, and the env degrades to an empty
-/// reason/cause permanently instead of invoking the impostor during every
-/// capture. A sophisticated adversary that passes the probe and misbehaves
-/// later is inside the pre-load trust boundary, exactly like one that patched
-/// the module exports themselves.
+/// So the candidate is *trusted the way the module's own exports are trusted*
+/// (see the trust boundary on [`cache_reflect_intrinsics_for_env`]). What this
+/// probe adds is a *defined moment of failure* for a candidate that is broken
+/// (a buggy shim, a crude interposer): it is caught here, at registration.
 ///
 /// The probe object is created with `napi_create_object` +
 /// `napi_define_properties`, which construct the object directly — its shape
@@ -431,12 +425,8 @@ fn resolve_reflect_intrinsics(env: sys::napi_env) -> Option<sys::napi_ref> {
 /// that accessor — arbitrary user code, free to reenter the addon or hang —
 /// mid-unwind, which is precisely what this path exists to avoid.
 ///
-/// This inverts an earlier per-call design. That design's concern was
-/// *staleness* — "caching only changes when a patch is observed" — but the
-/// threat model that matters here is *reentrancy during capture*, and the
-/// load-time cache ends it: after registration, capture never touches the
-/// global again, so a later patch cannot inject code into the capture path at
-/// all (a strictly stronger property than observing the patch late).
+/// After registration, capture never touches the global again, so a later patch
+/// cannot inject code into the capture path at all.
 ///
 /// `None` — an env with no usable cache, because `Reflect` was missing or
 /// unusable at registration, the env never registered this addon, its teardown

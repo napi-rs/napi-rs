@@ -161,8 +161,6 @@ fn recorded_class_id_of<T>(wrapped: *mut c_void) -> ClassId {
   })
 }
 
-/// Check that `wrapped`, a `napi_unwrap` result, may be cast to `*mut T`.
-/// `wrapped` is only used as a map key and for address checks; it is never read.
 #[cfg(test)]
 fn check_class_identity_with_registry<T>(
   registry: &Mutex<ClassRegistry>,
@@ -202,10 +200,10 @@ fn check_class_identity_with<T>(
     // off the path of a recorded instance.
     _ if is_disposable_class::<T>() => false,
     // Not wrapped by this copy's class glue (a second loaded copy of the addon,
-    // `wrap_and_tag`, hand-written `napi_wrap`): accepted as before. A live `T`
-    // is never in the null page or misaligned; such a pointer is the dangling
-    // pointer of a zero-sized class whose shared entry is gone, or the sentinel
-    // of a disposed instance.
+    // `wrap_and_tag`, hand-written `napi_wrap`): accepted. A live `T` is never in
+    // the null page or misaligned; such a pointer is the dangling pointer of a
+    // zero-sized class whose shared entry is gone, or the sentinel of a disposed
+    // instance.
     _ => {
       let addr = wrapped as usize;
       addr >= 4096 && addr.is_multiple_of(std::mem::align_of::<T>())
@@ -218,6 +216,8 @@ fn check_class_identity_with<T>(
   }
 }
 
+/// Check that `wrapped`, a `napi_unwrap` result, may be cast to `*mut T`.
+/// `wrapped` is only used as a map key and for address checks; it is never read.
 #[inline]
 pub(crate) fn check_class_identity<T>(
   wrapped: *mut c_void,

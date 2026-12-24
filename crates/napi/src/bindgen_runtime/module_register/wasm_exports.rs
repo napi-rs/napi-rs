@@ -354,8 +354,8 @@ fn wasm_env_cleanup_finish() {
 /// Registration must never block. It runs on the JavaScript thread with no host turn available
 /// until it returns, which is the very thing phase 2 may need: on `wasm32-wasip1-threads` the
 /// backend work phase 1 left running can be waiting for a JavaScript turn of its own (see
-/// `examples/custom-async-runtime/src/lib.rs`, `begin_shutdown`). Joining here would wait for
-/// work that only this thread could release — the deadlock the two-phase split exists to avoid.
+/// `examples/custom-async-runtime/src/runtime/mod.rs`, `begin_shutdown`). Joining here would wait
+/// for work that only this thread could release — the deadlock the two-phase split exists to avoid.
 /// So the poll decides:
 ///
 /// * **[`crate::tokio_runtime::async_runtime_work_pending`] reads false** — phase 2 has nothing
@@ -386,7 +386,7 @@ pub(super) fn unwind_abandoned_wasm_env_cleanup() -> std::result::Result<(), &'s
   }
   // Lower the barrier *first*, before anything below can produce a single cancellation. A
   // cancellation raised on this thread while the barrier is up is invoked on the spot
-  // (`tokio_runtime::wasm_disposal::park_cancel_for_js_thread`), and "on the spot" now means rejecting a
+  // (`tokio_runtime::wasm_disposal::park_cancel_for_js_thread`), which here would reject a
   // deferred whose environment is gone. With the barrier down, a cancellation from any thread
   // is parked in the still-open mailbox instead — and taken out of the way below.
   crate::js_values::reset_wasm_env_cleanup_barrier();

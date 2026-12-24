@@ -7,7 +7,7 @@
 //! no longer run JavaScript. A worker that is terminated while a task is queued or running still
 //! runs the task's completion callback during teardown (Node drains the threadpool before it
 //! frees the env), and a deferred settled there is never freed: 16 bytes of C++ heap per task,
-//! per terminated worker, on every Node version.
+//! per terminated worker, on every Node version (#3689).
 //!
 //! Each env settles its promises one of two ways ([`SettleMode`], `settle_mode.rs`), picked once,
 //! at the env's first task or `JsDeferred` after this addon's registration into it has returned.
@@ -21,9 +21,8 @@
 //!   loop is `uv_default_loop()`), the main env of Bun (it runs on the process main thread), and
 //!   every wasm env (emnapi refuses JavaScript only after `Context.destroy()`; the refused
 //!   deferred dies with the realm, or stays until process exit if the process continues after
-//!   `beforeExit`, the same as before). The deferred is settled when the task completes, as
-//!   before. A task still in flight when such an env is torn down leaks its deferred, which only
-//!   happens on process exit there.
+//!   `beforeExit`). The deferred is settled when the task completes. A task still in flight when
+//!   such an env is torn down leaks its deferred, which only happens on process exit there.
 //! * **Thenable**, everywhere else: workers, Electron and NW.js (whose renderer envs are freed
 //!   on navigation), Bun on Windows, Deno, and any host the check cannot place. Described
 //!   below. It costs about 2 µs more main-thread CPU per task.
@@ -32,16 +31,16 @@
 //! as a stub that aborts the process, and `process.versions.bun` is writable, so no Bun ever
 //! has `uv_default_loop()` called. On other Unix hosts it is called only when the host is
 //! Node-based (it exports `node::Buffer::Data`). A faked `process.versions` can only move an env
-//! to the other mode: more CPU, or the 16 B deferred leak of the code before #3689. It never
-//! crashes the process or settles a promise wrongly. Windows is unchanged: Node, Electron and
-//! Bun all have a real libuv there, Deno does not export `uv_default_loop`, and Bun takes the
-//! thenable path because its main thread does not run the default loop there.
+//! to the other mode: more CPU, or the 16 B deferred leak. It never crashes the process or
+//! settles a promise wrongly. Windows skips the Node-based check: Node, Electron and Bun all
+//! have a real libuv there, Deno does not export `uv_default_loop`, and Bun takes the thenable
+//! path because its main thread does not run the default loop there.
 //!
-//! In deferred mode a settling call behaves as before #3689: one that fails after Node freed the
-//! deferred gives `Err(generic_failure)` or `Ok(false)` from [`conclude`] and the promise stays
-//! pending; `napi_invalid_arg` from a null `napi_value` leaves the deferred unsettled; on WASI, a
-//! replaced `globalThis.Promise` whose resolving functions throw leaves one emnapi deferred
-//! reference and its promise pending.
+//! In deferred mode a settling call that fails after Node freed the deferred gives
+//! `Err(generic_failure)` or `Ok(false)` from [`conclude`] and the promise stays pending;
+//! `napi_invalid_arg` from a null `napi_value` leaves the deferred unsettled; on WASI, a replaced
+//! `globalThis.Promise` whose resolving functions throw leaves one emnapi deferred reference and
+//! its promise pending.
 //!
 //! In thenable mode no deferred exists. [`create`] calls the env's *promise wrapper*, a function
 //! compiled once per env, `(then, handle) => settle({ then, handle })` where `settle` is
@@ -90,8 +89,8 @@
 //! made, as it does for `napi_create_promise`. It cannot reach the `then` function, the thenable
 //! or the wrapper's functions (the wrapper is strict code, so a structured stack trace hides
 //! them).
-//! In deferred mode the task's value goes straight to `napi_resolve_deferred`, as before #3689,
-//! so V8 reads `then` on an object value and an `Object.prototype.then` accessor runs there.
+//! In deferred mode the task's value goes straight to `napi_resolve_deferred`, so V8 reads `then`
+//! on an object value and an `Object.prototype.then` accessor runs there.
 //!
 //! On WASI, emnapi builds these calls in JavaScript: `napi_create_promise` uses the
 //! `globalThis.Promise` of the moment, and `napi_call_function` uses the current
@@ -127,11 +126,11 @@
 //! their leftover settles to the callback with a null env, so those touch nothing. Only plain
 //! numbers travel off the thread. The same differences as above apply, and the env's first
 //! `JsDeferred` may pick its settle mode and compile the wrapper. A `JsDeferred` made in
-//! deferred mode, or without the wrapper, keeps its `napi_deferred` as before (16 B leaked if
-//! its env is torn down before it settles). If every clone is dropped unsettled first, the
-//! promise is either rejected (a task's promise, or a deferred dropped on another thread), or
-//! cleaned up on its JavaScript thread: `release_deferred_pending` frees the deferred, and the
-//! promise stays pending, held by nothing (see `JsDeferred`).
+//! deferred mode, or without the wrapper, keeps its `napi_deferred` (16 B leaked if its env is
+//! torn down before it settles). If every clone is dropped unsettled first, the promise is either
+//! rejected (a task's promise, or a deferred dropped on another thread), or cleaned up on its
+//! JavaScript thread: `release_deferred_pending` frees the deferred, and the promise stays
+//! pending, held by nothing (see `JsDeferred`).
 
 use std::ptr;
 use std::sync::atomic::Ordering;
@@ -313,9 +312,8 @@ pub(super) fn create(env: sys::napi_env) -> Result<(sys::napi_value, PromiseSett
 ///   more, and nothing should run against the env, so `Ok(false)` is returned and the caller
 ///   skips `finally`. The settler still releases its references when it is dropped.
 /// * the env is live but an exception is pending — the task's `resolve`/`reject`, a value
-///   conversion, or a getter threw during this completion. Refusing here used to look like
-///   teardown and left the promise pending forever. Since that exception is what the task
-///   produced, it is taken and the promise is rejected with it, and `finally` runs as usual.
+///   conversion, or a getter threw during this completion. That exception is what the task
+///   produced, so it is taken and the promise is rejected with it, and `finally` runs as usual.
 ///
 /// A pending exception is checked before settling, and again after a refusal, because the
 /// settling call itself can throw (a `then` getter cannot: the resolving functions catch it).
