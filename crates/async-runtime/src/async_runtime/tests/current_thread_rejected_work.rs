@@ -1,55 +1,13 @@
 use super::*;
 
-/// Accepts every delivery; once `fail` is set it also fails the accepted
-/// delivery before `dispatch` returns, from a helper thread it joins, the
-/// way a host whose env is tearing down reports a threadsafe-function call
-/// that cannot land.
-struct SynchronouslyFailingCurrentThreadTaskDriver {
-  registry: &'static CurrentThreadTaskDriverRegistry,
-  fail: AtomicBool,
-  deliveries: Mutex<Vec<CurrentThreadTaskDelivery>>,
-}
-
-impl SynchronouslyFailingCurrentThreadTaskDriver {
-  fn new(registry: &'static CurrentThreadTaskDriverRegistry) -> Self {
-    Self {
-      registry,
-      fail: AtomicBool::new(false),
-      deliveries: Mutex::default(),
-    }
-  }
-
-  fn deliveries(&self) -> Vec<CurrentThreadTaskDelivery> {
-    self.deliveries.lock().unwrap().clone()
-  }
-}
-
-impl CurrentThreadTaskDriver for SynchronouslyFailingCurrentThreadTaskDriver {
-  fn dispatch(&self, delivery: CurrentThreadTaskDelivery) -> bool {
-    self.deliveries.lock().unwrap().push(delivery);
-    if self.fail.load(Ordering::SeqCst) {
-      let registry = self.registry;
-      let completion = std::thread::spawn(move || registry.finish_delivery(delivery, true))
-        .join()
-        .expect("the failing helper must not panic");
-      assert!(
-        completion.failed_dispatches.is_empty(),
-        "the failed delivery must remain provisional until its publication retires"
-      );
-    }
-    true
-  }
-}
-
-/// Accepts every delivery, and fails the first `fail_budget` of them before
-/// `dispatch` returns -- from a helper thread it joins, exactly like
-/// `SynchronouslyFailingCurrentThreadTaskDriver`. Once the budget is spent
-/// the host is healthy again, so the retirement turn a waker-stack terminal
-/// failure publishes for itself is accepted instead of lost.
 /// A one-shot the test runs from inside a chosen delivery; see
 /// `BoundedFailureCurrentThreadTaskDriver::during_delivery`.
 type DeliveryHook = Box<dyn FnOnce() + Send>;
 
+/// Accepts every delivery, and fails the next `fail_budget` of them before
+/// `dispatch` returns: from a helper thread it joins, the way a host whose env
+/// is tearing down reports a threadsafe-function call that cannot land. The host
+/// is healthy again once the budget is spent.
 struct BoundedFailureCurrentThreadTaskDriver {
   registry: &'static CurrentThreadTaskDriverRegistry,
   fail_budget: AtomicUsize,
@@ -114,18 +72,17 @@ impl CurrentThreadTaskDriver for BoundedFailureCurrentThreadTaskDriver {
   }
 }
 
-/// Accepts every delivery and, while `fail` is set, fails it synchronously
-/// from inside `dispatch` on the calling thread -- the option
-/// [`CurrentThreadTaskDriver::dispatch`] documents for an SPI host. While a
-/// producer is armed it also rendezvouses with the producer thread from
-/// inside every delivery, so exactly one runnable is queued while each
-/// publication is in flight.
 struct SustainedProducerGate {
   remaining: usize,
   queue_one: std::sync::mpsc::Sender<()>,
   queued: std::sync::mpsc::Receiver<()>,
 }
 
+/// Accepts every delivery, and fails the next `fail_budget` of them from inside
+/// `dispatch` on the calling thread: the option
+/// [`CurrentThreadTaskDriver::dispatch`] documents for an SPI host. While a
+/// producer is armed, every delivery also waits for the producer thread to queue
+/// one runnable, so that exactly one lands while each publication is in flight.
 struct SustainedProducerCurrentThreadTaskDriver {
   registry: &'static CurrentThreadTaskDriverRegistry,
   /// Deliveries still to be failed: `usize::MAX` fails every one of them,
@@ -149,17 +106,34 @@ impl SustainedProducerCurrentThreadTaskDriver {
     self.deliveries.lock().unwrap().clone()
   }
 
+  /// Have another thread queue one runnable from inside each of the next
+  /// `remaining` deliveries. The thread returns how many it submitted.
   fn arm_producer(
     &self,
     remaining: usize,
-    queue_one: std::sync::mpsc::Sender<()>,
-    queued: std::sync::mpsc::Receiver<()>,
-  ) {
+    executor: &Arc<CurrentThreadExecutor>,
+  ) -> std::thread::JoinHandle<usize> {
+    let (queue_one, queue_one_rx) = std::sync::mpsc::channel::<()>();
+    let (queued_tx, queued) = std::sync::mpsc::channel::<()>();
     *self.producer.lock().unwrap() = Some(SustainedProducerGate {
       remaining,
       queue_one,
       queued,
     });
+    let executor = Arc::clone(executor);
+    std::thread::spawn(move || {
+      let mut submissions = 0usize;
+      while queue_one_rx.recv().is_ok() {
+        let (runnable, task) = task_on(&executor, std::future::pending::<()>());
+        task.detach();
+        executor.schedule(runnable);
+        submissions += 1;
+        if queued_tx.send(()).is_err() {
+          break;
+        }
+      }
+      submissions
+    })
   }
 
   /// Close the gate and report how many submissions the producer was still
@@ -205,6 +179,36 @@ impl CurrentThreadTaskDriver for SustainedProducerCurrentThreadTaskDriver {
   }
 }
 
+struct DropFlag(Arc<AtomicBool>);
+
+impl Drop for DropFlag {
+  fn drop(&mut self) {
+    self.0.store(true, Ordering::SeqCst);
+  }
+}
+
+/// Services an accepted delivery the way `drive_current_thread_tasks` and
+/// `acknowledge_current_thread_task_delivery` do.
+#[track_caller]
+fn service_delivery(
+  registry: &CurrentThreadTaskDriverRegistry,
+  executor: &Arc<CurrentThreadExecutor>,
+  delivery: CurrentThreadTaskDelivery,
+) {
+  let dispatch = registry
+    .claim_delivery(delivery.capability())
+    .expect("the accepted delivery must be claimable");
+  let mut host_turn = executor
+    .try_admit_host_turn(dispatch)
+    .expect("the claimed delivery must be admitted");
+  registry.mark_serviced(dispatch);
+  host_turn.drive();
+  drop(host_turn);
+  let completion = registry.finish_delivery(delivery, false);
+  assert!(completion.failed_dispatches.is_empty());
+  assert!(!completion.redispatch);
+}
+
 /// Regression test for the terminal-failure sibling of the two hazards
 /// above. Task B awaits a `futures::Shared` and parks. Completing the Shared
 /// wakes B from inside its notifier, which holds `wakers`, and `schedule`
@@ -216,17 +220,12 @@ impl CurrentThreadTaskDriver for SustainedProducerCurrentThreadTaskDriver {
 /// The transition moves B aside and reopens; the next host turn cancels B.
 #[test]
 fn current_thread_synchronous_dispatch_failure_does_not_sweep_on_the_waker_stack() {
-  use std::{sync::mpsc, time::Duration};
-
   static TASK_DRIVERS: LazyLock<CurrentThreadTaskDriverRegistry> =
     LazyLock::new(CurrentThreadTaskDriverRegistry::default);
 
-  let (done_tx, done_rx) = mpsc::channel();
-  std::thread::spawn(move || {
+  run_within(Duration::from_secs(5), move || {
     assert_registry_empty(&TASK_DRIVERS);
-    let driver = Arc::new(SynchronouslyFailingCurrentThreadTaskDriver::new(
-      &TASK_DRIVERS,
-    ));
+    let driver = Arc::new(BoundedFailureCurrentThreadTaskDriver::new(&TASK_DRIVERS));
     let registration =
       TASK_DRIVERS.register(Arc::clone(&driver) as Arc<dyn CurrentThreadTaskDriver>);
     let (executor, metrics) =
@@ -240,21 +239,7 @@ fn current_thread_synchronous_dispatch_failure_does_not_sweep_on_the_waker_stack
       shared_for_b.await;
     });
 
-    // Service the accepted delivery the way `drive_current_thread_tasks`
-    // and `acknowledge_current_thread_task_delivery` do.
-    let delivery = driver.deliveries()[0];
-    let dispatch = TASK_DRIVERS
-      .claim_delivery(delivery.capability())
-      .expect("the accepted delivery must be claimable");
-    let mut host_turn = executor
-      .try_admit_host_turn(dispatch)
-      .expect("the claimed delivery must be admitted");
-    TASK_DRIVERS.mark_serviced(dispatch);
-    host_turn.drive();
-    drop(host_turn);
-    let completion = TASK_DRIVERS.finish_delivery(delivery, false);
-    assert!(completion.failed_dispatches.is_empty());
-    assert!(!completion.redispatch);
+    service_delivery(&TASK_DRIVERS, &executor, driver.deliveries()[0]);
     assert_eq!(
       metrics.queued_runnables.load(Ordering::Relaxed),
       0,
@@ -262,7 +247,7 @@ fn current_thread_synchronous_dispatch_failure_does_not_sweep_on_the_waker_stack
     );
 
     // From now on every accepted delivery fails before `dispatch` returns.
-    driver.fail.store(true, Ordering::SeqCst);
+    driver.fail_budget.store(usize::MAX, Ordering::SeqCst);
     // Completing the Shared wakes B from inside its notifier, under
     // `wakers`; B's schedule publishes the dispatch and its replacement on
     // this stack, both fail, and the terminal transition runs here.
@@ -310,11 +295,8 @@ fn current_thread_synchronous_dispatch_failure_does_not_sweep_on_the_waker_stack
 
     TASK_DRIVERS.unregister(registration);
     assert_registry_empty(&TASK_DRIVERS);
-    done_tx.send(()).unwrap();
-  });
-  done_rx
-    .recv_timeout(Duration::from_secs(5))
-    .expect("terminal cancellation deadlocked: the sweep ran on the waker's stack");
+  })
+  .expect("terminal cancellation deadlocked: the sweep ran on the waker's stack");
 }
 
 /// Poll `future` with a no-op waker until it is ready or `timeout` passes.
@@ -346,37 +328,17 @@ fn poll_ready_within<F: Future + Unpin>(
 /// no shutdown.
 #[test]
 fn current_thread_submission_after_waker_stack_failure_is_delivered_to_a_healthy_host() {
-  use std::{sync::mpsc, time::Duration};
-
   static TASK_DRIVERS: LazyLock<CurrentThreadTaskDriverRegistry> =
     LazyLock::new(CurrentThreadTaskDriverRegistry::default);
 
   const WAIT: Duration = Duration::from_secs(5);
-  let (done_tx, done_rx) = mpsc::channel();
-  std::thread::spawn(move || {
+  run_within(WAIT, move || {
     let registry = &*TASK_DRIVERS;
     assert_registry_empty(registry);
-    let driver = Arc::new(SynchronouslyFailingCurrentThreadTaskDriver::new(registry));
+    let driver = Arc::new(BoundedFailureCurrentThreadTaskDriver::new(registry));
     let registration = registry.register(Arc::clone(&driver) as Arc<dyn CurrentThreadTaskDriver>);
     let (executor, metrics) =
       current_thread_executor_on(registry, |dispatch| TASK_DRIVERS.dispatch(dispatch));
-
-    // Service one accepted delivery the way the host does.
-    let service = |index: usize| {
-      let delivery = driver.deliveries()[index];
-      let dispatch = registry
-        .claim_delivery(delivery.capability())
-        .expect("the accepted delivery must be claimable");
-      let mut host_turn = executor
-        .try_admit_host_turn(dispatch)
-        .expect("the claimed delivery must be admitted");
-      registry.mark_serviced(dispatch);
-      host_turn.drive();
-      drop(host_turn);
-      let completion = registry.finish_delivery(delivery, false);
-      assert!(completion.failed_dispatches.is_empty());
-      assert!(!completion.redispatch);
-    };
 
     // Task B awaits a clone of a Shared and parks after its first poll.
     let (tx, rx) = futures::channel::oneshot::channel::<()>();
@@ -385,12 +347,12 @@ fn current_thread_submission_after_waker_stack_failure_is_delivered_to_a_healthy
     let task_b = spawn_on(&executor, async move {
       shared_for_b.await;
     });
-    service(0);
+    service_delivery(registry, &executor, driver.deliveries()[0]);
     assert_eq!(metrics.queued_runnables.load(Ordering::Relaxed), 0);
 
     // The waker-stack terminal failure: the wake's dispatch and its one
     // replacement both fail before `dispatch` returns.
-    driver.fail.store(true, Ordering::SeqCst);
+    driver.fail_budget.store(usize::MAX, Ordering::SeqCst);
     tx.send(()).expect("B must still hold its Shared clone");
     // The dispatch, its one replacement, and the retirement turns the
     // transition publishes for itself -- which this still-failing host
@@ -405,7 +367,7 @@ fn current_thread_submission_after_waker_stack_failure_is_delivered_to_a_healthy
 
     // The host is healthy again and still registered. A later submission
     // must publish a delivery on its own.
-    driver.fail.store(false, Ordering::SeqCst);
+    driver.fail_budget.store(0, Ordering::SeqCst);
     let task_later = spawn_on(&executor, async { 42usize });
     assert_eq!(
       driver.deliveries().len(),
@@ -419,7 +381,7 @@ fn current_thread_submission_after_waker_stack_failure_is_delivered_to_a_healthy
 
     // The host services that delivery: the pre-failure work is cancelled
     // and the new task runs.
-    service(AFTER_WAKE);
+    service_delivery(registry, &executor, driver.deliveries()[AFTER_WAKE]);
     let mut task_later = task_later.fallible();
     assert_eq!(
       poll_ready_within(&mut task_later, WAIT).expect("the later task must have run"),
@@ -437,11 +399,8 @@ fn current_thread_submission_after_waker_stack_failure_is_delivered_to_a_healthy
 
     registry.unregister(registration);
     assert_registry_empty(registry);
-    done_tx.send(()).unwrap();
-  });
-  done_rx
-    .recv_timeout(WAIT)
-    .expect("the healthy host never got a delivery for the later submission");
+  })
+  .expect("the healthy host never got a delivery for the later submission");
 }
 
 /// Regression test for the continuation a WAKE owes itself.
@@ -465,37 +424,17 @@ fn current_thread_submission_after_waker_stack_failure_is_delivered_to_a_healthy
 /// transition published for ITSELF.
 #[test]
 fn current_thread_waker_stack_failure_publishes_its_own_retirement_turn() {
-  use std::{sync::mpsc, time::Duration};
-
   static TASK_DRIVERS: LazyLock<CurrentThreadTaskDriverRegistry> =
     LazyLock::new(CurrentThreadTaskDriverRegistry::default);
 
   const WAIT: Duration = Duration::from_secs(5);
-  let (done_tx, done_rx) = mpsc::channel();
-  std::thread::spawn(move || {
+  run_within(WAIT, move || {
     let registry = &*TASK_DRIVERS;
     assert_registry_empty(registry);
     let driver = Arc::new(BoundedFailureCurrentThreadTaskDriver::new(registry));
     let registration = registry.register(Arc::clone(&driver) as Arc<dyn CurrentThreadTaskDriver>);
     let (executor, metrics) =
       current_thread_executor_on(registry, |dispatch| TASK_DRIVERS.dispatch(dispatch));
-
-    // Service one accepted delivery the way the host does.
-    let service = |index: usize| {
-      let delivery = driver.deliveries()[index];
-      let dispatch = registry
-        .claim_delivery(delivery.capability())
-        .expect("the accepted delivery must be claimable");
-      let mut host_turn = executor
-        .try_admit_host_turn(dispatch)
-        .expect("the claimed delivery must be admitted");
-      registry.mark_serviced(dispatch);
-      host_turn.drive();
-      drop(host_turn);
-      let completion = registry.finish_delivery(delivery, false);
-      assert!(completion.failed_dispatches.is_empty());
-      assert!(!completion.redispatch);
-    };
 
     // Task B awaits a clone of a Shared and parks after its first poll.
     let (tx, rx) = futures::channel::oneshot::channel::<()>();
@@ -504,7 +443,7 @@ fn current_thread_waker_stack_failure_publishes_its_own_retirement_turn() {
     let task_b = spawn_on(&executor, async move {
       shared_for_b.await;
     });
-    service(0);
+    service_delivery(registry, &executor, driver.deliveries()[0]);
     assert_eq!(
       metrics.queued_runnables.load(Ordering::Relaxed),
       0,
@@ -545,7 +484,7 @@ fn current_thread_waker_stack_failure_publishes_its_own_retirement_turn() {
 
     // The ONLY continuation: the host serves the turn the transition asked
     // for. No submission, no drain request, no unregistration, no shutdown.
-    service(3);
+    service_delivery(registry, &executor, driver.deliveries()[3]);
     assert!(
       !executor.has_rejected_work(),
       "the retirement turn must cancel the moved work on its own stack"
@@ -561,9 +500,8 @@ fn current_thread_waker_stack_failure_publishes_its_own_retirement_turn() {
 
     registry.unregister(registration);
     assert_registry_empty(registry);
-    done_tx.send(()).unwrap();
-  });
-  done_rx.recv_timeout(WAIT).expect(
+  })
+  .expect(
     "a waker-stack terminal failure published no retirement turn: B's runnable stayed in \
      `queue.rejected` and its JoinHandle never settled",
   );
@@ -600,37 +538,19 @@ fn current_thread_waker_stack_failure_publishes_its_own_retirement_turn() {
 /// no later submission, no drain request, no unregistration, no shutdown.
 #[test]
 fn current_thread_nested_retirement_failure_keeps_its_continuation() {
-  use std::{sync::mpsc, time::Duration};
+  use std::sync::mpsc;
 
   static TASK_DRIVERS: LazyLock<CurrentThreadTaskDriverRegistry> =
     LazyLock::new(CurrentThreadTaskDriverRegistry::default);
 
   const WAIT: Duration = Duration::from_secs(5);
-  let (done_tx, done_rx) = mpsc::channel();
-  std::thread::spawn(move || {
+  run_within(WAIT, move || {
     let registry = &*TASK_DRIVERS;
     assert_registry_empty(registry);
     let driver = Arc::new(BoundedFailureCurrentThreadTaskDriver::new(registry));
     let registration = registry.register(Arc::clone(&driver) as Arc<dyn CurrentThreadTaskDriver>);
     let (executor, metrics) =
       current_thread_executor_on(registry, |dispatch| TASK_DRIVERS.dispatch(dispatch));
-
-    // Service one accepted delivery the way the host does.
-    let service = |index: usize| {
-      let delivery = driver.deliveries()[index];
-      let dispatch = registry
-        .claim_delivery(delivery.capability())
-        .expect("the accepted delivery must be claimable");
-      let mut host_turn = executor
-        .try_admit_host_turn(dispatch)
-        .expect("the claimed delivery must be admitted");
-      registry.mark_serviced(dispatch);
-      host_turn.drive();
-      drop(host_turn);
-      let completion = registry.finish_delivery(delivery, false);
-      assert!(completion.failed_dispatches.is_empty());
-      assert!(!completion.redispatch);
-    };
 
     // Task B awaits a clone of a Shared and parks after its first poll, so
     // its wake arrives from inside the notifier's `wakers` lock.
@@ -640,7 +560,7 @@ fn current_thread_nested_retirement_failure_keeps_its_continuation() {
     let task_b = spawn_on(&executor, async move {
       shared_for_b.await;
     });
-    service(0);
+    service_delivery(registry, &executor, driver.deliveries()[0]);
     assert_eq!(
       metrics.queued_runnables.load(Ordering::Relaxed),
       0,
@@ -712,7 +632,7 @@ fn current_thread_nested_retirement_failure_keeps_its_continuation() {
     // The ONLY continuation: the host serves the delivery the retirement
     // request produced. No submission, no drain request, no unregistration,
     // no shutdown.
-    service(5);
+    service_delivery(registry, &executor, driver.deliveries()[5]);
     assert!(
       !executor.has_rejected_work(),
       "the retirement turn must cancel both moved runnables on its own stack"
@@ -734,9 +654,8 @@ fn current_thread_nested_retirement_failure_keeps_its_continuation() {
 
     registry.unregister(registration);
     assert_registry_empty(registry);
-    done_tx.send(()).unwrap();
-  });
-  done_rx.recv_timeout(WAIT).expect(
+  })
+  .expect(
     "a nested waker-stack terminal failure discarded its retirement request: B's and C's \
      runnables stayed in `queue.rejected` and neither JoinHandle ever settled",
   );
@@ -778,8 +697,6 @@ fn current_thread_nested_retirement_failure_keeps_its_continuation() {
 /// pins from the other side, where the host accepts the final offer.
 #[test]
 fn current_thread_rejected_work_retirement_is_bounded_under_a_sustained_producer() {
-  use std::{sync::mpsc, time::Duration};
-
   static TASK_DRIVERS: LazyLock<CurrentThreadTaskDriverRegistry> =
     LazyLock::new(CurrentThreadTaskDriverRegistry::default);
 
@@ -792,8 +709,7 @@ fn current_thread_rejected_work_retirement_is_bounded_under_a_sustained_producer
   const BOUNDED_DELIVERIES: usize =
     2 + 2 * CurrentThreadExecutor::REJECTED_WORK_RETIREMENT_ATTEMPTS + 1;
 
-  let (done_tx, done_rx) = mpsc::channel();
-  std::thread::spawn(move || {
+  run_within(WAIT, move || {
     let registry = &*TASK_DRIVERS;
     assert_registry_empty(registry);
     let driver = Arc::new(SustainedProducerCurrentThreadTaskDriver::new(registry));
@@ -803,42 +719,16 @@ fn current_thread_rejected_work_retirement_is_bounded_under_a_sustained_producer
     let backend =
       RuntimeBackend::from_executor(RuntimeExecutor::CurrentThread(Arc::clone(&executor)));
 
-    // Service one accepted delivery the way the host does.
-    let service = |index: usize| {
-      let delivery = driver.deliveries()[index];
-      let dispatch = registry
-        .claim_delivery(delivery.capability())
-        .expect("the accepted delivery must be claimable");
-      let mut host_turn = executor
-        .try_admit_host_turn(dispatch)
-        .expect("the claimed delivery must be admitted");
-      registry.mark_serviced(dispatch);
-      host_turn.drive();
-      drop(host_turn);
-      let completion = registry.finish_delivery(delivery, false);
-      assert!(completion.failed_dispatches.is_empty());
-      assert!(!completion.redispatch);
-    };
-
     // B awaits a clone of a Shared and parks after its first poll, so its
     // wake arrives from inside the notifier's `wakers` lock. It is a
     // registered task, so its `GenerationWorkGuard` is observable.
     let (tx, rx) = futures::channel::oneshot::channel::<()>();
     let shared = rx.map(|_| ()).boxed().shared();
     let shared_for_b = shared.clone();
-    let work_registration = backend
-      .work
-      .try_register_async()
-      .expect("the backend must accept work");
-    let task_b = spawn_registered(
-      &backend,
-      Arc::clone(&metrics),
-      async move {
-        shared_for_b.await;
-      },
-      work_registration,
-    );
-    service(0);
+    let task_b = spawn_accepted(&backend, &metrics, async move {
+      shared_for_b.await;
+    });
+    service_delivery(registry, &executor, driver.deliveries()[0]);
     assert_eq!(
       metrics.queued_runnables.load(Ordering::Relaxed),
       0,
@@ -850,23 +740,7 @@ fn current_thread_rejected_work_retirement_is_bounded_under_a_sustained_producer
     // publication already owns `dispatch_pending`, so each of those drain
     // requests coalesces and adds no delivery of its own -- every delivery
     // below is one the waker's stack published.
-    let (queue_one_tx, queue_one_rx) = mpsc::channel::<()>();
-    let (queued_tx, queued_rx) = mpsc::channel::<()>();
-    let producer_executor = Arc::clone(&executor);
-    let producer = std::thread::spawn(move || {
-      let mut submissions = 0usize;
-      while queue_one_rx.recv().is_ok() {
-        let (runnable, task) = task_on(&producer_executor, std::future::pending::<()>());
-        task.detach();
-        producer_executor.schedule(runnable);
-        submissions += 1;
-        if queued_tx.send(()).is_err() {
-          break;
-        }
-      }
-      submissions
-    });
-    driver.arm_producer(PRODUCER_BUDGET, queue_one_tx, queued_rx);
+    let producer = driver.arm_producer(PRODUCER_BUDGET, &executor);
 
     // From here the host fails every delivery synchronously, on the calling
     // thread, and never recovers.
@@ -939,9 +813,8 @@ fn current_thread_rejected_work_retirement_is_bounded_under_a_sustained_producer
 
     registry.unregister(registration);
     assert_registry_empty(registry);
-    done_tx.send(()).unwrap();
-  });
-  done_rx.recv_timeout(WAIT).expect(
+  })
+  .expect(
     "an unbounded retirement loop serviced the producer's stream on the waker's stack: \
      the wake never returned",
   );
@@ -982,8 +855,6 @@ fn current_thread_rejected_work_retirement_is_bounded_under_a_sustained_producer
 /// drain request, no unregistration, no shutdown.
 #[test]
 fn current_thread_final_retirement_offer_outlives_a_producer_that_spends_the_budget() {
-  use std::{sync::mpsc, time::Duration};
-
   static TASK_DRIVERS: LazyLock<CurrentThreadTaskDriverRegistry> =
     LazyLock::new(CurrentThreadTaskDriverRegistry::default);
 
@@ -994,15 +865,7 @@ fn current_thread_final_retirement_offer_outlives_a_producer_that_spends_the_bud
   const BUDGETED_DELIVERIES: usize =
     2 + 2 * CurrentThreadExecutor::REJECTED_WORK_RETIREMENT_ATTEMPTS;
 
-  let (done_tx, done_rx) = mpsc::channel();
-  std::thread::spawn(move || {
-    struct DropFlag(Arc<AtomicBool>);
-    impl Drop for DropFlag {
-      fn drop(&mut self) {
-        self.0.store(true, Ordering::SeqCst);
-      }
-    }
-
+  run_within(WAIT, move || {
     let registry = &*TASK_DRIVERS;
     assert_registry_empty(registry);
     let driver = Arc::new(SustainedProducerCurrentThreadTaskDriver::new(registry));
@@ -1012,63 +875,22 @@ fn current_thread_final_retirement_offer_outlives_a_producer_that_spends_the_bud
     let backend =
       RuntimeBackend::from_executor(RuntimeExecutor::CurrentThread(Arc::clone(&executor)));
 
-    let service = |index: usize| {
-      let delivery = driver.deliveries()[index];
-      let dispatch = registry
-        .claim_delivery(delivery.capability())
-        .expect("the accepted delivery must be claimable");
-      let mut host_turn = executor
-        .try_admit_host_turn(dispatch)
-        .expect("the claimed delivery must be admitted");
-      registry.mark_serviced(dispatch);
-      host_turn.drive();
-      drop(host_turn);
-      let completion = registry.finish_delivery(delivery, false);
-      assert!(completion.failed_dispatches.is_empty());
-      assert!(!completion.redispatch);
-    };
-
     let dropped = Arc::new(AtomicBool::new(false));
     let flag = DropFlag(Arc::clone(&dropped));
     let (tx, rx) = futures::channel::oneshot::channel::<()>();
     let shared = rx.map(|_| ()).boxed().shared();
     let shared_for_b = shared.clone();
-    let work_registration = backend
-      .work
-      .try_register_async()
-      .expect("the backend must accept work");
-    let task_b = spawn_registered(
-      &backend,
-      Arc::clone(&metrics),
-      async move {
-        let _flag = flag;
-        shared_for_b.await;
-      },
-      work_registration,
-    );
-    service(0);
+    let task_b = spawn_accepted(&backend, &metrics, async move {
+      let _flag = flag;
+      shared_for_b.await;
+    });
+    service_delivery(registry, &executor, driver.deliveries()[0]);
     assert_eq!(metrics.queued_runnables.load(Ordering::Relaxed), 0);
     assert_eq!(backend.work.state.lock().unwrap().active, 1);
 
-    let (queue_one_tx, queue_one_rx) = mpsc::channel::<()>();
-    let (queued_tx, queued_rx) = mpsc::channel::<()>();
-    let producer_executor = Arc::clone(&executor);
-    let producer = std::thread::spawn(move || {
-      let mut submissions = 0usize;
-      while queue_one_rx.recv().is_ok() {
-        let (runnable, task) = task_on(&producer_executor, std::future::pending::<()>());
-        task.detach();
-        producer_executor.schedule(runnable);
-        submissions += 1;
-        if queued_tx.send(()).is_err() {
-          break;
-        }
-      }
-      submissions
-    });
     // The producer feeds exactly the deliveries the budget can pay for, and
     // the host refuses exactly those: it is healthy from the next one.
-    driver.arm_producer(BUDGETED_DELIVERIES, queue_one_tx, queued_rx);
+    let producer = driver.arm_producer(BUDGETED_DELIVERIES, &executor);
     driver
       .fail_budget
       .store(BUDGETED_DELIVERIES, Ordering::SeqCst);
@@ -1121,7 +943,7 @@ fn current_thread_final_retirement_offer_outlives_a_producer_that_spends_the_bud
 
     // The ONLY continuation: the host serves the final offer. No submission,
     // no drain request, no unregistration, no shutdown.
-    service(driver.deliveries().len() - 1);
+    service_delivery(registry, &executor, *driver.deliveries().last().unwrap());
     assert!(
       !executor.has_rejected_work(),
       "that host turn is a depth-0 stack and must retire everything the wake \
@@ -1146,9 +968,8 @@ fn current_thread_final_retirement_offer_outlives_a_producer_that_spends_the_bud
 
     registry.unregister(registration);
     assert_registry_empty(registry);
-    done_tx.send(()).unwrap();
-  });
-  done_rx.recv_timeout(WAIT).expect(
+  })
+  .expect(
     "the retirement turns never returned, or the final offer deadlocked on the waker's stack",
   );
 }
@@ -1172,21 +993,11 @@ fn current_thread_final_retirement_offer_outlives_a_producer_that_spends_the_bud
 /// replacement and the first offer, and accepts the second -- is served.
 #[test]
 fn current_thread_rejected_work_retirement_offers_again_when_the_host_refuses() {
-  use std::{sync::mpsc, time::Duration};
-
   static TASK_DRIVERS: LazyLock<CurrentThreadTaskDriverRegistry> =
     LazyLock::new(CurrentThreadTaskDriverRegistry::default);
 
   const WAIT: Duration = Duration::from_secs(5);
-  let (done_tx, done_rx) = mpsc::channel();
-  std::thread::spawn(move || {
-    struct DropFlag(Arc<AtomicBool>);
-    impl Drop for DropFlag {
-      fn drop(&mut self) {
-        self.0.store(true, Ordering::SeqCst);
-      }
-    }
-
+  run_within(WAIT, move || {
     let registry = &*TASK_DRIVERS;
     assert_registry_empty(registry);
     let driver = Arc::new(BoundedFailureCurrentThreadTaskDriver::new(registry));
@@ -1196,41 +1007,16 @@ fn current_thread_rejected_work_retirement_offers_again_when_the_host_refuses() 
     let backend =
       RuntimeBackend::from_executor(RuntimeExecutor::CurrentThread(Arc::clone(&executor)));
 
-    let service = |index: usize| {
-      let delivery = driver.deliveries()[index];
-      let dispatch = registry
-        .claim_delivery(delivery.capability())
-        .expect("the accepted delivery must be claimable");
-      let mut host_turn = executor
-        .try_admit_host_turn(dispatch)
-        .expect("the claimed delivery must be admitted");
-      registry.mark_serviced(dispatch);
-      host_turn.drive();
-      drop(host_turn);
-      let completion = registry.finish_delivery(delivery, false);
-      assert!(completion.failed_dispatches.is_empty());
-      assert!(!completion.redispatch);
-    };
-
     let dropped = Arc::new(AtomicBool::new(false));
     let flag = DropFlag(Arc::clone(&dropped));
     let (tx, rx) = futures::channel::oneshot::channel::<()>();
     let shared = rx.map(|_| ()).boxed().shared();
     let shared_for_b = shared.clone();
-    let work_registration = backend
-      .work
-      .try_register_async()
-      .expect("the backend must accept work");
-    let task_b = spawn_registered(
-      &backend,
-      Arc::clone(&metrics),
-      async move {
-        let _flag = flag;
-        shared_for_b.await;
-      },
-      work_registration,
-    );
-    service(0);
+    let task_b = spawn_accepted(&backend, &metrics, async move {
+      let _flag = flag;
+      shared_for_b.await;
+    });
+    service_delivery(registry, &executor, driver.deliveries()[0]);
     assert_eq!(metrics.queued_runnables.load(Ordering::Relaxed), 0);
     assert_eq!(backend.work.state.lock().unwrap().active, 1);
 
@@ -1260,7 +1046,7 @@ fn current_thread_rejected_work_retirement_offers_again_when_the_host_refuses() 
     assert!(!dropped.load(Ordering::SeqCst));
 
     // The ONLY continuation: the host serves the offer it accepted.
-    service(driver.deliveries().len() - 1);
+    service_delivery(registry, &executor, *driver.deliveries().last().unwrap());
     assert!(!executor.has_rejected_work());
     assert!(
       poll_ready_within(&mut task_b, WAIT)
@@ -1274,11 +1060,8 @@ fn current_thread_rejected_work_retirement_offers_again_when_the_host_refuses() 
 
     registry.unregister(registration);
     assert_registry_empty(registry);
-    done_tx.send(()).unwrap();
-  });
-  done_rx
-    .recv_timeout(WAIT)
-    .expect("a refused retirement offer left B stranded with a healthy host");
+  })
+  .expect("a refused retirement offer left B stranded with a healthy host");
 }
 
 /// Regression test for the continuation the FINAL offer owes when the host
@@ -1314,8 +1097,6 @@ fn current_thread_rejected_work_retirement_offers_again_when_the_host_refuses() 
 /// drain request, no unregistration, no shutdown.
 #[test]
 fn current_thread_final_retirement_offer_serviced_inside_dispatch_leaves_a_continuation() {
-  use std::{sync::mpsc, time::Duration};
-
   static TASK_DRIVERS: LazyLock<CurrentThreadTaskDriverRegistry> =
     LazyLock::new(CurrentThreadTaskDriverRegistry::default);
 
@@ -1323,15 +1104,7 @@ fn current_thread_final_retirement_offer_serviced_inside_dispatch_leaves_a_conti
   /// The wake's publication, its one replacement, and every budgeted turn.
   const REFUSED_DELIVERIES: usize = 2 + CurrentThreadExecutor::REJECTED_WORK_RETIREMENT_ATTEMPTS;
 
-  let (done_tx, done_rx) = mpsc::channel();
-  std::thread::spawn(move || {
-    struct DropFlag(Arc<AtomicBool>);
-    impl Drop for DropFlag {
-      fn drop(&mut self) {
-        self.0.store(true, Ordering::SeqCst);
-      }
-    }
-
+  run_within(WAIT, move || {
     let registry = &*TASK_DRIVERS;
     assert_registry_empty(registry);
     let driver = Arc::new(BoundedFailureCurrentThreadTaskDriver::new(registry));
@@ -1341,41 +1114,16 @@ fn current_thread_final_retirement_offer_serviced_inside_dispatch_leaves_a_conti
     let backend =
       RuntimeBackend::from_executor(RuntimeExecutor::CurrentThread(Arc::clone(&executor)));
 
-    let service = |index: usize| {
-      let delivery = driver.deliveries()[index];
-      let dispatch = registry
-        .claim_delivery(delivery.capability())
-        .expect("the accepted delivery must be claimable");
-      let mut host_turn = executor
-        .try_admit_host_turn(dispatch)
-        .expect("the claimed delivery must be admitted");
-      registry.mark_serviced(dispatch);
-      host_turn.drive();
-      drop(host_turn);
-      let completion = registry.finish_delivery(delivery, false);
-      assert!(completion.failed_dispatches.is_empty());
-      assert!(!completion.redispatch);
-    };
-
     let dropped = Arc::new(AtomicBool::new(false));
     let flag = DropFlag(Arc::clone(&dropped));
     let (tx, rx) = futures::channel::oneshot::channel::<()>();
     let shared = rx.map(|_| ()).boxed().shared();
     let shared_for_b = shared.clone();
-    let work_registration = backend
-      .work
-      .try_register_async()
-      .expect("the backend must accept work");
-    let task_b = spawn_registered(
-      &backend,
-      Arc::clone(&metrics),
-      async move {
-        let _flag = flag;
-        shared_for_b.await;
-      },
-      work_registration,
-    );
-    service(0);
+    let task_b = spawn_accepted(&backend, &metrics, async move {
+      let _flag = flag;
+      shared_for_b.await;
+    });
+    service_delivery(registry, &executor, driver.deliveries()[0]);
     assert_eq!(metrics.queued_runnables.load(Ordering::Relaxed), 0);
     assert_eq!(backend.work.state.lock().unwrap().active, 1);
 
@@ -1436,7 +1184,7 @@ fn current_thread_final_retirement_offer_serviced_inside_dispatch_leaves_a_conti
     assert!(!dropped.load(Ordering::SeqCst));
 
     // The ONLY continuation: the host serves it on a clean stack.
-    service(driver.deliveries().len() - 1);
+    service_delivery(registry, &executor, *driver.deliveries().last().unwrap());
     assert!(!executor.has_rejected_work());
     assert!(
       poll_ready_within(&mut task_b, WAIT)
@@ -1450,9 +1198,8 @@ fn current_thread_final_retirement_offer_serviced_inside_dispatch_leaves_a_conti
 
     registry.unregister(registration);
     assert_registry_empty(registry);
-    done_tx.send(()).unwrap();
-  });
-  done_rx.recv_timeout(WAIT).expect(
+  })
+  .expect(
     "a final offer serviced inside `dispatch` left B stranded with a registered, healthy host",
   );
 }
@@ -1473,14 +1220,12 @@ fn current_thread_final_retirement_offer_serviced_inside_dispatch_leaves_a_conti
 /// shutdown.
 #[test]
 fn current_thread_submission_dispatch_failure_cancels_on_the_submitter_stack() {
-  use std::time::Duration;
-
   static TASK_DRIVERS: LazyLock<CurrentThreadTaskDriverRegistry> =
     LazyLock::new(CurrentThreadTaskDriverRegistry::default);
 
   let registry = &*TASK_DRIVERS;
   assert_registry_empty(registry);
-  let driver = Arc::new(SynchronouslyFailingCurrentThreadTaskDriver::new(registry));
+  let driver = Arc::new(BoundedFailureCurrentThreadTaskDriver::new(registry));
   let registration = registry.register(Arc::clone(&driver) as Arc<dyn CurrentThreadTaskDriver>);
   let (executor, metrics) =
     current_thread_executor_on(registry, |dispatch| TASK_DRIVERS.dispatch(dispatch));
@@ -1489,18 +1234,9 @@ fn current_thread_submission_dispatch_failure_cancels_on_the_submitter_stack() {
 
   // Every accepted delivery fails before `dispatch` returns, the way a
   // closing threadsafe function does.
-  driver.fail.store(true, Ordering::SeqCst);
+  driver.fail_budget.store(usize::MAX, Ordering::SeqCst);
 
-  let work_registration = backend
-    .work
-    .try_register_async()
-    .expect("the backend must accept work");
-  let task = spawn_registered(
-    &backend,
-    Arc::clone(&metrics),
-    std::future::pending::<()>(),
-    work_registration,
-  );
+  let task = spawn_accepted(&backend, &metrics, std::future::pending::<()>());
 
   assert_eq!(
     driver.deliveries().len(),

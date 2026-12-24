@@ -545,6 +545,24 @@ where
   task
 }
 
+/// Spawns `future` as registered work, so that its `GenerationWorkGuard` counts in
+/// `backend.work`.
+fn spawn_accepted<F>(
+  backend: &RuntimeBackend,
+  metrics: &Arc<RuntimeMetrics>,
+  future: F,
+) -> JoinHandle<F::Output>
+where
+  F: Future + Send + 'static,
+  F::Output: Send + 'static,
+{
+  let registration = backend
+    .work
+    .try_register_async()
+    .expect("the backend must accept work");
+  spawn_registered(backend, Arc::clone(metrics), future, registration)
+}
+
 type HostDispatch = fn(u64) -> CurrentThreadHostDispatchResult;
 
 fn current_thread_executor(

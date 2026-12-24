@@ -37,16 +37,7 @@ fn current_thread_second_host_dispatch_failure_cancels_work_and_reopens() {
   let backend =
     RuntimeBackend::from_executor(RuntimeExecutor::CurrentThread(Arc::clone(&executor)));
 
-  let registration = backend
-    .work
-    .try_register_async()
-    .expect("the backend must accept work");
-  let task = spawn_registered(
-    &backend,
-    Arc::clone(&metrics),
-    std::future::pending::<()>(),
-    registration,
-  );
+  let task = spawn_accepted(&backend, &metrics, std::future::pending::<()>());
   let failed_dispatch = current_thread_dispatch(&executor);
   executor.cancel_host_dispatch_for_test(failed_dispatch);
   let replacement_dispatch = current_thread_dispatch(&executor);
@@ -269,16 +260,7 @@ fn current_thread_recovery_reservation_blocks_new_host_publication() {
   let backend =
     RuntimeBackend::from_executor(RuntimeExecutor::CurrentThread(Arc::clone(&executor)));
 
-  let registration = backend
-    .work
-    .try_register_async()
-    .expect("the backend must accept work");
-  let task = spawn_registered(
-    &backend,
-    Arc::clone(&metrics),
-    std::future::pending::<()>(),
-    registration,
-  );
+  let task = spawn_accepted(&backend, &metrics, std::future::pending::<()>());
   let failed_dispatch = current_thread_dispatch(&executor);
   assert_eq!(HOST_DISPATCHES.load(Ordering::SeqCst), 1);
 
