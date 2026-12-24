@@ -76,12 +76,11 @@ unsafe impl AsyncRuntime for SharedAsyncRuntime {
     shutdown().map_err(|error| napi::Error::from_reason(error.to_string()))
   }
 
-  // Two-phase teardown. `shutdown` above is still `begin_shutdown` followed by
-  // `finish_shutdown`, so a host that calls it gets the same ordering it always did; these
-  // three let a host that can turn its event loop put those turns between the phases. That
-  // matters on the threaded WASI artifact, where the teardown is entered from the JavaScript
-  // thread -- the only thread that can give a running blocking closure the turn it is waiting
-  // for, so joining inside one call waits for work that can never finish.
+  // `shutdown` is `begin_shutdown` followed by `finish_shutdown`. A host that
+  // can turn its event loop calls the two phases itself and does so in between.
+  // On the threaded WASI artifact it has to: the teardown runs on the
+  // JavaScript thread, the only one that can give a running blocking closure
+  // the turn it is waiting for, so a join inside one call could wait forever.
   fn begin_shutdown(&self) -> napi::Result<bool> {
     begin_shutdown().map_err(|error| napi::Error::from_reason(error.to_string()))
   }

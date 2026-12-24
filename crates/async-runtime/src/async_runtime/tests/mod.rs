@@ -2,28 +2,22 @@ use super::*;
 #[cfg(not(target_family = "wasm"))]
 use crate::test_support::run_in_subprocess;
 
-// Three gates in here do NOT mean "can this build create OS threads?", so
-// the `napi_runtime_os_threads` rewrite deliberately does not reach them.
-// Each was verified by running the suite on `wasm32-wasip1-threads`:
+// Three gates in here do not ask whether the build has OS threads, so they are
+// not `napi_runtime_os_threads`:
 //
-// * `#[cfg(not(target_family = "wasm"))]` on a test that re-execs itself
-//   through `std::process::Command`: `std::env::current_exe()` is
-//   `Unsupported` on WASI (22 tests).
-// * `#[cfg(not(target_family = "wasm"))]` on a test that asserts the
-//   DEFAULT flavor is MultiThread: every wasm target keeps CurrentThread by
-//   default, which `RuntimeOptions::default` still decides with
-//   `cfg!(target_family = "wasm")` (2 tests).
-// * `panic = "unwind"` on a test that drives a panic through
-//   `catch_unwind`: both WASI targets are `panic = "abort"`, so every
-//   containment path this crate has is inert there and the panic takes the
-//   process down instead of becoming a `JoinError` (43 tests). The
-//   containment code itself still compiles and runs; only the tests that
-//   PROVE containment need an unwinding target.
+// * `#[cfg(not(target_family = "wasm"))]` on a test that re-execs itself:
+//   `std::env::current_exe()` is `Unsupported` on WASI.
+// * The same gate on a test that asserts that MultiThread is the default
+//   flavor: every wasm target defaults to CurrentThread
+//   (`RuntimeOptions::default`).
+// * `panic = "unwind"` on a test that drives a panic through `catch_unwind`:
+//   both WASI targets are `panic = "abort"`, so the panic ends the process and
+//   never becomes a `JoinError`. The containment code itself still compiles and
+//   runs there.
 //
-// `napi_runtime_os_threads` itself is also the right gate for a test whose
-// HARNESS spawns a `std::thread` even though the code under test does not:
-// threadless WASI answers `thread_spawn` with `Os { code: 58, Unsupported }`
-// (13 tests).
+// `napi_runtime_os_threads` is also the gate for a test whose harness spawns a
+// `std::thread` although the code under test does not: threadless WASI answers
+// with `Os { code: 58, Unsupported }`.
 
 mod configuration;
 #[cfg(panic = "unwind")]
@@ -160,11 +154,10 @@ impl CurrentThreadTaskDriver for ManualCurrentThreadTaskDriver {
   }
 }
 
-/// Spin (yielding) until `condition` holds, failing loudly on timeout.
-/// Used to observe executor-internal states (e.g. "both drivers are
-/// registered as parked") without sleeps. The bound is a HANG detector,
-/// not a latency assertion: starved CI runners can stall fresh threads for
-/// hundreds of milliseconds, so it is deliberately generous.
+/// Spins until `condition` holds, to observe executor state (such as registered
+/// parkers) without sleeps. The bound is a hang detector, not a latency
+/// assertion: a starved CI runner can stall a fresh thread for hundreds of
+/// milliseconds.
 #[cfg(napi_runtime_os_threads)]
 fn wait_until(what: &str, condition: impl Fn() -> bool) {
   let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
@@ -177,14 +170,11 @@ fn wait_until(what: &str, condition: impl Fn() -> bool) {
   }
 }
 
-/// Bounded join for harness threads that already signalled completion of
-/// their assertions: everything left on the thread is teardown (executor
-/// drop -- rayon pool release, `TimerHeap::drop`'s timekeeper join -- plus
-/// TLS destructors). An unbounded `join()` there turns a teardown wedge
-/// into a silent libtest-worker hang for the full CI step timeout (observed
-/// on Windows in run 29195160953: several park-deadline-family tests never
-/// completed while every in-test assertion had already passed). Fail loudly
-/// and NAME the awaited phase instead.
+/// Joins a harness thread whose assertions have all run, so that only teardown
+/// is left: the executor drop (which releases the rayon pool and joins the
+/// timekeeper) and TLS destructors. On Windows CI that phase has hung after
+/// every assertion had passed, and an unbounded `join` then hangs for the whole
+/// CI step. This fails and names the phase instead.
 #[cfg(napi_runtime_os_threads)]
 fn join_within(what: &str, handle: std::thread::JoinHandle<()>, timeout: Duration) {
   let deadline = std::time::Instant::now() + timeout;
@@ -292,8 +282,7 @@ fn multi_thread_controller(
   controller
 }
 
-/// A future that never completes and never wakes anyone: once its driver
-/// parks, no wake can ever arrive. The deadlock-detection probe shape.
+/// Never completes and never wakes anyone, so its driver parks for good.
 struct NeverReady;
 impl Future for NeverReady {
   type Output = ();
@@ -302,7 +291,7 @@ impl Future for NeverReady {
   }
 }
 
-/// Waker that only counts. For polling a raw `Sleep` without an executor.
+/// Only counts its wakes, to poll a raw `Sleep` without an executor.
 struct CountingWake(AtomicUsize);
 impl std::task::Wake for CountingWake {
   fn wake(self: Arc<Self>) {
@@ -313,11 +302,9 @@ impl std::task::Wake for CountingWake {
 /// One armed stub timer: the latest waker plus a cancellation flag.
 type StubTimerCell = Arc<(Mutex<Waker>, AtomicBool)>;
 
-/// Manual stub for registry-lifetime tests: records `register`/`cancel`
-/// calls, keeps the binding-shaped pending-waker bookkeeping (latest waker
-/// per timer id), never fires on its own, and reports the controllable
-/// `live` flag (a killed stub plays a driver whose owning host context --
-/// napi env in the binding -- was torn down).
+/// Records `register` and `cancel` calls, keeps the latest waker for each timer
+/// id as the binding does, and never fires on its own. The test controls
+/// `live`: a killed stub stands for a driver whose napi env was torn down.
 struct ManualStubDriver {
   live: AtomicBool,
   registers: Mutex<Vec<(TimerId, Instant)>>,
@@ -358,8 +345,8 @@ impl TimerDriver for ManualStubDriver {
   }
 
   fn on_swept(&self) {
-    // The binding shape: drain the pending map and wake everything armed
-    // here so those sleeps re-poll onto the next live registrant.
+    // As the binding does: take the pending map and wake every sleep armed
+    // here, so that it polls again onto the next live registrant.
     self.swept.store(true, Ordering::SeqCst);
     let wakers: Vec<Waker> = self
       .pending

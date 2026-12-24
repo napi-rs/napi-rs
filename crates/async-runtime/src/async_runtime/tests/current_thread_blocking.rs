@@ -895,12 +895,10 @@ fn current_thread_detached_blocking_result_drop_is_contained() {
 #[cfg(napi_runtime_os_threads)]
 #[test]
 fn current_thread_queues_concurrent_blocking_admission() {
-  // A second OS thread submitting `spawn_blocking` while the lane owner
-  // runs, carrying no `ambient_owner`. The gate that decides this used to
-  // read `target_family = "wasm"` while its comment argued "threadless", so
-  // on a threaded wasm build the closure was dropped and the handle
-  // resolved to "the async runtime stopped before the blocking task could
-  // start". It must be QUEUED and serviced on a later host turn.
+  // A second OS thread calls `spawn_blocking` while the lane owner runs, so it
+  // has no `ambient_owner`. Threaded wasm can do this too, so the gate must not
+  // ask for `target_family = "wasm"`: the closure must be queued for a later
+  // host turn, not dropped.
   use std::sync::mpsc;
 
   let executor = Arc::new(CurrentThreadExecutor::new(Arc::new(

@@ -225,19 +225,17 @@ fn multi_thread_blocking_claims_hold_deadlock_admission_until_start() {
 
 #[test]
 fn parked_drivers_wake_one_with_no_parked_drivers_skips_the_lock() {
-  // Empty-registry behavior: with nothing registered, `wake_one` must return
-  // `false` WITHOUT touching the registry mutex (the no-waiter fast path --
-  // the common case, since queue-wakes fire on every schedule while drivers
-  // park only in rare re-entrant `block_on`). Proxy for "did not take the
-  // mutex": the test HOLDS the registry lock; a fast-path wake_one completes
-  // anyway, while (control) a wake_one issued with a parker registered must
-  // take the slow path and block on that held lock until it is released.
+  // With no driver registered, `wake_one` must return `false` without the
+  // registry lock: a wake follows every schedule, while drivers park only in
+  // rare re-entrant `block_on` calls. The test holds the lock to show it:
+  // `wake_one` completes all the same, and blocks as soon as a parker is
+  // registered.
   use std::sync::mpsc;
   use std::time::Duration;
 
   let registry = Arc::new(ParkedDrivers::default());
 
-  // Fast path: empty registry -> wake_one completes although the lock is held.
+  // Fast path: no parker is registered.
   let guard = registry.parked.lock().unwrap();
   let (done_tx, done_rx) = mpsc::channel();
   let waker_thread = {
@@ -253,9 +251,8 @@ fn parked_drivers_wake_one_with_no_parked_drivers_skips_the_lock() {
   waker_thread.join().unwrap();
   drop(guard);
 
-  // Control: with a parker registered the SAME held lock must block
-  // wake_one (slow path). This proves the fast path above genuinely skipped
-  // the lock rather than wake_one never locking at all.
+  // Control: with a parker registered, the same held lock must block
+  // `wake_one`.
   let parker = Arc::new(DriverParker::default());
   registry.register(&parker);
   let guard = registry.parked.lock().unwrap();
@@ -279,8 +276,7 @@ fn parked_drivers_wake_one_with_no_parked_drivers_skips_the_lock() {
     "the slow path must pop and wake the registered parker"
   );
   waker_thread.join().unwrap();
-  // The popped parker received its permit: a park now returns immediately
-  // instead of sleeping (bounded by the test harness if broken).
+  // The popped parker got its permit, so this park returns at once.
   parker.park();
   assert_eq!(
     registry.count.load(Ordering::SeqCst),
@@ -291,9 +287,9 @@ fn parked_drivers_wake_one_with_no_parked_drivers_skips_the_lock() {
 
 #[test]
 fn driver_parker_permit_granted_while_running_is_not_lost() {
-  // Stored-permit behavior: a wake delivered while the driver is RUNNING (not
-  // parked) must be stored as a permit that makes the next `park` return
-  // immediately; multiple such wakes coalesce into ONE permit.
+  // A wake that arrives while the driver runs (not parked) must be stored as a
+  // permit that makes the next `park` return at once. Several such wakes
+  // coalesce into one permit.
   use std::sync::mpsc;
   use std::time::Duration;
 
@@ -371,9 +367,8 @@ fn driver_parker_unrepresentable_timeout_remains_wakeable() {
 
 #[test]
 fn parked_drivers_wake_one_wakes_exactly_one() {
-  // Single-wake behavior: 2 parked drivers + 1 wake -> exactly one wakes, the
-  // other stays parked. Targeted wakes must neither wake everyone nor lose
-  // the wake.
+  // Two parked drivers and one wake: exactly one wakes. A targeted wake must
+  // neither wake everyone nor get lost.
   use std::sync::mpsc;
   use std::time::Duration;
 
@@ -692,8 +687,8 @@ fn cooperative_panic_forwards_pending_owner_handoff() {
 
     fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
       if let Some(first_poll) = self.first_poll.take() {
-        // This shape never retires its publication -- the driver panics
-        // instead -- so the returned token is dropped straight away.
+        // This shape never retires its publication (the driver panics instead),
+        // so the returned token is dropped at once.
         let mut published = PublishedBlockingDependencies::default();
         record_blocking_dependency(&mut published, self.dependency);
         first_poll.send(()).unwrap();
@@ -897,14 +892,11 @@ fn cooperative_panic_compensates_absorbed_queue_wake() {
 
 #[test]
 fn wake_path_wake_one_vs_park_interleaving_loses_no_wakeups() {
-  // Targeted-wake stress: N rounds of {producer: publish work,
-  // wake_one()} racing {consumer: check work, register, re-check, park} --
-  // the exact schedule-vs-park protocol `schedule` and
-  // `cooperative_block_on` run. This walks the interleaving at every offset
-  // the OS scheduler produces; a single lost wakeup parks the consumer
-  // forever with work pending, and the bounded recv_timeout turns that into
-  // a loud failure instead of a hung suite. (No loom in this repo; std
-  // threads.)
+  // N rounds of a producer (publish work, `wake_one`) racing a consumer (check
+  // work, register, check again, park): the protocol that `schedule` and
+  // `cooperative_block_on` follow. One lost wakeup parks the consumer for good
+  // with work pending. This repo has no loom, so the interleavings come from
+  // the OS scheduler.
   use std::sync::mpsc;
   use std::time::Duration;
 
@@ -924,8 +916,8 @@ fn wake_path_wake_one_vs_park_interleaving_loses_no_wakeups() {
           if work.swap(false, Ordering::SeqCst) {
             break;
           }
-          // The cooperative park protocol: register FIRST, then re-check,
-          // then park (see `ParkedDrivers::wake_one`).
+          // The park protocol: register first, then check again, then park (see
+          // `ParkedDrivers::wake_one`).
           registry.register(&parker);
           if work.load(Ordering::SeqCst) {
             registry.deregister(&parker);
@@ -941,9 +933,9 @@ fn wake_path_wake_one_vs_park_interleaving_loses_no_wakeups() {
 
   for _ in 0..ROUNDS {
     work.store(true, Ordering::SeqCst);
-    // The schedule side: publish work, then wake one parked driver. When
-    // wake_one misses (consumer not registered yet), the consumer's
-    // post-register re-check must see the work instead.
+    // The schedule side: publish work, then wake one parked driver. If none is
+    // registered yet, the check that the consumer makes after registering must
+    // see the work.
     let _ = registry.wake_one();
     while work.load(Ordering::SeqCst) {
       std::hint::spin_loop();

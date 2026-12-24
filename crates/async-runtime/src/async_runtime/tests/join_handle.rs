@@ -98,8 +98,6 @@ fn join_awaiter_waker(state: Arc<JoinAwaiterWakerState>) -> Waker {
   unsafe { Waker::from_raw(raw) }
 }
 
-// Builds the `JoinHandleInner::Task` literal directly, whose `dependency`
-// field only exists where the MultiThread machinery is compiled in.
 #[test]
 fn dropping_join_handle_detaches_task_like_tokio() {
   let completed = Arc::new(AtomicBool::new(false));

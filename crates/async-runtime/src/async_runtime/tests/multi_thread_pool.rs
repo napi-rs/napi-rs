@@ -30,24 +30,17 @@ fn every_rayon_worker_is_classified_without_enabling_the_lifo_slot() {
 
 #[test]
 fn lingering_drainer_periodic_work_does_not_starve_rayon_jobs() {
-  // Idle-linger residence bound (adversarial rayon-starvation shape).
-  //
-  // W=2 pool. Worker B runs a blocking closure that spawns a raw rayon job
-  // R onto the SAME pool (it lands in worker B's rayon deque) and then
-  // cooperatively block_on's R's completion -- so worker B never returns to
-  // rayon's scheduler. Worker A's drain frame runs the queues empty and
-  // lingers on its own parker. A producer then publishes one trivial
-  // runnable every ~200us (< the 500us idle budget), stopping only after R
-  // ran. Every wake pops the MOST recently registered parker -- the
-  // lingering drainer, which re-registers on top after each task -- and
-  // every executed task clears the idle deadline, so without a bound on the
-  // frame's TOTAL lingering residence worker A never exits its drain frame,
-  // never returns its thread to rayon, and R (which only an idle rayon
-  // worker can steal) starves indefinitely: producer never stops, worker B
-  // never unparks. The frame residence bound must force the drainer out
-  // through `finish_draining` (exit-and-respawn through rayon's queue is
-  // exactly the interleaving point that lets R run), well inside the
-  // watchdog below.
+  // A lingering drainer must still give its thread back to rayon. With two
+  // workers, B runs a blocking closure that spawns a raw rayon job R onto the
+  // same pool (into B's rayon deque) and calls `block_on` for R's completion,
+  // so B never returns to rayon's scheduler. Worker A runs the queues empty and
+  // lingers. A producer publishes a trivial runnable about every 200 us, below
+  // the 500 us idle budget, until R has run. Every wake pops the lingering
+  // drainer, the most recently registered parker, and every task clears its
+  // idle deadline, so without a bound on the frame's total lingering time A
+  // never leaves its drain frame, and R, which only an idle rayon worker can
+  // steal, starves. The bound must force A out through `finish_draining`:
+  // respawning through rayon's queue is what lets R run.
   use std::sync::mpsc;
 
   for round in 0..3 {
@@ -57,11 +50,9 @@ fn lingering_drainer_periodic_work_does_not_starve_rayon_jobs() {
     let give_up = Arc::new(AtomicBool::new(false));
     let (done_tx, done_rx) = mpsc::channel::<Duration>();
 
-    // T1 pins worker A until the cooperative driver (worker B, inside the
-    // blocking closure's re-entrant block_on) has parked. Worker A's drain
-    // frame then observes empty queues and starts lingering AFTER the
-    // cooperative driver registered, making the lingering drainer the
-    // most-recently-registered (i.e. wake-preferred) parker.
+    // T1 pins worker A until worker B has parked in the blocking closure's
+    // `block_on`. A's drain frame then starts to linger after the cooperative
+    // driver has registered, which makes it the parker that wakes prefer.
     let t1_executor = Arc::clone(&executor);
     let t1_started = Arc::new(AtomicBool::new(false));
     let t1_started_setter = Arc::clone(&t1_started);
@@ -98,9 +89,9 @@ fn lingering_drainer_periodic_work_does_not_starve_rayon_jobs() {
       let _ = done_tx.send(started.elapsed());
     });
 
-    // Wait until both the cooperative driver and the lingering drainer are
-    // registered; if the linger expired first (R already ran), that round
-    // completed without ever reaching the adversarial interleaving.
+    // Wait until the cooperative driver and the lingering drainer are both
+    // registered. If the linger expired first, R has already run and this round
+    // never reached the interleaving.
     let arm_deadline = Instant::now() + Duration::from_secs(15);
     while executor.parked_drivers.count.load(Ordering::SeqCst) != 2
       && !r_done.load(Ordering::SeqCst)
@@ -112,8 +103,8 @@ fn lingering_drainer_periodic_work_does_not_starve_rayon_jobs() {
       std::thread::yield_now();
     }
 
-    // Producer: one trivial runnable every ~200us (spin-paced, so cadence
-    // stays far below the 500us idle budget), until R completed.
+    // One trivial runnable about every 200 us until R has completed, spin-paced
+    // to stay below the 500 us idle budget.
     let producer_executor = Arc::clone(&executor);
     let producer_r_done = Arc::clone(&r_done);
     let producer_give_up = Arc::clone(&give_up);
@@ -169,35 +160,16 @@ fn multi_thread_controller_reports_its_exact_physical_worker_count() {
   );
 }
 
-// ---- MultiThread blocking cap, drain budget, and panic propagation ---------
-// All three construct a `MultiThreadExecutor`/`RuntimeMetrics` LOCALLY (never the
-// global `RUNTIME`) and run the workload on a child thread guarded by a
-// `recv_timeout`, so a regression that hangs is reported as a failure instead of
-// wedging the whole suite.
-
 #[test]
 fn multi_thread_blocking_active_never_exceeds_max_blocking() {
-  // Blocking-cap invariant: `take_blocking` refuses to pop or run a queued
-  // blocking job while `active_blocking >= max_blocking`. The guard is
-  // exercised deterministically (no sleeps, no incidental worker overlap):
-  //
-  //   1. EXACTLY `max_blocking_tasks` HELD holders saturate the cap. Each holder
-  //      occupies a counted slot (`take_blocking` increments `active_blocking`
-  //      BEFORE running the closure), signals `held`, then parks on a release
-  //      barrier -- so all slots are provably occupied before we proceed.
-  //   2. While the cap is saturated, we queue MORE blocking jobs ("extras").
-  //      With the cap intact `take_blocking` returns `None` for them, so the
-  //      idle workers cannot pop them: no extra may signal `extra_started`.
-  //   3. We release the holders, then assert EVERY job (holders + extras)
-  //      completes with the right result and the recorded peak never exceeded
-  //      the cap.
-  //
-  // Decisive property: if the `active >= self.max_blocking` guard were removed,
-  // the two idle workers would pop the extras while both holders are still
-  // parked, driving the recorded peak (`max_active_blocking_tasks`, a monotonic
-  // fetch_max set at job entry) above the cap -- so this test fails on EVERY run.
-  // The release barrier is sized `holder_count + 1` (<= max_blocking + 1), so it
-  // can never self-deadlock on the over-cap extras.
+  // `take_blocking` must not run a queued blocking job while `active_blocking
+  // >= max_blocking`. Exactly `max_blocking_tasks` holders occupy every counted
+  // slot (`active_blocking` is incremented before the closure runs) and wait at
+  // a barrier. The extra jobs queued behind them must not start, although two
+  // workers are idle: without the guard they would start on every run and push
+  // the recorded peak above the cap. After the release every job completes with
+  // its own result. The barrier has `holder_count + 1` parties, so extra jobs
+  // over the cap cannot deadlock it.
   use std::sync::{Barrier, mpsc};
   use std::time::Duration;
 
@@ -208,7 +180,8 @@ fn multi_thread_blocking_active_never_exceeds_max_blocking() {
     let holder_count = 2usize; // saturates the cap exactly
     let extra_count = 4usize; // beyond-cap jobs that must NOT run while held
 
-    // Holders: signal once they hold a counted slot, then park until released.
+    // Holders signal once they hold a counted slot, then wait for their
+    // release.
     let (held_tx, held_rx) = mpsc::channel();
     let release = Arc::new(Barrier::new(holder_count + 1));
     let mut holder_handles = Vec::new();
@@ -221,12 +194,12 @@ fn multi_thread_blocking_active_never_exceeds_max_blocking() {
         0usize
       }));
     }
-    // Wait until every slot is provably occupied (cap fully saturated).
+    // Wait until every slot is occupied.
     for _ in 0..holder_count {
       held_rx.recv().unwrap();
     }
 
-    // Queue the beyond-cap extras. Each signals the instant it begins running.
+    // Queue the extra jobs. Each signals as soon as it runs.
     let (extra_started_tx, extra_started_rx) = mpsc::channel();
     let mut extra_handles = Vec::new();
     for i in 0..extra_count {
@@ -237,27 +210,25 @@ fn multi_thread_blocking_active_never_exceeds_max_blocking() {
       }));
     }
 
-    // With the cap intact, `take_blocking` returns `None` while both slots are
-    // held, so no extra can have started running yet.
+    // No extra job can have started while the holders fill the cap.
     assert!(
       matches!(extra_started_rx.try_recv(), Err(mpsc::TryRecvError::Empty)),
       "a beyond-cap blocking job ran before the cap was released (cap check broken)"
     );
 
-    // Release the holders so the queued extras can run within the cap.
     release.wait();
 
     for handle in holder_handles {
       assert_eq!(futures::executor::block_on(handle).unwrap(), 0usize);
     }
-    // Each handle owns its own oneshot receiver, so awaiting in order returns
-    // each extra's own result regardless of the order the pool ran them.
+    // Each handle has its own receiver, so the order in which the pool ran them
+    // does not matter.
     for (i, handle) in extra_handles.into_iter().enumerate() {
       assert_eq!(futures::executor::block_on(handle).unwrap(), i * 2);
     }
 
-    // `blocking_tasks_started` is incremented at job entry, so once every result
-    // is in, all holder + extra starts are recorded.
+    // `blocking_tasks_started` is incremented at job entry, so by now it counts
+    // every job.
     assert_eq!(
       metrics.blocking_tasks_started.load(Ordering::Relaxed),
       (holder_count + extra_count) as u64
@@ -278,10 +249,10 @@ fn multi_thread_blocking_active_never_exceeds_max_blocking() {
 
 #[test]
 fn multi_thread_drain_budget_completes_large_runnable_batch() {
-  // `drain` processes at most `RUNNABLE_BUDGET` (64) runnables per pass, then
-  // yields and re-drains via `finish_draining` -> `ensure_drainer`. A batch of
-  // MORE than 64 runnables must therefore exercise the budget yield/re-drain and
-  // still complete every task, with the runnable counters settling back to 0.
+  // `drain` runs at most RUNNABLE_BUDGET (64) runnables, then yields and drains
+  // again through `finish_draining` and `ensure_drainer`. A larger batch must
+  // survive that yield, complete every task, and return the runnable counters
+  // to 0.
   use std::time::{Duration, Instant};
 
   run_within(Duration::from_secs(15), move || {
@@ -302,17 +273,16 @@ fn multi_thread_drain_budget_completes_large_runnable_batch() {
       futures::executor::block_on(task);
     }
 
-    // Every immediately-ready future is polled exactly once; `runnable_polls`
-    // (incremented at poll entry, before completion) is therefore exact here.
+    // Every future is ready at once, so it is polled exactly once, and
+    // `runnable_polls` is incremented at poll entry: the count is exact here.
     assert_eq!(completed.load(Ordering::Relaxed), task_count as u64);
     assert_eq!(
       metrics.runnable_polls.load(Ordering::Relaxed),
       task_count as u64
     );
 
-    // The active-runnable guard for the LAST task drops just after its Task
-    // resolves (i.e. just after `block_on` returns), so give the counters a
-    // brief, bounded moment to settle to 0 rather than asserting them racily.
+    // The guard of the last task drops just after its Task resolves, so give
+    // the counters a moment to settle.
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
       let active = metrics.active_runnables.load(Ordering::Relaxed);
@@ -350,9 +320,9 @@ fn multi_thread_spawned_panic_surfaces_as_join_error() {
 
 #[test]
 fn multi_thread_pool_starts_and_joins_every_worker() {
-  // The disposal order the WASI loader depends on, as a unit test: every
-  // worker is joined BEFORE anything tears the environment down, so no
-  // thread can still be running over memory that is about to disappear.
+  // The WASI loader depends on this order: every worker is joined before the
+  // environment is torn down, so that no thread still runs over memory that is
+  // about to disappear.
   let executor = multi_thread_executor("rd-os-threads-join", 3, 2);
   assert_eq!(executor.pool.current_num_threads(), 3);
 
@@ -374,11 +344,10 @@ fn multi_thread_pool_starts_and_joins_every_worker() {
   let lifecycle = Arc::clone(&executor.worker_lifecycle);
   executor.begin_shutdown();
   executor.wait_until_scheduler_idle();
-  // A drainer's Rayon job decrements `active_drainers` before its closure
-  // is dropped, so the last reference can lag the idle barrier by a moment.
-  // Spin for it under a deadline: taking the value out is what proves the
-  // pool really goes away here, and turns a leaked reference into a
-  // failure rather than a hang in the join below.
+  // A drainer's Rayon job decrements `active_drainers` before its closure is
+  // dropped, so the last reference can lag the idle barrier. Taking the value
+  // out proves that the pool goes away here, and the deadline turns a leaked
+  // reference into a failure, not a hang in the join below.
   let deadline = Instant::now() + Duration::from_secs(10);
   while Arc::strong_count(&executor) > 1 && Instant::now() < deadline {
     std::thread::yield_now();

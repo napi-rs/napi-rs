@@ -1,10 +1,9 @@
 use super::*;
 
-// ---- Timer facility: heap driver + timekeeper (MT), host delegation (CT) --
-// The tests cover both deadlock-detection interactions. All tests build
-// executors LOCALLY (never the global RUNTIME or the process-global host
-// driver) and run hang-prone workloads on a child thread bounded by
-// `recv_timeout`, so a regression fails loudly instead of wedging the suite.
+// The timer heap and its timekeeper (MultiThread), host delegation
+// (CurrentThread), and both interactions with deadlock detection. These tests
+// build their executors locally and never touch the global `RUNTIME` or the
+// process-wide host driver.
 
 #[test]
 fn multi_thread_timer_registration_holds_deadlock_admission_until_heap_publication() {
@@ -140,9 +139,8 @@ fn assert_timer_fire_path_holds_deadlock_admission(path: TimerFireAdmissionPath)
     }
   };
 
-  // Hang detector on a guaranteed event that needs a freshly spawned
-  // thread (timekeeper / fire thread) to get CPU -- generous for starved
-  // CI runners.
+  // Hang detector: a fresh thread (timekeeper or fire thread) has to get CPU,
+  // which can take seconds on a starved CI runner.
   entered_rx
     .recv_timeout(Duration::from_secs(10))
     .unwrap_or_else(|error| panic!("{path:?} timer waker was not invoked: {error}"));
@@ -187,10 +185,8 @@ fn multi_thread_timer_fire_paths_hold_deadlock_admission_through_wake_publicatio
 
 #[test]
 fn multi_thread_sleep_fires_from_foreign_block_on() {
-  // The napi-caller shape: a NON-pool thread parks in
-  // `futures::executor::block_on` awaiting a sleep. Nothing else runs on
-  // the executor, so ONLY the dedicated timekeeper can fire the timer --
-  // this is the timekeeper's existence test.
+  // A thread outside the pool awaits a sleep and nothing else runs on the
+  // executor, so only the timekeeper can fire the timer.
 
   run_within(Duration::from_secs(10), move || {
     let executor = multi_thread_executor("timer-foreign", 2, 2);
@@ -209,14 +205,14 @@ fn multi_thread_sleep_fires_from_foreign_block_on() {
 
 #[test]
 fn pending_timer_does_not_reduce_single_worker_scheduler_capacity() {
-  // A long timer waits on the dedicated timer thread, leaving the sole
-  // low-level test worker available for ordinary scheduler work.
+  // A long timer waits on the timekeeper thread, so the sole worker stays free
+  // for ordinary work.
 
   run_within(Duration::from_secs(15), move || {
     let executor = multi_thread_executor("timer-drainer", 1, 1);
 
-    // Arm a long timer through a real spawned task so the sole worker
-    // returns to rayon afterwards (the watch-idle Debouncing shape).
+    // Arm the timer from a spawned task, so that the sole worker returns to
+    // rayon afterwards (an idle watcher that debounces).
     let sleep_exec = Arc::clone(&executor);
     let sleep_done = Arc::new(AtomicBool::new(false));
     let sleep_flag = Arc::clone(&sleep_done);
@@ -234,7 +230,7 @@ fn pending_timer_does_not_reduce_single_worker_scheduler_capacity() {
         .is_some()
     });
 
-    // Queued work must run NOW, not in 60s.
+    // Queued work must run now, not in 60 s.
     let counter = Arc::new(AtomicUsize::new(0));
     let mut tasks = Vec::new();
     for _ in 0..32 {
@@ -295,8 +291,7 @@ fn closed_timer_heap_does_not_wait_for_the_thread_handle_mutex() {
     completed_tx.send(()).unwrap();
   });
 
-  // Hang detector on a freshly spawned thread getting CPU -- generous for
-  // starved CI runners (a real regression blocks forever on the held lock).
+  // Hang detector: the regression blocks for good on the held lock.
   completed_rx
     .recv_timeout(Duration::from_secs(10))
     .expect("ensure_started consulted or joined the timer handle before observing the closed heap");
@@ -324,8 +319,8 @@ fn cancelling_non_earliest_timers_keeps_the_deadline_heap_bounded() {
     assert_eq!(inner.queue.len(), inner.entries.len());
   }
 
-  // Preserve the earliest node while removing every later node. A lazy
-  // BinaryHeap would retain all 4095 tombstones until that first deadline.
+  // Keep the earliest node and remove every later one. A lazy BinaryHeap would
+  // keep all 4095 tombstones until that first deadline.
   for id in 1..TIMERS {
     executor.cancel_timer(id);
   }
@@ -522,8 +517,7 @@ fn timekeeper_never_enters_a_blocking_closure() {
     started_tx.send(()).unwrap();
     blocker_release.wait();
   });
-  // Hang detector (the closure start needs a worker to get CPU) --
-  // generous for starved CI runners.
+  // Hang detector: the closure needs a worker to get CPU.
   started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
 
   wait_until(
@@ -612,9 +606,9 @@ fn nested_block_on_services_timer_wake_while_other_worker_is_blocked() {
 
 #[test]
 fn multi_thread_rearming_to_earlier_deadline_rewakes_timekeeper() {
-  // Task requirement: a NEW earliest deadline (heap peek changes) must
-  // re-arm the already-parked timekeeper. The 60s sentinel timer parks the
-  // timekeeper far in the future; the 60ms timer must still fire on time.
+  // A new earliest deadline must re-arm a timekeeper that is already parked: a
+  // 60 s timer parks it far in the future, and the 60 ms timer must still fire
+  // on time.
 
   run_within(Duration::from_secs(15), move || {
     let executor = multi_thread_executor("timer-rearm", 2, 2);
@@ -659,16 +653,15 @@ fn multi_thread_rearming_to_earlier_deadline_rewakes_timekeeper() {
 
 #[test]
 fn multi_thread_sleep_cancels_registration_on_drop() {
-  // `tokio::select!` losing-arm semantics: dropping the Sleep must retire
-  // its heap registration (no waker fired later, heap drains empty).
+  // Dropping a `Sleep`, as the losing arm of `tokio::select!`, must retire its
+  // heap registration: no late wake, and the heap drains empty.
   let executor = multi_thread_executor("timer-cancel", 1, 1);
   let wake_count = Arc::new(CountingWake(AtomicUsize::new(0)));
   let waker = Waker::from(Arc::clone(&wake_count));
   let mut cx = Context::from_waker(&waker);
 
-  // The deadline's pre-poll budget is one statement; 250ms dwarfs it on a
-  // starved runner (a past-due Sleep would resolve inline instead of
-  // registering, failing the assert below for the wrong reason).
+  // 250 ms is ample for the one statement before the poll: a past-due Sleep
+  // would resolve inline and never register.
   let deadline = Instant::now() + Duration::from_millis(250);
   let mut sleep = heap_sleep(&executor, deadline);
   assert!(
@@ -684,10 +677,8 @@ fn multi_thread_sleep_cancels_registration_on_drop() {
     executor.next_timer_deadline().is_none(),
     "cancel-on-drop must retire the heap registration"
   );
-  // Outlive the would-be deadline (event-exact, not a fixed sleep): the
-  // cancelled timer must not wake. The negative assert is structural once
-  // the heap is empty; waiting until the wall clock is genuinely past the
-  // deadline keeps the ghost-fire probe honest.
+  // Wait until the clock is past the deadline, so that the check for a late
+  // wake means something.
   while Instant::now() < deadline + Duration::from_millis(25) {
     std::thread::sleep(Duration::from_millis(10));
   }
@@ -754,8 +745,6 @@ fn timer_waker_replacement_drops_outside_heap_lock() {
     }
   }
 
-  // Hang detector on a freshly spawned runner thread -- generous for
-  // starved CI runners (a real regression deadlocks forever).
   run_within(Duration::from_secs(10), move || {
     let executor = multi_thread_executor("timer-waker-drop-lock", 1, 1);
     let deadline = Instant::now() + Duration::from_secs(120);
@@ -814,11 +803,11 @@ fn timer_thread_can_drop_the_final_executor_arc_from_a_waker() {
 
   let executor = multi_thread_executor("timer-final-arc", 1, 1);
   let (completed_tx, completed_rx) = mpsc::channel();
-  // The deadline must not pass before this thread has dropped its Arc: a
-  // timer that fires first (a starved runner, or a timekeeper that starts
-  // late) leaves `timekeeper_parker` at None for good, and the wait below
-  // could never succeed. Arm it far out and pull it in by hand once the
-  // timekeeper is asleep on it.
+  // This thread must drop its Arc before the deadline passes. A timer that
+  // fires first (a starved runner, or a late timekeeper) leaves
+  // `timekeeper_parker` at None for good, and the wait below could never
+  // succeed. So arm it far out, and pull it in by hand once the timekeeper
+  // sleeps on it.
   let mut sleep = heap_sleep(&executor, Instant::now() + Duration::from_secs(3600));
   {
     let waker = Waker::from(Arc::new(DropFinalExecutorOnWake {
@@ -828,9 +817,9 @@ fn timer_thread_can_drop_the_final_executor_arc_from_a_waker() {
     let mut cx = Context::from_waker(&waker);
     assert!(Pin::new(&mut sleep).poll(&mut cx).is_pending());
   }
-  // SLEEPING, not just published: a registration permit left over from
-  // `poll` would otherwise let the timekeeper loop once more and fire the
-  // pulled-in deadline while this thread still holds an Arc.
+  // Asleep, not just published: a registration permit left over from `poll`
+  // would let the timekeeper loop once more and fire the pulled-in deadline
+  // while this thread still holds an Arc.
   wait_until(
     "the timer thread parked before owning the final executor Arc",
     || {
@@ -852,13 +841,12 @@ fn timer_thread_can_drop_the_final_executor_arc_from_a_waker() {
     Arc::clone(inner.timekeeper_parker.as_ref().unwrap())
   };
 
-  // `Sleep` retains only a Weak reference. Once this local Arc is gone, the
-  // heap waker owns the final direct executor Arc and releases it from the
-  // timer thread while `TimerHeap::drop` still owns that thread's handle.
+  // `Sleep` holds only a Weak reference, so after this drop the heap waker owns
+  // the last direct executor Arc and releases it from the timer thread, while
+  // `TimerHeap::drop` still owns that thread's handle.
   drop(executor);
   parker.unpark();
-  // Hang detector: the fire needs only the unparked timer thread to run --
-  // generous for starved CI runners.
+  // Hang detector: the unparked timer thread has to get CPU.
   completed_rx
     .recv_timeout(Duration::from_secs(10))
     .expect("dropping the final executor Arc on the timer thread attempted to join itself");
@@ -867,10 +855,9 @@ fn timer_thread_can_drop_the_final_executor_arc_from_a_waker() {
 #[cfg(not(target_family = "wasm"))]
 #[test]
 fn multi_thread_shutdown_with_pending_timers_drain_fires() {
-  // Shutdown invariant: `shutdown()` with armed timers must drain-fire the
-  // pending wakers -- a `watcher.close()` awaiting a
-  // debounce sleep must complete, not hang. Also pins fire-on-register for
-  // a Sleep polled after shutdown.
+  // `shutdown()` must fire the wakers of armed timers: a `watcher.close()` that
+  // awaits a debounce sleep must complete, not hang. A Sleep polled after
+  // shutdown must fire at once.
   use std::sync::mpsc;
 
   run_within(Duration::from_secs(10), move || {
@@ -911,7 +898,6 @@ fn multi_thread_shutdown_with_pending_timers_drain_fires() {
         .is_some_and(|executor| executor.next_timer_deadline().is_some())
     });
 
-    // The acceptance surface: controller shutdown while a sleep is armed.
     controller
       .shutdown()
       .expect("runtime shutdown must succeed");
@@ -919,8 +905,8 @@ fn multi_thread_shutdown_with_pending_timers_drain_fires() {
       .join()
       .expect("the blocked sleep must be drain-fired by shutdown, not hang");
 
-    // A Sleep polled AFTER shutdown resolves immediately instead of
-    // registering with a dead heap.
+    // A Sleep polled after shutdown resolves at once and does not register with
+    // a dead heap.
     let waker = Waker::from(Arc::new(CountingWake(AtomicUsize::new(0))));
     let mut cx = Context::from_waker(&waker);
     assert!(
@@ -933,14 +919,11 @@ fn multi_thread_shutdown_with_pending_timers_drain_fires() {
 
 #[test]
 fn multi_thread_pending_timer_longer_than_park_deadline_does_not_panic() {
-  // Timer-wait/deadline invariant: the park deadline is armed
-  // SHORTER than the next timer deadline. The cooperative driver awaiting
-  // the sleep sits with ZERO
-  // executor progress for several full deadline windows -- a timer wait is
-  // a legitimate park (guaranteed wall-clock wake), so it must NOT be
-  // declared a BlockOnDeadlock; the timer must still fire. worker_threads=1
-  // also allows the parked driver to race the dedicated timekeeper and fire
-  // the timer itself, pinning the cooperative timer-bounded park.
+  // A timer wait is a legitimate park, because the clock guarantees its wake.
+  // It must not be declared a BlockOnDeadlock although the park deadline is
+  // shorter than the timer's and the executor makes no progress for several
+  // windows. With worker_threads = 1 the parked driver may also race the
+  // timekeeper and fire the timer itself.
 
   run_within(Duration::from_secs(10), move || {
     let executor = park_deadline_executor("timer-vs-deadline", 1, 1, Duration::from_millis(40));
@@ -951,21 +934,17 @@ fn multi_thread_pending_timer_longer_than_park_deadline_does_not_panic() {
       let mut inner = std::pin::pin!(async {
         heap_sleep(&task_exec, Instant::now() + Duration::from_millis(250)).await;
       });
-      // Re-entrant block_on from the pool worker: the cooperative park.
+      // Re-entrant `block_on` on the pool worker: the cooperative park.
       task_exec.block_on(inner.as_mut());
       assert!(started.elapsed() >= Duration::from_millis(250));
     };
     let task = spawn_on(&executor, body);
 
-    // A spurious BlockOnDeadlock panic would unwind the task body (swallowed
-    // by run_runnable's catch_unwind), so the task would never complete and
-    // the bounded harness below would report the failure.
+    // A false BlockOnDeadlock would unwind the task body, and `run_runnable`
+    // catches that, so the task would never complete and the limit would report
+    // it.
     futures::executor::block_on(task);
-    // Teardown inside the bounded window: this test was one of the silent
-    // wedges on the Windows CI runners with every assertion already
-    // passed. Its teardown includes `TimerHeap::drop`'s timekeeper JOIN
-    // (a timer was polled, so the timekeeper thread is live) -- exactly
-    // the kind of phase that must fail loudly rather than hang.
+    // The limit covers teardown too: this drop joins the timekeeper.
     drop(executor);
   })
   .expect("the deadline-armed timer wait neither completed nor failed cleanly");
@@ -973,12 +952,11 @@ fn multi_thread_pending_timer_longer_than_park_deadline_does_not_panic() {
 
 #[test]
 fn multi_thread_timer_registered_at_verdict_edge_is_not_reported_as_deadlock() {
-  // Timer-registration/verdict race, deterministic via the verdict hook: a
-  // timer registered AFTER a deadline park was committed bumps no progress
-  // counter by design, lands after the permit and queued-work re-checks, and
-  // is invisible to the fingerprint. The heap re-check must recognize that
-  // guaranteed future wake, veto the panic, and let the driver re-park
-  // timer-bounded until the fire's task-wake completes the future.
+  // A timer that is registered after a deadline park was committed advances no
+  // progress counter, lands after the permit and queued-work checks, and does
+  // not show in the fingerprint. The heap check must recognize that certain
+  // wake, veto the panic, and let the driver park again until the timer fires
+  // and its wake completes the future.
 
   // A raw Sleep the hook registers is woken by this waker, which releases
   // the awaited future's gate.
@@ -996,22 +974,20 @@ fn multi_thread_timer_registered_at_verdict_edge_is_not_reported_as_deadlock() {
 
   run_within(Duration::from_secs(10), move || {
     let executor = park_deadline_executor("timer-verdict", 1, 1, Duration::from_millis(40));
-    // Saturate drainer accounting so `wake_one` fallbacks cannot start a
-    // replacement drainer behind our back; only the verdict's heap re-check
-    // can save this park.
+    // Saturate the drainer count, so that no replacement drainer can start and
+    // only the heap check of the verdict can save this park.
     executor
       .active_drainers
       .store(executor.max_drainers, Ordering::SeqCst);
 
-    // Completion condition: the timer registered inside the hook fires and
-    // its waker (the gate) releases the awaited future.
+    // The timer registered inside the hook fires, and its waker opens the gate
+    // that the awaited future needs.
     let (gate_tx, gate_rx) = oneshot::channel::<usize>();
     let gate_tx = Arc::new(Mutex::new(Some(gate_tx)));
 
     let hook_exec = Arc::clone(&executor);
     let hook_gate = Arc::clone(&gate_tx);
-    // The Sleep must outlive the hook (drop cancels): park it in a slot the
-    // runner thread later cleans up.
+    // Dropping the Sleep cancels it, so it has to outlive the hook.
     let parked_sleep: Arc<Mutex<Option<Sleep>>> = Arc::new(Mutex::new(None));
     let hook_sleep_slot = Arc::clone(&parked_sleep);
     DEADLINE_VERDICT_TEST_HOOK.set(Some(Box::new(move || {
@@ -1022,8 +998,8 @@ fn multi_thread_timer_registered_at_verdict_edge_is_not_reported_as_deadlock() {
       *hook_sleep_slot.lock().unwrap() = Some(sleep);
     })));
 
-    // The test-only on-pool marker runs the cooperative branch and its
-    // thread-local hook on THIS thread.
+    // The on-pool marker runs the cooperative branch, and its thread-local
+    // hook, on this thread.
     let _on_pool = OnPoolWorkerGuard::enter(executor.id);
     let mut output = None;
     {
@@ -1032,11 +1008,10 @@ fn multi_thread_timer_registered_at_verdict_edge_is_not_reported_as_deadlock() {
       });
       executor.block_on(future.as_mut());
     }
-    // Clear the hook slot BEFORE any assert can panic: this hook captures
-    // an executor Arc and THIS executor's timekeeper is live (a timer was
-    // polled), so a leftover hook dropped by a TLS destructor would join
-    // the timekeeper under the Windows loader lock (see the LOADER-LOCK
-    // RULE at `WorkerTlsDropAction`).
+    // Clear the hook before an assert can panic: it holds an executor Arc whose
+    // timekeeper is live, and dropping it from a TLS destructor would join that
+    // thread under the Windows loader lock (see the LOADER-LOCK RULE at
+    // `WorkerTlsDropAction`).
     DEADLINE_VERDICT_TEST_HOOK.with(|slot| drop(slot.borrow_mut().take()));
     assert_eq!(
       output,
@@ -1044,8 +1019,7 @@ fn multi_thread_timer_registered_at_verdict_edge_is_not_reported_as_deadlock() {
       "the edge-registered timer must have fired and released the gate"
     );
     executor.active_drainers.store(0, Ordering::SeqCst);
-    // Teardown inside the bounded window; includes the timekeeper join
-    // (a timer was polled). See `join_within`.
+    // The limit covers teardown too: this drop joins the timekeeper.
     drop(executor);
   })
   .expect("a timer registered between the queued-work re-check and the verdict was reported as a deadlock or its fire was lost");

@@ -209,15 +209,13 @@ fn service_delivery(
   assert!(!completion.redispatch);
 }
 
-/// Regression test for the terminal-failure sibling of the two hazards
-/// above. Task B awaits a `futures::Shared` and parks. Completing the Shared
-/// wakes B from inside its notifier, which holds `wakers`, and `schedule`
-/// publishes a host dispatch on that same stack. The host fails the
-/// delivery before `dispatch` returns, and fails the one replacement the
-/// same way, so the terminal failure transition runs while the waker's
-/// stack is still under `wakers`. Nothing may be dropped there: B's future
-/// owns a clone of the same `Shared`, whose destructor re-locks `wakers`.
-/// The transition moves B aside and reopens; the next host turn cancels B.
+/// Completing a `futures::Shared` wakes task B from inside the notifier, which
+/// holds `wakers`, and `schedule` publishes a host dispatch on that stack. The
+/// host fails that delivery and its one replacement before `dispatch` returns,
+/// so the terminal failure transition runs under `wakers` too. Nothing may be
+/// dropped there: B's future owns a clone of the same `Shared`, whose
+/// destructor locks `wakers` again. The transition moves B aside and reopens,
+/// and the next host turn cancels B.
 #[test]
 fn current_thread_synchronous_dispatch_failure_does_not_sweep_on_the_waker_stack() {
   static TASK_DRIVERS: LazyLock<CurrentThreadTaskDriverRegistry> =
@@ -231,7 +229,7 @@ fn current_thread_synchronous_dispatch_failure_does_not_sweep_on_the_waker_stack
     let (executor, metrics) =
       current_thread_executor_on(&TASK_DRIVERS, |dispatch| TASK_DRIVERS.dispatch(dispatch));
 
-    // Task B awaits a clone of a Shared and parks after its first poll.
+    // Task B awaits a clone of the Shared and parks after its first poll.
     let (tx, rx) = futures::channel::oneshot::channel::<()>();
     let shared = rx.map(|_| ()).boxed().shared();
     let shared_for_b = shared.clone();
@@ -254,9 +252,9 @@ fn current_thread_synchronous_dispatch_failure_does_not_sweep_on_the_waker_stack
     tx.send(()).expect("B must still hold its Shared clone");
     assert_eq!(
       driver.deliveries().len(),
-      // The initial service, the wake's dispatch and its one replacement,
-      // then the retirement turns and the final offer -- this host refuses
-      // every one of them.
+      // The initial service, the wake's dispatch and its one replacement, then
+      // the retirement turns and the final offer. This host refuses every one
+      // of them.
       1 + 2 + CurrentThreadExecutor::REJECTED_WORK_RETIREMENT_ATTEMPTS + 1,
       "the wake must publish the dispatch, its one replacement, and the \
        retirement turns the terminal transition owes itself"
@@ -299,9 +297,9 @@ fn current_thread_synchronous_dispatch_failure_does_not_sweep_on_the_waker_stack
   .expect("terminal cancellation deadlocked: the sweep ran on the waker's stack");
 }
 
-/// Poll `future` with a no-op waker until it is ready or `timeout` passes.
-/// The tests below drive the executor by hand, so readiness is produced on
-/// this thread and a wait can only fail by design, never by scheduling.
+/// Polls `future` with a no-op waker until it is ready or `timeout` passes.
+/// These tests drive the executor by hand, so a wait can only fail by design,
+/// never by scheduling.
 fn poll_ready_within<F: Future + Unpin>(
   future: &mut F,
   timeout: std::time::Duration,
@@ -319,13 +317,11 @@ fn poll_ready_within<F: Future + Unpin>(
   }
 }
 
-/// Liveness regression test for the transition above. After the waker-stack
-/// terminal failure the driver stays registered and becomes healthy again.
-/// Work submitted from then on is new work: its schedule must publish a
-/// fresh delivery, and the host turn that services it cancels the work that
-/// was queued when the failure happened (B) before it runs the new task.
-/// Nothing else prompts the executor: no drain request, no re-registration,
-/// no shutdown.
+/// After the waker-stack failure above the driver stays registered and becomes
+/// healthy again. Work submitted from then on must publish a delivery of its
+/// own, and the host turn that services it cancels the work that was queued at
+/// the failure (B) before it runs the new task. Nothing else prompts the
+/// executor: no drain request, no re-registration, no shutdown.
 #[test]
 fn current_thread_submission_after_waker_stack_failure_is_delivered_to_a_healthy_host() {
   static TASK_DRIVERS: LazyLock<CurrentThreadTaskDriverRegistry> =
@@ -403,25 +399,13 @@ fn current_thread_submission_after_waker_stack_failure_is_delivered_to_a_healthy
   .expect("the healthy host never got a delivery for the later submission");
 }
 
-/// Regression test for the continuation a WAKE owes itself.
-///
-/// `6d452174` gave an ordinary submission its own continuation, but a
-/// genuine wake still had none. B parks on a `futures::Shared`; completing
-/// the Shared wakes B from inside its notifier, which holds `wakers`, so
-/// `schedule` publishes on a stack where nothing may be destroyed. The host
-/// loses that publication and the one replacement before `dispatch`
-/// returns, and the terminal transition moves B into `queue.rejected` and
-/// reopens -- correctly dropping nothing.
-///
-/// What was missing is what happens next. The transition consumed the
-/// executor's one outstanding host request and left the queue empty, so
-/// `has_serviceable_work` is false and nothing published again: during
-/// normal operation there is no generation idle waiter, no host turn
-/// follows the failed publications, and B's `JoinHandle` and
-/// `GenerationWorkGuard` stayed live forever. Nothing in this test supplies
-/// an unrelated entry -- no later submission, no drain request, no
-/// unregistration, no shutdown. The host only services the delivery the
-/// transition published for ITSELF.
+/// When the host loses the publication of a wake and its one replacement, the
+/// terminal transition consumes the executor's one outstanding host request and
+/// moves B into `queue.rejected`. `has_serviceable_work` is then false, so
+/// nothing else would publish, and B's `JoinHandle` and `GenerationWorkGuard`
+/// would stay live for good. The transition must publish a retirement turn for
+/// itself. Nothing here supplies any other entry: no submission after the wake,
+/// no drain request, no unregistration, no shutdown.
 #[test]
 fn current_thread_waker_stack_failure_publishes_its_own_retirement_turn() {
   static TASK_DRIVERS: LazyLock<CurrentThreadTaskDriverRegistry> =
@@ -482,8 +466,8 @@ fn current_thread_waker_stack_failure_publishes_its_own_retirement_turn() {
       "B must still be pending: nothing may be dropped on the waker's stack"
     );
 
-    // The ONLY continuation: the host serves the turn the transition asked
-    // for. No submission, no drain request, no unregistration, no shutdown.
+    // The only continuation: the host serves the turn that the transition asked
+    // for.
     service_delivery(registry, &executor, driver.deliveries()[3]);
     assert!(
       !executor.has_rejected_work(),
@@ -507,13 +491,9 @@ fn current_thread_waker_stack_failure_publishes_its_own_retirement_turn() {
   );
 }
 
-/// Regression test for the continuation a NESTED terminal failure owes.
-///
-/// `fc4d8e3b` gave a waker-stack terminal failure a continuation of its own:
-/// it publishes one fresh host dispatch, and the host turn that services it
-/// is the clean stack that retires the moved work. That publication calls
-/// the host driver again, so a one-shot bounds it -- and the one-shot used
-/// to DISCARD the nested request instead of handing it back:
+/// The publication of a retirement turn calls the host driver again, so a
+/// terminal failure can nest inside it. The nested one may not publish, so the
+/// frame that owns the publication must publish once more after it has unwound:
 ///
 ///   thread W (waker)                     | thread T (producer)
 ///   -------------------------------------+---------------------------
@@ -527,15 +507,13 @@ fn current_thread_waker_stack_failure_publishes_its_own_retirement_turn() {
 ///   publish D4 (replacement) .. fails    |
 ///   terminal: C -> queue.rejected, reopen|
 ///   retirement scope already ACTIVE      |
-///     -> returned, publishing NOTHING    |
+///     -> publishes nothing itself        |
+///   D3 unwinds, its frame publishes D5   |
 ///
-/// Four deliveries during the wake, every one of them lost, no host turn at
-/// all, and both B and C sat in `queue.rejected` with their `JoinHandle`s
-/// pending and their `GenerationWorkGuard`s live -- even though the host is
-/// healthy for its very next delivery. The nested request now goes back to
-/// the frame that owns the publication, which publishes a fifth delivery for
-/// it once D3 has unwound. Nothing in this test supplies an unrelated entry:
-/// no later submission, no drain request, no unregistration, no shutdown.
+/// Otherwise all four deliveries would be lost and B and C would stay in
+/// `queue.rejected`, although the host is healthy for its next delivery.
+/// Nothing here supplies any other entry: no submission after the wake, no
+/// drain request, no unregistration, no shutdown.
 #[test]
 fn current_thread_nested_retirement_failure_keeps_its_continuation() {
   use std::sync::mpsc;
@@ -567,10 +545,10 @@ fn current_thread_nested_retirement_failure_keeps_its_continuation() {
       "B must be parked and unscheduled after its first poll"
     );
 
-    // Task C is queued by ANOTHER thread, from inside the retirement turn's
-    // publication. The executor is reopened by then, so C lands in
-    // `queue.runnables`; the publication already owns `dispatch_pending`, so
-    // C's own drain request coalesces and adds no delivery of its own.
+    // Another thread queues task C from inside the publication of the
+    // retirement turn. The executor is open again by then, so C lands in
+    // `queue.runnables`, and its own drain request coalesces with the
+    // publication and adds no delivery.
     let (runnable_c, task_c) = task_on(&executor, async {});
     let (gate_tx, gate_rx) = mpsc::channel::<Runnable>();
     let (queued_tx, queued_rx) = mpsc::channel::<()>();
@@ -629,9 +607,8 @@ fn current_thread_nested_retirement_failure_keeps_its_continuation() {
       "C must still be pending: nothing may be dropped on the waker's stack"
     );
 
-    // The ONLY continuation: the host serves the delivery the retirement
-    // request produced. No submission, no drain request, no unregistration,
-    // no shutdown.
+    // The only continuation: the host serves the delivery that the retirement
+    // produced.
     service_delivery(registry, &executor, driver.deliveries()[5]);
     assert!(
       !executor.has_rejected_work(),
@@ -661,14 +638,10 @@ fn current_thread_nested_retirement_failure_keeps_its_continuation() {
   );
 }
 
-/// Regression test for the BOUND on the retirement turns `e2a8ed9c` opened.
-///
-/// That commit made the frame owning a waker-stack retirement publication
-/// loop while nested terminal transitions kept handing work back. Its
-/// termination argument -- every turn consumes one distinct live task --
-/// bounds the turns by the live tasks, which is no bound at all in wall
-/// clock: a producer that keeps submitting keeps supplying the runnable each
-/// nested transition needs.
+/// The retirement turns must be bounded. Each turn consumes a live task, but
+/// that is no bound against a producer that keeps submitting, because every
+/// publication lets it queue the runnable that the next nested transition
+/// needs:
 ///
 ///   thread W (waker)                     | thread T (producer)
 ///   -------------------------------------+---------------------------
@@ -680,29 +653,22 @@ fn current_thread_nested_retirement_failure_keeps_its_continuation() {
 ///   terminal: C1,C2 -> rejected, reopen  |
 ///   retirement turn 1: publish D3 -------+--> schedule(C3)   ... and so on
 ///
-/// Every turn is two more host callbacks and two more producer submissions,
-/// so the turns ran for exactly as long as the producer did: measured on
-/// `e2a8ed9c`, 32768 submissions produced 32769 deliveries inside one wake,
-/// and a producer left running for 400ms held this single `schedule`
-/// callback -- and `futures::Shared`'s `wakers` mutex under it -- for 432ms.
-///
-/// The owner frame now takes at most `REJECTED_WORK_RETIREMENT_ATTEMPTS`
-/// turns a producer can interleave with, and then makes the one offer a
-/// producer cannot inflate (`publish_final_rejected_work_retirement`). This
-/// host refuses that one too, so what is left is the honest end state for a
-/// host that never accepts: the work waits, undropped, for a depth-0 entry.
-/// Nothing here supplies one until `wait_until_idle` -- no submission, no
-/// drain request, no unregistration -- and that is what
+/// All of this happens inside one `schedule` call, under `wakers`. So the owner
+/// frame takes at most `REJECTED_WORK_RETIREMENT_ATTEMPTS` turns and then makes
+/// one offer that a producer cannot inflate
+/// (`publish_final_rejected_work_retirement`). This host refuses that one too,
+/// so the work waits, undropped, for a depth-0 entry, and nothing supplies one
+/// before `wait_until_idle`. In
 /// `current_thread_final_retirement_offer_outlives_a_producer_that_spends_the_budget`
-/// pins from the other side, where the host accepts the final offer.
+/// the host accepts the final offer.
 #[test]
 fn current_thread_rejected_work_retirement_is_bounded_under_a_sustained_producer() {
   static TASK_DRIVERS: LazyLock<CurrentThreadTaskDriverRegistry> =
     LazyLock::new(CurrentThreadTaskDriverRegistry::default);
 
   const WAIT: Duration = Duration::from_secs(5);
-  /// Far more submissions than the turns may ever spend, so what stops them
-  /// is the executor's budget and not the producer running dry.
+  /// Far more submissions than the turns may spend, so that the budget of the
+  /// executor stops them and not the producer running dry.
   const PRODUCER_BUDGET: usize = 4096;
   /// One publication and its one replacement for the wake itself, two more
   /// for each retirement turn, and the single final offer.
@@ -796,9 +762,8 @@ fn current_thread_rejected_work_retirement_is_bounded_under_a_sustained_producer
       "B's generation guard rides with its parked runnable"
     );
 
-    // The first depth-0 entry retires it, and no `GenerationWorkGuard`
-    // outlives that wait. Nothing above supplied this entry: no submission,
-    // no drain request, no unregistration.
+    // The first depth-0 entry retires it, and no `GenerationWorkGuard` outlives
+    // that wait.
     backend.wait_until_idle();
     assert!(!executor.has_rejected_work());
     assert_eq!(backend.work.state.lock().unwrap().active, 0);
@@ -820,14 +785,8 @@ fn current_thread_rejected_work_retirement_is_bounded_under_a_sustained_producer
   );
 }
 
-/// Regression test for the offer the attempt budget may not swallow -- the
-/// reviewer's interleaving, with a FINITE producer.
-///
-/// `fd471429` capped the retirement turns at
-/// `REJECTED_WORK_RETIREMENT_ATTEMPTS` and argued that exhausting the budget
-/// strands nothing, because the producer that drove it to exhaustion
-/// supplies the next continuation itself with its next ordinary submission.
-/// It does not, if it has just made its last one:
+/// The attempt budget may not swallow the last continuation. A producer that
+/// has made its last submission when the budget runs out supplies no other:
 ///
 ///   thread W (waker)                     | thread T (producer, budget 18)
 ///   -------------------------------------+---------------------------
@@ -839,29 +798,22 @@ fn current_thread_rejected_work_retirement_is_bounded_under_a_sustained_producer
 ///   terminal #9: C18 -> rejected, reopen |
 ///   budget spent -> turns stop           |
 ///
-/// The host is healthy from its next delivery and stays registered, but no
-/// dispatch is outstanding, `queue.rejected` holds B and every C, and
-/// nothing publishes again. Measured on `fd471429`: 18 deliveries during the
-/// wake, `dispatch_pending` 0, `queued_runnables` 0, B's `JoinHandle`
-/// pending, its future never dropped, its `GenerationWorkGuard` still
-/// active, and no delivery afterwards.
-///
-/// The budget bounds what a producer can inflate; it may not swallow the
-/// continuation itself. After it, one final offer is made with the
-/// terminal-cancellation claim held, so nothing can interleave with it and
-/// it needs no budget of its own -- and this host accepts it. That host turn
-/// is the depth-0 stack that retires everything the wake moved aside.
-/// Nothing here supplies any other entry: no submission after the wake, no
-/// drain request, no unregistration, no shutdown.
+/// No dispatch is then outstanding, `queue.rejected` holds B and every C, and
+/// nothing publishes again, although the host is healthy from its next
+/// delivery. So one final offer follows the budget, made with the
+/// terminal-cancellation claim held: nothing can interleave with it, so it
+/// needs no budget of its own. This host accepts it, and that host turn is the
+/// depth-0 stack that retires everything the wake moved aside. Nothing here
+/// supplies any other entry: no submission after the wake, no drain request, no
+/// unregistration, no shutdown.
 #[test]
 fn current_thread_final_retirement_offer_outlives_a_producer_that_spends_the_budget() {
   static TASK_DRIVERS: LazyLock<CurrentThreadTaskDriverRegistry> =
     LazyLock::new(CurrentThreadTaskDriverRegistry::default);
 
   const WAIT: Duration = Duration::from_secs(5);
-  /// Every delivery the budget can pay for, and not one more: the producer's
-  /// last runnable is queued inside the last of them and it then goes
-  /// quiescent.
+  /// Every delivery that the budget can pay for, and not one more: the producer
+  /// queues its last runnable inside the last of them.
   const BUDGETED_DELIVERIES: usize =
     2 + 2 * CurrentThreadExecutor::REJECTED_WORK_RETIREMENT_ATTEMPTS;
 
@@ -941,8 +893,7 @@ fn current_thread_final_retirement_offer_outlives_a_producer_that_spends_the_bud
     assert!(!dropped.load(Ordering::SeqCst));
     assert_eq!(backend.work.state.lock().unwrap().active, 1);
 
-    // The ONLY continuation: the host serves the final offer. No submission,
-    // no drain request, no unregistration, no shutdown.
+    // The only continuation: the host serves the final offer.
     service_delivery(registry, &executor, *driver.deliveries().last().unwrap());
     assert!(
       !executor.has_rejected_work(),
@@ -974,23 +925,12 @@ fn current_thread_final_retirement_offer_outlives_a_producer_that_spends_the_bud
   );
 }
 
-/// Regression test for the turn a REFUSED offer owes, with no producer at
-/// all.
-///
-/// Until this commit the turns were driven by a thread-local flag that only
-/// a NESTED terminal transition set. An offer the host simply refused with
-/// an empty queue reserves no replacement, so it reached no transition and
-/// set no flag, and the owner frame returned after a single offer with seven
-/// attempts unspent -- the same stranded state the budget's exhaustion
-/// leaves, reached with nothing racing at all. Measured before: 3 deliveries
-/// during the wake, `dispatch_pending` 0, B parked in `queue.rejected` with
-/// its guard held, and a host that was healthy for its very next delivery
-/// never asked for one.
-///
-/// What a turn owes is executor state, not a message: work parked and no
-/// dispatch outstanding. Reading that instead of a flag makes both routes
-/// one route, and this host -- which refuses the wake's publication, its
-/// replacement and the first offer, and accepts the second -- is served.
+/// What a turn owes must be read from the executor state: while work is parked
+/// and no dispatch is outstanding, the owner frame offers again. A flag set by
+/// nested terminal transitions is not enough, because an offer that the host
+/// refuses with an empty queue reserves no replacement and reaches no
+/// transition. This host refuses the wake's publication, its replacement and
+/// the first offer, and accepts the second. No producer runs.
 #[test]
 fn current_thread_rejected_work_retirement_offers_again_when_the_host_refuses() {
   static TASK_DRIVERS: LazyLock<CurrentThreadTaskDriverRegistry> =
@@ -1020,10 +960,8 @@ fn current_thread_rejected_work_retirement_offers_again_when_the_host_refuses() 
     assert_eq!(metrics.queued_runnables.load(Ordering::Relaxed), 0);
     assert_eq!(backend.work.state.lock().unwrap().active, 1);
 
-    // The wake's publication, its one replacement, and the first retirement
-    // offer are lost. The host is healthy from the second offer on, and no
-    // producer ever runs: every offer after the first is refused with an
-    // empty queue, which reserves no replacement and reaches no transition.
+    // The wake's publication, its one replacement and the first retirement
+    // offer are lost. The host is healthy from the second offer on.
     let before = driver.deliveries().len();
     driver.fail_budget.store(3, Ordering::SeqCst);
     tx.send(()).expect("B must still hold its Shared clone");
@@ -1045,7 +983,7 @@ fn current_thread_rejected_work_retirement_offers_again_when_the_host_refuses() 
     assert!(poll_ready_within(&mut task_b, Duration::ZERO).is_none());
     assert!(!dropped.load(Ordering::SeqCst));
 
-    // The ONLY continuation: the host serves the offer it accepted.
+    // The only continuation: the host serves the offer that it accepted.
     service_delivery(registry, &executor, *driver.deliveries().last().unwrap());
     assert!(!executor.has_rejected_work());
     assert!(
@@ -1064,34 +1002,17 @@ fn current_thread_rejected_work_retirement_offers_again_when_the_host_refuses() 
   .expect("a refused retirement offer left B stranded with a healthy host");
 }
 
-/// Regression test for the continuation the FINAL offer owes when the host
-/// services it from inside `dispatch`.
-///
-/// `6cfe2002` makes one last offer after the attempt budget with the
-/// terminal-cancellation claim held, so nothing can inflate it, and then
-/// reopens and returns. A driver may claim, drive and acknowledge a delivery
-/// inside `dispatch` -- the registry supports that synchronous completion,
-/// and `RacingTaskDriver` in this module drives one inline -- and such a turn
-/// on THIS offer can do nothing at all:
+/// A driver may claim, drive and acknowledge a delivery inside `dispatch`. On
+/// the final offer such a turn can do nothing:
 /// `retire_rejected_work_off_waker_stack` returns at nonzero schedule depth,
 /// and `take_runnable` returns `None` while `cancelling_failed_dispatch` is
-/// held. It only consumes `dispatch_pending`. The offer then returned with
-/// the executor reopened, no dispatch outstanding and `queue.rejected` still
-/// holding B. Measured before this commit: 11 deliveries during the wake,
-/// `dispatch_pending` 0, `queued_runnables` 0, B's `JoinHandle` pending, its
-/// future never dropped, its `GenerationWorkGuard` still active -- and not
-/// one delivery afterwards, with the driver registered and healthy.
+/// held, so it only consumes `dispatch_pending`. That leaves what a refused
+/// offer leaves: work in `queue.rejected` and no dispatch outstanding.
 ///
-/// An offer the host ACCEPTED but could not act on leaves exactly the state
-/// a refused one leaves, and the invariant is the one this branch already
-/// reads off the executor: while work is parked in `queue.rejected` and no
-/// dispatch is outstanding, this stack still owes a continuation. So the
-/// offer reports whether the host accepted it, and an accepted offer whose
-/// dispatch was consumed is followed by ONE ordinary publication -- the
-/// executor is open again, so that is the path `5857092f` reopened it for.
-/// It is one publication and not a loop, and a nested terminal transition
-/// inside it finds `CURRENT_THREAD_RETIRING_REJECTED_WORK` held and
-/// publishes nothing.
+/// So an accepted offer whose dispatch was consumed is followed by one ordinary
+/// publication, now that the executor is open again. It is no loop: a nested
+/// terminal transition inside it finds `CURRENT_THREAD_RETIRING_REJECTED_WORK`
+/// held and publishes nothing.
 ///
 /// Nothing here supplies any other entry: no submission after the wake, no
 /// drain request, no unregistration, no shutdown.
@@ -1183,7 +1104,7 @@ fn current_thread_final_retirement_offer_serviced_inside_dispatch_leaves_a_conti
     assert!(poll_ready_within(&mut task_b, Duration::ZERO).is_none());
     assert!(!dropped.load(Ordering::SeqCst));
 
-    // The ONLY continuation: the host serves it on a clean stack.
+    // The only continuation: the host serves it on a clean stack.
     service_delivery(registry, &executor, *driver.deliveries().last().unwrap());
     assert!(!executor.has_rejected_work());
     assert!(
@@ -1204,20 +1125,16 @@ fn current_thread_final_retirement_offer_serviced_inside_dispatch_leaves_a_conti
   );
 }
 
-/// Regression test for the continuation an ordinary `spawn` owes itself.
-/// `async-task` runs one scheduler callback for two different things: a
-/// wake, which any `Waker` can raise from any stack, and the first schedule
-/// of a freshly submitted task, which `spawn` makes on its caller's own
-/// stack. Only the wake can arrive under a foreign lock. When the host fails
-/// a submission's publication and its one replacement synchronously, the
-/// terminal transition is that submission's ONLY continuation: it produced
-/// no host turn, `complete_current_thread_task_delivery` has already run,
-/// and nothing else will reach `retire_rejected_work`. Treating the frame as
-/// a waker's parked the runnable in `queue.rejected` with the driver
-/// registered and healthy again, so the `JoinHandle` stayed pending forever
-/// and its `GenerationWorkGuard` stayed active. Nothing here supplies a
-/// later entry: no drain request, no host turn, no unregistration, no
-/// shutdown.
+/// `async-task` runs one scheduler callback both for a wake, which can come
+/// from any stack, and for the first schedule of a new task, which runs on its
+/// submitter's own stack. Only the wake can arrive under a foreign lock. When
+/// the host fails a submission's publication and its one replacement, nothing
+/// else will retire the runnable: there was no host turn, and
+/// `complete_current_thread_task_delivery` has already run. So the transition
+/// must cancel it here. Treated as a wake, it would stay in `queue.rejected`
+/// with its `JoinHandle` pending and its `GenerationWorkGuard` active. Nothing
+/// here supplies a later entry: no drain request, no host turn, no
+/// unregistration, no shutdown.
 #[test]
 fn current_thread_submission_dispatch_failure_cancels_on_the_submitter_stack() {
   static TASK_DRIVERS: LazyLock<CurrentThreadTaskDriverRegistry> =

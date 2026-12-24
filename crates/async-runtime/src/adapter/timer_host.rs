@@ -136,33 +136,27 @@ impl HostTimerRelayHealth {
 /// round-trip for the affected sleep.
 const HOST_TIMER_MAX_TRANSIENT_FAILURES: u32 = 3;
 
-/// Does this relay error mean the HOST IS GONE (evict immediately), as
-/// opposed to a callback failure on a live host (strike-counted)?
+/// Whether this relay error means that the host is gone (evict it at once), as
+/// opposed to a callback failure on a live host (count a strike).
 ///
-/// ERROR CLASSIFICATION: no message strings. A rejected JS promise is
-/// coerced into `GenericFailure` CARRYING THE JS REJECTION STRING (pinned
-/// napi 3.10, error.rs `From<Unknown> for Error`: native coerces the value
-/// to a string, wasm reads `.message` -- both always `GenericFailure`), so
-/// any message match is forgeable by a live callback rejecting with a
-/// colliding string (e.g. `Error('oneshot canceled')`) and would evict a
-/// live host, bypassing the strike budget. Two string-free authorities
-/// instead:
-/// - `Status::Closing` is LIFETIME: it originates only from the TSFN layer
-///   (aborted pre-check, raw `napi_closing`), and the JS coercion above can
-///   never produce it -- unforgeable.
-/// - Everything else defers to the LIVENESS PROBE (`is_live` = the dead
-///   latch + the threadsafe function's own `aborted` flag): the genuine
-///   teardown shapes (queue drained at env teardown, env died before the JS
-///   promise settled) all coincide with the env being torn down, which the
-///   probe observes directly.
+/// Never match on the message. A rejected JS promise is coerced into
+/// `GenericFailure` with the rejection string as its reason (`From<Unknown> for
+/// Error` in napi: native coerces the value to a string, wasm reads
+/// `.message`), so a live callback could forge any message, such as
+/// `Error('oneshot canceled')`, and evict its host past the strike budget. Two
+/// string-free authorities decide:
+/// - `Status::Closing` comes only from the TSFN layer (aborted pre-check, raw
+///   `napi_closing`), and that coercion never produces it.
+/// - Everything else defers to the liveness probe (`is_live`: the dead latch
+///   and the threadsafe function's own `aborted` flag). The genuine teardown
+///   shapes (queue drained at env teardown, env died before the JS promise
+///   settled) all coincide with an env that is being torn down, which the probe
+///   sees.
 ///
-/// Race walk: env dies between the error and the probe read -> the probe
-/// reads dead -> evict: correct. Env alive at the probe but dying a
-/// microsecond later -> strike now (the affected sleep is re-woken); the
-/// death is then caught by the env-cleanup hook, by the aborted-probe sweep
-/// at the next selection, or by the next relay failure (which will probe
-/// dead) -> bounded, correct. A LIVE host's failure -- whatever its message
-/// says -- takes the strike path.
+/// If the env dies between the error and the probe, the probe reads dead:
+/// evict. If it dies just after a live probe, this counts one strike and wakes
+/// the sleep again; the env-cleanup hook, the sweep at the next selection or
+/// the next relay failure then notices the death.
 fn should_evict_for_relay_error(status: napi::Status, host_is_live: bool) -> bool {
   status == napi::Status::Closing || !host_is_live
 }
@@ -826,13 +820,13 @@ impl TimerDriver for JsTimerHost {
           }
           // The schedule callback is in flight. Conforming hosts settle the
           // schedule promise on cancellation (see `cancelTimer` in
-          // workerd-timer-host.ts and the node host in timer-host.ts), and
-          // that settlement shares this relay's health record with the
-          // cancellation callback: whichever failure reaches Rust first
-          // consumes the relay's one strike and the other is reported as
-          // diagnostic-only (`Duplicate`, "already accounted"). Dropping the
-          // schedule future here instead would leave the schedule-side
-          // result unobserved and the shared accounting blind.
+          // async-runtime/workerd-timer-host.cjs and the `cancel` callback in
+          // async-runtime/current-thread-hosts.cjs), and that settlement shares
+          // this relay's health record with the cancellation callback:
+          // whichever failure reaches Rust first consumes the relay's one
+          // strike, and the other is reported as diagnostic-only (`Duplicate`,
+          // "already accounted"). Dropping the schedule future here instead
+          // would leave its result unobserved.
           schedule.await
         }
         futures::future::Either::Right((result, _cancellation)) => result,

@@ -155,8 +155,8 @@ fn multi_thread_exact_dependency_precedes_last_slot_fifo_admission() {
     match owner_done_rx.recv_timeout(Duration::from_secs(2)) {
       Ok(result) => (true, result),
       Err(_) => {
-        // Let a broken implementation recover so the regression fails
-        // deterministically instead of leaving blocked Rayon workers behind.
+        // Let a broken implementation recover, so that the test fails and
+        // leaves no blocked Rayon worker behind.
         let (released, changed) = &*released;
         *released.lock_unpoisoned() = true;
         changed.notify_all();
@@ -241,11 +241,10 @@ fn blocking_saturation_preserves_a_runnable_execution_lane() {
 
 #[test]
 fn multi_thread_nested_spawn_blocking_does_not_deadlock_when_saturated() {
-  // Saturated nested-blocking invariant: a blocking closure re-enters
-  // `block_on` and awaits another `spawn_blocking` while
-  // `max_blocking_tasks` is already saturated by the outer blocking jobs.
-  // The driver must not park while still holding its blocking slot, because
-  // the inner job would then have no capacity to run.
+  // A blocking closure re-enters `block_on` and awaits another `spawn_blocking`
+  // while the outer blocking jobs already fill `max_blocking_tasks`. The driver
+  // must not park while it holds its blocking slot, because the inner job would
+  // then have no slot to run in.
   use std::sync::Barrier;
   use std::time::Duration;
 
@@ -658,8 +657,8 @@ fn exact_owner_lending_does_not_start_blocking_after_stop() {
     "the exact dependency must remain queued before stop publication"
   );
 
-  // Pin the reported race: the cooperative driver already passed its loop's
-  // stop check, then shutdown publishes stop before the exact queue claim.
+  // The cooperative driver has passed its loop's stop check; shutdown then
+  // publishes stop before the exact queue claim.
   executor.stop.begin_shutdown();
   release_claim_tx.send(()).unwrap();
 
@@ -944,10 +943,9 @@ fn dependency_lending_keeps_public_blocking_metrics_within_cap() {
     });
     assert_eq!(block_on(outer).unwrap(), 42);
 
-    // Result delivery wakes the joiner from inside the blocking closure,
-    // immediately before the scheduler-owned metrics guard retires. Use
-    // shutdown quiescence before sampling completed/live counters so this
-    // test does not race that final bookkeeping.
+    // The result is delivered from inside the blocking closure, just before the
+    // scheduler-owned metrics guard retires. Wait for shutdown quiescence
+    // before sampling the counters.
     shutdown().unwrap();
     let snapshot = metrics();
     assert_eq!(snapshot.blocking_tasks_started, 2);
@@ -1005,14 +1003,12 @@ fn nested_blocking_runs_exact_awaited_job_before_same_owner_sibling() {
 
 #[test]
 fn multi_thread_block_on_respects_blocking_cap_for_non_owner_driver() {
-  // Non-owner blocking-cap invariant: a plain pool-worker runnable driver
-  // that does NOT own a counted blocking slot and re-enters `block_on`
-  // must NOT run queued blocking jobs over `max_blocking_tasks` via the
-  // cooperative over-cap fallback. Two holder blocking jobs saturate the cap;
-  // two driver tasks then `block_on(spawn_blocking(..))`. If a non-owner
-  // driver could use the over-cap fallback, the inner jobs would run while
-  // both holders still occupy slots and push peak active blocking above 2.
-  // The cap must be honored AND everything must still complete.
+  // A pool-worker runnable that owns no counted blocking slot and re-enters
+  // `block_on` must not run queued blocking jobs over `max_blocking_tasks`
+  // through the cooperative over-cap fallback. Two holders fill the cap, then
+  // two driver tasks call `block_on(spawn_blocking(..))`. If the fallback were
+  // open to them, the inner jobs would run next to both holders and push the
+  // peak above 2. The cap must hold, and everything must still complete.
   use std::sync::{Barrier, mpsc};
   use std::time::Duration;
 
@@ -1023,7 +1019,8 @@ fn multi_thread_block_on_respects_blocking_cap_for_non_owner_driver() {
     let holder_count = 2usize; // saturates max_blocking_tasks
     let driver_count = 2usize;
 
-    // Holders signal once they hold a counted slot, then wait to be released.
+    // Holders signal once they hold a counted slot, then wait for their
+    // release.
     let (held_tx, held_rx) = mpsc::channel();
     let release = Arc::new(Barrier::new(holder_count + 1));
 
@@ -1038,13 +1035,12 @@ fn multi_thread_block_on_respects_blocking_cap_for_non_owner_driver() {
       });
       holder_handles.push(handle);
     }
-    // Wait until both holders hold their slots (cap fully saturated).
+    // Wait until the cap is full.
     for _ in 0..holder_count {
       held_rx.recv().unwrap();
     }
 
-    // Driver tasks: plain runnables (NOT blocking-slot owners) that block_on
-    // an inner spawn_blocking.
+    // Driver tasks: plain runnables, not blocking-slot owners.
     let mut driver_tasks = Vec::new();
     for _ in 0..driver_count {
       let exec = Arc::clone(&executor);
@@ -1060,8 +1056,8 @@ fn multi_thread_block_on_respects_blocking_cap_for_non_owner_driver() {
       driver_tasks.push(task);
     }
 
-    // Let the driver tasks reach block_on. They must park until a holder
-    // frees a slot instead of running their inner jobs over the cap.
+    // Let the driver tasks reach `block_on`. They must park until a holder
+    // frees a slot, not run their inner jobs over the cap.
     std::thread::sleep(Duration::from_millis(300));
 
     // Release the holders so the inner jobs can run within the cap.
@@ -1085,21 +1081,17 @@ fn multi_thread_block_on_respects_blocking_cap_for_non_owner_driver() {
 
 #[test]
 fn multi_thread_block_on_runnable_driven_by_owner_respects_cap() {
-  // Blocking-owner isolation invariant: a counted blocking OWNER that
-  // re-enters cooperative `block_on` can drive a plain queued runnable via
-  // `run_one`. That runnable must NOT inherit the owner's over-cap blocking
-  // privilege. If it re-enters `block_on` awaiting a `spawn_blocking` while
-  // the cap is saturated, the inner job must wait for a slot instead of
-  // borrowing the owner's token.
+  // A counted blocking owner that re-enters cooperative `block_on` can run a
+  // plain queued runnable through `run_one`. That runnable must not inherit the
+  // owner's over-cap privilege: if it re-enters `block_on` to await a
+  // `spawn_blocking` under a full cap, the inner job must wait for a slot.
   //
-  // Setup (worker_threads=2, max_blocking=2): owner O (a counted blocking closure)
-  // holds slot 1; holder H2 holds slot 2 -> cap saturated. O spawns a plain task R
-  // and drives it via cooperative `block_on`. With only 2 workers and 2 active
-  // drainers, no replacement drainer can be spawned, so O itself runs R via
-  // `run_one`. R re-enters `block_on` awaiting an inner `spawn_blocking` J.
-  // R must not inherit O's slot flag: it parks until H2 frees a slot, so J
-  // runs within the cap and the peak remains 2. Everything must still
-  // complete.
+  // With worker_threads = 2 and max_blocking = 2, owner O holds slot 1 and
+  // holder H2 holds slot 2. O spawns a plain task R and drives it through
+  // `block_on`. Both workers are active drainers, so no other can be spawned
+  // and O itself runs R, which awaits an inner `spawn_blocking` J. R must park
+  // until H2 frees its slot, so that the peak stays 2, and everything must
+  // still complete.
   use std::sync::Barrier;
   use std::time::Duration;
 
@@ -1110,7 +1102,7 @@ fn multi_thread_block_on_runnable_driven_by_owner_respects_cap() {
     let saturated = Arc::new(Barrier::new(2));
     let release = Arc::new(Barrier::new(2));
 
-    // Holder H2: holds the second counted slot until released. Not the driver.
+    // H2 holds slot 2 until released.
     let h2_saturated = Arc::clone(&saturated);
     let h2_release = Arc::clone(&release);
     let h2 = executor.schedule_blocking(move || {
@@ -1119,8 +1111,8 @@ fn multi_thread_block_on_runnable_driven_by_owner_respects_cap() {
       0usize
     });
 
-    // Owner O: a counted blocking closure (slot 1). Once the cap is saturated it
-    // spawns plain runnable R and drives it cooperatively via `block_on`.
+    // O holds slot 1. Once the cap is full it spawns R and drives it through
+    // `block_on`.
     let o_exec = Arc::clone(&executor);
     let o_saturated = Arc::clone(&saturated);
     let o = executor.schedule_blocking(move || {
@@ -1144,8 +1136,7 @@ fn multi_thread_block_on_runnable_driven_by_owner_respects_cap() {
       1usize
     });
 
-    // Give O time to drive R into its inner `block_on`; R must be parked
-    // waiting for a slot.
+    // Give O time to drive R into its inner `block_on`, where R must park.
     std::thread::sleep(Duration::from_millis(300));
     // Release H2 so the inner job can run within the cap.
     release.wait();
@@ -1164,14 +1155,13 @@ fn multi_thread_block_on_runnable_driven_by_owner_respects_cap() {
 
 #[test]
 fn multi_thread_over_cap_escape_runs_only_owner_job_not_unrelated() {
-  // The over-cap fallback must select the exact pending JoinHandle job, not
-  // the front of the shared blocking queue.
+  // The over-cap fallback must run the exact job that the pending JoinHandle
+  // awaits, not the front of the shared blocking queue.
   //
-  // Setup (worker_threads=2, max_blocking=2): owner O is a counted blocking
-  // closure (slot 1); holder H holds slot 2 -> cap saturated. An unrelated job
-  // U is queued ahead of O's descendant D. O re-enters `block_on` awaiting D.
-  // The exact dependency must skip U and run D. Because U can only run once
-  // a real slot frees after O completes, D must STRICTLY precede U.
+  // With worker_threads = 2 and max_blocking = 2, owner O holds slot 1 and
+  // holder H holds slot 2. An unrelated job U is queued ahead of O's descendant
+  // D, and O re-enters `block_on` to await D. O must skip U and run D. U can
+  // run only once O has freed its slot, so D must come strictly before U.
   use std::sync::{Barrier, mpsc};
 
   let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
@@ -1179,13 +1169,13 @@ fn multi_thread_over_cap_escape_runs_only_owner_job_not_unrelated() {
   run_within(std::time::Duration::from_secs(10), move || {
     let executor = multi_thread_executor("rd1-unrelated", 2, 2);
 
-    // O and H signal once they each hold a counted slot (cap saturated), then
-    // wait so U is queued before O nests. H stays held until the very end.
+    // O and H signal once each holds a slot. O then waits until U is queued,
+    // and H keeps its slot until the end.
     let (held_tx, held_rx) = mpsc::channel();
     let u_ready = Arc::new(Barrier::new(2)); // O <-> main: U is queued
     let h_release = Arc::new(Barrier::new(2)); // H <-> main: end of test
 
-    // Holder H: holds slot 2 for the whole test.
+    // H holds slot 2 for the whole test.
     let h_held = held_tx.clone();
     let h_rel = Arc::clone(&h_release);
     let h = executor.schedule_blocking(move || {
@@ -1194,8 +1184,8 @@ fn multi_thread_over_cap_escape_runs_only_owner_job_not_unrelated() {
       0usize
     });
 
-    // Owner O: holds slot 1, then (once U is queued) nests `block_on` awaiting
-    // its OWN descendant D.
+    // O holds slot 1. Once U is queued, it awaits its own descendant D in a
+    // nested `block_on`.
     let o_exec = Arc::clone(&executor);
     let o_ready = Arc::clone(&u_ready);
     let o_order = Arc::clone(&order_out);
@@ -1218,7 +1208,7 @@ fn multi_thread_over_cap_escape_runs_only_owner_job_not_unrelated() {
       1usize
     });
 
-    // Wait until BOTH O and H hold their slots -> cap saturated.
+    // Wait until the cap is full.
     held_rx.recv().unwrap();
     held_rx.recv().unwrap();
 
@@ -1229,14 +1219,13 @@ fn multi_thread_over_cap_escape_runs_only_owner_job_not_unrelated() {
       2usize
     });
 
-    // Release O to nest now that U is queued ahead of D.
+    // Release O, now that U is queued ahead of D.
     u_ready.wait();
 
     // O makes progress by running D over cap; U only runs after O frees a slot.
     assert_eq!(futures::executor::block_on(o).unwrap(), 1usize);
     assert_eq!(futures::executor::block_on(u).unwrap(), 2usize);
 
-    // Release H and finish.
     h_release.wait();
     assert_eq!(futures::executor::block_on(h).unwrap(), 0usize);
   })
@@ -1608,26 +1597,19 @@ fn exact_claim_linearizes_before_concurrent_source_withdrawal() {
 
 #[test]
 fn multi_thread_block_on_cooperative_branch_is_executor_scoped() {
-  // Pool-worker-marker scoping invariant: `block_on` may take the cooperative
-  // (queue-driving) branch ONLY for a re-entrant call OF THE SAME
-  // executor whose worker set the marker. A worker of executor A that re-enters
-  // `block_on` on executor B must take the PARKING branch instead -- it owns
-  // none of B's accounting, so driving B's queue would make it an unaccounted
-  // within-cap driver. This mirrors the `BlockingOwnerToken.executor_id` gate.
+  // `block_on` may take the cooperative (queue-driving) branch only for a
+  // re-entrant call of the executor whose worker set the pool-worker marker. A
+  // worker of executor A that calls `block_on` on executor B must park: it owns
+  // none of B's accounting, so it would drive B's queue unaccounted.
+  // `BlockingOwnerToken.executor_id` is the same gate.
   //
-  // Fully deterministic, no sleeps/threads: we set the ambient pool-worker
-  // marker to exec1's id by entering the REAL `OnPoolWorkerGuard`, then call
-  // `block_on` on each executor with the SAME probe shape and observe whether
-  // the cooperative `run_one` driver actually ran a queued runnable.
-  //
-  // The probe future returns `Pending` once (self-waking so the parking branch
-  // also makes progress) then `Ready`, guaranteeing the cooperative loop reaches
-  // `run_one` at least once before the future completes. A single runnable is
-  // pushed DIRECTLY onto the target executor's queue (bypassing `schedule`, so
-  // no background drainer is ever spawned to steal it). After `block_on`
-  // returns: the cooperative branch will have driven that runnable
-  // (`runnable_polls == 1`, queue empty); the parking branch leaves it untouched
-  // (`runnable_polls == 0`, still queued).
+  // The test enters the real `OnPoolWorkerGuard` with exec1's id and calls
+  // `block_on` on both executors with the same probe. One runnable is pushed
+  // straight onto the target's queue, so that no background drainer can steal
+  // it. The cooperative branch runs it (`runnable_polls == 1`, queue empty);
+  // the parking branch leaves it queued (`runnable_polls == 0`). The probe
+  // returns `Pending` once and wakes itself, so that the cooperative loop
+  // reaches `run_one` before the future completes.
   struct PendThenReady {
     polls: usize,
   }
@@ -1638,17 +1620,16 @@ fn multi_thread_block_on_cooperative_branch_is_executor_scoped() {
       if self.polls >= 2 {
         Poll::Ready(())
       } else {
-        // Self-wake so the parking branch (`futures::executor::block_on`)
-        // re-polls to completion without any external waker; the cooperative
-        // branch re-polls unconditionally each loop iteration regardless.
+        // The parking branch needs this wake to poll again. The cooperative
+        // branch polls again in any case.
         cx.waker().wake_by_ref();
         Poll::Pending
       }
     }
   }
 
-  // Push one already-resolvable runnable directly onto `target`'s queue (no
-  // `schedule`, so no drainer is spawned) and detach its task.
+  // Pushes a ready runnable straight onto the queue of `target`, which spawns
+  // no drainer, and detaches its task.
   fn enqueue_runnable(target: &Arc<MultiThreadExecutor>) {
     let (runnable, task) = task_on(target, async {});
     target.push_fifo_raw(runnable);
@@ -1660,12 +1641,11 @@ fn multi_thread_block_on_cooperative_branch_is_executor_scoped() {
   let exec2 = multi_thread_executor_with(&opts);
   assert_ne!(exec1.id, exec2.id, "executors must get distinct ids");
 
-  // Simulate being on exec1's pool worker for the whole scenario.
+  // Act as exec1's pool worker for the whole test.
   let _on_pool = OnPoolWorkerGuard::enter(exec1.id);
 
-  // FOREIGN call: on exec1's worker, drive exec2.block_on. The marker
-  // (Some(exec1.id)) does NOT equal exec2.id, so exec2 must PARK and never
-  // touch its queue.
+  // Foreign call: the marker is not exec2's, so exec2 must park and leave its
+  // queue alone.
   enqueue_runnable(&exec2);
   {
     let mut probe = std::pin::pin!(PendThenReady { polls: 0 });
@@ -1682,9 +1662,8 @@ fn multi_thread_block_on_cooperative_branch_is_executor_scoped() {
     "the foreign call must leave exec2's runnable untouched on its queue"
   );
 
-  // CONTROL call: on exec1's worker, drive exec1.block_on. The marker equals
-  // exec1.id, so exec1 takes the COOPERATIVE branch and drives its queued
-  // runnable via `run_one`.
+  // Control: the marker is exec1's, so exec1 drives its queued runnable through
+  // `run_one`.
   enqueue_runnable(&exec1);
   {
     let mut probe = std::pin::pin!(PendThenReady { polls: 0 });
@@ -1700,16 +1679,14 @@ fn multi_thread_block_on_cooperative_branch_is_executor_scoped() {
     "the cooperative branch must have drained exec1's queued runnable"
   );
 
-  // Tidy: drop the untouched exec2 runnable so its task does not leak a waker
-  // (steal-drain replaces the former `queue.lock().clear()`).
+  // Drop the untouched exec2 runnable, so that its task does not leak a waker.
   while exec2.steal_one().is_some() {}
 }
 
 #[test]
 fn multi_thread_rd2_long_lived_blocking_consumer_does_not_starve_async_producers() {
-  // A long-lived blocking consumer may consume the entire configured
-  // blocking allowance, but it must not consume the reserve lane required
-  // by the async producers that feed it.
+  // A long-lived blocking consumer may take the entire blocking allowance, but
+  // not the reserve lane that the async producers feeding it need.
   use std::sync::mpsc;
   use std::time::Duration;
 

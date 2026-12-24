@@ -1,18 +1,15 @@
 use super::*;
 
-// --- wasm32-wasip1-threads ------------------------------------------------
-//
-// `rustc --print cfg` is identical for the two WASI targets, so these pin
-// what the build script's cfgs are supposed to mean. They run only where
-// `napi_runtime_wasi_threads` holds; the threadless complement is pinned by
-// `threadless_wasm_still_rejects_multi_thread` below.
+// `rustc --print cfg` is the same for the two WASI targets, so these pin what
+// the cfgs from the build script mean on the threaded one.
+// `threadless_wasm_still_rejects_multi_thread` below pins the other.
 
 #[cfg(napi_runtime_wasi_threads)]
 #[test]
 fn wasi_threads_reports_a_thread_capable_worker_ceiling() {
-  // Rayon's `THREADS_BITS` is 8 on 32-bit, so its ceiling is 255 and the
-  // production cap of 256 never binds here. The `>= 2` half is what
-  // `validate()` needs to accept MultiThread at all.
+  // Rayon's ceiling is 255 on 32-bit (`THREADS_BITS` is 8), so the production
+  // cap of 256 never binds here. `validate()` needs at least 2 to accept
+  // MultiThread at all.
   let ceiling = crate::max_async_runtime_worker_threads();
   assert_eq!(
     ceiling, 255,
@@ -27,9 +24,8 @@ fn wasi_threads_reports_a_thread_capable_worker_ceiling() {
 #[cfg(napi_runtime_wasi_threads)]
 #[test]
 fn wasi_threads_default_flavor_is_still_current_thread() {
-  // Availability is not a default. Selecting MultiThread on a wasm target
-  // stays an explicit host act, so a host that changes nothing sees no
-  // change at all.
+  // MultiThread is available on this target but is not its default: the host
+  // has to ask for it.
   assert_eq!(
     RuntimeOptions::default().flavor,
     RuntimeFlavor::CurrentThread,
@@ -40,10 +36,9 @@ fn wasi_threads_default_flavor_is_still_current_thread() {
 #[cfg(napi_runtime_wasi_threads)]
 #[test]
 fn wasi_threads_multi_thread_validates_to_the_two_worker_minimum() {
-  // `available_parallelism()` returns Ok(1) under a WASI host, so a host
-  // that flips only the flavor gets MultiThread's truthful minimum -- two
-  // workers, one blocking lane -- rather than an error or a pool worth
-  // having. Hosts that want parallelism must pass a worker count they got
+  // `available_parallelism()` is 1 under a WASI host, so a host that changes
+  // only the flavor gets the MultiThread minimum of two workers and one
+  // blocking lane. A host that wants more must pass a worker count that it got
   // from JavaScript.
   let validated = RuntimeOptions {
     flavor: RuntimeFlavor::MultiThread,
@@ -58,10 +53,9 @@ fn wasi_threads_multi_thread_validates_to_the_two_worker_minimum() {
 #[cfg(napi_runtime_wasi_threads)]
 #[test]
 fn threadless_build_is_false_on_the_threads_target() {
-  // `THREADLESS_BUILD` and `napi_runtime_os_threads` are orthogonal cfgs
-  // that must agree on this one target, or the CurrentThread park logic and
-  // the MultiThread machinery would disagree about whether a second thread
-  // can deliver a wake.
+  // `THREADLESS_BUILD` and `napi_runtime_os_threads` must agree on this target,
+  // or the CurrentThread park logic and the MultiThread machinery would
+  // disagree on whether a second thread can deliver a wake.
   assert!(
     !THREADLESS_BUILD,
     "the threaded WASI target has real OS threads"
@@ -74,12 +68,11 @@ fn threadless_build_is_false_on_the_threads_target() {
 
 // Memory-size refresh at scheduler handoffs (`on_thread_handoff`). This
 // napi-free binary links no allocator wrappers, so only `grow_zero` and the
-// hook ever set a thread's `local_pages`. Each test grows the memory on
-// another thread and publishes the new size, as napi's allocator does after
-// dlmalloc grows it, then reads `local_pages` inside the work under test.
-// Every thread that has not refreshed since is below that size, so a
-// reading at or above it proves the hook at that site ran; without the hook
-// each test fails its assertion.
+// hook set a thread's `local_pages`. Each test grows the memory on another
+// thread, publishes the new size as napi's allocator does, and reads
+// `local_pages` inside the work under test. A thread that has not refreshed
+// since is below that size, so a reading at or above it proves that the hook at
+// that site ran.
 
 /// Grow the memory by one page on a new thread and publish the new size,
 /// which this returns.

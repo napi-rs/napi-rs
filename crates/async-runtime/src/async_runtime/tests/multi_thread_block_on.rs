@@ -2,10 +2,9 @@ use super::*;
 
 #[test]
 fn multi_thread_block_on_does_not_park_pool_worker() {
-  // Pool-worker reentrancy invariant: a task that calls `block_on` on an inner
-  // future depending on pool-scheduled blocking work must not park its worker.
-  // If every worker parks this way, no worker remains to pick up the blocking
-  // jobs they await.
+  // A task that calls `block_on` on a future that needs pool-scheduled blocking
+  // work must not park its worker: once every worker parks this way, none is
+  // left to run the blocking jobs that they await.
   use std::sync::Barrier;
   use std::time::Duration;
 
@@ -13,8 +12,8 @@ fn multi_thread_block_on_does_not_park_pool_worker() {
     let executor = multi_thread_executor("rd1-test", 2, 2);
 
     let task_count = 2usize;
-    // Guarantees every task is being polled on its own pool worker *before*
-    // any of them parks in `block_on`, so the deadlock is deterministic.
+    // Every task must be polled on its own pool worker before any of them parks
+    // in `block_on`, so that a regression deadlocks every time.
     let barrier = Arc::new(Barrier::new(task_count));
 
     let mut tasks = Vec::new();
@@ -28,7 +27,6 @@ fn multi_thread_block_on_does_not_park_pool_worker() {
           let value = inner_exec.schedule_blocking(|| 7usize).await.unwrap();
           assert_eq!(value, 7);
         });
-        // Synchronous `block_on` from inside a pool-worker task: the vector.
         exec.block_on(inner.as_mut());
       };
       let task = spawn_on(&executor, body);
@@ -44,35 +42,16 @@ fn multi_thread_block_on_does_not_park_pool_worker() {
 
 #[test]
 fn multi_thread_block_on_from_caller_thread_receives_pool_produced_value() {
-  // Cross-thread liveness guard for the NON-pool (napi-caller) path of
-  // `MultiThreadExecutor::block_on`. The caller thread is not a pool worker, so
-  // `block_on` takes the parking branch (`futures::executor::block_on`) while a
-  // SEPARATELY spawned task runs on a pool worker and produces the awaited value.
-  // This pins ONLY the cross-thread wake path: the pool task completing must wake
-  // the parked caller's waker so `block_on` returns the pool-computed value.
-  //
-  // HONEST ORDERING (no sleeps): the awaited pool task is GATED on a oneshot and
-  // therefore returns `Pending` on its first poll. A `CallerProbe` future wraps the
-  // task and, ONLY after the task poll returns `Pending` (i.e. AFTER `block_on`'s
-  // parking waker is registered on the task), signals "caller parked" to a releaser
-  // thread. The releaser then -- and only then -- releases the gate, so the pool
-  // task completes strictly AFTER the caller registered its waker. This forecloses
-  // the "already-ready before await" interleaving: the task cannot be `Ready` on the
-  // caller's first poll, because its gate is opened only in response to that first
-  // `Pending` poll. The completion is thus forced to travel the real cross-thread
-  // wake (pool worker completes task -> wakes parked caller -> `block_on` returns);
-  // if that wake is broken the caller parks forever and the bounded recv_timeout
-  // below fails loudly instead of hanging the suite.
-  //
-  // SCOPE: this is the cross-thread liveness guard only. It does NOT exercise the
-  // caller-is-pool-worker case, which has dedicated reentrancy tests.
+  // The caller is not a pool worker, so `block_on` takes the parking branch
+  // while a pool worker produces the awaited value. That task is gated on a
+  // oneshot, and the gate opens only after the caller's first poll has returned
+  // `Pending`, so the completion has to reach the parked caller through the
+  // cross-thread wake.
   use std::sync::mpsc;
   use std::time::Duration;
 
-  // Wraps the pool task so the caller's FIRST poll registers `block_on`'s waker on
-  // the task and, only when that poll is `Pending`, hands the "caller parked" signal
-  // to the releaser. Sending strictly after the `Pending` poll guarantees the waker
-  // is already registered before the gate can open.
+  // Reports that the caller is parked, but only after a `Pending` poll: by then
+  // `block_on`'s waker is registered on the task, so the gate may open.
   struct CallerProbe {
     task: Task<usize>,
     parked_tx: Option<mpsc::Sender<()>>,
@@ -80,12 +59,10 @@ fn multi_thread_block_on_from_caller_thread_receives_pool_produced_value() {
   impl Future for CallerProbe {
     type Output = usize;
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<usize> {
-      // `Task` is `Unpin`; poll it through a fresh `Pin`.
       let poll = Pin::new(&mut self.task).poll(cx);
       if poll.is_pending()
         && let Some(tx) = self.parked_tx.take()
       {
-        // Waker is now registered on `task`; release the gate is safe.
         let _ = tx.send(());
       }
       poll
@@ -95,18 +72,15 @@ fn multi_thread_block_on_from_caller_thread_receives_pool_produced_value() {
   run_within(Duration::from_secs(10), move || {
     let executor = multi_thread_executor("rd10-caller", 2, 2);
 
-    // The pool task's inner future is GATED on a oneshot: its first poll on a pool
-    // worker registers the gate waker and returns `Pending`. When the releaser sends
-    // on `gate_tx`, the gate's wake reschedules the task (via `schedule` ->
-    // `ensure_drainer`) onto a pool worker, where it resolves to 42.
+    // Its first poll on a pool worker registers the gate's waker and returns
+    // `Pending`. Opening the gate reschedules it through `schedule` and
+    // `ensure_drainer`.
     let (gate_tx, gate_rx) = oneshot::channel::<usize>();
     let task = spawn_on(&executor, async move {
       gate_rx.await.expect("gate sender dropped")
     });
 
-    // Releaser thread: opens the gate ONLY after the caller has parked (registered
-    // its waker on the task). This enforces caller-parked HAPPENS-BEFORE pool-task
-    // completes, so completion must travel the cross-thread wake path.
+    // Opens the gate only after the caller has parked.
     let (parked_tx, parked_rx) = mpsc::channel::<()>();
     let releaser = std::thread::spawn(move || {
       if parked_rx.recv().is_ok() {
@@ -114,8 +88,8 @@ fn multi_thread_block_on_from_caller_thread_receives_pool_produced_value() {
       }
     });
 
-    // The caller (this child) thread is NOT a pool worker, so `block_on` parks via
-    // `futures::executor::block_on` rather than driving the queue cooperatively.
+    // This thread is not a pool worker, so `block_on` parks it and does not
+    // drive the queue.
     let mut output = None;
     {
       let mut future = std::pin::pin!(async {
@@ -144,11 +118,11 @@ fn multi_thread_block_on_from_caller_thread_receives_pool_produced_value() {
 
 #[test]
 fn multi_thread_block_on_wakes_parked_driver_after_workers_park() {
-  // Parked-driver wake invariant: a pool-worker task may park in `block_on`
-  // before the work that will wake it is scheduled. Once every pool worker
-  // is parked this way, `ensure_drainer` cannot spawn a replacement because
-  // the parked workers are still counted as active drainers. A later
-  // `schedule()` must wake a parked driver directly so the runnable can run.
+  // A pool-worker task may park in `block_on` before the work that will wake it
+  // is scheduled. Once every pool worker is parked this way, `ensure_drainer`
+  // cannot spawn a replacement, because the parked workers still count as
+  // active drainers. A later `schedule()` must therefore wake a parked driver
+  // to run the runnable.
   use std::sync::Barrier;
   use std::time::Duration;
 
@@ -168,8 +142,8 @@ fn multi_thread_block_on_wakes_parked_driver_after_workers_park() {
       let body = async move {
         // Make sure both pool workers are occupied before either parks.
         barrier.wait();
-        // Child task whose wake routes through `schedule()`: the oneshot
-        // receiver's waker -> child runnable -> `schedule` -> `ensure_drainer`.
+        // A child whose wake goes through `schedule()`: oneshot waker, child
+        // runnable, `schedule`, `ensure_drainer`.
         let child_task = spawn_on(&exec, async move { rx.await.unwrap() });
         let mut inner = std::pin::pin!(async move {
           assert_eq!(child_task.await, 9usize);
@@ -195,13 +169,10 @@ fn multi_thread_block_on_wakes_parked_driver_after_workers_park() {
 
 #[test]
 fn multi_thread_future_wake_targets_its_own_parked_driver() {
-  // Future-wake targeting invariant: a future-wake must reach the driver that
-  // AWAITS that future, not "some parked driver". D1 parks first awaiting
-  // rx1; D2 parks after it awaiting rx2. Completing rx1 must wake D1 even
-  // though D2 parked more recently -- a future-wake misrouted through the
-  // registry (which pops most-recently-parked) would wake D2, leave D1
-  // parked forever, and trip the bounded timeout. The old notify_all
-  // broadcast never distinguished drivers, so this pins the new obligation.
+  // A future's wake must reach the driver that awaits it, not some parked
+  // driver. D1 parks first, on rx1, and D2 after it, on rx2. Completing rx1
+  // must wake D1: a wake routed through the registry, which pops the most
+  // recently parked driver, would wake D2 and leave D1 parked for good.
   use std::time::Duration;
 
   run_within(Duration::from_secs(10), move || {
@@ -212,7 +183,7 @@ fn multi_thread_future_wake_targets_its_own_parked_driver() {
     let t1_done = Arc::new(AtomicBool::new(false));
     let t2_done = Arc::new(AtomicBool::new(false));
 
-    // T1: parks FIRST, awaiting rx1.
+    // T1 parks first, awaiting rx1.
     let t1_exec = Arc::clone(&executor);
     let t1_flag = Arc::clone(&t1_done);
     let t1_body = async move {
@@ -227,9 +198,9 @@ fn multi_thread_future_wake_targets_its_own_parked_driver() {
       executor.parked_drivers.count.load(Ordering::SeqCst) == 1
     });
 
-    // T2: parks SECOND (most recently). Its runnable is pushed RAW (no
-    // `schedule`, so no wake_one can pop the already-parked D1) and a
-    // drainer is spawned for it on the free second worker.
+    // T2 parks second. Its runnable is pushed straight onto the queue, because
+    // the `wake_one` in `schedule` could pop the parked D1, and a drainer is
+    // spawned for it on the free second worker.
     let t2_exec = Arc::clone(&executor);
     let t2_flag = Arc::clone(&t2_done);
     let t2_body = async move {
@@ -247,8 +218,8 @@ fn multi_thread_future_wake_targets_its_own_parked_driver() {
       executor.parked_drivers.count.load(Ordering::SeqCst) == 2
     });
 
-    // Complete D1's future. The wake must land on D1 (first-parked), the
-    // driver that owns rx1's waker -- not on the more recently parked D2.
+    // Complete D1's future. The wake must land on D1, which owns rx1's waker,
+    // not on the more recently parked D2.
     tx1.send(7usize).unwrap();
     wait_until("T1 completed via its own driver's wake", || {
       t1_done.load(Ordering::SeqCst)
@@ -258,22 +229,15 @@ fn multi_thread_future_wake_targets_its_own_parked_driver() {
       !t2_done.load(Ordering::SeqCst),
       "D2 must still be parked: its future was never completed"
     );
-    // D1's drain frame LINGERS after T1 retires (see `drain`'s idle
-    // linger): its linger parker joins the registry alongside D2 for the
-    // idle budget. The registry count is NON-MONOTONIC here -- it reads 1
-    // in the window between the cooperative parker's wake-deregistration
-    // and the drain frame's linger registration, then 2 while lingering,
-    // then 1 again after expiry -- so a `count == 1` wait can return
-    // during the transient window and prove nothing about the linger.
-    // Observe the lifecycle itself instead, via the test counters that
-    // `drain` maintains: the linger parker must REGISTER, and its idle
-    // budget must EXPIRE (`drain_linger_expiries` is incremented only
-    // after the expiry path deregistered the parker, and no further work
-    // exists to start another episode), after which the registry has
-    // deterministically settled: EXACTLY the untargeted driver D2 remains
-    // (a misrouted wake would have left D1 cooperatively parked instead,
-    // already excluded by the `t1_done` wait above, and a linger parker
-    // stranded in the registry would read 2 here).
+    // After T1 retires, D1's drain frame lingers, and its linger parker joins
+    // D2 in the registry for the idle budget. The count is not monotonic: it
+    // reads 1 between the deregistration of the cooperative parker and the
+    // registration of the linger parker, then 2, then 1 again. So waiting for
+    // `count == 1` proves nothing. Wait for the test counters of `drain`
+    // instead: the linger parker must register, and its budget must expire.
+    // `drain_linger_expiries` is incremented only after it has deregistered,
+    // and no work is left to start another episode, so exactly D2 remains. A
+    // stranded linger parker would read 2 here.
     wait_until(
       "the retiring drain frame registered its linger parker",
       || executor.drain_linger_registrations.load(Ordering::SeqCst) >= 1,
@@ -291,7 +255,7 @@ fn multi_thread_future_wake_targets_its_own_parked_driver() {
       "D2 must still be parked after the lingering drainer expired"
     );
 
-    // Teardown: release D2 as well.
+    // Release D2 as well.
     tx2.send(9usize).unwrap();
     futures::executor::block_on(task2);
     assert!(t2_done.load(Ordering::SeqCst));
@@ -301,13 +265,12 @@ fn multi_thread_future_wake_targets_its_own_parked_driver() {
 
 #[test]
 fn multi_thread_cooperative_exit_hands_absorbed_wake_to_parked_driver() {
-  // Miss-compensation invariant: a driver that exits `cooperative_block_on`
-  // with queue work remaining must hand the wake on because it may have
-  // absorbed a `wake_one` permit meant for that work. The SOLE pool worker
-  // is parked as a cooperative driver, a runnable is pushed without a wake,
-  // and the test thread forces a ready future through the cooperative branch.
-  // Exit compensation is the ONLY mechanism left that can wake the parked
-  // worker to drain the runnable.
+  // A driver that leaves `cooperative_block_on` with work still queued must
+  // pass the wake on, because it may have absorbed a `wake_one` permit meant
+  // for that work. The sole pool worker is parked as a cooperative driver, a
+  // runnable is pushed without a wake, and this thread drives a ready future
+  // through the cooperative branch, so only the exit compensation can wake the
+  // worker for the runnable.
   use std::sync::mpsc;
   use std::time::Duration;
 
@@ -328,8 +291,8 @@ fn multi_thread_cooperative_exit_hands_absorbed_wake_to_parked_driver() {
       executor.parked_drivers.count.load(Ordering::SeqCst) == 1
     });
 
-    // Strand a runnable: pushed RAW, so no wake accompanies it, and the
-    // sole worker is parked-as-drainer, so `ensure_drainer` cannot help.
+    // Strand a runnable: pushed straight onto the queue it has no wake, and the
+    // parked sole worker counts as a drainer, so `ensure_drainer` cannot help.
     let (ran_tx, ran_rx) = mpsc::channel::<()>();
     let (stranded_runnable, stranded_task) = task_on(&executor, async move {
       ran_tx.send(()).unwrap();
@@ -338,10 +301,9 @@ fn multi_thread_cooperative_exit_hands_absorbed_wake_to_parked_driver() {
     executor.push_fifo_raw(stranded_runnable);
     stranded_task.detach();
 
-    // Drive a ready future through the cooperative branch on THIS thread
-    // (fake on-pool marker, as in the executor-scoping test). Its first
-    // poll is Ready, so the loop performs no work itself -- only the exit
-    // compensation can hand the queued runnable to the parked driver.
+    // The first poll of this future is Ready, so the loop does no work itself,
+    // and only the exit compensation can pass the queued runnable to the parked
+    // driver.
     {
       let _on_pool = OnPoolWorkerGuard::enter(executor.id);
       let mut ready = std::pin::pin!(async {});
@@ -352,7 +314,7 @@ fn multi_thread_cooperative_exit_hands_absorbed_wake_to_parked_driver() {
       .recv_timeout(Duration::from_secs(5))
       .expect("exit compensation must wake the parked driver to run the stranded queued runnable");
 
-    // Teardown: release the parked driver.
+    // Release the parked driver.
     gate_tx.send(()).unwrap();
     futures::executor::block_on(td_task);
   })
@@ -401,15 +363,12 @@ fn cooperative_exit_compensates_blocking_only_residue() {
   });
   entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
 
-  // The cooperative frame must be PARKED (registered) before the timer task
-  // is scheduled, so that schedule's wake targets the frame instead of
-  // spawning a second drainer. A second drainer would later LINGER as a
-  // registered blocking-capable parker, and `wake_one_blocking` prefers the
-  // most recently parked candidate: on a starved runner (observed on the
-  // Windows CI) the linger parker absorbs the blocking wake below, the
-  // drainer services the job, and the frame -- whose exit compensation is
-  // the subject under test -- sleeps in its timer-bounded park until the
-  // 120s heap timer, far past any sane recv bound.
+  // The cooperative frame must be parked before the timer task is scheduled, so
+  // that the wake goes to it and starts no second drainer. A second drainer
+  // would linger as a blocking-capable parker, and `wake_one_blocking` prefers
+  // the most recently parked one: on a starved runner (seen on Windows CI) it
+  // then absorbs the blocking wake below and services the job, and the frame,
+  // whose exit compensation is under test, sleeps until the 120 s heap timer.
   wait_until("the cooperative frame parked", || {
     executor.parked_drivers.count.load(Ordering::SeqCst) == 1
   });
@@ -427,10 +386,10 @@ fn cooperative_exit_compensates_blocking_only_residue() {
       .timekeeper_parker
       .is_some()
   });
-  // Re-parked after running the timer runnable: the blocking wake below
-  // must find the frame registered (the sole candidate), so the frame
-  // absorbs the wake, observes its ready future, and its EXIT COMPENSATION
-  // services the blocking-only residue.
+  // The frame parks again after the timer runnable. The blocking wake below
+  // must find it registered, as the only candidate: it absorbs the wake, sees
+  // its future ready, and its exit compensation services the blocking job that
+  // is left.
   wait_until(
     "the cooperative frame re-parked in its timer-bounded park",
     || executor.parked_drivers.count.load(Ordering::SeqCst) == 1,
@@ -441,8 +400,8 @@ fn cooperative_exit_compensates_blocking_only_residue() {
   let blocking = executor.schedule_blocking(move || {
     blocking_tx.send(()).unwrap();
   });
-  // Generous hang-detector bounds, not latency assertions: starved CI
-  // runners (msys2 CLANG64) can stall a woken thread for whole seconds.
+  // Hang detectors, not latency assertions: a starved CI runner can stall a
+  // woken thread for whole seconds.
   blocking_rx
     .recv_timeout(Duration::from_secs(10))
     .expect("blocking-only residue must be serviced by a Rayon worker");
@@ -462,9 +421,9 @@ fn cooperative_exit_compensation_does_not_start_blocking_after_stop() {
   let ran = Arc::new(AtomicBool::new(false));
   let blocking_ran = Arc::clone(&ran);
 
-  // Keep schedule_blocking from starting a Rayon drainer so the stop flag can
-  // become observable while this job remains queued, matching the original
-  // begin_shutdown ordering window exactly.
+  // Keep `schedule_blocking` from starting a Rayon drainer, so that the stop
+  // flag becomes observable while this job is still queued, as it does in
+  // `begin_shutdown`.
   executor
     .active_drainers
     .store(executor.max_drainers, Ordering::SeqCst);

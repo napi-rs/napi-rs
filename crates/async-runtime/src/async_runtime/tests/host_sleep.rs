@@ -56,9 +56,9 @@ fn test_hostile_waker(state: Arc<TestHostileRawWakerState>) -> Waker {
   unsafe { Waker::from_raw(raw) }
 }
 
-/// Test-local host driver: fires each registered timer from a helper OS
-/// thread at its deadline (re-registration under the same id refreshes the
-/// waker without arming a second thread, per the `TimerDriver` contract).
+/// Fires each registered timer from a helper OS thread at its deadline.
+/// Registering the same id again replaces the waker and starts no second
+/// thread, as the `TimerDriver` contract says.
 struct StubHostTimerDriver {
   timers: Mutex<FxHashMap<TimerId, StubTimerCell>>,
 }
@@ -160,8 +160,8 @@ impl TimerDriver for UnregisterLaterThenPanicTimerDriver {
   fn cancel(&self, _id: TimerId) {}
 }
 
-/// Waker whose `wake` just latches a flag -- observable evidence that a
-/// wake was DELIVERED (not merely that eviction bookkeeping ran).
+/// Latches a flag when it is woken, to show that a wake was delivered and not
+/// only that eviction did its bookkeeping.
 #[derive(Default)]
 struct WakeFlag(AtomicBool);
 
@@ -171,8 +171,7 @@ impl std::task::Wake for WakeFlag {
   }
 }
 
-/// Local driver registry holding exactly `driver` (the common single-host
-/// shape of the ported pre-registry tests).
+/// A registry that holds only `driver`.
 fn registry_with(driver: Arc<dyn TimerDriver>) -> Arc<TimerDriverRegistry> {
   let registry = Arc::new(TimerDriverRegistry::default());
   registry.register(driver);
@@ -182,9 +181,9 @@ fn registry_with(driver: Arc<dyn TimerDriver>) -> Arc<TimerDriverRegistry> {
 #[cfg(panic = "unwind")]
 #[test]
 fn current_thread_sleep_without_host_driver_fails_loud() {
-  // Missing-driver invariant: a CT runtime without a registered host driver
-  // must fail LOUD with this exact diagnostic -- never a silent never-firing
-  // debounce or a misleading certain-deadlock panic later.
+  // Without a registered host driver a CurrentThread sleep must fail with this
+  // diagnostic, not never fire, and not report a misleading certain deadlock
+  // later.
   let metrics = Arc::new(RuntimeMetrics::default());
   let executor = Arc::new(CurrentThreadExecutor::with_detection(metrics, false, None));
   let backend = RuntimeBackend::from_executor(RuntimeExecutor::CurrentThread(executor));
@@ -550,11 +549,10 @@ fn host_sleep_register_unwind_contains_unretained_waker_drop() {
 
 #[test]
 fn host_sleep_rearms_on_next_live_driver_after_eviction() {
-  // A sleep armed on a driver whose host dies must keep every remaining live
-  // registrant armed with its remaining time preserved
-  // (absolute deadline), keep the executor's wake-token accounting at
-  // exactly one entry throughout, and cancel on the driver it is CURRENTLY
-  // armed on when dropped.
+  // When the host of an armed sleep dies, the sleep must keep its absolute
+  // deadline, stay armed on every remaining live registrant, hold exactly one
+  // wake token throughout, and cancel on the driver that it is armed on when it
+  // is dropped.
   let metrics = Arc::new(RuntimeMetrics::default());
   let executor = Arc::new(CurrentThreadExecutor::with_detection(metrics, false, None));
   let backend =
@@ -578,9 +576,9 @@ fn host_sleep_rearms_on_next_live_driver_after_eviction() {
       "first poll must arm the wake-token"
     );
 
-    // A's host dies; a newer live registrant appears (the binding shape:
-    // eviction wakes every pending sleep, which then re-polls -- here the
-    // re-poll is driven manually).
+    // A's host dies and a newer live registrant appears. The binding's eviction
+    // wakes every pending sleep, which then polls again; here the test polls
+    // it.
     a.kill();
     let b_id = registry.register(Arc::clone(&b) as Arc<dyn TimerDriver>);
     assert!(sleep.as_mut().poll(&mut cx).is_pending());
@@ -606,8 +604,8 @@ fn host_sleep_rearms_on_next_live_driver_after_eviction() {
     (timer_id, b_id)
   };
 
-  // Drop (the pin! scope ended): cancel goes to the CURRENT driver, and the
-  // wake-token retires.
+  // The `pin!` scope has ended and dropped the sleep: it cancels on its current
+  // driver and returns the wake token.
   let _ = b_id;
   assert_eq!(b.cancels.lock().unwrap().as_slice(), &[timer_id]);
   assert!(
@@ -627,17 +625,16 @@ fn host_sleep_races_live_timer_drivers_and_cancels_the_starved_arm() {
   let starved = ManualStubDriver::new();
   let registry = Arc::new(TimerDriverRegistry::default());
   registry.register(Arc::clone(&responsive) as Arc<dyn TimerDriver>);
-  // Newest-live-only selection would arm exclusively on this host and never
-  // receive a wake. The responsive older host must be raced in parallel.
+  // If only the newest live host were armed, this one would never deliver a
+  // wake. The responsive older host must race it.
   registry.register(Arc::clone(&starved) as Arc<dyn TimerDriver>);
 
   let wake_count = Arc::new(CountingWake(AtomicUsize::new(0)));
   let waker = Waker::from(Arc::clone(&wake_count));
   let mut cx = Context::from_waker(&waker);
-  // This deadline's pre-fire budget covers only `make_sleep` plus the very
-  // next poll (a past-due Sleep completes inline and would bypass the
-  // racing-arm machinery under test); 500ms dwarfs those two statements on
-  // a starved runner without dragging the fire wait out.
+  // The deadline must not pass before the next poll: a past-due Sleep completes
+  // inline and skips the racing arms under test. 500 ms is ample for these two
+  // statements on a starved runner.
   let deadline = Instant::now() + Duration::from_millis(500);
   let mut sleep = make_sleep(&backend, &registry, deadline);
   assert!(Pin::new(&mut sleep).poll(&mut cx).is_pending());
@@ -655,12 +652,8 @@ fn host_sleep_races_live_timer_drivers_and_cancels_the_starved_arm() {
     "every live host must receive the same timer identity and absolute deadline"
   );
 
-  // Event-based fire wait (this was a fixed 140ms sleep, which required
-  // the responsive stub's freshly spawned fire thread to get CPU inside
-  // ~80ms on a starved CI host). The wait is structurally sound: the
-  // starved ManualStubDriver has NO fire path (it only records), so the
-  // one-and-only wake can come from the responsive host -- the bound is a
-  // pure hang detector.
+  // Hang detector only: the starved stub never fires, so the one wake can only
+  // come from the responsive host.
   let fire_bound = Instant::now() + Duration::from_secs(30);
   while wake_count.0.load(Ordering::SeqCst) == 0 {
     assert!(
@@ -669,8 +662,7 @@ fn host_sleep_races_live_timer_drivers_and_cancels_the_starved_arm() {
     );
     std::thread::sleep(Duration::from_millis(10));
   }
-  // The stub fires at (or after) the shared absolute deadline, so the wall
-  // clock is past `deadline` here and the poll completes.
+  // The stub fires at or after the shared deadline, so this poll completes.
   assert!(Pin::new(&mut sleep).poll(&mut cx).is_ready());
   assert_eq!(
     starved.cancels.lock().unwrap().as_slice(),
@@ -708,12 +700,10 @@ fn host_sleep_repolls_all_pending_timers_onto_a_late_registered_driver() {
   let starved = ManualStubDriver::new();
   registry.register(Arc::clone(&starved) as Arc<dyn TimerDriver>);
 
-  // The whole pre-fire phase (four polls plus a registration-thread round
-  // trip) must finish while the wall clock is still BEFORE this shared
-  // deadline: a past-due `Sleep` completes inline at poll
-  // (`Instant::now() >= deadline`) and bypasses the repoll machinery under
-  // test. 2s dwarfs the phase's worst observed CI overhead (tens of ms on
-  // a starved GitHub macOS runner) without dragging the fire wait out.
+  // Everything before the fire (four polls and a round trip to the registration
+  // thread) must finish before this shared deadline: a past-due `Sleep`
+  // completes inline and skips the repoll machinery under test. A starved CI
+  // runner needs tens of milliseconds for it.
   let deadline = Instant::now() + Duration::from_secs(2);
   let mut first = make_sleep(&backend, &registry, deadline);
   let mut second = make_sleep(&backend, &registry, deadline);
@@ -752,9 +742,8 @@ fn host_sleep_repolls_all_pending_timers_onto_a_late_registered_driver() {
     let id = registration_registry.register(registration_driver as Arc<dyn TimerDriver>);
     registered_tx.send(id).unwrap();
   });
-  // Hang detector only (the regression it pins is a PERMANENT deadlock:
-  // `register` re-entering the repoll callback), so the bound is generous
-  // rather than a latency assertion a starved runner could trip.
+  // Hang detector: the regression is a permanent deadlock (`register` re-enters
+  // the repoll callback).
   registered_rx
     .recv_timeout(Duration::from_secs(10))
     .expect("late driver registration or repoll callback re-entry deadlocked");
@@ -769,10 +758,9 @@ fn host_sleep_repolls_all_pending_timers_onto_a_late_registered_driver() {
     "registration requests bounded re-polls instead of invoking driver callbacks inline"
   );
 
-  // Both sleeps must still be PENDING when they re-arm on the late driver;
-  // see the deadline-margin note above. Fail with a diagnosis instead of a
-  // misleading Pending-assert failure if a pathological stall consumed the
-  // whole margin anyway.
+  // Both sleeps must still be pending when they arm on the late driver. If a
+  // stall used up the margin, say so instead of failing a misleading Pending
+  // assert.
   assert!(
     Instant::now() < deadline,
     "test overhead consumed the entire pre-fire deadline margin before the repoll phase; \
@@ -820,12 +808,8 @@ fn host_sleep_repolls_all_pending_timers_onto_a_late_registered_driver() {
     "late registration must not duplicate pending state"
   );
 
-  // Event-based fire wait instead of a fixed sleep: the starved host has
-  // NO fire path by construction (ManualStubDriver only records), so the
-  // second wake per sleep can only come from the late responsive host --
-  // "while the original host remains starved" is structural, not a
-  // wall-clock race. The bound is purely a hang detector, generous enough
-  // for a starved runner to schedule the stub's two fire threads.
+  // Hang detector only: the starved host never fires, so the second wake of
+  // each sleep can only come from the late responsive host.
   let fire_bound = Instant::now() + Duration::from_secs(30);
   while first_wake.wakes.load(Ordering::SeqCst) < 2 || second_wake.wakes.load(Ordering::SeqCst) < 2
   {
@@ -857,9 +841,8 @@ fn host_sleep_repolls_all_pending_timers_onto_a_late_registered_driver() {
 #[cfg(panic = "unwind")]
 #[test]
 fn host_sleep_panics_loud_when_every_driver_dies_mid_flight() {
-  // With NO live registrant left mid-flight there is nothing to re-arm on:
-  // the poll must fail LOUD with the typed diagnostic, never park a wake-less
-  // sleep silently.
+  // With no live registrant left there is nothing to arm: the poll must fail
+  // with the typed diagnostic, not park a sleep that nothing wakes.
   let metrics = Arc::new(RuntimeMetrics::default());
   let executor = Arc::new(CurrentThreadExecutor::with_detection(metrics, false, None));
   let backend =
@@ -893,12 +876,11 @@ fn host_sleep_panics_loud_when_every_driver_dies_mid_flight() {
 
 #[test]
 fn registry_sweep_wakes_sleeps_pending_on_the_swept_driver() {
-  // Sweep-eviction invariant: the registry's selection sweep can be the
-  // FIRST layer to notice a dead driver, before the owner's env-cleanup hook
-  // or any call failure. A retain-only sweep would strand every sleep whose
-  // armed waker lives in the swept driver's pending map. The sweep must call
-  // `on_swept` outside the registry lock so the driver wakes those sleeps
-  // into re-selection.
+  // The registry's selection sweep can notice a dead driver before its owner's
+  // env-cleanup hook or a failed call does. A sweep that only removed the
+  // driver would strand every sleep whose waker is in that driver's pending
+  // map, so it must call `on_swept`, outside the registry lock, to wake those
+  // sleeps into a new selection.
   let metrics = Arc::new(RuntimeMetrics::default());
   let executor = Arc::new(CurrentThreadExecutor::with_detection(metrics, false, None));
   let backend =
@@ -920,8 +902,8 @@ fn registry_sweep_wakes_sleeps_pending_on_the_swept_driver() {
   assert!(sleep.as_mut().poll(&mut cx).is_pending());
   assert!(!flag.0.load(Ordering::SeqCst));
 
-  // A's host dies; a DIFFERENT selection (any registry touch -- here a
-  // liveness query, in production another sleep's poll) sweeps it.
+  // A's host dies, and another selection sweeps it: any use of the registry
+  // does, here a liveness query.
   a.kill();
   registry.register(Arc::clone(&b) as Arc<dyn TimerDriver>);
   let _ = registry.has_live_driver();
@@ -947,8 +929,8 @@ fn registry_sweep_wakes_sleeps_pending_on_the_swept_driver() {
 #[cfg(napi_runtime_os_threads)]
 #[test]
 fn current_thread_sleep_fires_through_stub_host_driver() {
-  // CT delegation: a registered host driver's fire must complete a sleep
-  // awaited through the CT `block_on` drive loop.
+  // The fire of a registered host driver must complete a sleep that is awaited
+  // through the CurrentThread `block_on` loop.
 
   run_within(Duration::from_secs(10), move || {
     let metrics = Arc::new(RuntimeMetrics::default());
@@ -1049,22 +1031,17 @@ fn current_thread_shutdown_drain_fires_active_host_timer_block_on() {
 #[cfg(panic = "unwind")]
 #[test]
 fn current_thread_threadless_park_with_pending_host_timer_is_still_certain_deadlock() {
-  // Threadless pending-timer invariant: on a
-  // THREADLESS build a pending host timer is NOT a wake-token source -- the
-  // host event loop's `setTimeout` relay can only run on the very thread
-  // that is about to park, so it can never fire while `block_on` holds it.
-  // The certain check must panic with the typed diagnostic anyway (the
-  // timer-backed kind, so the message names the shape), never fall through
-  // to the park -- on the real wasip1 target that park is an untyped
-  // "condvar wait not supported" abort. A native helper thread can fire the
-  // timer in this test harness, but that concurrency cannot exist on the
-  // threadless target and must not rescue the park.
+  // On a threadless build a pending host timer is no wake source: the
+  // `setTimeout` relay can only run on the thread that is about to park.
+  // `block_on` must panic with the typed, timer-backed diagnostic before it
+  // parks; on real `wasm32-wasip1` that park is an untyped "condvar wait not
+  // supported" abort. The helper thread that could fire the stub here cannot
+  // exist on that target, so it must not rescue the park.
 
   run_within(Duration::from_secs(10), move || {
     let metrics = Arc::new(RuntimeMetrics::default());
-    // Native stand-in for the threadless wasm build; the stub driver would
-    // play the host loop from a helper thread, but the panic must land at
-    // the first park decision, long before its 60ms fire.
+    // Stands in for the threadless wasm build. The panic must come at the first
+    // park decision, long before the stub's 60 ms fire.
     let executor = Arc::new(CurrentThreadExecutor::with_detection(metrics, true, None));
     let backend =
       RuntimeBackend::from_executor(RuntimeExecutor::CurrentThread(Arc::clone(&executor)));
@@ -1105,14 +1082,10 @@ fn current_thread_threadless_park_with_pending_host_timer_is_still_certain_deadl
 #[cfg(panic = "unwind")]
 #[test]
 fn current_thread_threadless_certain_check_ignores_unpolled_sleep() {
-  // Unpolled-sleep invariant: the registry entry only exists once the host
-  // timer is ARMED (first poll runs `driver.register`), never at `Sleep`
-  // creation. A created-but-never-polled Sleep has no host callback behind
-  // it, and on a parked single thread nothing can ever poll it into
-  // arming -- it is provably NOT a future wake source. Counting it would
-  // mislabel the certain diagnostic as timer-backed. (The armed twin above
-  // pins the polled side: a POLLED pending timer still certain-panics, just
-  // with the timer-backed kind.)
+  // A host timer is armed by the first poll of a `Sleep`, not by its creation.
+  // An unpolled one has no host callback behind it, and nothing can poll it on
+  // a parked single thread, so it is no wake source: counting it would label
+  // the certain diagnostic as timer-backed. The test above covers a polled one.
 
   run_within(Duration::from_secs(10), move || {
     let metrics = Arc::new(RuntimeMetrics::default());
@@ -1121,8 +1094,8 @@ fn current_thread_threadless_certain_check_ignores_unpolled_sleep() {
       RuntimeBackend::from_executor(RuntimeExecutor::CurrentThread(Arc::clone(&executor)));
     let driver: Arc<dyn TimerDriver> = Arc::new(StubHostTimerDriver::new());
 
-    // Created and held across the park decision, but NEVER polled: no host
-    // timer armed, no wake source.
+    // Held across the park decision but never polled, so no host timer is
+    // armed.
     let _unpolled = make_sleep(
       &backend,
       &registry_with(driver),
@@ -1145,24 +1118,17 @@ fn current_thread_threadless_certain_check_ignores_unpolled_sleep() {
 #[cfg(napi_runtime_os_threads)]
 #[test]
 fn current_thread_park_deadline_with_live_host_timer_does_not_panic() {
-  // CurrentThread timer/deadline invariant: deadline armed (30ms) shorter than a pending
-  // host timer (200ms). Waiting out a LIVE host timer with zero progress is
-  // legitimate (the wake is scheduled on the host loop); the deadline
-  // verdict must not fire. Once the timer fires, the sleep completes.
+  // Waiting for a live host timer makes no progress but is legitimate, because
+  // the wake is scheduled on the host loop. The deadline verdict must not fire
+  // for it.
 
   run_within(Duration::from_secs(30), move || {
     let metrics = Arc::new(RuntimeMetrics::default());
-    // Deadline/grace ratio: the armed park deadline doubles as the
-    // `has_live_wait` GRACE -- once the host timer is past due by more
-    // than one deadline window without firing, the veto stops holding BY
-    // DESIGN (that is the frozen-JS-loop signature). With a 30ms window
-    // the stub host's freshly spawned fire thread had to get CPU within
-    // ~230ms of test start or the verdict fired -- the starved-CI failure.
-    // A 2s window keeps the invariant identical (a LIVE host-timer wait
-    // with zero progress must not be declared dead) while tolerating
-    // multi-second scheduling stalls of the fire thread: the veto holds
-    // until deadline+2s, and the expiry checks land on 2s boundaries, so
-    // the fire has >4s before a verdict could stick.
+    // The park deadline is also the grace of `has_live_wait`: a host timer that
+    // is overdue by more than one deadline window no longer vetoes the verdict
+    // (the signature of a frozen JS loop). The window therefore has to outlast
+    // a stall of the stub's fresh fire thread on a starved runner, which 2 s
+    // does and 30 ms did not.
     let executor = Arc::new(CurrentThreadExecutor::with_detection(
       metrics,
       false,

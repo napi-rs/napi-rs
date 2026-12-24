@@ -1,13 +1,13 @@
 use super::*;
 
-// ---- Self-detecting block_on deadlocks -------------------------------------
-// Five deadlock-detection shapes are pinned here: (1) a threadless CurrentThread
-// park decision with no pending wake panics with the typed diagnostic; (2) a
-// self-waking future (the PendThenReady shape) must NOT panic -- the panic
-// lives at the PARK DECISION, not at Pending-return; (3) an
-// armed deadline fires on a genuinely dead cooperative MT park; (4) runtime
-// progress RESETS the deadline instead of firing; (5) the
-// foreign/napi whole-build park is excluded from the deadline entirely.
+// Five shapes of `block_on` deadlock detection:
+// 1. A threadless CurrentThread park with no pending wake panics with the typed
+//    diagnostic.
+// 2. A self-waking future does not: the panic is at the park decision, not at
+//    `Pending`.
+// 3. An armed deadline fires on a dead cooperative MultiThread park.
+// 4. Runtime progress re-arms the deadline.
+// 5. The park of a foreign (napi caller) thread has no deadline.
 
 #[cfg(napi_runtime_os_threads)]
 struct ReadyAfterOwnerLanePublication {
@@ -35,17 +35,14 @@ impl Future for ReadyAfterOwnerLanePublication {
 #[cfg(panic = "unwind")]
 #[test]
 fn current_thread_threadless_park_with_no_pending_wake_panics_with_typed_diagnostic() {
-  // Shape (1): on a threadless build a CT park decision with an empty queue
-  // and no wake token pending is a PROVABLE deadlock (no other thread exists
-  // to deliver the wake) -- `block_on` must panic immediately with the typed
-  // `BlockOnDeadlock` diagnostic instead of parking forever. The workload
-  // runs on a child thread bounded by recv_timeout so a missing detection
-  // (a hang) fails the test rather than wedging the suite.
+  // Shape 1: no other thread exists that could deliver a wake, so an empty
+  // queue with no pending wake token is a certain deadlock. `block_on` must
+  // panic with the typed `BlockOnDeadlock`, not park.
 
   run_within(Duration::from_secs(10), move || {
     let metrics = Arc::new(RuntimeMetrics::default());
-    // Native stand-in for the threadless wasm build; no deadline because the
-    // certain case is not timing-based.
+    // Stands in for the threadless wasm build. The certain case needs no
+    // deadline.
     let executor = Arc::new(CurrentThreadExecutor::with_detection(metrics, true, None));
 
     let payload = catch_unwind(AssertUnwindSafe(|| {
@@ -73,11 +70,9 @@ fn current_thread_threadless_park_with_no_pending_wake_panics_with_typed_diagnos
 #[cfg(napi_runtime_os_threads)]
 #[test]
 fn current_thread_threadless_self_waking_pending_future_does_not_panic() {
-  // Shape (2), pinning panic-at-PARK-DECISION: a future that returns
-  // `Pending` but wakes itself synchronously during the poll leaves
-  // a wake token pending, so the loop must consume the token and re-poll --
-  // NOT panic -- even on a threadless build. "Pending returned" alone is
-  // never a deadlock.
+  // Shape 2: a future that wakes itself during the poll and returns `Pending`
+  // leaves a wake token, so the loop must consume the token and poll again,
+  // even on a threadless build.
 
   struct PendThenReady {
     polls: usize,
@@ -111,10 +106,10 @@ fn current_thread_threadless_self_waking_pending_future_does_not_panic() {
 #[cfg(all(napi_runtime_os_threads, panic = "unwind"))]
 #[test]
 fn current_thread_native_park_deadline_fires_with_typed_diagnostic() {
-  // Threaded CT is NOT provably dead at the park decision (another OS thread
-  // could deliver a wake later), so detection there is deadline-based and
-  // opt-in. A park that outlives the armed deadline with ZERO runtime
-  // progress must panic with the typed diagnostic.
+  // On a threaded CurrentThread build another OS thread could still deliver a
+  // wake, so detection is by deadline and opt-in. A park that outlives the
+  // armed deadline with no runtime progress must panic with the typed
+  // diagnostic.
 
   run_within(Duration::from_secs(10), move || {
     let metrics = Arc::new(RuntimeMetrics::default());
@@ -134,8 +129,7 @@ fn current_thread_native_park_deadline_fires_with_typed_diagnostic() {
       .expect("typed payload");
     assert_eq!(diagnostic.kind, BlockOnDeadlockKind::CurrentThreadDeadline);
     assert_eq!(diagnostic.park_deadline, Some(Duration::from_millis(50)));
-    // Teardown inside the bounded window: a wedged executor drop must fail
-    // the recv below loudly, not hang the final join silently.
+    // The limit covers teardown too: a stuck executor drop must fail the test.
     drop(executor);
   })
   .expect("native CurrentThread park deadline did not fire");
@@ -144,22 +138,16 @@ fn current_thread_native_park_deadline_fires_with_typed_diagnostic() {
 #[cfg(napi_runtime_os_threads)]
 #[test]
 fn current_thread_native_park_deadline_resets_on_runtime_progress() {
-  // PROGRESS-BASED RESET, CT side: metrics advancing while parked means the
-  // runtime is alive (e.g. a slow JS plugin with other
-  // work proceeding), so the deadline must re-arm instead of firing.
-  // Progress is injected by advancing the very counter the reset reads --
-  // the exact seam, isolated from wake delivery (production advances it via
-  // real runnable polls).
+  // Metrics that advance during a park mean that the runtime is alive (a slow
+  // JS plugin, with other work proceeding), so the deadline must re-arm and not
+  // fire. The injector advances the very counter that the reset reads, apart
+  // from any wake delivery.
   //
-  // Deadline/cadence ratio: the reset is only exercised when at least one
-  // tick lands inside EVERY armed window, so the window must dwarf the
-  // injector thread's worst-case scheduling stall. On starved CI hosts
-  // (GitHub macOS runners: ~3 heavily oversubscribed cores) a 30ms sleep
-  // can overshoot past a 60ms window, leaving one window with zero
-  // progress -- which IS a deadline fire by design. Ticks every ~25ms
-  // against a 1s window tolerate a ~975ms stall while the park is still
-  // held across multiple full windows, so the repeated RE-ARM (not merely
-  // the first arm) is what keeps the park alive.
+  // A window without a tick fires by design, so a window must be much longer
+  // than any stall of the injector thread: a 60 ms window with a tick every 30
+  // ms failed on starved CI hosts, and 1 s with a tick every 25 ms holds. The
+  // park spans several windows, so that the repeated re-arm keeps it alive and
+  // not only the first one.
   use std::sync::mpsc;
 
   let deadline = Duration::from_millis(1000);
@@ -181,16 +169,15 @@ fn current_thread_native_park_deadline_resets_on_runtime_progress() {
       executor.block_on(future.as_mut());
     }
     assert_eq!(output, Some(9));
-    // Teardown inside the bounded window (see `join_within`).
+    // The limit covers teardown too: a stuck executor drop must fail the test.
     drop(executor);
     let _ = done_tx.send(());
   });
 
-  // Hold the park across several full deadline windows, every one
-  // containing many injected progress ticks, then deliver the (legitimately
-  // late) wake. The loop is elapsed-based so an oversleeping iteration
-  // extends the hold (more windows) instead of thinning the tick supply,
-  // and the final tick lands at most one iteration before the wake.
+  // Hold the park across several deadline windows, each with many ticks, then
+  // deliver the late wake. The loop counts elapsed time, so an iteration that
+  // oversleeps lengthens the hold and does not thin out the ticks, and the last
+  // tick is at most one iteration before the wake.
   let hold_until = Instant::now() + deadline * 5 / 2;
   while Instant::now() < hold_until {
     std::thread::sleep(Duration::from_millis(25));
@@ -213,10 +200,10 @@ fn current_thread_native_park_deadline_resets_on_runtime_progress() {
 #[cfg(all(napi_runtime_os_threads, panic = "unwind"))]
 #[test]
 fn multi_thread_cooperative_park_past_deadline_with_no_progress_panics_with_typed_diagnostic() {
-  // Shape (3): the MT deadline applies to the DriverParker inside
-  // `cooperative_block_on`. Run the cooperative branch directly on this
-  // thread with the test-only on-pool marker so the panic is observable as
-  // a typed payload without rayon in between.
+  // Shape 3: the MultiThread deadline applies to the `DriverParker` in
+  // `cooperative_block_on`. The test-only on-pool marker runs that branch on
+  // this thread, so that the panic keeps its typed payload without rayon in
+  // between.
 
   run_within(Duration::from_secs(10), move || {
     let executor = park_deadline_executor("deadline-fire", 1, 1, Duration::from_millis(50));
@@ -247,7 +234,7 @@ fn multi_thread_cooperative_park_past_deadline_with_no_progress_panics_with_type
       0,
       "the firing driver must deregister itself before panicking"
     );
-    // Teardown inside the bounded window (see `join_within`).
+    // The limit covers teardown too: a stuck executor drop must fail the test.
     drop(executor);
   })
   .expect("MT cooperative park deadline did not fire");
@@ -256,29 +243,18 @@ fn multi_thread_cooperative_park_past_deadline_with_no_progress_panics_with_type
 #[cfg(napi_runtime_os_threads)]
 #[test]
 fn multi_thread_cooperative_park_deadline_resets_on_executor_progress() {
-  // Shape (4), MT side of the progress reset: a legitimately slow wake under
-  // an armed deadline must NOT fire while the executor's
-  // metrics keep advancing. Topology: the sole worker is parked as a
-  // cooperative driver (real pool thread, real DriverParker park); the test
-  // injects progress ticks across several full deadline windows, then
-  // delivers the late wake.
-  //
-  // Deadline/cadence ratio: one tick must land inside EVERY armed window,
-  // so the window must dwarf the injector thread's worst-case scheduling
-  // stall -- on starved CI hosts (GitHub macOS runners: ~3 heavily
-  // oversubscribed cores) a 30ms sleep can overshoot past a 60ms window,
-  // and a full window with zero progress IS a deadline fire by design.
-  // Ticks every ~25ms against a 1s window tolerate a ~975ms stall while
-  // still holding the park across multiple full windows, proving the
-  // repeated RE-ARM rather than a single lucky first window.
+  // Shape 4 on a MultiThread pool: the sole worker is parked as a cooperative
+  // driver (a real pool thread on a real `DriverParker`) while the test injects
+  // ticks across several deadline windows and then delivers the late wake. The
+  // windows and ticks are as long as in the CurrentThread test above, for the
+  // same reason.
 
   run_within(Duration::from_secs(30), move || {
     let deadline = Duration::from_millis(1000);
     let executor = park_deadline_executor("deadline-reset", 1, 1, deadline);
     let metrics = Arc::clone(&executor.metrics);
 
-    // Park the sole worker as a cooperative driver awaiting a gate (same
-    // topology as the miss-compensation test).
+    // Park the sole worker as a cooperative driver that awaits a gate.
     let (gate_tx, gate_rx) = oneshot::channel::<usize>();
     let td_exec = Arc::clone(&executor);
     let completed = Arc::new(AtomicBool::new(false));
@@ -295,11 +271,8 @@ fn multi_thread_cooperative_park_deadline_resets_on_executor_progress() {
       executor.parked_drivers.count.load(Ordering::SeqCst) == 1
     });
 
-    // Outlive the armed deadline several times over, with every window
-    // containing many injected progress ticks (the counter the reset
-    // reads). Elapsed-based so an oversleeping iteration extends the hold
-    // instead of thinning the tick supply, and the final tick lands at
-    // most one iteration before the late wake below.
+    // Outlive several deadline windows, each with many ticks, by elapsed time
+    // as in the CurrentThread test above.
     let hold_until = Instant::now() + deadline * 5 / 2;
     while Instant::now() < hold_until {
       std::thread::sleep(Duration::from_millis(25));
@@ -315,7 +288,7 @@ fn multi_thread_cooperative_park_deadline_resets_on_executor_progress() {
       completed.load(Ordering::SeqCst),
       "the late wake must complete the parked driver"
     );
-    // Teardown inside the bounded window (see `join_within`).
+    // The limit covers teardown too: a stuck executor drop must fail the test.
     drop(executor);
   })
   .expect(
@@ -326,17 +299,16 @@ fn multi_thread_cooperative_park_deadline_resets_on_executor_progress() {
 #[cfg(napi_runtime_os_threads)]
 #[test]
 fn multi_thread_foreign_block_on_long_park_is_excluded_from_deadline() {
-  // Shape (5): the foreign/napi caller thread parks in
-  // `futures::executor::block_on` for the ENTIRE build -- the normal
-  // production shape. Even with an aggressively short deadline armed and
-  // ZERO executor progress for many windows, that park must never fire.
+  // Shape 5: a foreign (napi caller) thread parks for an entire build. Even
+  // with a very short deadline and no executor progress, that park must never
+  // fire.
 
   run_within(Duration::from_secs(10), move || {
     let executor = park_deadline_executor("foreign-exempt", 2, 2, Duration::from_millis(40));
 
     let (value_tx, value_rx) = oneshot::channel::<usize>();
     let waker_thread = std::thread::spawn(move || {
-      // Well past several deadline windows, with zero executor progress.
+      // Several deadline windows with no executor progress.
       std::thread::sleep(Duration::from_millis(300));
       let _ = value_tx.send(7);
     });
@@ -347,7 +319,8 @@ fn multi_thread_foreign_block_on_long_park_is_excluded_from_deadline() {
       let mut future = std::pin::pin!(async {
         output = Some(value_rx.await.unwrap());
       });
-      // This (non-pool) thread takes the parking branch: exempt by design.
+      // This thread is not a pool worker, so it takes the parking branch, which
+      // is exempt.
       executor.block_on(future.as_mut());
     }
     assert_eq!(output, Some(7));
@@ -356,10 +329,7 @@ fn multi_thread_foreign_block_on_long_park_is_excluded_from_deadline() {
       "the park must genuinely have outlived the 40ms deadline many times over"
     );
     waker_thread.join().unwrap();
-    // Teardown inside the bounded window: this test was one of the silent
-    // wedges on the Windows CI runners -- every assertion above had
-    // passed, so the hang lived in the unbounded residue (executor drop /
-    // thread teardown). Keep that phase inside the loud bounds.
+    // The limit covers teardown too: a stuck executor drop must fail the test.
     drop(executor);
   })
   .expect("the exempt foreign-thread whole-build park fired or lost its wake");
@@ -368,20 +338,16 @@ fn multi_thread_foreign_block_on_long_park_is_excluded_from_deadline() {
 #[cfg(napi_runtime_os_threads)]
 #[test]
 fn multi_thread_wake_delivered_at_deadline_expiry_edge_is_not_reported_as_deadlock() {
-  // Deadline-expiry wake race, pinned DETERMINISTICALLY via the expiry test
-  // hook instead of a wall-clock lottery. Interleaving:
-  //   (1) the cooperative park's deadline expires with genuinely zero
-  //       progress (nothing else touches the executor before the park);
-  //   (2) BEFORE the driver's expiry decision runs -- parker STILL
-  //       REGISTERED -- a scheduler queues a blocking job; its `wake_one`
-  //       pops this parker, stores the permit and reports the wake as
-  //       DELIVERED (so no drainer is spawned). The wake was counted as
-  //       delivered TO US, so the post-deregister permit re-check is the
-  //       first-line catch; queued work and the enqueue counters in the
-  //       fingerprint are further backstops;
-  //   (3) the expiry decision runs. It must treat the permit as a wake, run
-  //       the job (which sends the gate), and complete the awaited future
-  //       instead of reporting `BlockOnDeadlock`.
+  // Deadline-expiry wake race, in a fixed order through the expiry test hook:
+  // (1) the deadline of the cooperative park expires with no progress;
+  // (2) before the driver's expiry decision, with its parker still registered,
+  //     a scheduler queues a blocking job. Its `wake_one` pops this parker,
+  //     stores the permit and reports the wake as delivered, so it spawns no
+  //     drainer;
+  // (3) the expiry decision must treat the permit as a wake, run the job (which
+  //     sends the gate) and complete the future, not report `BlockOnDeadlock`.
+  // The permit check after deregistering catches this first. The queued work
+  // and the enqueue counters in the fingerprint are backstops.
   use std::sync::mpsc;
 
   run_within(Duration::from_secs(10), move || {
@@ -395,9 +361,8 @@ fn multi_thread_wake_delivered_at_deadline_expiry_edge_is_not_reported_as_deadlo
     let hook_exec = Arc::clone(&executor);
     DEADLINE_EXPIRY_TEST_HOOK.set(Some(Box::new(move || {
       let before = hook_exec.parked_drivers.count.load(Ordering::SeqCst);
-      // The racing schedule: pushes the job, then `wake_one` pops the
-      // still-registered parker (permit stored, wake counted as
-      // delivered, no drainer).
+      // The racing schedule: pushes the job, then `wake_one` pops the parker
+      // that is still registered.
       let handle = hook_exec.schedule_blocking(move || {
         let _ = gate_tx.send(5usize);
         0usize
@@ -407,8 +372,8 @@ fn multi_thread_wake_delivered_at_deadline_expiry_edge_is_not_reported_as_deadlo
       hook_saw_tx.send((before, after)).unwrap();
     })));
 
-    // The test-only on-pool marker runs the cooperative branch and its
-    // thread-local hook on THIS thread.
+    // The on-pool marker runs the cooperative branch, and its thread-local
+    // hook, on this thread.
     let _on_pool = OnPoolWorkerGuard::enter(executor.id);
     let mut output = None;
     {
@@ -417,10 +382,9 @@ fn multi_thread_wake_delivered_at_deadline_expiry_edge_is_not_reported_as_deadlo
       });
       executor.block_on(future.as_mut());
     }
-    // Clear the hook slot BEFORE any assert can panic: a hook left
-    // installed captures an executor Arc, and dropping the last executor
-    // Arc from a TLS destructor at thread exit is loader-lock hostile on
-    // Windows (see the LOADER-LOCK RULE at `WorkerTlsDropAction`).
+    // Clear the hook before an assert can panic: it holds an executor Arc, and
+    // dropping the last one from a TLS destructor at thread exit is loader-lock
+    // hostile on Windows (see the LOADER-LOCK RULE at `WorkerTlsDropAction`).
     DEADLINE_EXPIRY_TEST_HOOK.with(|slot| drop(slot.borrow_mut().take()));
     assert_eq!(
       output,
@@ -446,17 +410,13 @@ fn multi_thread_wake_delivered_at_deadline_expiry_edge_is_not_reported_as_deadlo
 #[cfg(napi_runtime_os_threads)]
 #[test]
 fn multi_thread_blocking_enqueue_between_queue_recheck_and_verdict_is_not_reported_as_deadlock() {
-  // Enqueue/fingerprint invariant: both runnable and blocking submissions
-  // must advance the progress fingerprint at ENQUEUE. A blocking submission
-  // landing after `has_queued_work()` but before the final fingerprint read
-  // has already pushed deliverable work, while its wake targets an EMPTY
-  // parked-driver registry. Only `blocking_tasks_scheduled` makes that work
-  // visible to the verdict. DEADLINE_VERDICT_TEST_HOOK deterministically
-  // fires in this window on the driver thread:
-  //   * `active_drainers` is saturated so `ensure_drainer` cannot start the
-  //     job on the real worker -- `blocking_tasks_started` provably cannot
-  //     advance behind our back;
-  //   * the enqueue counter must therefore save the healthy park.
+  // Runnable and blocking submissions must both advance the progress
+  // fingerprint when they are queued. A blocking job that lands after
+  // `has_queued_work()` but before the last fingerprint read has pushed work,
+  // while its wake finds no parked driver, so only `blocking_tasks_scheduled`
+  // shows it to the verdict. `DEADLINE_VERDICT_TEST_HOOK` fires in that window,
+  // on the driver thread. `active_drainers` is saturated, so no worker can
+  // start the job and advance `blocking_tasks_started` instead.
   use std::sync::mpsc;
 
   run_within(Duration::from_secs(10), move || {
@@ -467,8 +427,8 @@ fn multi_thread_blocking_enqueue_between_queue_recheck_and_verdict_is_not_report
 
     // Until the racing job sends this gate, the awaited future is Pending.
     let (gate_tx, gate_rx) = oneshot::channel::<usize>();
-    // Registry size observed by the hook (must be 0: already deregistered,
-    // so no permit can possibly be delivered for this enqueue).
+    // The registry size that the hook sees. It must be 0: the driver has
+    // deregistered, so no permit can reach it for this enqueue.
     let (hook_saw_tx, hook_saw_rx) = mpsc::channel::<usize>();
 
     let hook_exec = Arc::clone(&executor);
@@ -483,8 +443,8 @@ fn multi_thread_blocking_enqueue_between_queue_recheck_and_verdict_is_not_report
         .unwrap();
     })));
 
-    // The test-only on-pool marker runs the cooperative branch and its
-    // thread-local hook on THIS thread.
+    // The on-pool marker runs the cooperative branch, and its thread-local
+    // hook, on this thread.
     let _on_pool = OnPoolWorkerGuard::enter(executor.id);
     let mut output = None;
     {
@@ -514,11 +474,11 @@ fn multi_thread_blocking_enqueue_between_queue_recheck_and_verdict_is_not_report
 #[cfg(napi_runtime_os_threads)]
 #[test]
 fn multi_thread_cross_thread_publication_epoch_at_final_verdict_prevents_deadlock() {
-  // Publish only through the deadlock-admission protocol after every legacy
-  // final check. No runnable, blocking job, permit, timer, or metrics
-  // fingerprint changes, so only the synchronized publication epoch can
-  // prevent the false verdict. The future observes a separate test flag on
-  // its next poll; that flag is deliberately not a scheduler wake source.
+  // Publish only through the deadlock-admission protocol, after every other
+  // final check: no runnable, blocking job, permit, timer or metric changes, so
+  // only the synchronized publication epoch can veto the false verdict. The
+  // flag that the future reads on its next poll is deliberately no scheduler
+  // wake source.
   use std::sync::mpsc;
 
   struct ReadyAfterPublication(Arc<AtomicBool>);
@@ -619,13 +579,13 @@ fn multi_thread_cross_thread_publication_epoch_at_final_verdict_prevents_deadloc
 #[cfg(napi_runtime_os_threads)]
 #[test]
 fn multi_thread_selected_owner_handoff_before_unpark_vetoes_gated_deadlock() {
-  // The exact owner lane is saturated and reserved while the cooperative
-  // driver parks. At expiry, release selects that driver and publishes its
-  // handoff, then pauses before unpark. The driver reaches the gated verdict
-  // with no queue, timer, metric, or ordinary publication change. The
-  // exact-owner publication boundary must serialize the final check. The
-  // hook then consumes the ordinary permit and renews the lane reservation,
-  // leaving only the pending-handoff predicate to veto the false deadlock.
+  // The exact owner lane is saturated and reserved while the cooperative driver
+  // parks. At expiry, release selects that driver and publishes its handoff,
+  // then pauses before the unpark, so the driver reaches the gated verdict with
+  // no change in queue, timer, metric or ordinary publication. The exact-owner
+  // publication boundary must serialize the final check. The hook then consumes
+  // the ordinary permit and renews the lane reservation, so only the
+  // pending-handoff predicate is left to veto the false deadlock.
   use std::sync::mpsc;
 
   let executor =
@@ -763,10 +723,10 @@ fn multi_thread_selected_owner_handoff_before_unpark_vetoes_gated_deadlock() {
 #[cfg(napi_runtime_os_threads)]
 #[test]
 fn multi_thread_owner_release_after_parker_deregistration_vetoes_gated_deadlock() {
-  // Release begins only after the deadline path has deregistered its parker
-  // and completed every legacy final check. No targeted wake or ordinary
-  // scheduler publication can save the verdict; the synchronized exact-owner
-  // availability predicate must observe the released lane.
+  // Release begins only after the deadline path has deregistered its parker and
+  // finished every other final check. No targeted wake or ordinary publication
+  // can save the verdict; the synchronized exact-owner availability predicate
+  // must see the released lane.
   use std::sync::mpsc;
 
   let executor =
@@ -853,19 +813,17 @@ fn multi_thread_owner_release_after_parker_deregistration_vetoes_gated_deadlock(
 #[cfg(napi_runtime_os_threads)]
 #[test]
 fn multi_thread_shutdown_stop_precedes_abort_wake_at_gated_deadlock_verdict() {
-  // Pin the shutdown race after the final verdict gate has closed:
-  //   1. an accepted task is pending, so shutdown abort must wake it;
-  //   2. a cooperative block_on reaches its deadline and pauses while
-  //      holding the closed verdict gate;
-  //   3. shutdown publishes generation stop, transitions
-  //      Running -> Stopping, then its abort wake blocks entering scheduler
-  //      admission behind that gate;
-  //   4. the gated final verdict must observe stop and return Stopped,
-  //      reopening the gate so the abort wake and shutdown can finish.
-  //
-  // Before stop was published by the controller transition, step 3 blocked
-  // inside abort before executor shutdown could set it. The driver then saw
-  // empty queues and emitted a false BlockOnDeadlock.
+  // A shutdown that starts after the final verdict gate has closed:
+  // 1. an accepted task is pending, so the shutdown abort must wake it;
+  // 2. a cooperative `block_on` reaches its deadline and pauses while it holds
+  //    the closed verdict gate;
+  // 3. shutdown publishes the generation stop, moves Running to Stopping, and
+  //    its abort wake then blocks behind that gate;
+  // 4. the gated verdict must see the stop and return Stopped, which reopens
+  //    the gate for the abort wake and the shutdown.
+  // The controller transition has to publish the stop: if the executor shutdown
+  // did, step 3 would block in the abort first, and the driver would see empty
+  // queues and report a false BlockOnDeadlock.
   use std::sync::mpsc;
 
   let controller = Arc::new(RuntimeController::new());
@@ -957,10 +915,8 @@ fn multi_thread_shutdown_stop_precedes_abort_wake_at_gated_deadlock_verdict() {
   let shutdown_result = shutdown_result_rx
     .recv_timeout(Duration::from_secs(5))
     .expect("shutdown must finish after the verdict gate reopens");
-  // Both threads have sent their results; what remains is teardown (and on
-  // the shutdown thread, the controller's `wait_for_all_workers` already
-  // completed inside `shutdown()`). This test was one of the silent wedges
-  // on the Windows CI runners -- bound the residue loudly.
+  // Both threads have sent their results, so only teardown is left. Bound it
+  // too.
   join_within(
     "the gated cooperative driver exits after teardown",
     driver,
@@ -995,10 +951,10 @@ fn multi_thread_shutdown_stop_precedes_abort_wake_at_gated_deadlock_verdict() {
 #[cfg(all(napi_runtime_os_threads, panic = "unwind"))]
 #[test]
 fn multi_thread_gated_verdict_linearizes_before_shutdown_publication() {
-  // Complement the publication-wins race above. The verdict owns both its
-  // admission gate and the stop-publication mutex before shutdown starts.
-  // Shutdown reaches the lifecycle -> publication edge but cannot mutate
-  // Running -> Stopping until the verdict finishes its synchronized checks.
+  // The mirror image of the race above: the verdict owns its admission gate and
+  // the stop-publication mutex before shutdown starts. Shutdown reaches the
+  // edge from lifecycle to publication, but cannot move Running to Stopping
+  // until the verdict has finished its synchronized checks.
   use std::sync::mpsc;
 
   let controller = Arc::new(RuntimeController::new());
@@ -1099,8 +1055,8 @@ fn multi_thread_deadlock_panic_hook_can_submit_scheduler_work() {
     "a panic-hook scheduler submission must not deadlock the verdict gate",
   ) {
     let executor = park_deadline_executor("deadlock-panic-hook", 1, 1, Duration::from_millis(40));
-    // Keep the synthetic cooperative driver from arming a Rayon drainer. The
-    // hook only needs to prove that scheduler admission returns.
+    // Keep the synthetic cooperative driver from arming a Rayon drainer: the
+    // hook only has to prove that scheduler admission returns.
     executor
       .active_drainers
       .store(executor.max_drainers, Ordering::SeqCst);
@@ -1138,19 +1094,16 @@ fn multi_thread_deadlock_panic_hook_can_submit_scheduler_work() {
   }
 }
 
-// The PARK_DEADLINE_ENV parse (unset/zero/garbage => disabled) lives in
-// the embedding host's env-resolution pipeline together with the read
-// itself; its tests live there.
+// The host reads and parses `PARK_DEADLINE_ENV`, so its parser is tested there.
 
 // `BlockOnDeadlock::multi_thread_cooperative` only exists where the
 // MultiThread machinery is compiled in.
 #[cfg(napi_runtime_os_threads)]
 #[test]
 fn block_on_deadlock_panic_payload_surfaces_through_join_error() {
-  // A deadline firing inside a spawned task's poll unwinds into the spawn
-  // wrapper's catch_unwind and becomes a JoinError; the typed diagnostic's
-  // message must survive that trip (JoinError::from_panic downcasts it), or
-  // the build error would read "async runtime task panicked" with no clue.
+  // A deadline that fires in the poll of a spawned task becomes a `JoinError`.
+  // Its message must survive that (`JoinError::from_panic` downcasts it), or
+  // the build error would only say "async runtime task panicked".
   let diagnostic = BlockOnDeadlock::multi_thread_cooperative(Duration::from_millis(75));
   let expected = diagnostic.to_string();
   let payload: Box<dyn Any + Send> = Box::new(diagnostic);

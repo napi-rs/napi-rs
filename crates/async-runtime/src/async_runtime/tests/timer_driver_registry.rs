@@ -88,8 +88,8 @@ impl TimerDriver for ReentrantSweepTimerDriver {
       );
       self.removed_before_sweep.store(true, Ordering::SeqCst);
       drop(state);
-      // Mirrors JsTimerHostInner::evict: the sweep already removed this
-      // registration, so explicit host cleanup must remain a cheap no-op.
+      // As in `JsTimerHostInner::evict`: the sweep has already removed this
+      // registration, so the host's own cleanup must be a cheap no-op.
       registry.unregister(registration);
     }
   }
@@ -116,9 +116,9 @@ impl Drop for ReentrantDropDriver {
 
 #[test]
 fn timer_driver_registry_selects_newest_live_and_evicts_dead() {
-  // Registry semantics: all-live snapshots with newest-live compatibility
-  // selection, dead entries swept on contact, explicit unregister, and a
-  // dead-only registry reading as NO driver.
+  // A snapshot holds every live driver, selection takes the newest live one,
+  // any use sweeps dead entries, and a registry with only dead entries reads as
+  // having no driver.
   let registry = TimerDriverRegistry::default();
   let a = ManualStubDriver::new();
   let b = ManualStubDriver::new();
@@ -132,8 +132,8 @@ fn timer_driver_registry_selects_newest_live_and_evicts_dead() {
   );
   assert!(registry.has_live_driver());
 
-  // A dead newest (stub for: its owning env torn down) is skipped AND
-  // swept; selection falls back to the older live registrant.
+  // A dead newest driver (its env was torn down) is skipped and swept, and
+  // selection falls back to the older live one.
   b.kill();
   assert_eq!(
     registry.current().map(|(id, _)| id),
@@ -149,8 +149,8 @@ fn timer_driver_registry_selects_newest_live_and_evicts_dead() {
     "swept entries stay gone"
   );
 
-  // Explicit unregister (the binding's env-cleanup path) empties the
-  // registry; empty and dead-only both read as NO live driver.
+  // Unregistering, as the binding's env cleanup does, empties the registry.
+  // Empty and dead-only both read as no live driver.
   registry.unregister(a_id);
   assert!(registry.current().is_none());
   assert!(

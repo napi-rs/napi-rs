@@ -237,8 +237,9 @@ fn double_polled_then_detached_handle_does_not_outrank_a_live_dependency() {
     dependency: j1,
     published: PublishedBlockingDependencies::default(),
   });
-  // TWO Pending polls in one pass. Each publishes, so without coalescing the
-  // handle leaves two live entries for J1 and can retire only the newer one.
+  // Two Pending polls in one pass. Each publishes, so without coalescing the
+  // handle would leave two live entries for J1 and could retire only the newer
+  // one.
   assert!(Pin::new(&mut h1).poll(&mut cx).is_pending());
   assert!(Pin::new(&mut h1).poll(&mut cx).is_pending());
   let entries_after_double_poll = parent.state.lock_unpoisoned().current.len();
@@ -294,9 +295,9 @@ fn handle_polled_under_a_nested_frame_retires_both_publications() {
 
   {
     let _outer_ctx = TaskDependencyGuard::enter(&outer);
-    // A handle can publish into more than one frame: once here, and again
-    // under a nested re-entrant frame. Detaching must retire BOTH, or the
-    // forgotten entry keeps a detached job selectable for owner lending.
+    // A handle can publish into more than one frame: here, and again under a
+    // nested re-entrant frame. Detaching must retire both, or the forgotten
+    // entry keeps a detached job selectable for owner lending.
     assert!(Pin::new(&mut h1).poll(&mut cx).is_pending());
     {
       let _inner_ctx = TaskDependencyGuard::enter(&inner);
@@ -344,10 +345,9 @@ fn a_pending_handle_does_not_retain_the_frames_it_has_left() {
     let _context = TaskDependencyGuard::enter(&frame);
     assert!(Pin::new(&mut handle).poll(&mut cx).is_pending());
   }
-  // A handle carried through a sequence of completed frames must not keep
-  // any of them alive: it remembers each publication by `Weak`, and prunes
-  // the expired tokens on its next publication, so the history stays at the
-  // live frame count instead of growing with every frame ever seen.
+  // A handle that goes through many completed frames must keep none of them
+  // alive: it holds each publication by `Weak` and prunes the expired tokens at
+  // its next publication, so its history stays at the number of live frames.
   let retained = frames
     .iter()
     .filter(|frame| frame.strong_count() > 0)
@@ -362,10 +362,10 @@ fn a_pending_handle_does_not_retain_the_frames_it_has_left() {
 
 #[test]
 fn repolling_a_handle_does_not_reorder_it_behind_a_later_dependency() {
-  // H1 -> H2 -> H1 in one poll pass. `select_for_owner` picks the LOWEST live
-  // sequence, so H1 must keep the position its FIRST poll gave it: if
-  // re-polling appended a replacement at the tail, H2 would be lent first,
-  // and an H2 that waits on H1 would deadlock the owner's single lane.
+  // H1 -> H2 -> H1 in one poll pass. `select_for_owner` picks the lowest live
+  // sequence, so H1 must keep the position of its first poll. If polling it
+  // again moved it to the tail, H2 would be lent first, and an H2 that waits on
+  // H1 would deadlock the owner's single lane.
   let owner = BlockingOwnerToken {
     executor_id: u64::MAX - 950,
     frame: u64::MAX - 951,
@@ -412,12 +412,11 @@ fn repolling_a_handle_does_not_reorder_it_behind_a_later_dependency() {
 
 #[test]
 fn a_handle_carried_through_reused_frames_keeps_a_bounded_history() {
-  // Frames here are RETAINED (as a completed task's `JoinHandle` retains its
-  // `TaskDependency`) but each drains `current` at the start of its poll,
-  // which is what a real task poll does. A drained frame no longer holds the
-  // entry, so its token stops standing and is dropped on the next
-  // publication: the history tracks frames that still hold an entry, not
-  // every frame the handle has ever been polled under.
+  // These frames stay alive, as a completed task's `JoinHandle` keeps its
+  // `TaskDependency`, but each drains `current` at the start of its poll, as a
+  // real task poll does. A drained frame no longer holds the entry, so its
+  // token is dropped at the next publication: the history tracks the frames
+  // that still hold an entry, not every frame that ever polled the handle.
   const FRAME_COUNT: usize = 256;
   let waker = futures::task::noop_waker();
   let mut cx = Context::from_waker(&waker);
@@ -453,16 +452,12 @@ fn a_handle_carried_through_reused_frames_keeps_a_bounded_history() {
 
 #[test]
 fn mass_detach_of_pending_blocking_handles_stays_linear() {
-  // A cancelled fan-out: N blocking handles are polled Pending inside ONE
-  // poll pass -- so `begin_poll` never runs to drain `current` and all N
-  // entries are simultaneously registered and still pending -- and are then
-  // dropped together. Retiring a handle's own entry is O(1) and
-  // `prune_stale_prefix` is amortised, so the whole detach is O(N).
-  //
-  // This is the shape that made an earlier attempt at this optimisation
-  // quadratic: it replaced the job index with a scan of `current` on every
-  // drop, which costs exactly N(N+1)/2 entry visits here, all of it under
-  // the dependency mutex.
+  // A cancelled fan-out: N blocking handles are polled Pending in one poll
+  // pass, so all N entries are registered at once (`begin_poll` does not get to
+  // drain them), and are then dropped together. Retiring a handle's own entry
+  // is O(1) and `prune_stale_prefix` is amortised, so the whole detach is O(N).
+  // A scan of `current` on every drop would cost N(N+1)/2 entry visits here,
+  // all under the dependency mutex.
   const HANDLE_COUNT: usize = 512;
 
   let parent = Arc::new(TaskDependency::default());
@@ -895,12 +890,7 @@ fn detaching_task_clears_many_parent_publications_linearly() {
   {
     let state = parent.state.lock_unpoisoned();
     assert_eq!(state.current.len(), 3);
-    // The `job_sequences` index is gone -- a blocking handle retires its own
-    // entry by sequence -- so "the index retains no stale sequence" is
-    // structurally impossible rather than something to assert. The
-    // substantive property that assertion protected, that only the three
-    // NON-matching sentinels survived the clear, is checked directly on the
-    // authoritative structure.
+    // Only the three sentinels that do not match may survive the clear.
     assert!(
       state
         .current
@@ -949,9 +939,9 @@ fn dependency_waker_and_buffered_result_drop_panics_are_independently_contained(
       job: BlockingJobId(u64::MAX - 1),
       owner: None,
     };
-    // The handle is built by hand rather than by polling, so hand it the
-    // publication token a Pending poll would have recorded; detach retires
-    // the entry by sequence.
+    // The handle is built by hand, so give it the publication token that a
+    // Pending poll would have recorded; detach retires the entry by its
+    // sequence.
     let sequence = parent.set_owned(dependency);
     parent.register_waiter(&Waker::from(Arc::new(PanicWake)));
     let _context = TaskDependencyGuard::enter(&parent);

@@ -47,19 +47,15 @@ fn assert_shutdown_wake_does_not_repoll(thread_name_prefix: &str, on_pool_worker
   );
 }
 
-/// MultiThread twin of
-/// `current_thread_shutdown_does_not_drop_in_flight_rejected_runnable_inline`.
-/// The same wake is in flight when shutdown starts: B's schedule closure
-/// runs inside `futures::Shared`'s notifier, under its `wakers` mutex, and
-/// B's future owns a clone of that `Shared`. `MultiThreadExecutor::schedule`
-/// has no closed-queue branch: the late runnable is pushed to the injector
-/// (or the worker's LIFO slot) exactly like any other, and the drainer that
-/// claims it under the published stop cancels it on its own stack
-/// (`claim_runnable` -> `RunnableClaim::Cancel` -> `cancel_runnable`). That
-/// stack never holds `wakers`, so the drop only waits for the waker thread
-/// to leave the notifier. This pins that shape: a closed-queue rejection
-/// added to `schedule` that dropped the runnable inline would deadlock
-/// here, exactly as the CurrentThread executor did.
+/// The MultiThread twin of
+/// `current_thread_shutdown_does_not_drop_in_flight_rejected_runnable_inline`,
+/// with the same wake in flight when shutdown starts: B's schedule closure runs
+/// inside the `futures::Shared` notifier, under `wakers`, and B's future owns a
+/// clone of that `Shared`. `MultiThreadExecutor::schedule` has no closed-queue
+/// branch: the late runnable is pushed like any other, and the drainer that
+/// claims it under the published stop cancels it on its own stack, which never
+/// holds `wakers`. A closed-queue rejection in `schedule` that dropped the
+/// runnable inline would deadlock here.
 #[test]
 fn multi_thread_shutdown_does_not_drop_in_flight_rejected_runnable_inline() {
   use std::{
@@ -124,10 +120,10 @@ fn multi_thread_shutdown_does_not_drop_in_flight_rejected_runnable_inline() {
         }
       },
     );
-    // The first poll runs on a pool drainer; wait until B has parked on the
-    // Shared and left the drainer, so the wake below is a real re-schedule
-    // from the notifier rather than a wake-while-running that the drainer
-    // would re-publish from its own stack.
+    // The first poll runs on a pool drainer. Wait until B has parked on the
+    // Shared and left the drainer, so that the wake below is a real re-schedule
+    // from the notifier, not a wake-while-running that the drainer would
+    // publish again from its own stack.
     executor.schedule(runnable_b);
     wait_until("B parked after its first poll", || {
       metrics.runnable_polls.load(Ordering::SeqCst) == 1
@@ -399,16 +395,14 @@ fn accepted_multi_thread_blocking_destruction_blocks_shutdown_and_restart() {
 
 #[test]
 fn multi_thread_shutdown_waits_for_worker_tls_destructors() {
-  // Invariant: `shutdown()`'s worker retirement is a JOIN barrier that
-  // includes worker TLS-destructor completion -- `wait_for_all_workers`
-  // joins the OS threads, and an OS thread only becomes joinable after its
-  // TLS destructors ran. Proven by RECORDING (an atomic bump) from each
-  // worker's destructor and sampling the counter on the shutdown thread at
-  // the very instant `shutdown()` returns: a barrier that excluded the
-  // destructors would race that sample and fail loudly.
+  // The worker join in `shutdown()` must include the workers' TLS destructors:
+  // an OS thread becomes joinable only after they have run. Each destructor
+  // records itself, and the shutdown thread samples the counter the moment
+  // `shutdown()` returns, so a barrier that left the destructors out would lose
+  // that race.
   //
-  // The destructor must never do more than record: see the LOADER-LOCK RULE
-  // at `WorkerTlsDropAction`.
+  // The destructor must never do more than record: see the LOADER-LOCK RULE at
+  // `WorkerTlsDropAction`.
   use std::sync::mpsc;
 
   if !platform_runs_thread_local_destructors() {
@@ -453,9 +447,8 @@ fn multi_thread_shutdown_waits_for_worker_tls_destructors() {
   let sample_completed = Arc::clone(&completed);
   let shutdown = std::thread::spawn(move || {
     let result = shutdown_controller.shutdown();
-    // Sample on the SAME thread, before any further synchronization could
-    // mask a barrier gap: at this instant every destructor must already
-    // have recorded itself.
+    // Sample on this thread, before anything else synchronizes: every
+    // destructor must already have recorded itself.
     let seen_at_return = sample_completed.load(Ordering::SeqCst);
     shutdown_tx.send((result, seen_at_return)).unwrap();
   });

@@ -1,8 +1,7 @@
 use super::*;
 
-// ---- Runtime option validation and configuration immutability -------------
-// These build `RuntimeOptions`/`RuntimeController` LOCALLY and never touch the
-// global `RUNTIME` singleton, so they stay deterministic and order-independent.
+// These build `RuntimeOptions` and `RuntimeController` locally and never touch
+// the global `RUNTIME`, so they do not depend on test order.
 
 #[test]
 fn validate_rejects_zero_counts() {
@@ -83,12 +82,10 @@ fn validate_applies_worker_caps_before_blocking_reserve_and_reporting() {
 #[cfg(napi_runtime_os_threads)]
 #[test]
 fn drain_linger_extreme_values_are_clamped_and_zero_disables() {
-  // u64::MAX microseconds (the exact value an unvalidated
-  // `NAPI_RUNTIME_DRAIN_LINGER_US` typo used to freeze into the process
-  // via the removed OnceLock) must clamp to the ceiling everywhere a
-  // budget enters the system: full options validation, a partial patch
-  // through the controller, and the executor's defensive constructor
-  // clamp for direct unvalidated test construction.
+  // `u64::MAX` microseconds, which a typo in `NAPI_RUNTIME_DRAIN_LINGER_US` can
+  // produce, must clamp to the ceiling wherever a budget enters: full
+  // validation, a partial patch, and the executor constructor, which tests call
+  // with unvalidated options.
   let extreme = Duration::from_micros(u64::MAX);
   let validated = RuntimeOptions {
     drain_linger: extreme,

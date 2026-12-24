@@ -823,40 +823,27 @@ fn timer_relay_terminal_drop_at_host_turn_budget_settles_without_later_work() {
   }
 }
 
-/// Relay-eviction invariant: the relay must evict ONLY on host death, and
-/// the decision must be STRING-FREE. A rejected JS promise coerces to
-/// `GenericFailure` carrying the JS-controlled rejection string (pinned
-/// napi 3.10 error.rs), so message matching is forgeable by a live
-/// callback. The two authorities: the unforgeable `Closing` status, and
-/// the liveness probe.
+/// Why the message must not matter: see `should_evict_for_relay_error`.
 #[test]
 fn relay_eviction_is_decided_by_status_and_probe_never_by_message() {
   use napi::Status;
 
-  // `Closing` is authoritative host death: it originates only from the
-  // TSFN layer (aborted pre-check, raw napi_closing) and JS coercion can
-  // never produce it -- evict even if the probe still reads live (the
-  // finalize flag can lag the raw status).
+  // `Closing` evicts even if the probe still reads live: the finalize flag can
+  // lag the raw status.
   assert!(
     should_evict_for_relay_error(Status::Closing, true),
     "Closing overrides a live probe"
   );
   assert!(should_evict_for_relay_error(Status::Closing, false));
 
-  // A DEAD probe evicts regardless of status. Queue drain during env
-  // teardown and env death before a JS promise settles both coincide with
-  // the env being torn down, which the probe observes directly.
+  // A dead probe evicts whatever the status.
   assert!(should_evict_for_relay_error(Status::GenericFailure, false));
   assert!(should_evict_for_relay_error(
     Status::PendingException,
     false
   ));
 
-  // A LIVE host's failure takes the strike path no matter what the error
-  // says. A live callback can reject with
-  // `Promise.reject(new Error('oneshot canceled'))`, which coerces to
-  // GenericFailure + "Error: oneshot canceled" and must not be mistaken for
-  // environment teardown.
+  // A failure on a live host takes the strike path, whatever the error says.
   assert!(
     !should_evict_for_relay_error(Status::GenericFailure, true),
     "a live host's GenericFailure -- e.g. a forged 'oneshot canceled' rejection -- must strike"

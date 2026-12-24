@@ -2,14 +2,14 @@ use super::*;
 
 #[test]
 fn lifo_slot_same_worker_schedule_runs_before_older_fifo_work() {
-  // LIFO locality invariant: a runnable scheduled from a pool worker of the SAME
-  // executor lands in that worker's LIFO slot (no FIFO push, no wake) and is
-  // run by the next drain/run_one iteration BEFORE older shared-FIFO work.
+  // A runnable that is scheduled from a pool worker of the same executor goes
+  // into that worker's LIFO slot (no FIFO push, no wake), and the next drain or
+  // `run_one` iteration runs it before older FIFO work.
   let executor = multi_thread_executor("lifo-order", 2, 2);
   let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
 
-  // Older work, pushed RAW onto the FIFO (so no drainer is spawned that
-  // could race the manual `run_one` calls below).
+  // Older work, pushed straight onto the FIFO so that no drainer starts and
+  // races the manual `run_one` calls below.
   let old_order = Arc::clone(&order);
   let (old_runnable, old_task) = task_on(&executor, async move {
     old_order.lock().unwrap().push("old");
@@ -18,8 +18,8 @@ fn lifo_slot_same_worker_schedule_runs_before_older_fifo_work() {
   executor.push_fifo_raw(old_runnable);
   old_task.detach();
 
-  // Simulate being on this executor's pool worker: the schedule below must
-  // take the slot path (which never touches the FIFO nor spawns a drainer).
+  // Act as this executor's pool worker: the schedule below must take the slot,
+  // which neither touches the FIFO nor spawns a drainer.
   let _on_pool = OnPoolWorkerGuard::enter(executor.id);
   let new_order = Arc::clone(&order);
   let new_task = spawn_on(&executor, async move {
@@ -76,9 +76,8 @@ fn drain_fifo_runnable_does_not_inherit_blocking_owner() {
 
 #[test]
 fn lifo_slot_drain_runs_slot_before_older_fifo_work() {
-  // Drain integration: with one worker, task P scheduling
-  // child C mid-drain must see C run IMMEDIATELY after P (via the slot),
-  // jumping ahead of the older queued T1/T2.
+  // With one worker, child C that task P schedules mid-drain must run right
+  // after P, through the slot, ahead of the older T1 and T2.
   use std::time::Duration;
 
   run_within(Duration::from_secs(10), move || {
@@ -97,9 +96,9 @@ fn lifo_slot_drain_runs_slot_before_older_fifo_work() {
       c_task.detach();
     };
 
-    // Push P, T1, T2 RAW (deterministic FIFO order, exactly one drainer),
-    // mirroring the `runnable_scheduled` accounting a real schedule does so
-    // the queued-runnables counter stays balanced.
+    // Push P, T1 and T2 straight onto the FIFO, for a fixed order and exactly
+    // one drainer. Count them as `schedule` does, so that the queued-runnables
+    // counter stays balanced.
     let mut tasks = Vec::new();
     let (p_runnable, p_task) = task_on(&executor, p_body);
     executor.metrics.runnable_scheduled();
@@ -133,11 +132,10 @@ fn lifo_slot_drain_runs_slot_before_older_fifo_work() {
 
 #[test]
 fn lifo_slot_displaced_occupant_falls_back_to_fifo() {
-  // Single-slot displacement invariant: two same-executor schedules from one worker -- the
-  // NEWEST takes the slot; the displaced occupant must land on the shared
-  // FIFO (with a wake), never be dropped. `active_drainers` is saturated so
-  // the displacement wake cannot spawn a real drainer racing the manual
-  // `run_one` calls.
+  // Of two same-executor schedules from one worker the newest takes the slot,
+  // and the displaced one must go to the shared FIFO with a wake, never be
+  // dropped. `active_drainers` is saturated so that this wake cannot spawn a
+  // drainer that races the manual `run_one` calls.
   let executor = multi_thread_executor("lifo-displace", 2, 2);
   executor
     .active_drainers
@@ -174,10 +172,9 @@ fn lifo_slot_displaced_occupant_falls_back_to_fifo() {
 
 #[test]
 fn lifo_slot_is_executor_scoped() {
-  // Executor-scoping invariant: the slot is tagged with the executor id (mirroring the
-  // ON_POOL_WORKER / BlockingOwnerToken scoping). A worker of executor A
-  // scheduling onto executor B must bypass the slot (B's FIFO); and with
-  // A's runnable IN the slot, B must neither pop nor displace it.
+  // The slot is tagged with the executor id. A worker of executor A that
+  // schedules onto executor B must use B's FIFO, and B must neither pop nor
+  // displace A's runnable in the slot.
   let options = multi_thread_options("lifo-scope", 2, 2);
   let exec1 = multi_thread_executor_with(&options);
   let exec2 = multi_thread_executor_with(&options);
@@ -235,12 +232,12 @@ fn lifo_slot_is_executor_scoped() {
 
 #[test]
 fn lifo_slot_flushed_on_budget_exhaustion_completes_long_chains() {
-  // LIFO chain flush invariant: a 200-link chain in which each task schedules the
-  // next FROM the pool worker (every link lands in the slot) crosses
-  // multiple RUNNABLE_BUDGET windows. At each exhaustion the slot MUST be
-  // flushed to the FIFO before `finish_draining` (so its re-check sees the
-  // runnable and re-arms a drainer); a missing flush strands the chain at
-  // the first budget boundary (lost task + queued_runnables leak).
+  // In this 200-link chain each task schedules the next from the pool worker,
+  // so every link lands in the slot and the chain crosses several
+  // RUNNABLE_BUDGET windows. When a budget runs out the slot must be flushed to
+  // the FIFO before `finish_draining`, whose re-check then re-arms a drainer.
+  // Without the flush the chain is stranded at the first boundary: a lost task
+  // and a leaked queued_runnables count.
   use std::sync::mpsc;
   use std::time::Duration;
 
@@ -291,12 +288,10 @@ fn lifo_slot_flushed_on_budget_exhaustion_completes_long_chains() {
 
 #[test]
 fn lifo_slot_flush_moves_slot_runnable_to_shared_fifo() {
-  // Direct flush primitive test: pin the flush behavior used at drain
-  // exits, before cooperative parks and by the unwind guard -- a
-  // slot-resident runnable moves to the shared FIFO with its task still
-  // completable, never dropped. (The pre-park call is defensive: `run_one`
-  // pops the slot before any park is reachable, so this primitive is its
-  // only observable seam.)
+  // The flush at drain exits, before cooperative parks and in the unwind guard
+  // moves a runnable from the slot to the shared FIFO with its task still
+  // completable. Tested directly because the flush before a park has no other
+  // observable seam: `run_one` pops the slot before any park is reachable.
   let executor = multi_thread_executor("lifo-flush", 2, 2);
   executor
     .active_drainers
@@ -334,18 +329,16 @@ fn lifo_slot_flush_moves_slot_runnable_to_shared_fifo() {
 
 #[test]
 fn lifo_slot_runnable_does_not_inherit_blocking_owner() {
-  // Blocking-owner isolation must cover the LIFO slot path: a runnable
-  // popped from the slot runs with BLOCKING_OWNER cleared, so it cannot
-  // borrow the driving owner frame's over-cap privilege; the ambient owner
-  // is restored afterwards.
+  // A runnable popped from the slot runs with BLOCKING_OWNER cleared, so that
+  // it cannot borrow the over-cap privilege of the owner frame that drives it.
+  // The ambient owner is restored afterwards.
   let executor = multi_thread_executor("lifo-owner", 2, 2);
   let observed = Arc::new(Mutex::new(None::<Option<BlockingOwnerToken>>));
 
   let _on_pool = OnPoolWorkerGuard::enter(executor.id);
 
-  // Install the slot entry from RUNNABLE context (no ambient owner), the
-  // only context that may use the slot because schedules issued under an
-  // owner frame are diverted to the shared FIFO.
+  // Fill the slot from runnable context (no ambient owner): schedules issued
+  // under an owner frame go to the shared FIFO.
   let observed_slot = Arc::clone(&observed);
   let task = spawn_on(&executor, async move {
     *observed_slot.lock().unwrap() = Some(BLOCKING_OWNER.with(std::cell::Cell::get));
@@ -356,9 +349,9 @@ fn lifo_slot_runnable_does_not_inherit_blocking_owner() {
     "the runnable must sit in the slot"
   );
 
-  // The POP can still happen while an owner frame is ambient (a cooperative
-  // `block_on` entered from a blocking closure drives `run_one` with the
-  // closure's token on the stack); the slot branch must clear it.
+  // The pop can still happen under an ambient owner: a cooperative `block_on`
+  // entered from a blocking closure drives `run_one` with the closure's token
+  // on the stack.
   let token = executor.fresh_owner_token();
   let _owner = BlockingOwnerGuard::enter(Some(token));
   assert!(executor.run_one(), "the slot runnable must run");
@@ -374,11 +367,10 @@ fn lifo_slot_runnable_does_not_inherit_blocking_owner() {
   );
 }
 
-// Shared ping-pong probe for the LIFO fairness tests: two tasks that wake
-// each other on every poll. Scheduled from a pool worker, each wake lands in
-// that worker's LIFO slot, keeping the slot hot indefinitely. A task
-// finishes when `stop` is raised (or `stop_after` polls happened), releasing
-// its partner's stored waker so both complete.
+// Two tasks that wake each other on every poll. Scheduled from a pool worker,
+// each wake lands in that worker's LIFO slot and keeps it hot. A task finishes
+// when `stop` is raised (or after `stop_after` polls) and then releases its
+// partner's stored waker, so that both complete.
 struct PingPongShared {
   count: AtomicU64,
   stop: AtomicBool,
@@ -433,12 +425,11 @@ fn spawn_ping_pong_pair(
 
 #[test]
 fn lifo_slot_ping_pong_does_not_starve_queued_fifo_task() {
-  // LIFO streak-cap invariant: slot pops share `drain`'s RUNNABLE_BUDGET, so
-  // a hot wake/await pair holds a worker for at most one budget window
-  // before the slot is flushed and the FIFO gets its turn. With ONE worker,
-  // a third task queued behind an unbounded ping-pong pair must still run;
-  // if slot pops bypassed the budget the drain would never exit and T3
-  // would starve forever (caught by the bounded timeout).
+  // Slot pops share `drain`'s RUNNABLE_BUDGET, so a hot wake/await pair holds a
+  // worker for at most one budget window before the slot is flushed and the
+  // FIFO gets its turn. If slot pops bypassed the budget, the drain on the only
+  // worker would never exit, and T3, queued behind an endless pair, would
+  // starve.
   use std::sync::mpsc;
   use std::time::Duration;
 
@@ -489,12 +480,11 @@ fn lifo_slot_ping_pong_does_not_starve_queued_fifo_task() {
 
 #[test]
 fn multi_thread_hot_lifo_pair_does_not_wedge_queued_blocking_job() {
-  // Runnable/blocking fairness invariant: runnables (slot included) outrank blocking work per
-  // drain iteration -- unchanged from the FIFO-only drain -- but a hot LIFO
-  // pair must not turn that priority into a permanent wedge. The budget
-  // flush keeps the drain exiting, `finish_draining` keeps re-checking the
-  // blocking queue, and the queued blocking job completes once the pair
-  // finishes its (long) run on the SOLE worker.
+  // Runnables, the slot included, go before blocking work in each drain
+  // iteration, but a hot LIFO pair must not turn that priority into starvation:
+  // the budget flush makes the drain exit, `finish_draining` re-checks the
+  // blocking queue, and the queued blocking job completes once the pair has
+  // finished its long run on the only worker.
   use std::time::Duration;
 
   const BOUNCES: u64 = 2_000; // ~31 budget windows on one worker
@@ -568,13 +558,11 @@ fn infinite_hot_runnable_yields_to_blocking_fifo() {
 
 #[test]
 fn cooperative_exit_flushes_slot_work_spawned_by_final_poll() {
-  // Final-poll slot-flush invariant: the awaited future's FINAL poll can
-  // schedule same-executor work, which lands in THIS worker's LIFO slot --
-  // no FIFO push, no wake. The Ready exit of
-  // `cooperative_block_on` must flush the slot: the caller may wait on that
-  // child synchronously (and the enclosing drain frame can be arbitrarily
-  // far away -- here it does not exist at all, via the fake on-pool
-  // marker), so a stranded slot entry is an invisible, dead task.
+  // The awaited future's final poll can schedule same-executor work, which goes
+  // into this worker's LIFO slot with no FIFO push and no wake. The Ready exit
+  // of `cooperative_block_on` must flush the slot: the caller may wait for that
+  // child synchronously, and the enclosing drain frame can be arbitrarily far
+  // away (here there is none, only the on-pool marker).
   use std::sync::mpsc;
   use std::time::Duration;
 
@@ -600,8 +588,8 @@ fn cooperative_exit_flushes_slot_work_spawned_by_final_poll() {
 
     let (child_tx, child_rx) = mpsc::channel::<u64>();
     {
-      // The test-only on-pool marker runs the cooperative branch on THIS
-      // thread, with NO enclosing drain loop to bail the slot out.
+      // The on-pool marker runs the cooperative branch on this thread, with no
+      // drain loop around it that would flush the slot.
       let _on_pool = OnPoolWorkerGuard::enter(executor.id);
       let mut future = std::pin::pin!(SpawnOnReady {
         executor: Arc::clone(&executor),
@@ -610,9 +598,8 @@ fn cooperative_exit_flushes_slot_work_spawned_by_final_poll() {
       executor.block_on(future.as_mut() as Pin<&mut dyn Future<Output = ()>>);
     }
 
-    // Synchronous bounded wait, NOT via the executor: only the exit flush
-    // (slot -> shared FIFO -> wake/ensure_drainer -> pool worker) can
-    // complete the child.
+    // A synchronous wait, not through the executor: only the exit flush lets a
+    // pool worker complete the child.
     let value = child_rx
       .recv_timeout(Duration::from_secs(5))
       .expect("the child scheduled by the final poll was stranded in the LIFO slot");
@@ -621,9 +608,9 @@ fn cooperative_exit_flushes_slot_work_spawned_by_final_poll() {
   .expect("cooperative-exit slot-flush test did not complete");
 }
 
-/// Perpetual same-executor chain: each link schedules its successor from
-/// the pool worker (so every link lands in the LIFO slot) until `stop` is
-/// raised. `hops` counts executed links.
+/// An endless chain on one executor: each link schedules the next from the pool
+/// worker, so into the LIFO slot, until `stop` is raised. `hops` counts the
+/// links that ran.
 fn spawn_hot_chain(
   executor: &Arc<MultiThreadExecutor>,
   stop: Arc<AtomicBool>,
@@ -643,14 +630,10 @@ fn spawn_hot_chain(
 
 #[test]
 fn cooperative_block_on_budget_prevents_slot_chain_starving_fifo() {
-  // Runnable-budget invariant: `cooperative_block_on`'s loop must mirror
-  // `drain`'s RUNNABLE_BUDGET streak cap. `run_one` pops the slot before
-  // the FIFO, so a hot chain (every link schedules its successor into the
-  // slot) keeps run_one succeeding forever and the FIFO is never reached
-  // from this thread. On the direct 1-worker test topology a FIFO task that
-  // completes the awaited future then never runs: deadlock. The budgeted
-  // loop must flush the slot every RUNNABLE_BUDGET runs so the FIFO task
-  // gets its turn.
+  // `cooperative_block_on` must cap its streak at RUNNABLE_BUDGET as `drain`
+  // does. `run_one` pops the slot before the FIFO, so a hot chain would keep
+  // this thread from ever reaching the FIFO task that completes the awaited
+  // future: a deadlock on one worker.
   use std::time::Duration;
 
   run_within(Duration::from_secs(10), move || {
@@ -659,9 +642,9 @@ fn cooperative_block_on_budget_prevents_slot_chain_starving_fifo() {
     let stop = Arc::new(AtomicBool::new(false));
     let hops = Arc::new(AtomicU64::new(0));
 
-    // M runs on the sole worker: it queues F (the task that completes the
-    // awaited future) on the FIFO, heats the slot with the chain, then
-    // block_on's the value F produces.
+    // M runs on the sole worker: it queues F, which completes the awaited
+    // future, heats the slot with the chain, then calls `block_on` for F's
+    // value.
     let m_exec = Arc::clone(&executor);
     let m_stop = Arc::clone(&stop);
     let m_hops = Arc::clone(&hops);
@@ -749,20 +732,20 @@ fn cooperative_budget_forces_fifo_after_future_refills_lifo_slot() {
 
 #[test]
 fn blocking_closure_spawn_is_not_stranded_in_slot() {
-  // Blocking-closure scheduling invariant: ON_POOL_WORKER spans the whole
-  // drain frame, INCLUDING blocking-closure bodies. A closure that spawns a
-  // same-executor task and then waits for it synchronously would deadlock if
-  // the child were slotted because the slot only drains after the closure
-  // returns. `schedule` must bypass the slot while BLOCKING_OWNER is set and
-  // push to the shared FIFO with a wake.
+  // ON_POOL_WORKER spans the whole drain frame, blocking-closure bodies
+  // included. If a closure spawned a same-executor task into the slot and then
+  // waited for it synchronously, it would deadlock, because the slot drains
+  // only after the closure returns. So `schedule` must bypass the slot while
+  // BLOCKING_OWNER is set and push to the shared FIFO with a wake.
   use std::sync::mpsc;
   use std::time::Duration;
 
   run_within(Duration::from_secs(15), move || {
     let executor = multi_thread_executor("blk-spawn-wait", 2, 2);
 
-    // Closure spawns a child and BLOCKS on the channel the child must fill.
-    // A spare worker exists; only a real FIFO push + wake can reach it.
+    // The closure spawns a child and blocks on the channel that the child must
+    // fill. A spare worker exists, but only a FIFO push with a wake can reach
+    // it.
     let blk_exec = Arc::clone(&executor);
     let handle = executor.schedule_blocking(move || {
       let (tx, rx) = mpsc::channel::<u64>();
@@ -775,8 +758,8 @@ fn blocking_closure_spawn_is_not_stranded_in_slot() {
     });
     assert_eq!(futures::executor::block_on(handle).unwrap(), 21);
 
-    // Variant: the closure exits WITHOUT waiting; the child must still
-    // complete promptly (no stranding on the closure-exit path either).
+    // Variant: the closure exits without waiting. The child must still complete
+    // promptly.
     let (v_tx, v_rx) = mpsc::channel::<u64>();
     let v_exec = Arc::clone(&executor);
     let v_handle = executor.schedule_blocking(move || {

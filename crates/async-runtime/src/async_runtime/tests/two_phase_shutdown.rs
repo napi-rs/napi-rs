@@ -1,21 +1,17 @@
 use super::*;
 
-// ---- two-phase shutdown handshake ----------------------------------------
-// `shutdown` is `begin_shutdown` + `finish_shutdown`, so every existing
-// shutdown test above also covers the composition. These cover the window
-// the split opens: phase 1 must return while work is still running, the
-// poll must eventually answer `false`, a re-entered phase 1 must never
-// wait, and every OPENED phase 1 must pair with exactly one
-// `finish_shutdown` -- no more (the extra one is the orphan error) and no
-// fewer (a racing `start` in the window must not turn a completed shutdown
-// into an error).
+// `shutdown` is `begin_shutdown` + `finish_shutdown`, so the single-call tests
+// cover the two together. These cover the window between them: phase 1 returns
+// while work is still running, the poll eventually answers `false`, a phase 1
+// that re-enters never waits, and a `start` that lands in the window does not
+// turn a completed shutdown into an error.
 
 #[cfg(napi_runtime_os_threads)]
 #[test]
 fn two_phase_shutdown_matches_single_call() {
-  // The threaded WASI artifact enters shutdown from the JS thread, so phase
-  // 1 has to come back while a blocking closure is still running; phase 2
-  // then does exactly what the single call does once the closure retires.
+  // The threaded WASI artifact enters shutdown from the JS thread, so phase 1
+  // must return while a blocking closure still runs. Phase 2 then does what the
+  // single call does once the closure retires.
   let controller = multi_thread_controller("two-phase-shutdown", 2, 1);
   let entered = Arc::new(AtomicBool::new(false));
   let release = Arc::new(AtomicBool::new(false));
@@ -81,7 +77,7 @@ fn two_phase_shutdown_matches_single_call() {
     );
   }
 
-  // The split leaves the restart path exactly as the single call does.
+  // The runtime restarts as it does after the single call.
   controller.start().expect("a stopped runtime must restart");
   drop(controller.backend());
   controller
@@ -92,24 +88,21 @@ fn two_phase_shutdown_matches_single_call() {
 #[cfg(napi_runtime_os_threads)]
 #[test]
 fn concurrent_shutdown_during_two_phase_still_reports_success() {
-  // A `shutdown` from a second thread must still answer `Ok(())` while a
-  // handshake is in flight, and neither thread may wedge the other. THIS
-  // test pins the interleaving where the phase-1 OWNER drains: the
-  // concurrent call is started from the owner's own
-  // `AFTER_SHUTDOWN_DRAIN_TAKEN_TEST_HOOK`, i.e. after the handoff is out
-  // of the state and before the owner waits, so the second thread provably
-  // arrives at an already-taken handshake and must report the owner's
-  // publication. The mirror image (the concurrent call drains, the owner
-  // finishes afterwards) is
-  // `phase_one_owner_finishes_after_a_concurrent_shutdown_drains`.
+  // A `shutdown` from a second thread must answer `Ok(())` while a handshake is
+  // in flight, and neither thread may wedge the other. Here the owner of phase
+  // 1 drains: its own `AFTER_SHUTDOWN_DRAIN_TAKEN_TEST_HOOK` starts the
+  // concurrent call, after the handoff has left the state and before the owner
+  // waits, so that call finds the handshake taken and must report what the
+  // owner publishes.
+  // `phase_one_owner_finishes_after_a_concurrent_shutdown_drains` is the mirror
+  // image.
   let controller = Arc::new(multi_thread_controller("two-phase-concurrent", 2, 1));
   let entered = Arc::new(AtomicBool::new(false));
   let committed = Arc::new(AtomicBool::new(false));
   let job_entered = Arc::clone(&entered);
   let job_committed = Arc::clone(&committed);
   // The closure retires only once the concurrent call has committed, so the
-  // owner's drain cannot run to completion before the second thread is in
-  // flight: both are always overlapped, as before.
+  // owner's drain cannot finish before the second thread is in flight.
   let handle = controller
     .try_spawn_blocking(move || {
       job_entered.store(true, Ordering::SeqCst);
@@ -165,23 +158,19 @@ fn concurrent_shutdown_during_two_phase_still_reports_success() {
 #[cfg(napi_runtime_os_threads)]
 #[test]
 fn a_phase_one_during_the_in_flight_drain_answers_without_waiting() {
-  // The handoff slot must never go empty while the join is still running.
-  // `finish_shutdown` takes the backend out of the state and only then
-  // waits; for the whole of that window the lifecycle still reads
-  // `Stopping`. If the slot were left `None` there, a re-entering phase 1
-  // would fall through to the lifecycle loop and PARK on `lifecycle_changed`
-  // until the join it is racing publishes `Stopped` -- breaking the
-  // documented "a `begin_shutdown` while one is outstanding never waits"
-  // contract -- and `runtime_work_pending` would answer `false` about work
-  // that is demonstrably still parked. On a host that drives both calls from
-  // the same thread pool that the drained work needs, that park is a
-  // deadlock.
+  // The handoff slot must not be empty while the join still runs.
+  // `finish_shutdown` takes the backend out of the state and then waits, with
+  // the lifecycle still at `Stopping`. With an empty slot, a phase 1 that
+  // re-enters would park on `lifecycle_changed` until that join publishes
+  // `Stopped`, although `begin_shutdown` never waits while a phase 1 is
+  // outstanding, and `runtime_work_pending` would answer `false` about work
+  // that is still there. On a host that makes both calls from the thread pool
+  // that the drained work needs, that park is a deadlock.
   //
-  // The probe is started from `AFTER_SHUTDOWN_DRAIN_TAKEN_TEST_HOOK`, i.e.
-  // provably after the handoff has left the slot and before the finisher
-  // waits, and the closure it must see is released only once the probe has
-  // answered (or a bounded watchdog gives up), so a parking probe FAILS the
-  // test instead of hanging it.
+  // The probe starts from `AFTER_SHUTDOWN_DRAIN_TAKEN_TEST_HOOK`. The closure
+  // that it must see is released only once the probe has answered or a bounded
+  // watchdog has given up, so a probe that parks fails the test and does not
+  // hang it.
   let controller = Arc::new(multi_thread_controller("two-phase-inflight-drain", 2, 1));
   let entered = Arc::new(AtomicBool::new(false));
   let release = Arc::new(AtomicBool::new(false));
@@ -220,9 +209,9 @@ fn a_phase_one_during_the_in_flight_drain_answers_without_waiting() {
       while !probe.is_finished() && Instant::now() < deadline {
         std::thread::yield_now();
       }
-      // Whether the probe answered BEFORE the drained closure retired is
-      // the whole verdict: releasing afterwards would let a parked probe
-      // be woken by the `Stopped` publication and look healthy.
+      // The verdict is whether the probe answered before the drained closure
+      // retired: after the release, the `Stopped` publication would wake a
+      // parked probe and make it look healthy.
       let answered_during_the_drain = probe.is_finished();
       hook_release.store(true, Ordering::SeqCst);
       (answered_during_the_drain, probe.join())
@@ -278,12 +267,10 @@ fn a_phase_one_during_the_in_flight_drain_answers_without_waiting() {
 #[cfg(napi_runtime_os_threads)]
 #[test]
 fn phase_one_owner_finishes_after_a_concurrent_shutdown_drains() {
-  // The other half of the race above, hand-sequenced by a join: a
-  // concurrent single-call `shutdown` takes the outstanding handoff AND
-  // completes the whole shutdown, and only then does the thread that opened
-  // phase 1 call its own phase 2. The runtime is already `Stopped`, so the
-  // join that caller is owed has happened -- phase 2 owes it `Ok(())`, not
-  // "shutdown was not started", whoever performed that join.
+  // The mirror image: a concurrent `shutdown` takes the handoff and completes
+  // the whole shutdown, and only then does the thread that opened phase 1 call
+  // phase 2. The join that it is owed has happened, so it gets `Ok(())`, not
+  // "shutdown was not started".
   let controller = Arc::new(multi_thread_controller("two-phase-owner-finish", 2, 1));
   let entered = Arc::new(AtomicBool::new(false));
   let release = Arc::new(AtomicBool::new(false));
@@ -332,10 +319,8 @@ fn phase_one_owner_finishes_after_a_concurrent_shutdown_drains() {
     .expect("the thread that began phase 1 must still be told its shutdown completed");
   assert_eq!(futures::executor::block_on(handle).unwrap(), 3usize);
 
-  // Flipped with the idempotent model (it used to expect the orphan error
-  // here): a phase 2 after a restart finds nothing outstanding, so it is a
-  // no-op `Ok(())` -- and it must NOT adopt the generation the restart
-  // published.
+  // A phase 2 after a restart finds nothing outstanding: it is a no-op `Ok(())`
+  // and must not adopt the generation that the restart published.
   controller.start().expect("a stopped runtime must restart");
   drop(controller.backend());
   controller
@@ -355,13 +340,11 @@ fn phase_one_owner_finishes_after_a_concurrent_shutdown_drains() {
 
 #[test]
 fn begin_shutdown_twice_does_not_block() {
-  // The host thread may re-enter the handshake from a turn it took between
-  // the phases. A second phase 1 must answer from the outstanding one --
-  // taking the `Stopping` arm instead would park this thread on the condvar
-  // forever, so a regression hangs this test rather than failing it. It
-  // also OPENS nothing -- and, flipped with the idempotent model, the second
-  // phase 2 is no longer an orphan error: the stop it was asked to complete
-  // has been completed, so it answers `Ok(())`.
+  // The host thread may re-enter the handshake from a turn between the phases.
+  // A second phase 1 must answer from the outstanding one and open nothing: the
+  // `Stopping` arm would park this thread for good, so a regression hangs this
+  // test. The second phase 2 answers `Ok(())`, because the stop that it was
+  // asked to complete has completed.
   let controller = current_thread_controller("two-phase-reentrant-begin");
   drop(controller.backend());
 
@@ -401,8 +384,8 @@ fn begin_shutdown_twice_does_not_block() {
 
 #[test]
 fn current_thread_two_phase_is_idle_immediately() {
-  // No cfg gate: this is the threadless `wasm32-wasip1` shape, where the
-  // handshake must degrade to two cheap calls.
+  // No cfg gate: on threadless `wasm32-wasip1` the handshake must come down to
+  // two cheap calls.
   let controller = current_thread_controller("two-phase-current-thread");
   drop(controller.backend());
   assert!(
@@ -451,13 +434,10 @@ fn finish_shutdown_without_begin_is_an_error() {
 
 #[test]
 fn a_restart_does_not_inherit_a_settled_shutdown_handoff() {
-  // A phase 1 on an already stopped runtime settles with no backend. The
-  // `start` that follows publishes a FRESH generation, which owes nothing
-  // to a handshake opened against the previous one. If the settled handoff
-  // survived that `start`, the next `shutdown` would short-circuit on it --
-  // phase 1 answering from the stale handoff, phase 2 consuming it -- and
-  // report success while this generation was still `Running`, still holding
-  // its backend and still accepting work.
+  // A phase 1 on a stopped runtime settles with no backend. If that settled
+  // handoff survived the next `start`, the next `shutdown` would take it (phase
+  // 1 answers from it, phase 2 consumes it) and report success while the fresh
+  // generation is still `Running`, holds its backend and accepts work.
   let controller = current_thread_controller("two-phase-stale-settled");
   drop(controller.backend());
   controller
@@ -510,13 +490,11 @@ fn a_restart_does_not_inherit_a_settled_shutdown_handoff() {
 
 #[test]
 fn a_settled_phase_one_is_reported_by_every_finish_across_a_restart() {
-  // Renamed and flipped again with the idempotent model (it counted phases
-  // before, and errored before that): a `start` between the phases DROPS the
-  // settled handoff -- so it can never answer for the new generation -- but
-  // the stop that was announced still happened, so EVERY phase 2 that
-  // follows reports it, and none of them touches the restarted generation.
-  // Without this, a single-call `shutdown` racing a `start` reports `Err`
-  // for a shutdown it performed.
+  // A `start` between the phases drops the settled handoff, so that it can
+  // never answer for the new generation. The stop that was announced still
+  // happened, so every phase 2 that follows reports `Ok(())`, and none of them
+  // touches the restarted generation. Otherwise a `shutdown` that races a
+  // `start` reports `Err` for a shutdown that it performed.
   let controller = current_thread_controller("two-phase-settled-idempotent");
   drop(controller.backend());
   controller
@@ -561,17 +539,13 @@ fn a_settled_phase_one_is_reported_by_every_finish_across_a_restart() {
 
 #[test]
 fn shutdown_racing_a_start_still_reports_ok() {
-  // The defect this whole rule exists for. The single call takes
-  // the lifecycle lock twice; on an already stopped runtime phase 1 settles
-  // with no backend and publishes no `Stopping` for a `start` to wait in,
-  // so a `start` can land in the window and drop the parked handoff. Phase 2
-  // then finds an empty slot and a `Running` lifecycle. `phase_ever_opened`
-  // is what lets it answer `Ok(())` for the shutdown this call really did
-  // perform, instead of "shutdown was not started".
-  //
-  // Deterministic, not stressed: the hook runs the `start` inside the window
-  // itself. In the wild the same interleaving shows up as a flaky
-  // `NO_PHASE_ERROR` from a `shutdown` racing a restart on another thread.
+  // A `shutdown` takes the lifecycle lock twice. On a stopped runtime phase 1
+  // settles with no backend and publishes no `Stopping` that a `start` would
+  // wait out, so a `start` can land between the two and drop the parked
+  // handoff. Phase 2 then finds an empty slot and a `Running` lifecycle, and
+  // only `phase_ever_opened` lets it answer `Ok(())` for the shutdown that this
+  // call did perform. The hook runs the `start` in that window; in the wild the
+  // race is a flaky `NO_PHASE_ERROR`.
   let controller = Arc::new(current_thread_controller("shutdown-racing-start"));
   drop(controller.backend());
   controller
@@ -607,8 +581,8 @@ fn shutdown_racing_a_start_still_reports_ok() {
     );
   }
 
-  // The generation the start published is a real one: it accepts work, and
-  // the next shutdown really stops it.
+  // The generation that the start published is a real one: it accepts work, and
+  // the next shutdown stops it.
   let ran = Arc::new(AtomicBool::new(false));
   let ran_task = Arc::clone(&ran);
   controller
@@ -625,21 +599,17 @@ fn shutdown_racing_a_start_still_reports_ok() {
   assert_stopped(&controller);
 }
 
-// The runtime FLAVOR under test is CurrentThread -- that is where the race
-// this pins was 8.2% -- but the probe itself needs a second OS thread, so it
-// cannot run on the threadless `wasm32-wasip1` lane.
+// CurrentThread is the flavor under test, but the probe needs a second OS
+// thread, which threadless `wasm32-wasip1` does not have.
 #[cfg(napi_runtime_os_threads)]
 #[test]
 fn concurrent_split_finish_racing_a_single_call_shutdown() {
-  // The interleaving the counting model got wrong (8.2% on CurrentThread in
-  // a 100k-iteration probe, and the reason phases are no longer counted): a
-  // single call opens the phase and a SECOND thread, using the documented
-  // split pair, completes it. With a count, the split thread's finish spent
-  // the opener's credit and the single call was then told "shutdown was not
-  // started" -- for a stop it had already published.
-  //
-  // Deterministic, not stressed: the hook parks the single call between its
-  // halves and runs the split pair to completion there.
+  // A single call opens the phase, and a second thread that uses the split pair
+  // completes it. This is why phases are not counted: with a count, the finish
+  // of the split thread spends the opener's credit, and the single call is told
+  // "shutdown was not started" about a stop that it published. The hook holds
+  // the single call between its halves and runs the split pair to completion
+  // there.
   let controller = Arc::new(current_thread_controller("split-finish-vs-single"));
   drop(controller.backend());
 
@@ -684,9 +654,9 @@ fn concurrent_split_finish_racing_a_single_call_shutdown() {
 #[cfg(napi_runtime_os_threads)]
 #[test]
 fn a_restart_after_a_settled_phase_one_still_joins_its_workers() {
-  // The MultiThread half of the same rule: the worker join lives in phase
-  // 2, so a stale settled handoff would let `shutdown` return while this
-  // generation's workers were still alive.
+  // The same rule on MultiThread, where phase 2 joins the workers: a stale
+  // settled handoff would let `shutdown` return while this generation's workers
+  // are still alive.
   let controller = multi_thread_controller("two-phase-stale-settled-mt", 2, 1);
   drop(controller.backend());
   controller
@@ -728,9 +698,9 @@ fn a_restart_after_a_settled_phase_one_still_joins_its_workers() {
   );
 }
 
-/// Reject one submission on a spawned thread and return once its destructor
-/// has been entered, so the caller runs with `rejected_drops != 0` held open
-/// by a thread that is not it.
+/// Rejects one submission on a spawned thread and returns once its destructor
+/// has been entered, so that the caller runs with `rejected_drops != 0` held
+/// open by another thread.
 #[cfg(napi_runtime_os_threads)]
 fn park_a_rejected_destructor(
   controller: &Arc<RuntimeController>,
@@ -760,11 +730,8 @@ fn park_a_rejected_destructor(
   (submitter, release_drop_tx)
 }
 
-/// Run phase 1 on a spawned thread and answer within `timeout`.
-///
-/// A regression HANGS inside `begin_shutdown` instead of returning a wrong
-/// value, so the call cannot be made inline: the `recv_timeout` is what
-/// turns the hang into a failure.
+/// Runs phase 1 on a thread of its own and answers within `timeout`, because a
+/// regression hangs inside `begin_shutdown`.
 #[cfg(napi_runtime_os_threads)]
 fn begin_shutdown_within(
   controller: &Arc<RuntimeController>,
@@ -782,13 +749,12 @@ fn begin_shutdown_within(
 #[cfg(napi_runtime_os_threads)]
 #[test]
 fn begin_shutdown_does_not_wait_for_rejected_destruction_on_a_stopped_runtime() {
-  // Phase 1 never waits -- including for a rejected submission whose
-  // destructor is running on ANOTHER thread. That destructor is arbitrary
-  // user `Drop` code; on the threaded WASI artifact the thread running it
-  // may be waiting for the very host turn the phase-1 caller can only give
-  // by returning, so waiting here is the deadlock the split API exists to
-  // avoid. The wait belongs to phase 2, and the window must report itself
-  // as pending work so the host keeps turning its loop.
+  // Phase 1 never waits, not even for the destructor of a rejected submission
+  // that runs on another thread. That destructor is arbitrary user code: on the
+  // threaded WASI artifact its thread may be waiting for the very host turn
+  // that the phase-1 caller can give only by returning. The wait belongs to
+  // phase 2, and the window must report itself as pending work so that the host
+  // keeps turning its loop.
   let controller = Arc::new(current_thread_controller("two-phase-zero-backend-stopped"));
   drop(controller.backend());
   controller
@@ -854,11 +820,10 @@ fn begin_shutdown_does_not_wait_for_rejected_destruction_on_a_stopped_runtime() 
 #[cfg(napi_runtime_os_threads)]
 #[test]
 fn begin_shutdown_does_not_wait_for_rejected_destruction_on_an_initial_runtime() {
-  // The `Initial` twin of the test above: a backend creation that fails
-  // leaves the lifecycle `Initial` with the destructor of the rejected
-  // submission still running, and phase 1 must publish and return there
-  // too. The target it parks is `StoppedBeforeFirstUse`, and phase 2 is
-  // what publishes it.
+  // The `Initial` twin of the test above: a failed backend creation leaves the
+  // lifecycle `Initial` while the destructor of the rejected submission still
+  // runs. Phase 1 must publish and return there too. It parks the target
+  // `StoppedBeforeFirstUse`, which phase 2 publishes.
   let controller = Arc::new(current_thread_controller("two-phase-zero-backend-initial"));
   let (submitter, release_drop_tx) = park_a_rejected_destructor(&controller, true);
 
@@ -917,13 +882,10 @@ fn begin_shutdown_does_not_wait_for_rejected_destruction_on_an_initial_runtime()
 #[cfg(napi_runtime_os_threads)]
 #[test]
 fn start_waits_out_a_zero_backend_phase_one() {
-  // Phase 1 no longer waits, so the `StoppingWithoutBackend` window now
-  // lasts until phase 2 publishes instead of only for the length of phase
-  // 1's internal wait. `start` must wait that whole window out: the
-  // destructor still runs under the RETIRED generation's guard, so a
-  // restart admitted before phase 2 would publish a fresh backend on top of
-  // it. The existing coverage only drives the single-call `shutdown`; this
-  // pins the invariant on the split API.
+  // The `StoppingWithoutBackend` window lasts until phase 2 publishes, and
+  // `start` must wait it out: the destructor still runs under the retired
+  // generation's guard, so an earlier restart would publish a fresh backend on
+  // top of it. Other tests cover this only for the single-call `shutdown`.
   let controller = Arc::new(current_thread_controller("two-phase-zero-backend-start"));
   let old_generation = controller.backend().generation();
   controller
@@ -978,15 +940,12 @@ fn start_waits_out_a_zero_backend_phase_one() {
 #[cfg(napi_runtime_os_threads)]
 #[test]
 fn zero_backend_phase_one_settles_through_the_poll_before_finish() {
-  // The order the production WASI loader actually runs, which the three
-  // tests above never do: `begin` -> turn the host loop, polling
-  // `runtime_work_pending` until it answers `false` -> only THEN call
-  // `finish`. They park phase 2 on a thread BEFORE releasing the
-  // destructor, so they prove the wait; this proves the way out of it. The
-  // poll must stop reporting work once the rejected destructor retires, and
-  // the `finish` entered after that must not block -- a loader that polled
-  // to zero and then found phase 2 parked would wedge the disposal on the
-  // JavaScript thread, which is the whole failure the split API avoids.
+  // The order in which the WASI loader runs: `begin`, then turn the host loop
+  // and poll `runtime_work_pending` until it answers `false`, and only then
+  // `finish`. The poll must stop reporting work once the rejected destructor
+  // retires, and the `finish` after it must not block: a loader that polled to
+  // zero and then parked in phase 2 would wedge the disposal on the JavaScript
+  // thread.
   let controller = Arc::new(current_thread_controller("two-phase-zero-backend-poll"));
   drop(controller.backend());
   controller
@@ -1011,8 +970,7 @@ fn zero_backend_phase_one_settles_through_the_poll_before_finish() {
   release_drop_tx.send(()).unwrap();
   join_within("the rejected submitter", submitter, Duration::from_secs(2));
 
-  // The host's turns, bounded: a handoff that never clears fails here
-  // instead of spinning for the length of the CI step.
+  // Bounded, so that a handoff that never clears fails here.
   let deadline = std::time::Instant::now() + Duration::from_secs(5);
   while controller.runtime_work_pending() {
     assert!(
@@ -1032,16 +990,15 @@ fn zero_backend_phase_one_settles_through_the_poll_before_finish() {
   assert_stopped(&controller);
 }
 
-/// Poll `runtime_work_pending` between the phases of an idle generation's
-/// shutdown while `hold` keeps a lock the poll reads under held for good,
-/// and require the answer "pending" -- an exact read would say idle.
+/// Polls `runtime_work_pending` between the phases of an idle generation's
+/// shutdown while `hold` keeps a lock that the poll reads under, and requires
+/// the answer "pending"; an exact read would say idle.
 ///
-/// `hold` forgets the guard: that is the pool thread that trapped while
-/// holding the lock on `wasm32-wasip1-threads`, where a trap unwinds
-/// nothing, so the lock never comes back. The loader polls from the
-/// JavaScript thread, so the poll runs on another thread here too, and a
-/// regression HANGS in it: the `recv_timeout` turns that into a failure.
-/// Nothing can take the lock again, so the runtime is leaked, not shut down.
+/// `hold` forgets the guard: a pool thread that traps on
+/// `wasm32-wasip1-threads` unwinds nothing, so its lock never comes back. The
+/// loader polls from the JavaScript thread and a regression hangs there, so
+/// here the poll runs on another thread under a limit. Nothing can take the
+/// lock again, so the runtime is leaked, not shut down.
 #[cfg(napi_runtime_os_threads)]
 fn assert_poll_reports_pending_while_held(
   controller: RuntimeController,
@@ -1147,15 +1104,13 @@ fn current_thread_work_pending_poll_does_not_wait_for_a_held_scheduler_lock() {
   );
 }
 
-/// Run a shutdown phase on a thread standing in for the host's JavaScript
-/// thread, after the caller left the runtime the way a pool thread that
-/// trapped on `wasm32-wasip1-threads` leaves it: a lock held for good (a
-/// forgotten guard), or work that never retires. The phase must keep
-/// waiting while no thread has crashed, and must give up once the host's
-/// crash flag is up -- a trap on wasm, `GaveUpAfterThreadCrash` here. A
-/// regression HANGS in the phase: the `recv_timeout` turns that into a
-/// failure. Nothing can release what the caller left behind, so the runtime
-/// is leaked, not shut down.
+/// Runs a shutdown phase on a thread that stands in for the host's JavaScript
+/// thread, after the caller has left the runtime as a trapped pool thread on
+/// `wasm32-wasip1-threads` leaves it: with a lock held for good (a forgotten
+/// guard) or work that never retires. The phase must keep waiting while no
+/// thread has crashed, and must give up once the host's crash flag is up: with
+/// a trap on wasm, with `GaveUpAfterThreadCrash` here. Nothing can release what
+/// the caller left behind, so the runtime is leaked, not shut down.
 #[cfg(all(napi_runtime_os_threads, panic = "unwind"))]
 fn assert_shutdown_phase_gives_up_after_a_thread_crash(
   what: &str,
@@ -1232,8 +1187,8 @@ fn finish_shutdown_gives_up_after_a_thread_crash() {
     current_thread_controller("crash-finish-work-ct"),
     multi_thread_controller("crash-finish-work-mt", 2, 1),
   ] {
-    // A task on the thread that trapped: its guard never drops, so the
-    // generation never goes idle and `wait_until_idle` never wakes.
+    // A task on the thread that trapped: its guard never drops, so
+    // `wait_until_idle` never wakes.
     let controller = Arc::new(controller);
     let backend = controller.backend();
     let work = backend

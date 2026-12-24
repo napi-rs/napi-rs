@@ -78,14 +78,12 @@ fn current_thread_second_host_dispatch_failure_cancels_work_and_reopens() {
   assert_eq!(futures::executor::block_on(later_task).unwrap(), 2);
 }
 
-/// Regression test for the hazard shape rolldown hit when a `worker_threads`
-/// Worker running watch mode is torn down on the CurrentThread flavor: the
-/// cleanup-hook dispatch failure cancels the queued coordinator runnable,
-/// whose JoinHandle is wrapped in `futures::Shared`. `Shared`'s notifier
-/// wakes its awaiters while holding its `wakers` mutex; the parked awaiter's
-/// schedule is rejected by the cancellation sweep, and dropping that
-/// runnable inline destroys the awaiter's `Shared` clone, whose destructor
-/// re-locks `wakers` on the same thread.
+/// Seen when a `worker_threads` Worker on the CurrentThread flavor is torn
+/// down: the failed dispatch cancels a queued runnable whose JoinHandle is in a
+/// `futures::Shared`. The notifier of `Shared` wakes its awaiters under its
+/// `wakers` mutex, and the cancellation sweep rejects the schedule of a parked
+/// awaiter. Dropping that runnable inline destroys the awaiter's `Shared`
+/// clone, whose destructor locks `wakers` again on the same thread.
 #[cfg(napi_runtime_os_threads)]
 #[test]
 fn current_thread_failed_dispatch_cancellation_does_not_drop_rejected_runnable_inline() {
@@ -95,7 +93,7 @@ fn current_thread_failed_dispatch_cancellation_does_not_drop_rejected_runnable_i
   std::thread::spawn(move || {
     let (executor, metrics) = current_thread_executor(accept_current_thread_host_dispatch);
 
-    // Task A: its JoinHandle is shared, exactly like a watcher close handle.
+    // Task A: its JoinHandle is shared.
     let (runnable_a, task_a) = task_on(&executor, std::future::pending::<()>());
     let shared = async move { task_a.fallible().await }.boxed().shared();
     let shared_for_b = shared.clone();
@@ -136,15 +134,14 @@ fn current_thread_failed_dispatch_cancellation_does_not_drop_rejected_runnable_i
     .expect("teardown deadlocked: inline runnable drop re-entered a waker lock");
 }
 
-/// Regression test for the closed-queue sibling of the hazard above. A wake
-/// can be in flight on any thread when shutdown starts: `async-task` marks
-/// the task `SCHEDULED` before it invokes the schedule closure, so the abort
-/// that `close_and_abort` issues for that task coalesces with the in-flight
-/// wake and returns, `begin_shutdown` closes the queue without waiting for
-/// the closure to land, and the resumed closure is rejected by the closed
-/// queue. That rejection must not drop the runnable inline either: the
-/// waker here is still inside `futures::Shared`'s notifier, holding its
-/// `wakers` mutex, and the rejected future owns a clone of the same `Shared`.
+/// The closed-queue twin of the test above. `async-task` marks a task
+/// `SCHEDULED` before it calls the schedule closure, so a wake can be in flight
+/// on any thread when shutdown starts: the abort from `close_and_abort`
+/// coalesces with it and returns, `begin_shutdown` closes the queue without
+/// waiting for it, and the closed queue rejects the late runnable. That
+/// rejection must not drop the runnable inline either: the waker is still
+/// inside the `futures::Shared` notifier, under `wakers`, and the rejected
+/// future owns a clone of that `Shared`.
 #[cfg(napi_runtime_os_threads)]
 #[test]
 fn current_thread_shutdown_does_not_drop_in_flight_rejected_runnable_inline() {
