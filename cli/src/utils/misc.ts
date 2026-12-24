@@ -2011,7 +2011,7 @@ async function acquireReconciliationLock(
         acquisitionDeadline.signal,
       )
       if (isCompleteProcessExecutionIdentity(healedIdentity)) {
-        degradedProcessExecutionIdentityMemo = undefined
+        clearDegradedProcessExecutionIdentityMemo()
         executionIdentity = healedIdentity
         break
       }
@@ -3848,6 +3848,10 @@ const degradedProcessExecutionIdentityMemoDuration = 30_000
 // briefly so later acquisitions in this process skip the wait loop. 30s
 // outlives a single build but not separate invocations.
 let degradedProcessExecutionIdentityMemo: { decidedAt: number } | undefined
+
+function clearDegradedProcessExecutionIdentityMemo() {
+  degradedProcessExecutionIdentityMemo = undefined
+}
 
 async function resolveDefaultProcessExecutionIdentityForLocking(
   identityWaitTimeout: number,
