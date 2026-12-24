@@ -144,12 +144,18 @@ export async function commitStagedFileSystemTransaction(
   }
   const stagingRoot = await mkdtemp(join(tmpdir(), stagingPrefix))
   try {
-    const stagedWrites: FileSystemTransactionWrite[] = []
-    for (const [index, { content, ...write }] of writes.entries()) {
-      const source = join(stagingRoot, String(index))
-      await writeFile(source, content, { mode: write.mode })
-      stagedWrites.push({ ...write, source })
-    }
+    const stagedWrites = await Promise.all(
+      writes.map(
+        async (
+          { content, ...write },
+          index,
+        ): Promise<FileSystemTransactionWrite> => {
+          const source = join(stagingRoot, String(index))
+          await writeFile(source, content, { mode: write.mode })
+          return { ...write, source }
+        },
+      ),
+    )
     await commitFileSystemTransaction(root, stagedWrites, removals)
   } finally {
     await rm(stagingRoot, { force: true, recursive: true })
