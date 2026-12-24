@@ -1134,7 +1134,7 @@ impl Env {
     &self,
     task: T,
   ) -> Result<AsyncWorkPromise<T::JsValue>> {
-    async_work::run(self.0, task, None, None)
+    async_work::run(self.0, task, None, None, None)
   }
 
   pub fn run_in_scope<T, F>(&self, executor: F) -> Result<T>

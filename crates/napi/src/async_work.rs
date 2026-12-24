@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use crate::bindgen_runtime::JsObjectValue;
 use crate::{
-  bindgen_runtime::{NativeBorrowLease, PromiseRaw, ToNapiValue},
+  bindgen_runtime::{AbortReason, NativeBorrowLease, PromiseRaw, ToNapiValue},
   check_status, sys, Env, Error, JsError, Result, ScopedTask, Status,
 };
 
@@ -52,6 +52,9 @@ struct AsyncWork<'task, T: ScopedTask<'task>> {
   value: mem::MaybeUninit<Result<T::Output>>,
   napi_async_work: sys::napi_async_work,
   status: Rc<Cell<u8>>,
+  /// The reason of the task's `AbortSignal`, which the promise rejects with when the signal
+  /// cancels the work.
+  abort_reason: Option<AbortReason>,
   /// The task's `AbortSignal` was already aborted when `run` queued the work. Such a signal
   /// never fires `abort` again, so `execute` skips `compute` and `complete_impl` completes the
   /// work as cancelled. Written before the work is queued and never after, so the pool thread
@@ -201,6 +204,7 @@ pub fn run<'task, T: ScopedTask<'task>>(
   env: sys::napi_env,
   task: T,
   abort_status: Option<Rc<Cell<u8>>>,
+  abort_reason: Option<AbortReason>,
   borrow_lease: Option<NativeBorrowLease>,
 ) -> Result<AsyncWorkPromise<T::JsValue>> {
   let mut undefined = ptr::null_mut();
@@ -229,6 +233,7 @@ pub fn run<'task, T: ScopedTask<'task>>(
     value: mem::MaybeUninit::uninit(),
     napi_async_work: ptr::null_mut(),
     status: task_status.clone(),
+    abort_reason,
     skip_compute: false,
   }));
   // `run` still owns the `AsyncWork` allocation until `napi_queue_async_work` succeeds, so a
@@ -350,6 +355,15 @@ fn settle<'task, T: ScopedTask<'task>>(
   work: &mut AsyncWork<'task, T>,
 ) -> Result<bool> {
   if status == sys::Status::napi_cancelled {
+    let abort_reason = work
+      .abort_reason
+      .as_ref()
+      .and_then(|reason| reason.take())
+      .and_then(|reason| unsafe { reason.referenced_value(env) });
+    if let Some(reason) = abort_reason {
+      return promise::conclude(env, &mut work.settler, Ok(Settlement::Reject(reason)));
+    }
+    // Cancelled without a signal, or by a signal that has no `reason`.
     const ABORT_ERROR_NAME: &str = "AbortError";
     let wrapped_env = Env::from_raw(env);
     let rejection = wrapped_env

@@ -76,6 +76,8 @@ if (mode === 'convert-in-callback') {
     assert(spawned.task.cancel())
   } else {
     const controller = new AbortController()
+    // The addon only names an `AbortError` of its own when the signal has no `reason`.
+    Object.defineProperty(controller.signal, 'reason', { value: undefined })
     if (mode === 'event-in-completion-pre-aborted') {
       controller.abort()
     } else {
