@@ -87,6 +87,7 @@ impl ToTypeDef for NapiStruct {
       def: self.gen_ts_class(),
       js_mod: self.js_mod.to_owned(),
       js_doc,
+      has_hidden_constructor: false,
       type_refs: Default::default(),
     })
   }
@@ -154,6 +155,7 @@ impl ToTypeDef for NapiImpl {
         ),
         js_mod: self.js_mod.to_owned(),
         js_doc: JSDoc::new::<Vec<String>, String>(Vec::default()),
+        has_hidden_constructor: false,
         type_refs: Default::default(),
       })
     } else if let Some(output_type) = &self.async_iterator_yield_type {
@@ -192,6 +194,7 @@ impl ToTypeDef for NapiImpl {
         ),
         js_mod: self.js_mod.to_owned(),
         js_doc: JSDoc::new::<Vec<String>, String>(Vec::default()),
+        has_hidden_constructor: false,
         type_refs: Default::default(),
       })
     } else {
@@ -218,6 +221,10 @@ impl ToTypeDef for NapiImpl {
           .join("\n"),
         js_mod: self.js_mod.to_owned(),
         js_doc: JSDoc::new::<Vec<String>, String>(Vec::default()),
+        has_hidden_constructor: self.items.iter().any(|item| {
+          item.kind == crate::FnKind::Constructor
+            && (item.skip_typescript || item.module_exports || item.no_export)
+        }),
         type_refs: Default::default(),
       })
     }

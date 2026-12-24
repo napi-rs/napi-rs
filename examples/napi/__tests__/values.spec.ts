@@ -1348,6 +1348,7 @@ test('class factory', (t) => {
   doge.name = '旺财'
   t.is(doge.name, '旺财')
 
+  // @ts-expect-error: no Rust constructor, so the declared constructor is protected
   const error = t.throws(() => new ClassWithFactory())
   t.true(
     error?.message.startsWith(
