@@ -377,7 +377,7 @@ test('hand-written text in another declaration is not taken for a recorded refer
 })
 
 test('a recorded reference spelled like hand-written text of its declaration is left as written', async (t) => {
-  // napi-rs/napi-rs#3476 review: `#[napi(ts_arg_type = "Input")]` inside
+  // napi-rs/napi-rs#3476: `#[napi(ts_arg_type = "Input")]` inside
   // `namespace api` means `api.Input`, even when a neighbouring method of the
   // class refers to the top-level `Input`.
   const { dts } = await processInlineTypeDef([
@@ -499,9 +499,9 @@ test("a later type's Rust name that already resolves to another type is left as 
 })
 
 test("hand-written text spelling a later type's Rust name is left as written even where it resolves nowhere", async (t) => {
-  // napi-rs/napi-rs#3735 review: `#[napi(ts_args_type = "req: Request")]` may
-  // mean a type this checker cannot see (DOM `Request` under `noLib`), so the
-  // whole declaration keeps that spelling, as before cross-namespace fixes.
+  // napi-rs/napi-rs#3735: `#[napi(ts_args_type = "req: Request")]` may mean a
+  // type this checker cannot see (DOM `Request` under `noLib`), so the whole
+  // declaration keeps that spelling.
   const { dts } = await processInlineTypeDef([
     {
       kind: 'fn',
@@ -701,8 +701,7 @@ test('generic types keep their type parameters when references are fixed', async
 })
 
 test("a root alias's type parameter defaults are rewritten like the type's own", async (t) => {
-  // CodeRabbit on napi-rs/napi-rs#3735: the alias copied `T = LateCfg` as
-  // written, while the type itself got `T = models.LateCfg`.
+  // napi-rs/napi-rs#3735: the alias must not copy `T = LateCfg` as written.
   const { dts } = await processInlineTypeDef([
     {
       kind: 'type',

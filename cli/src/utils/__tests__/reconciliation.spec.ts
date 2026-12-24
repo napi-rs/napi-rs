@@ -175,10 +175,8 @@ test('resolveProcessExecutionIdentityForLocking re-probes until the identity is 
       reads += 1
       return reads < 3 ? incompleteIdentity : completeIdentity
     },
-    // A sub-second budget flakes on loaded CI runners: two 20ms retry delays
-    // plus event-loop lag can exceed it before the third read (seen on
-    // windows-msvc with ~300ms timer starvation). The nominal runtime stays
-    // ~40ms; the budget only bounds how long failures are ridden out.
+    // The two 20ms retry delays take ~40ms, but loaded CI runners starve timers
+    // for hundreds of ms, so a sub-second budget flakes.
     { expiresAt: performance.now() + 2_000, timeout: 2_000 },
   )
 
@@ -194,9 +192,8 @@ test('resolveProcessExecutionIdentityForLocking resolves incomplete past the wai
       reads += 1
       return incompleteIdentity
     },
-    // Reads past the first happen on 20ms retry delays; the budget must
-    // tolerate event-loop lag on loaded CI runners so at least one re-probe
-    // (reads > 1 below) is guaranteed.
+    // Large enough that a loaded CI runner still fits one 20ms retry delay in
+    // (reads > 1 below).
     { expiresAt: performance.now() + 1_000, timeout: 1_000 },
   )
 
@@ -474,9 +471,8 @@ test('degraded acquisition heals when identity probes recover and reclaims a sta
   // Phase 1 below relies on the real host identity; a host whose probes fail
   // (e.g. a CI runner where powershell's Get-CimInstance boot probe times
   // out) degrades to lock-free operation by design, writes no owner, and can
-  // prove nothing here. Give the guard the same 10s retry budget a normal
-  // acquisition uses, so only a host whose probes stay unavailable is
-  // skipped; then report it and pass instead of failing on the host.
+  // prove nothing here. The guard has the 10s retry budget of a normal
+  // acquisition, so only a host whose probes stay unavailable is skipped.
   const hostIdentity = await resolveProcessExecutionIdentityForLocking(
     getCurrentProcessExecutionIdentity,
     { expiresAt: performance.now() + 10_000, timeout: 10_000 },

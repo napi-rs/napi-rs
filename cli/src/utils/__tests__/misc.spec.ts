@@ -170,9 +170,8 @@ test('retireFailedSnapshotLeftover restores a successor swapped in during the ra
   await writeFile(successor, 'successor content')
 
   // Swap the successor onto the pathname after the ownership pre-check and
-  // before the retirement rename — the exact interval in which the previous
-  // lstat-then-unlink cleanup would have deleted a file the transaction never
-  // owned.
+  // before the retirement rename: the interval in which a cleanup by lstat and
+  // unlink would delete a file the transaction never owned.
   const result = await retireFailedSnapshotLeftover(
     destination,
     identity,
@@ -186,27 +185,20 @@ test('retireFailedSnapshotLeftover restores a successor swapped in during the ra
   t.deepEqual(await readdir(t.context.tmpDir), ['leftover.tmp'])
 })
 
-// A snapshot re-verifies its source after the copy so the recorded image is
-// provably consistent. The check used to fail the whole transaction on any
-// difference, including a metadata-only re-stamp of an inode the cli had just
-// written itself — the FreeBSD release-build failure in rolldown/rolldown#10268
-// — and its message named none of the eight conditions it stood for.
+// `onAfterCopy` runs after each copy pass and before the post-copy stats, so
+// drift is injected deterministically rather than by racing a timer against a
+// large copy. A metadata-only re-stamp must not fail the transaction: that once
+// broke a FreeBSD release build (rolldown/rolldown#10268).
 //
-// `onAfterCopy` is the seam these tests drive: it runs after each copy pass and
-// before the post-copy stats, so drift is injected deterministically rather than
-// by racing a timer against a large copy.
-//
-// Every mutation below has to be deterministic on the Windows lanes too
-// (`.github/workflows/test-release.yaml` runs `yarn test:cli` on both
-// `windows-latest` and `windows-11-arm`), which rules out two tempting ones:
+// The mutations have to be deterministic on Windows too, which rules out two
+// tempting ones:
 //
 //   * an identical-mode `chmod` to move `ctime` alone. On Windows that is an
 //     attribute no-op and nothing documents it advancing the NTFS ChangeTime
 //     that libuv reports as `ctimeNs`.
 //   * asserting a full POSIX mode. Node documents that on Windows "only the
 //     write permission can be changed, and the distinction among the
-//     permissions of group, owner, or others is not implemented", so a mode
-//     round-trips as read-only or writable and nothing else.
+//     permissions of group, owner, or others is not implemented".
 //
 // So timestamp drift is forced with `utimes`, whose `mtime` write is defined on
 // every supported platform, and mode drift toggles only the owner write bit and
@@ -218,10 +210,8 @@ const snapshotSourceHash = createHash('sha256')
 
 /**
  * An in-place rewrite of exactly the same length as {@link snapshotSourceBytes}.
- * Every field the snapshot compares — `dev`, `ino`, `size`, `bytesRead`, `mode`
- * and, once the timestamps are restamped, `mtimeNs` — survives it untouched, so
- * only the content moves. That is the shape a coarse or coalesced filesystem
- * clock hides, and the only thing that can catch it is the hash.
+ * Of the stat fields the snapshot compares, only the timestamps can show it, and
+ * a coarse or coalesced filesystem clock hides those: the hash has to catch it.
  */
 function rewrittenSourceBytes(revision: number) {
   const bytes = Buffer.from(snapshotSourceBytes)
@@ -455,10 +445,9 @@ test('snapshot gives up after the attempt bound and names the drifted fields', a
   t.false(existsSync(destination))
 })
 
-// Codex review of napi-rs/napi-rs#3530: the retry rebases its baseline purely on
-// metadata, so a writer rewriting the file in place at the same length inside
-// one timestamp tick could hand back a mixed copy that every stat field calls
-// settled. Two attempts now have to agree on the hash before one is accepted.
+// napi-rs/napi-rs#3530: a same-length in-place rewrite inside one timestamp
+// tick moves no stat field, so metadata alone would accept a copy that mixes two
+// versions. Two attempts have to agree on the hash before one is accepted.
 test('snapshot re-copies until two attempts agree on the source content', async (t) => {
   const { destination, source } = await writeSnapshotSource(t.context.tmpDir)
   const mode = await sourceMode(source)
