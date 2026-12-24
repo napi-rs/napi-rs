@@ -66,17 +66,31 @@ const incompleteIdentity: ProcessExecutionIdentity = {
 const testIncarnation = 'test-incarnation:1'
 const getProcessIncarnation = async () => testIncarnation
 
+const completeLockOptions = {
+  getProcessExecutionIdentity: async () => completeIdentity,
+  getProcessIncarnation,
+  lockAcquisitionTimeout: 10_000,
+}
+
+const lockNamePattern =
+  /^\.napi-rs-filesystem-reconciliation\.[0-9a-f]{64}\.swp$/
+
+function createDeferred() {
+  let resolve!: () => void
+  const promise = new Promise<void>((resolvePromise) => {
+    resolve = resolvePromise
+  })
+  return { promise, resolve }
+}
+
 // An injected probe is called only after the filesystem work that captures the
 // lock identities, which an abort does not interrupt. Aborting after `reached`
 // therefore hits the wait under test, however slow the filesystem is. `reached`
 // resolves one macrotask late, so that the other injected probes, which settle
 // within microtasks, are done and cannot be what the abort interrupts.
 function createSyncPoint() {
-  let reach!: () => void
-  const reached = new Promise<void>((resolve) => {
-    reach = resolve
-  }).then(() => nextMacrotask())
-  return { reach, reached }
+  const { promise, resolve } = createDeferred()
+  return { reach: resolve, reached: promise.then(() => nextMacrotask()) }
 }
 
 // `waiting` must be something only the abort can settle. Rejecting at all then
@@ -112,19 +126,31 @@ async function collectFileNames(root: string): Promise<string[]> {
 // naturally ('real/<name>' vs '<name>' at the root). Symlinked directories
 // are not traversed.
 async function collectReconciliationLocks(root: string): Promise<string[]> {
-  const lockName = /^\.napi-rs-filesystem-reconciliation\.[0-9a-f]{64}\.swp$/
   const locks: string[] = []
   const walk = async (directory: string, prefix: string): Promise<void> => {
     for (const entry of await readdir(directory, { withFileTypes: true })) {
       if (entry.isDirectory()) {
         await walk(join(directory, entry.name), `${prefix}${entry.name}/`)
-      } else if (lockName.test(entry.name)) {
+      } else if (lockNamePattern.test(entry.name)) {
         locks.push(`${prefix}${entry.name}`)
       }
     }
   }
   await walk(root, '')
   return locks.sort()
+}
+
+async function readLockFiles(
+  directory: string,
+): Promise<Array<{ name: string; content: string }>> {
+  const files: Array<{ name: string; content: string }> = []
+  for (const name of await readdir(directory)) {
+    if (lockNamePattern.test(name)) {
+      const content = await readFile(join(directory, name), 'utf8')
+      files.push({ name, content })
+    }
+  }
+  return files
 }
 
 test('resolveProcessExecutionIdentityForLocking returns complete on the first read', async (t) => {
@@ -278,26 +304,15 @@ test('withFileSystemReconciliation publishes lock owners stamped with the inject
   const anchor = join(t.context.tmpDir, 'pkg')
   await mkdir(anchor)
 
-  const lockNamePattern =
-    /^\.napi-rs-filesystem-reconciliation\.[0-9a-f]{64}\.swp$/
   const incarnations: unknown[] = []
   await withFileSystemReconciliation(
     anchor,
     async () => {
-      for (const name of await readdir(t.context.tmpDir)) {
-        if (lockNamePattern.test(name)) {
-          const owner = JSON.parse(
-            await readFile(join(t.context.tmpDir, name), 'utf8'),
-          )
-          incarnations.push(owner.incarnation)
-        }
+      for (const { content } of await readLockFiles(t.context.tmpDir)) {
+        incarnations.push(JSON.parse(content).incarnation)
       }
     },
-    {
-      getProcessExecutionIdentity: async () => completeIdentity,
-      getProcessIncarnation,
-      lockAcquisitionTimeout: 10_000,
-    },
+    completeLockOptions,
   )
 
   t.true(incarnations.length > 0)
@@ -380,7 +395,6 @@ test('withFileSystemReconciliation serializes concurrent operations on the same 
   await mkdir(anchor)
 
   const markers: string[] = []
-  const getProcessExecutionIdentity = async () => completeIdentity
   const [first, second] = await Promise.all([
     withFileSystemReconciliation(
       anchor,
@@ -390,11 +404,7 @@ test('withFileSystemReconciliation serializes concurrent operations on the same 
         markers.push('a:end')
         return 'a'
       },
-      {
-        getProcessExecutionIdentity,
-        getProcessIncarnation,
-        lockAcquisitionTimeout: 10_000,
-      },
+      completeLockOptions,
     ),
     withFileSystemReconciliation(
       anchor,
@@ -403,11 +413,7 @@ test('withFileSystemReconciliation serializes concurrent operations on the same 
         markers.push('b:end')
         return 'b'
       },
-      {
-        getProcessExecutionIdentity,
-        getProcessIncarnation,
-        lockAcquisitionTimeout: 10_000,
-      },
+      completeLockOptions,
     ),
   ])
 
@@ -420,28 +426,14 @@ test('degraded acquisition respects an existing lock it cannot evaluate', async 
   const anchor = join(t.context.tmpDir, 'pkg')
   await mkdir(anchor)
 
-  const lockNamePattern =
-    /^\.napi-rs-filesystem-reconciliation\.[0-9a-f]{64}\.swp$/
-
   // Phase 1: record the lock owner files a complete acquisition publishes.
-  const recorded: Array<{ name: string; content: string }> = []
+  let recorded: Array<{ name: string; content: string }> = []
   await withFileSystemReconciliation(
     anchor,
     async () => {
-      for (const name of await readdir(t.context.tmpDir)) {
-        if (lockNamePattern.test(name)) {
-          recorded.push({
-            name,
-            content: await readFile(join(t.context.tmpDir, name), 'utf8'),
-          })
-        }
-      }
+      recorded = await readLockFiles(t.context.tmpDir)
     },
-    {
-      getProcessExecutionIdentity: async () => completeIdentity,
-      getProcessIncarnation,
-      lockAcquisitionTimeout: 10_000,
-    },
+    completeLockOptions,
   )
   t.true(recorded.length > 0)
 
@@ -512,25 +504,15 @@ test('degraded acquisition heals when identity probes recover and reclaims a sta
   const anchor = join(t.context.tmpDir, 'pkg')
   await mkdir(anchor)
 
-  const lockNamePattern =
-    /^\.napi-rs-filesystem-reconciliation\.[0-9a-f]{64}\.swp$/
-
   // Phase 1 records owners written with the DEFAULT getter: processOwnerState
   // evaluates staleness against the module-level singleton (the real host
   // identity), never an injected fixture, so only a real-identity owner can
   // become provably stale on this host.
-  const recorded: Array<{ name: string; content: string }> = []
+  let recorded: Array<{ name: string; content: string }> = []
   await withFileSystemReconciliation(
     anchor,
     async () => {
-      for (const name of await readdir(t.context.tmpDir)) {
-        if (lockNamePattern.test(name)) {
-          recorded.push({
-            name,
-            content: await readFile(join(t.context.tmpDir, name), 'utf8'),
-          })
-        }
-      }
+      recorded = await readLockFiles(t.context.tmpDir)
     },
     { getProcessIncarnation },
   )
@@ -641,11 +623,7 @@ test('degraded acquisition skips transaction journal recovery; locked acquisitio
   const locked = await withFileSystemReconciliation(
     anchor,
     async () => 'locked-sentinel',
-    {
-      getProcessExecutionIdentity: async () => completeIdentity,
-      getProcessIncarnation,
-      lockAcquisitionTimeout: 10_000,
-    },
+    completeLockOptions,
   )
   t.is(locked, 'locked-sentinel')
   t.false(existsSync(journalRoot))
@@ -663,11 +641,7 @@ test('#3444: symlink guard whose lock would escape the anchor parent is skipped'
       locksDuringOp = await collectReconciliationLocks(t.context.tmpDir)
       return 'sentinel'
     },
-    {
-      getProcessExecutionIdentity: async () => completeIdentity,
-      getProcessIncarnation,
-      lockAcquisitionTimeout: 10_000,
-    },
+    completeLockOptions,
   )
 
   t.is(result, 'sentinel')
@@ -692,11 +666,7 @@ test('#3444: symlink guard whose lock stays within the anchor parent is kept', a
       locksDuringOp = await collectReconciliationLocks(t.context.tmpDir)
       return 'sentinel'
     },
-    {
-      getProcessExecutionIdentity: async () => completeIdentity,
-      getProcessIncarnation,
-      lockAcquisitionTimeout: 10_000,
-    },
+    completeLockOptions,
   )
 
   t.is(result, 'sentinel')
@@ -717,11 +687,7 @@ test('#3444: plain anchor keeps exactly the guard and object locks', async (t) =
       locksDuringOp = await collectReconciliationLocks(t.context.tmpDir)
       return 'sentinel'
     },
-    {
-      getProcessExecutionIdentity: async () => completeIdentity,
-      getProcessIncarnation,
-      lockAcquisitionTimeout: 10_000,
-    },
+    completeLockOptions,
   )
 
   t.is(result, 'sentinel')
@@ -744,11 +710,7 @@ test('#3444: nested symlink guard lands at the fully-canonical walk-time root', 
       locksDuringOp = await collectReconciliationLocks(t.context.tmpDir)
       return 'sentinel'
     },
-    {
-      getProcessExecutionIdentity: async () => completeIdentity,
-      getProcessIncarnation,
-      lockAcquisitionTimeout: 10_000,
-    },
+    completeLockOptions,
   )
 
   t.is(result, 'sentinel')
@@ -767,8 +729,7 @@ test('aborting lock acquisition stops waiting and keeps no lock', async (t) => {
   await symlink('pkg', join(realDir, 'holder'), 'dir')
   await symlink('pkg', join(realDir, 'waiter'), 'dir')
   const options = {
-    getProcessExecutionIdentity: async () => completeIdentity,
-    getProcessIncarnation,
+    ...completeLockOptions,
     lockAcquisitionTimeout: Number.POSITIVE_INFINITY,
   }
 
@@ -776,24 +737,19 @@ test('aborting lock acquisition stops waiting and keeps no lock', async (t) => {
   // spelling, so it skips the in-process queue and waits on the lock files,
   // as a build in another process would. Its own spelling guard is free, so
   // it may hold that lock while it waits for the shared ones.
-  let releaseHolder!: () => void
-  let resolveHolding!: () => void
+  const holding = createDeferred()
+  const release = createDeferred()
   let holderLocks: string[] = []
-  const holding = new Promise<void>((resolve) => {
-    resolveHolding = resolve
-  })
   const holder = withFileSystemReconciliation(
     join(realDir, 'holder'),
     async () => {
       holderLocks = await collectReconciliationLocks(t.context.tmpDir)
-      resolveHolding()
-      await new Promise<void>((resolveRelease) => {
-        releaseHolder = resolveRelease
-      })
+      holding.resolve()
+      await release.promise
     },
     options,
   )
-  await holding
+  await holding.promise
 
   const controller = new AbortController()
   let operationRan = false
@@ -826,7 +782,7 @@ test('aborting lock acquisition stops waiting and keeps no lock', async (t) => {
   t.false(operationRan)
   t.deepEqual(await collectReconciliationLocks(t.context.tmpDir), holderLocks)
 
-  releaseHolder()
+  release.resolve()
   await holder
   t.deepEqual(await collectReconciliationLocks(t.context.tmpDir), [])
 })
@@ -858,27 +814,17 @@ test('an already aborted signal never runs the operation', async (t) => {
 test('aborting a waiter queued in the same process rejects at once', async (t) => {
   const anchor = join(t.context.tmpDir, 'pkg')
   await mkdir(anchor)
-  const options = {
-    getProcessExecutionIdentity: async () => completeIdentity,
-    getProcessIncarnation,
-    lockAcquisitionTimeout: 10_000,
-  }
-  let releaseHolder!: () => void
-  let holderStarted!: () => void
-  const started = new Promise<void>((resolveStarted) => {
-    holderStarted = resolveStarted
-  })
+  const started = createDeferred()
+  const release = createDeferred()
   const holder = withFileSystemReconciliation(
     anchor,
     async () => {
-      holderStarted()
-      await new Promise<void>((resolveRelease) => {
-        releaseHolder = resolveRelease
-      })
+      started.resolve()
+      await release.promise
     },
-    options,
+    completeLockOptions,
   )
-  await started
+  await started.promise
 
   const controller = new AbortController()
   let operationRan = false
@@ -887,13 +833,13 @@ test('aborting a waiter queued in the same process rejects at once', async (t) =
     async () => {
       operationRan = true
     },
-    { ...options, signal: controller.signal },
+    { ...completeLockOptions, signal: controller.signal },
   )
   controller.abort()
   await t.throwsAsync(waiting, { name: 'AbortError' })
   t.false(operationRan)
 
-  releaseHolder()
+  release.resolve()
   await holder
   t.deepEqual(await collectReconciliationLocks(t.context.tmpDir), [])
 })
@@ -910,24 +856,19 @@ test('aborting a queued waiter preserves predecessor ordering even in degraded m
     lockAcquisitionTimeout: 10_000,
   }
   const events: string[] = []
-  let releaseFirst!: () => void
-  let firstStarted!: () => void
-  const started = new Promise<void>((resolveStarted) => {
-    firstStarted = resolveStarted
-  })
+  const started = createDeferred()
+  const release = createDeferred()
   const first = withFileSystemReconciliation(
     anchor,
     async () => {
       events.push('first:start')
-      firstStarted()
-      await new Promise<void>((resolveRelease) => {
-        releaseFirst = resolveRelease
-      })
+      started.resolve()
+      await release.promise
       events.push('first:end')
     },
     options,
   )
-  await started
+  await started.promise
 
   const controller = new AbortController()
   const abortedWaiter = withFileSystemReconciliation(
@@ -950,7 +891,7 @@ test('aborting a queued waiter preserves predecessor ordering even in degraded m
   await delay(50)
   t.deepEqual(events, ['first:start'])
 
-  releaseFirst()
+  release.resolve()
   await Promise.all([first, third])
   t.deepEqual(events, ['first:start', 'first:end', 'third:start'])
   t.deepEqual(await collectReconciliationLocks(t.context.tmpDir), [])
