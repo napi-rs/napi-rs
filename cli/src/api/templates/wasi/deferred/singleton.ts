@@ -1,4 +1,4 @@
-/** Needs `__createInstance` and the managed contexts. */
+/** Needs `__resolveModule`, `__createInstance` and the managed contexts. */
 export const DEFERRED_SINGLETON = `
 let __defaultModulePromise
 let __defaultInstancePromise
