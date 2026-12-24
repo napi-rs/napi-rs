@@ -57,12 +57,6 @@ test('node WASI loader reads the addon crash flag address before registration', 
       'addonCrashFlag: __wasiAddonCrashFlag,',
     ),
   )
-  // The threadless loader has no workers and reads nothing.
-  const threadless = createWasiBinding('test', '@scope/test', {
-    threads: false,
-  })
-  t.false(threadless.includes('__captureWasiAddonCrashFlag'))
-  t.false(threadless.includes('napi_wasm_thread_crash_flag_address'))
 })
 
 test('node WASI loader passes each pool worker a view of the addon crash flag', (t) => {
@@ -200,10 +194,4 @@ return {
   t.is(posted[4][1].__napiRsCrashFlag, crashFlag)
   t.is(posted[4][1].__napiRsCrashReport, crashReport)
   t.is(posted[4][1].__napiRsAddonCrashFlag, view)
-
-  // The threadless browser loader has no workers.
-  const threadless = createWasiBrowserBinding('test-wasi', { threads: false })
-  t.false(threadless.includes('__captureWasiAddonCrashFlag'))
-  t.false(threadless.includes('__shareWasiCrashFlags'))
-  t.false(threadless.includes('__shareWasiAddonCrashFlag'))
 })

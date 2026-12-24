@@ -785,29 +785,6 @@ return {
       label,
     )
   }
-
-  // The threadless loaders have no pool workers to terminate, so no gate.
-  for (const [label, code] of [
-    [
-      'node cjs threadless',
-      createWasiBinding('test', '@scope/test', { threads: false }),
-    ],
-    [
-      'node cjs threadless + asyncRuntime',
-      createWasiBinding('test', '@scope/test', {
-        threads: false,
-        platformArchABI: 'wasm32-wasip1',
-        asyncRuntime: true,
-      }),
-    ],
-  ] as const) {
-    t.false(code.includes('__wasiSetImmediate'), label)
-    t.false(code.includes('__wasiReentryClosed'), label)
-    t.true(
-      code.includes('__emnapiCreateContext({ autoDestroy: false })'),
-      label,
-    )
-  }
 })
 
 test('node WASI crash release clears the host timeouts without settling them', async (t) => {
@@ -1626,28 +1603,55 @@ test('node WASI crash error takes its cause from the worker error listener', asy
   }
 })
 
+// Loader text that only the crash latch emits. A threadless loader has no pool
+// workers and must not reference any of it: a name the exit listener cannot
+// resolve would throw on every process exit.
+const CRASH_LATCH_TEXT = [
+  'SharedArrayBuffer',
+  'new Worker(',
+  '__wasiThreadCrash',
+  '__hasWasiThreadCrashed',
+  '__getWasiThreadCrashError',
+  '__recordWasiThreadCrashError',
+  '__readWasiThreadCrashReport',
+  '__disposeWasiBindingAfterThreadCrash',
+  '__releaseEmnapiWaitingRequestHandle',
+  '__abortWasiDisposalIfThreadCrashed',
+  '__settleWasiDisposalAfterThreadCrash',
+  'finishCleanupUnlessCrashed',
+  '__wasiInitializationRollbackActive',
+  '__runWasiInitializationRollbackSteps',
+  '__rollbackWasiInitializationAfterThreadCrash',
+  '__wasiSetImmediate',
+  '__wasiReentryClosed',
+  'napi_wasm_thread_crash_flag_address',
+  '__captureWasiAddonCrashFlag',
+  '__shareWasiCrashFlags',
+  '__shareWasiAddonCrashFlag',
+]
+
 test('WASI loaders without the crash latch keep their disposal polls unchanged', (t) => {
   const loaders = {
     'threadless node': createWasiBinding('test', '@scope/test', {
       threads: false,
+    }),
+    'threadless node + asyncRuntime': createWasiBinding('test', '@scope/test', {
+      threads: false,
+      platformArchABI: 'wasm32-wasip1',
+      asyncRuntime: true,
     }),
     'threadless browser': createWasiBrowserBinding('test-wasi', {
       threads: false,
     }),
   }
   for (const [label, code] of Object.entries(loaders)) {
-    t.false(code.includes('__abortWasiDisposalIfThreadCrashed'), label)
-    t.false(code.includes('__settleWasiDisposalAfterThreadCrash'), label)
-    t.false(code.includes('finishCleanupUnlessCrashed'), label)
-    t.false(code.includes('__wasiInitializationRollbackActive'), label)
-    t.false(code.includes('__runWasiInitializationRollbackSteps'), label)
-    t.false(
-      code.includes('__rollbackWasiInitializationAfterThreadCrash'),
+    for (const text of CRASH_LATCH_TEXT) {
+      t.false(code.includes(text), `${label}: ${text}`)
+    }
+    t.true(
+      code.includes('__emnapiCreateContext({ autoDestroy: false })'),
       label,
     )
-    t.false(code.includes('__getWasiThreadCrashError'), label)
-    t.false(code.includes('__recordWasiThreadCrashError'), label)
-    t.false(code.includes('__readWasiThreadCrashReport'), label)
     t.true(code.includes('function __rollbackWasiInitialization() {\n'), label)
     t.true(
       generatedFunction(code, '__prepareWasmEnvCleanupWithTurns').includes(
@@ -1711,16 +1715,11 @@ test('node WASI loader shares the crash flag with its pool workers', (t) => {
   )
 })
 
-// The threadless flavor has no pool workers and must not reference the latch:
-// a name the exit listener cannot resolve would throw on every process exit.
+// That this loader has no crash check at all is asserted in 'WASI loaders
+// without the crash latch keep their disposal polls unchanged'.
 test('threadless node WASI loader keeps its exit teardown unconditional', (t) => {
   const code = createWasiBinding('test', '@scope/test', { threads: false })
-  t.false(code.includes('__hasWasiThreadCrashed'))
-  t.false(code.includes('__wasiThreadCrash'))
-  t.false(code.includes('SharedArrayBuffer'))
   t.true(generatedFunction(code, '__disposeWasiBindingAtExit').length > 0)
-  t.false(code.includes('__disposeWasiBindingAfterThreadCrash'))
-  t.false(code.includes('__releaseEmnapiWaitingRequestHandle'))
   t.true(
     generatedFunction(code, '__disposeWasiBinding').startsWith(
       'function __disposeWasiBinding() {\n  if (__wasiDisposePromise) {\n',
@@ -1728,8 +1727,8 @@ test('threadless node WASI loader keeps its exit teardown unconditional', (t) =>
   )
 })
 
-// Threaded browser loader has the full crash latch; threadless browser loader
-// stays completely free of SharedArrayBuffer, Worker, and crash-latch identifiers.
+// The threadless half is in 'WASI loaders without the crash latch keep their
+// disposal polls unchanged'.
 test('browser WASI loader crash latch is present only when threads=true', (t) => {
   const threaded = createWasiBrowserBinding('test-wasi', { threads: true })
   t.true(threaded.includes('__hasWasiThreadCrashed'))
@@ -1744,15 +1743,6 @@ test('browser WASI loader crash latch is present only when threads=true', (t) =>
     generatedFunction(threaded, '__wasiSetImmediate').includes('setImmediate('),
     'browser __wasiSetImmediate must never call bare setImmediate',
   )
-
-  const threadless = createWasiBrowserBinding('test-wasi', { threads: false })
-  t.false(threadless.includes('__hasWasiThreadCrashed'))
-  t.false(threadless.includes('__disposeWasiBindingAfterThreadCrash'))
-  t.false(threadless.includes('__wasiThreadCrash'))
-  t.false(threadless.includes('__wasiSetImmediate'))
-  t.false(threadless.includes('__wasiReentryClosed'))
-  t.false(threadless.includes('SharedArrayBuffer'))
-  t.false(threadless.includes('new Worker('))
 })
 
 test('threaded browser WASI loader supports crash-latch disposal, rollback, macrotask __wasiSetImmediate, timer release, and crash report round-trip', async (t) => {
