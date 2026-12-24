@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import {
   readFileAsync,
   isWasmArtifact,
+  managedPackagePathIsWithin,
   writeFileAtomic,
   serializeJson,
 } from '../../utils/index.js'
@@ -23,7 +24,6 @@ import {
 } from './release-manifest.js'
 import { releasePackageRuntimeImports } from './runtime-imports.js'
 import {
-  pathIsWithin,
   type PreparedReleasePackage,
   type ReleasePackageManifest,
   type ReleasePackageMaterializationPlan,
@@ -173,7 +173,7 @@ function assertReleasePackageTree(pkgDir: string) {
       )
     }
     const canonicalPath = realpathSync.native(path)
-    if (!pathIsWithin(canonicalRoot, canonicalPath)) {
+    if (!managedPackagePathIsWithin(canonicalRoot, canonicalPath)) {
       throw new Error(
         `Release package path escapes ${canonicalRoot}: ${canonicalPath}`,
       )

@@ -1,5 +1,4 @@
 import {
-  lstat,
   mkdtemp,
   readFile,
   readdir,
@@ -15,6 +14,7 @@ import {
   applyDefaultCreateNpmDirsOptions,
   type CreateNpmDirsOptions,
 } from '../def/create-npm-dirs.js'
+import { lstatIfExists } from '../utils/fs.js'
 import {
   commitFileSystemTransaction,
   createWasmModuleTypeDef,
@@ -90,17 +90,6 @@ function assertSafeManagedPathSegment(value: string, label: string) {
     throw new Error(
       `${label} must be a single filesystem path segment: ${value}`,
     )
-  }
-}
-
-async function lstatIfExists(path: string) {
-  try {
-    return await lstat(path)
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-      return
-    }
-    throw error
   }
 }
 

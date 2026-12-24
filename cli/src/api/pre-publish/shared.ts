@@ -1,6 +1,10 @@
-import { isAbsolute, relative, resolve, sep } from 'node:path'
+import { isAbsolute, resolve } from 'node:path'
 
-import { debugFactory, type Target } from '../../utils/index.js'
+import {
+  debugFactory,
+  managedPackagePathIsWithin,
+  type Target,
+} from '../../utils/index.js'
 
 export const debug = debugFactory('pre-publish')
 
@@ -22,16 +26,6 @@ export function asRecord(value: unknown): Record<string, unknown> | undefined {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : undefined
-}
-
-export function pathIsWithin(root: string, path: string) {
-  const relativePath = relative(resolve(root), resolve(path))
-  return (
-    relativePath === '' ||
-    (!isAbsolute(relativePath) &&
-      relativePath !== '..' &&
-      !relativePath.startsWith(`..${sep}`))
-  )
 }
 
 export interface ReleasePackageValidationOptions {
@@ -85,7 +79,7 @@ export function resolveReleasePackageContentPath(
     )
   }
   const path = resolve(pkgDir, file)
-  if (!pathIsWithin(pkgDir, path)) {
+  if (!managedPackagePathIsWithin(pkgDir, path)) {
     throw new Error(
       `Release package ${packageName} path escapes its package directory: ${file}`,
     )

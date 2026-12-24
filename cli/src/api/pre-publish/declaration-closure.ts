@@ -5,10 +5,9 @@ import {
   readFileAsync,
   collectRelativeDeclarationSpecifiers,
   copyFileAtomic,
+  managedPackagePathIsWithin,
   mkdirAsync,
 } from '../../utils/index.js'
-
-import { pathIsWithin } from './shared.js'
 
 const DECLARATION_EXTENSIONS = ['.d.ts', '.d.cts', '.d.mts']
 
@@ -100,7 +99,10 @@ function resolveDeclarationDependency(
     if (
       existsSync(candidate) &&
       lstatSync(candidate).isFile() &&
-      pathIsWithin(canonicalBaseDir, realpathSync.native(candidate))
+      managedPackagePathIsWithin(
+        canonicalBaseDir,
+        realpathSync.native(candidate),
+      )
     ) {
       return relative(baseDir, candidate).split(sep).join('/')
     }

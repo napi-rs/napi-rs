@@ -1,7 +1,11 @@
 import { existsSync, statSync } from 'node:fs'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 
-import { type Target, readdirAsync, unlinkAsync } from '../../utils/index.js'
+import {
+  managedPackagePathIsWithin,
+  readdirAsync,
+  type Target,
+} from '../../utils/index.js'
 
 export function createArtifactDestinationName(
   binaryName: string,
@@ -70,13 +74,7 @@ export function commonPathAncestor(paths: Iterable<string>) {
   let common = resolvedPaths[0]
   for (const path of resolvedPaths.slice(1)) {
     while (true) {
-      const relativePath = relative(common, path)
-      if (
-        relativePath === '' ||
-        (relativePath !== '..' &&
-          !relativePath.startsWith(`..${sep}`) &&
-          !isAbsolute(relativePath))
-      ) {
+      if (managedPackagePathIsWithin(common, path)) {
         break
       }
       const parent = dirname(common)
@@ -100,14 +98,4 @@ export async function collectFilesRecursively(root: string): Promise<string[]> {
     }
   }
   return files.sort()
-}
-
-export async function unlinkIfExists(path: string) {
-  try {
-    await unlinkAsync(path)
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-      throw error
-    }
-  }
 }

@@ -4,17 +4,9 @@ import { existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { mkdtemp as mkdtempAsync, rm } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { homedir } from 'node:os'
-import {
-  basename,
-  dirname,
-  isAbsolute,
-  join,
-  parse,
-  relative,
-  resolve,
-  sep,
-} from 'node:path'
+import { basename, dirname, join, parse, relative, resolve } from 'node:path'
 
+import { unlinkFileIfExists } from '../../utils/fs.js'
 import {
   cargoTargetTriple,
   collectFeatureSelection,
@@ -29,6 +21,7 @@ import {
   getPackageReconciliationRoot,
   getTargetLinker,
   isWasmArtifact,
+  managedPackagePathIsWithin,
   mkdirAsync,
   type NapiConfig,
   normalizeFallbackBinding,
@@ -101,7 +94,6 @@ import {
   commonPathAncestor,
   createArtifactDestinationName,
   resolveManagedOutputPath,
-  unlinkIfExists,
 } from './output-paths.js'
 import {
   finalizeCachedTypeDefFolder,
@@ -526,7 +518,7 @@ export class Builder {
           // finalization creates an empty marker instead of keeping stale
           // restored declarations. (Snapshot still holds them for rollback.)
           for (const crateName of forceBuild.invalidatedCrateNames) {
-            await unlinkIfExists(join(sharedTypeDefFolder, crateName))
+            await unlinkFileIfExists(join(sharedTypeDefFolder, crateName))
           }
         }
         await runCargo(forceBuild?.envs)
@@ -1263,7 +1255,7 @@ export class Builder {
           debug.warn(
             `Failed to generate debug wasm module: ${(e as any).message ?? e}`,
           )
-          await unlinkIfExists(debugDest!)
+          await unlinkFileIfExists(debugDest!)
           hasDebugArtifact = false
           await copyFileAtomic(src, dest)
           artifactReplaced = true
@@ -1351,7 +1343,7 @@ export class Builder {
         await Promise.all(
           [dest, debugDest]
             .filter((path): path is string => path !== undefined)
-            .map((path) => unlinkIfExists(path)),
+            .map((path) => unlinkFileIfExists(path)),
         )
       }
       throw new Error('Failed to copy artifact', { cause: e })
@@ -1482,13 +1474,8 @@ export class Builder {
     if (this.outputDir === this.finalOutputDir) {
       return finalPath
     }
-    const relativePath = relative(this.finalOutputDir, finalPath)
-    if (
-      relativePath !== '..' &&
-      !relativePath.startsWith(`..${sep}`) &&
-      !isAbsolute(relativePath)
-    ) {
-      return join(this.outputDir, relativePath)
+    if (managedPackagePathIsWithin(this.finalOutputDir, finalPath)) {
+      return join(this.outputDir, relative(this.finalOutputDir, finalPath))
     }
     const stagedPath = join(
       this.outputDir,

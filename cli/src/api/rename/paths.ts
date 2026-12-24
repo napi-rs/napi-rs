@@ -1,5 +1,4 @@
 import { lstatSync, realpathSync } from 'node:fs'
-import { realpath } from 'node:fs/promises'
 import {
   basename,
   dirname,
@@ -12,6 +11,7 @@ import {
 
 import type { applyDefaultRenameOptions } from '../../def/rename.js'
 import { resolvePackageReconciliationPaths } from '../../utils/index.js'
+import { canonicalizeReconciliationPath } from '../../utils/reconciliation/paths.js'
 
 export function pathExists(path: string) {
   try {
@@ -130,26 +130,6 @@ export function revalidateRenameReconciliationPaths(
   return actual
 }
 
-async function canonicalizePath(path: string) {
-  let current = resolve(path)
-  const missingSegments: string[] = []
-  while (true) {
-    try {
-      return join(await realpath(current), ...missingSegments)
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-        throw error
-      }
-      const parent = dirname(current)
-      if (parent === current) {
-        return join(current, ...missingSegments)
-      }
-      missingSegments.unshift(basename(current))
-      current = parent
-    }
-  }
-}
-
 export async function resolveCanonicalRoot(
   projectRoot: string,
   path: string,
@@ -157,7 +137,7 @@ export async function resolveCanonicalRoot(
 ) {
   const lexicalPath = resolve(path)
   assertPathWithin(projectRoot, lexicalPath, description, true)
-  const canonicalPath = await canonicalizePath(lexicalPath)
+  const canonicalPath = await canonicalizeReconciliationPath(lexicalPath)
   assertPathWithin(projectRoot, canonicalPath, description, true)
   return canonicalPath
 }
@@ -169,7 +149,9 @@ export async function resolveCanonicalFile(
 ) {
   const lexicalPath = resolve(path)
   assertPathWithin(projectRoot, lexicalPath, description)
-  const canonicalParent = await canonicalizePath(dirname(lexicalPath))
+  const canonicalParent = await canonicalizeReconciliationPath(
+    dirname(lexicalPath),
+  )
   assertPathWithin(projectRoot, canonicalParent, `${description} parent`, true)
   const canonicalPath = join(canonicalParent, basename(lexicalPath))
   assertPathWithin(projectRoot, canonicalPath, description)

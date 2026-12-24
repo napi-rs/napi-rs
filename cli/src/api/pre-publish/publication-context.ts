@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, relative, resolve, sep } from 'node:path'
 
 import {
+  managedPackagePathIsWithin as pathIsWithin,
   readFileAsync,
   mkdirAsync,
   writeFileAtomic,
@@ -18,7 +19,6 @@ import {
 
 import {
   asRecord,
-  pathIsWithin,
   type ReleasePackageManifest,
   type ReleasePackageMaterializationPlan,
 } from './shared.js'

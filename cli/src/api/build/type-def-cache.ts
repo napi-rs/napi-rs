@@ -3,12 +3,12 @@ import { existsSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 
+import { unlinkFileIfExists } from '../../utils/fs.js'
 import {
   CLI_VERSION,
   type Crate,
   fileExists,
   readFileAsync,
-  unlinkAsync,
   writeFileAtomic,
   readdirAsync,
 } from '../../utils/index.js'
@@ -19,7 +19,6 @@ import {
   toWorkspaceRelativePath,
 } from './cargo-fingerprint.js'
 import { debug } from './log.js'
-import { unlinkIfExists } from './output-paths.js'
 
 type CargoConfigFingerprint = readonly [path: string, hash: string]
 
@@ -297,13 +296,7 @@ export async function restoreTypeDefFolder(
   }
 
   for (const name of untrackedToRemove) {
-    try {
-      await unlinkAsync(join(folder, name))
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-        throw error
-      }
-    }
+    await unlinkFileIfExists(join(folder, name))
   }
   for (const [name, originalContent] of toRestore) {
     await writeFileAtomic(join(folder, name), originalContent)
@@ -491,7 +484,7 @@ export async function finalizeCachedTypeDefFolder(
         existingFiles.add(entry.name)
         continue
       }
-      await unlinkIfExists(filePath)
+      await unlinkFileIfExists(filePath)
     } else {
       existingFiles.add(entry.name)
     }
@@ -528,6 +521,8 @@ export async function finalizeCachedTypeDefFolder(
   }
 
   if (invalidatedFileExists) {
-    await unlinkIfExists(join(typeDefTmpFolder, FORCE_BUILD_INVALIDATED_FILE))
+    await unlinkFileIfExists(
+      join(typeDefTmpFolder, FORCE_BUILD_INVALIDATED_FILE),
+    )
   }
 }
