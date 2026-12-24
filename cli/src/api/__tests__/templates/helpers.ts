@@ -1,0 +1,111 @@
+import type { ExecutionContext } from 'ava'
+import { parseSync } from 'oxc-parser'
+
+import {
+  createWasiBinding,
+  createWasiBrowserBinding,
+  createWasiDeferredBrowserBinding,
+} from '../../templates/load-wasi-template.js'
+
+export function assertValidJS(
+  t: ExecutionContext,
+  code: string,
+  label: string,
+) {
+  const { errors } = parseSync('test.mjs', code, { sourceType: 'module' })
+  t.deepEqual(
+    errors,
+    [],
+    `${label}: generated code should have no syntax errors`,
+  )
+}
+
+// `napi.wasm.asyncRuntime` output. The seven-export / contract-v4 / liveness /
+// rollback checks all live in `@napi-rs/async-runtime`; the loader only has to
+// call it at the right moment and tear it down at the right moment.
+export const asyncRuntimeLoaderCases: Array<{
+  name: string
+  code: string
+  install: string
+}> = [
+  {
+    name: 'node cjs',
+    code: createWasiBinding(
+      'test',
+      '@scope/test',
+      4000,
+      65536,
+      true,
+      'wasm32-wasi',
+      'test',
+      true,
+    ),
+    install: "require('@napi-rs/async-runtime')",
+  },
+  {
+    name: 'node cjs threadless',
+    code: createWasiBinding(
+      'test',
+      '@scope/test',
+      4000,
+      65536,
+      false,
+      'wasm32-wasip1',
+      'test',
+      true,
+    ),
+    install: "require('@napi-rs/async-runtime')",
+  },
+  {
+    name: 'browser esm',
+    code: createWasiBrowserBinding(
+      'test',
+      4000,
+      65536,
+      false,
+      false,
+      false,
+      false,
+      true,
+      'wasm32-wasi',
+      true,
+    ),
+    install: "from '@napi-rs/async-runtime'",
+  },
+]
+
+export const asyncRuntimeDeferredCode = createWasiDeferredBrowserBinding(
+  'test',
+  1024,
+  65536,
+  false,
+  'wasm32-wasip1',
+  true,
+)
+
+export const WASI_STAMP_CALL =
+  '__napiStampBindingTarget(__napiModule.exports, __napiBindingTarget)'
+// The CJS loaders assign the guard's return value instead of calling it as a
+// statement: `cjs-module-lexer` only reports `__napiBindingTarget` as a named
+// export when it can see `module.exports.<name> =`, and Node's CJS->ESM named
+// export detection is that lexer.
+export const ROOT_CJS_STAMP_CALL =
+  'module.exports.__napiBindingTarget = __napiStampBindingTarget(nativeBinding, __napiLoadedBindingTarget)'
+// The node WASI loader stamps the emnapi exports object — the one the CommonJS
+// tail then aliases — while assigning through `module.exports` for the lexer.
+export const WASI_CJS_STAMP_LINE = `module.exports.__napiBindingTarget = ${WASI_STAMP_CALL}`
+
+/**
+ * A top-level `function <name>(` of generated code, through its closing brace
+ * at column zero.
+ */
+export function generatedFunction(code: string, name: string): string {
+  const start = code.indexOf(`function ${name}(`)
+  if (start === -1) {
+    return ''
+  }
+  return code.slice(start, code.indexOf('\n}\n', start) + 2)
+}
+
+export const CRASH_DISPOSAL_MESSAGE =
+  'napi-rs: WASI binding cannot be disposed after a worker thread crashed'
