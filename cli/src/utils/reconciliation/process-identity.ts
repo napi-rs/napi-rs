@@ -22,6 +22,7 @@ const processIncarnationObservationCacheDuration = 1_000
 // kill timeout on a loaded host) is retried at most this often, so a burst
 // of sequential lock acquisitions pays one probe instead of one each.
 const processIncarnationProbeRetryCooldown = 1_000
+const uuidPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
 
 interface ProcessIncarnationObservation {
   expiresAt: number
@@ -335,10 +336,7 @@ async function readProcessExecutionIdentity(): Promise<ProcessExecutionIdentity>
     const [bootId, machineId, productUuid, pidNamespace] = await Promise.all([
       readLinuxBootId(),
       readValidatedIdentityFile('/etc/machine-id', /^[0-9a-f]{32}$/i),
-      readValidatedIdentityFile(
-        '/sys/class/dmi/id/product_uuid',
-        /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i,
-      ),
+      readValidatedIdentityFile('/sys/class/dmi/id/product_uuid', uuidPattern),
       readlink('/proc/self/ns/pid').catch(() => null),
     ])
     return {
@@ -356,15 +354,6 @@ async function readProcessExecutionIdentity(): Promise<ProcessExecutionIdentity>
   if (process.platform === 'win32') {
     const systemRoot = process.env.SystemRoot
     const reg = systemRoot ? join(systemRoot, 'System32', 'reg.exe') : 'reg.exe'
-    const powershell = systemRoot
-      ? join(
-          systemRoot,
-          'System32',
-          'WindowsPowerShell',
-          'v1.0',
-          'powershell.exe',
-        )
-      : 'powershell.exe'
     const [machineOutput, boot] = await Promise.all([
       executeProcessIncarnationCommand(
         reg,
@@ -377,16 +366,8 @@ async function readProcessExecutionIdentity(): Promise<ProcessExecutionIdentity>
         process.env,
         processExecutionIdentityCommandTimeout,
       ),
-      executeProcessIncarnationCommand(
-        powershell,
-        [
-          '-NoLogo',
-          '-NoProfile',
-          '-NonInteractive',
-          '-Command',
-          '(Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().Ticks',
-        ],
-        process.env,
+      executePowerShell(
+        '(Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().Ticks',
         processExecutionIdentityCommandTimeout,
       ),
     ])
@@ -427,9 +408,7 @@ async function readProcessExecutionIdentity(): Promise<ProcessExecutionIdentity>
     const platformUuid = machineOutput?.match(
       /"IOPlatformUUID"\s*=\s*"([0-9a-f-]+)"/i,
     )?.[1]
-    const bootSessionUuid = bootSessionOutput?.match(
-      /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i,
-    )?.[0]
+    const bootSessionUuid = bootSessionOutput?.match(uuidPattern)?.[0]
     const bootSeconds = bootTimeOutput?.match(/\bsec\s*=\s*(\d+)/)?.[1]
     return {
       // Keep the seconds encoding in `boot` so old binaries compare the same
@@ -532,7 +511,7 @@ async function readLinuxBootId() {
     const bootId = (await readFile('/proc/sys/kernel/random/boot_id', 'utf8'))
       .trim()
       .toLowerCase()
-    if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(bootId)) {
+    if (!uuidPattern.test(bootId)) {
       return null
     }
     linuxBootId = bootId
@@ -543,26 +522,30 @@ async function readLinuxBootId() {
 }
 
 async function readWindowsProcessIncarnation(pid: number) {
-  const systemRoot = process.env.SystemRoot
-  const powershell = systemRoot
-    ? join(
-        systemRoot,
-        'System32',
-        'WindowsPowerShell',
-        'v1.0',
-        'powershell.exe',
-      )
-    : 'powershell.exe'
-  const startTime = await executeProcessIncarnationCommand(powershell, [
-    '-NoLogo',
-    '-NoProfile',
-    '-NonInteractive',
-    '-Command',
+  const startTime = await executePowerShell(
     `try { (Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToUniversalTime().Ticks } catch { exit 1 }`,
-  ])
+  )
   return startTime && /^\d+$/.test(startTime)
     ? `windows-start:${startTime}`
     : null
+}
+
+function executePowerShell(script: string, timeout?: number) {
+  const systemRoot = process.env.SystemRoot
+  return executeProcessIncarnationCommand(
+    systemRoot
+      ? join(
+          systemRoot,
+          'System32',
+          'WindowsPowerShell',
+          'v1.0',
+          'powershell.exe',
+        )
+      : 'powershell.exe',
+    ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script],
+    process.env,
+    timeout,
+  )
 }
 
 async function readPosixProcessIncarnation(pid: number) {

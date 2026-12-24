@@ -4,7 +4,6 @@ import { debug } from './log.js'
 import { serializeJson } from './serialize.js'
 
 export {
-  copyFileAsync,
   copyFileAtomic,
   dirExistsAsync,
   fileExists,
