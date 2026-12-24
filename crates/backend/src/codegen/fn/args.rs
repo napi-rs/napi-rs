@@ -1,7 +1,10 @@
 use proc_macro2::{Ident, Span, TokenStream};
 use syn::{spanned::Spanned, Type, TypePath, TypeReference};
 
-use crate::{BindgenResult, CallbackArg, FnSelf, NapiFn, NapiFnArgKind, TYPEDARRAY_SLICE_TYPES};
+use crate::{
+  util::is_env_type, BindgenResult, CallbackArg, FnSelf, NapiFn, NapiFnArgKind,
+  TYPEDARRAY_SLICE_TYPES,
+};
 
 impl NapiFn {
   pub(super) fn gen_arg_conversions(&self) -> BindgenResult<ArgConversions> {
@@ -21,17 +24,7 @@ impl NapiFn {
 
       match &arg.kind {
         NapiFnArgKind::PatType(pat_type) => {
-          let is_env_type = if let syn::Type::Path(syn::TypePath {
-            qself: None,
-            path: syn::Path { segments, .. },
-            ..
-          }) = pat_type.ty.as_ref()
-          {
-            segments.last().is_some_and(|s| s.ident == "Env")
-          } else {
-            false
-          };
-          if is_env_type {
+          if is_env_type(&pat_type.ty) {
             args.push(quote! { __wrapped_env });
             async_check_args.push(quote! { __napi_phantom() });
             skipped_arg_count += 1;
@@ -279,21 +272,18 @@ impl NapiFn {
             }
           }
         }
-        // `qself: None` keeps qualified-self paths like `&<T as Trait>::Env`
-        // on the normal `FromNapiRef` extraction path, matching typegen.
+        if is_env_type(&elem) {
+          return Ok((quote! {}, NapiArgType::Env, quote! { &__wrapped_env }));
+        }
         if let syn::Type::Path(syn::TypePath {
           qself: None, path, ..
         }) = &*elem
         {
-          if let Some(syn::PathSegment { ident, .. }) = path.segments.last() {
-            if ident == "Env" {
-              return Ok((quote! {}, NapiArgType::Env, quote! { &__wrapped_env }));
-            } else if ident == "str" {
-              bail_span!(
-                elem,
-                "JavaScript String is primitive and cannot be passed by reference"
-              );
-            }
+          if path.segments.last().is_some_and(|s| s.ident == "str") {
+            bail_span!(
+              elem,
+              "JavaScript String is primitive and cannot be passed by reference"
+            );
           }
         }
         let q = quote! {

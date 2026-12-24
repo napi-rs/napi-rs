@@ -3,7 +3,7 @@ use quote::ToTokens;
 
 use super::{gen_member_property, rm_raw_prefix};
 use crate::{
-  codegen::{js_mod_to_token_stream, property_attribute_bits},
+  codegen::{gen_tracing_debug, js_mod_to_token_stream, property_attribute_bits},
   NapiClass, NapiStruct,
 };
 
@@ -11,19 +11,6 @@ use crate::{
 const ACCESSOR_DESCRIPTOR_PREFIX: &str = "__napi_field_accessor_descriptor";
 
 const STRUCT_FIELD_SPECIAL_CASE: &[&str] = &["Option", "Result"];
-
-#[cfg(feature = "tracing")]
-fn gen_tracing_debug(class_name: &str, method_name: &str) -> TokenStream {
-  let full_name = format!("{}::{}", class_name, method_name);
-  quote! {
-    napi::bindgen_prelude::trace_napi_call(#full_name);
-  }
-}
-
-#[cfg(not(feature = "tracing"))]
-fn gen_tracing_debug(_class_name: &str, _method_name: &str) -> TokenStream {
-  quote! {}
-}
 
 /// `{prefix}_{field}`, with `field{i}` for the fields of a tuple struct.
 fn field_accessor_ident(prefix: &str, field: &syn::Member) -> Ident {
@@ -55,7 +42,7 @@ impl NapiStruct {
         quote! { #name }
       };
       let js_name_nul = format!("{}\0", self.js_name);
-      let tracing_debug = gen_tracing_debug(&self.js_name, "[Symbol.dispose]");
+      let tracing_debug = gen_tracing_debug(Some(&self.js_name), "[Symbol.dispose]");
       quote! {
         extern "C" fn __napi_dispose(
           env: napi::bindgen_prelude::sys::napi_env,
@@ -123,7 +110,7 @@ impl NapiStruct {
       quote! { unsafe { cb.construct::<#is_empty_struct_hint, #name>(#js_name_str, #construct) } }
     };
 
-    let tracing_debug = gen_tracing_debug(js_name_str, "constructor");
+    let tracing_debug = gen_tracing_debug(Some(js_name_str), "constructor");
 
     quote! {
       extern "C" fn constructor(
@@ -200,7 +187,7 @@ impl NapiStruct {
         } else {
           default_to_napi_value_convert
         };
-        let tracing_debug = gen_tracing_debug(js_name_str, &field.js_name);
+        let tracing_debug = gen_tracing_debug(Some(js_name_str), &field.js_name);
         getters_setters.push((
           field.js_name.clone(),
           quote! {
@@ -218,7 +205,7 @@ impl NapiStruct {
 
       if field.setter {
         let setter_tracing_debug =
-          gen_tracing_debug(js_name_str, &format!("set_{}", field.js_name));
+          gen_tracing_debug(Some(js_name_str), &format!("set_{}", field.js_name));
         getters_setters.push((
           field.js_name.clone(),
           quote! {

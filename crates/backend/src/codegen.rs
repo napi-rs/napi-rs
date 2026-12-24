@@ -47,6 +47,20 @@ fn property_attribute_bits(writable: bool, enumerable: bool, configurable: bool)
   attribute
 }
 
+/// Logs a call from JavaScript. Emits nothing without the `tracing` feature.
+fn gen_tracing_debug(class_js_name: Option<&str>, js_name: &str) -> TokenStream {
+  if !cfg!(feature = "tracing") {
+    return quote! {};
+  }
+  let full_name = match class_js_name {
+    Some(class_js_name) => format!("{class_js_name}::{js_name}"),
+    None => js_name.to_string(),
+  };
+  quote! {
+    napi::bindgen_prelude::trace_napi_call(#full_name);
+  }
+}
+
 fn js_mod_to_token_stream(js_mod: Option<&String>) -> TokenStream {
   js_mod
     .map(|i| {

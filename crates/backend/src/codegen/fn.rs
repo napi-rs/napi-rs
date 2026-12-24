@@ -2,7 +2,8 @@ use proc_macro2::{Ident, Span, TokenStream};
 use quote::ToTokens;
 
 use crate::{
-  codegen::get_intermediate_ident, BindgenResult, Diagnostic, FnKind, FnSelf, NapiFn, TryToTokens,
+  codegen::{gen_tracing_debug, get_intermediate_ident},
+  BindgenResult, Diagnostic, FnKind, FnSelf, NapiFn, TryToTokens,
 };
 
 use self::args::ArgConversions;
@@ -11,23 +12,6 @@ mod args;
 mod receiver;
 mod register;
 mod ret;
-
-#[cfg(feature = "tracing")]
-fn gen_tracing_debug(js_name: &str, parent_js_name: Option<&String>) -> TokenStream {
-  let full_name = if let Some(parent) = parent_js_name {
-    format!("{}::{}", parent, js_name)
-  } else {
-    js_name.to_string()
-  };
-  quote! {
-    napi::bindgen_prelude::trace_napi_call(#full_name);
-  }
-}
-
-#[cfg(not(feature = "tracing"))]
-fn gen_tracing_debug(_js_name: &str, _parent_js_name: Option<&String>) -> TokenStream {
-  quote! {}
-}
 
 impl TryToTokens for NapiFn {
   fn try_to_tokens(&self, tokens: &mut TokenStream) -> BindgenResult<()> {
@@ -90,7 +74,7 @@ impl TryToTokens for NapiFn {
     } else {
       quote! {}
     };
-    let tracing_debug = gen_tracing_debug(&self.js_name, self.parent_js_name.as_ref());
+    let tracing_debug = gen_tracing_debug(self.parent_js_name.as_deref(), &self.js_name);
     // Declare the sync receiver lifetime anchor BEFORE argument conversions so that
     // arguments with `Drop` impls tied to `&'a self` / `&'a mut self` are declared
     // after the anchor and therefore dropped before it on normal exit, early `?`,
