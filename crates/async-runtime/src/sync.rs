@@ -35,11 +35,15 @@
 //! slices. `lock` only tries the lock first, before it reads the scope flag,
 //! which is the same first step `std::sync::Mutex::lock` takes.
 
+#[cfg(not(any(napi_runtime_os_threads, test)))]
+pub(crate) use std::sync::Condvar as UnboundedCondvar;
 #[cfg(not(any(napi_runtime_wasi_threads, test)))]
-pub(crate) use std::sync::{Condvar, Condvar as UnboundedCondvar, Mutex, MutexGuard};
+pub(crate) use std::sync::{Condvar, Mutex, MutexGuard};
 
+#[cfg(all(test, not(napi_runtime_os_threads)))]
+pub(crate) use bounded::UnboundedCondvar;
 #[cfg(any(napi_runtime_wasi_threads, test))]
-pub(crate) use bounded::{Condvar, Mutex, MutexGuard, UnboundedCondvar};
+pub(crate) use bounded::{Condvar, Mutex, MutexGuard};
 #[cfg(all(test, panic = "unwind"))]
 pub(crate) use bounded::{GaveUpAfterThreadCrash, watch_crash_flag_for_test};
 
@@ -72,10 +76,46 @@ impl Drop for BoundedWaits {
   }
 }
 
+/// Tests only: marks this thread as one that must never lock or wait, like a
+/// browser main thread, where `memory.atomic.wait` traps. A lock (even a
+/// `try_lock`), a condvar wait, a join or a parker sleep on such a thread
+/// panics, and so does starting a drainer through Rayon, whose sleep protocol
+/// locks.
+#[cfg(test)]
+pub(crate) mod must_not_wait {
+  use std::cell::Cell;
+
+  thread_local! {
+    static ON: Cell<bool> = const { Cell::new(false) };
+  }
+
+  // Only the MultiThread tests mark threads.
+  #[cfg_attr(not(napi_runtime_os_threads), allow(dead_code))]
+  pub(crate) struct Scope(bool);
+
+  #[cfg_attr(not(napi_runtime_os_threads), allow(dead_code))]
+  pub(crate) fn enter() -> Scope {
+    Scope(ON.replace(true))
+  }
+
+  impl Drop for Scope {
+    fn drop(&mut self) {
+      ON.set(self.0);
+    }
+  }
+
+  #[track_caller]
+  pub(crate) fn check(what: &str) {
+    assert!(!ON.get(), "{what} on a thread that must not lock or wait");
+  }
+}
+
 /// `handle.join()`. Inside [`BoundedWaits`] it first waits in slices for the
 /// thread to finish: a thread that trapped never does.
 #[cfg(napi_runtime_os_threads)]
 pub(crate) fn join<T>(handle: std::thread::JoinHandle<T>) -> std::thread::Result<T> {
+  #[cfg(test)]
+  must_not_wait::check("a thread join");
   #[cfg(any(napi_runtime_wasi_threads, test))]
   if bounded::in_scope() {
     while !handle.is_finished() {
@@ -91,9 +131,10 @@ mod bounded {
     cell::Cell,
     fmt,
     ops::{Deref, DerefMut},
-    sync::{LockResult, PoisonError, TryLockError, TryLockResult, WaitTimeoutResult},
-    time::Duration,
+    sync::{LockResult, PoisonError, TryLockError, TryLockResult},
   };
+  #[cfg(not(napi_runtime_os_threads))]
+  use std::{sync::WaitTimeoutResult, time::Duration};
 
   use super::WAIT_SLICE;
 
@@ -116,7 +157,10 @@ mod bounded {
   }
 
   impl<T: ?Sized> Mutex<T> {
+    #[track_caller]
     pub(crate) fn lock(&self) -> LockResult<MutexGuard<'_, T>> {
+      #[cfg(test)]
+      super::must_not_wait::check("a lock");
       match self.0.try_lock() {
         Ok(guard) => Ok(self.guard(guard)),
         Err(TryLockError::Poisoned(poisoned)) => Err(self.poisoned(poisoned)),
@@ -137,7 +181,10 @@ mod bounded {
       }
     }
 
+    #[track_caller]
     pub(crate) fn try_lock(&self) -> TryLockResult<MutexGuard<'_, T>> {
+      #[cfg(test)]
+      super::must_not_wait::check("a try_lock");
       match self.0.try_lock() {
         Ok(guard) => Ok(self.guard(guard)),
         Err(TryLockError::Poisoned(poisoned)) => {
@@ -246,11 +293,13 @@ mod bounded {
   }
 
   /// `std::sync::Condvar` for a [`Mutex`]'s guards, whose waits stay std's
-  /// own in a scope too: the driver parker's, as before this module had a
-  /// guard type of its own.
+  /// own in a scope too: the driver parker's on threadless builds (with
+  /// threads it parks the thread instead).
+  #[cfg(not(napi_runtime_os_threads))]
   #[derive(Debug, Default)]
   pub(crate) struct UnboundedCondvar(std::sync::Condvar);
 
+  #[cfg(not(napi_runtime_os_threads))]
   impl UnboundedCondvar {
     pub(crate) fn wait<'a, T>(&self, guard: MutexGuard<'a, T>) -> LockResult<MutexGuard<'a, T>> {
       let MutexGuard { mutex, guard } = guard;
