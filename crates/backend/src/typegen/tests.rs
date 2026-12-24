@@ -1,8 +1,12 @@
 use quote::ToTokens;
 
 use super::{
-  add_alias, escape_json, format_js_property_name, handle_generic_type, ty_to_ts_type, JSDoc,
-  ToTypeDef, TypeDef, TypeRefs, BUFFER_TYPE_IMPORT_MARKER_BASE, BUFFER_TYPE_IMPORT_SENTINEL,
+  add_alias, format_js_property_name,
+  ts_type::handle_generic_type,
+  ty_to_ts_type,
+  type_def::{escape_json, BUFFER_TYPE_IMPORT_MARKER_BASE, BUFFER_TYPE_IMPORT_SENTINEL},
+  type_refs::ALIAS,
+  JSDoc, ToTypeDef, TypeDef, TypeRefs,
 };
 
 #[test]
@@ -452,7 +456,7 @@ fn ts_overrides_do_not_record_the_inferred_type_refs() {
     vec!["Input".to_owned()]
   );
 
-  super::ALIAS.with(|aliases| {
+  ALIAS.with(|aliases| {
     let mut aliases = aliases.borrow_mut();
     aliases.remove("OvInput");
     aliases.remove("OvOther");
@@ -548,7 +552,7 @@ fn type_params_are_not_recorded_as_type_refs() {
     }
   );
 
-  super::ALIAS.with(|aliases| {
+  ALIAS.with(|aliases| {
     let mut aliases = aliases.borrow_mut();
     aliases.remove("TpSeen");
     aliases.remove("TpOther");
@@ -994,7 +998,7 @@ fn path_struct_def(kind: crate::NapiStructKind) -> String {
     }),
   };
   let def = napi.to_type_def().expect("type def").def;
-  super::ALIAS.with(|aliases| {
+  ALIAS.with(|aliases| {
     aliases.borrow_mut().remove("PathFields");
   });
   crate::typegen::r#struct::CLASS_STRUCTS.with(|classes| classes.borrow_mut().remove("PathFields"));
