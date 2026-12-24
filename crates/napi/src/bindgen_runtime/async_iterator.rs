@@ -2,9 +2,10 @@ use std::ffi::CStr;
 use std::future::Future;
 use std::ptr;
 
+use super::iterator::{create_generator_method, run_generator_callback, GeneratorCall};
 use crate::{
   bindgen_runtime::{FromNapiValue, Object, ToNapiValue, Unknown},
-  check_status, check_status_or_throw, sys, Env, JsError, Value,
+  check_status, check_status_or_throw, sys, Env, Value,
 };
 
 /// Hidden property name for storing the instance reference in async generators.
@@ -136,51 +137,33 @@ pub unsafe extern "C" fn symbol_async_generator<T: AsyncGenerator>(
     unsafe { sys::napi_create_object(env, &mut generator_object) },
     "Create Generator object failed"
   );
-  let mut next_function = ptr::null_mut();
-  check_status_or_throw!(
-    env,
-    unsafe {
-      sys::napi_create_function(
-        env,
-        c"next".as_ptr().cast(),
-        4,
-        Some(generator_next::<T>),
-        generator_ptr,
-        &mut next_function,
-      )
-    },
-    "Create next function failed"
-  );
-  let mut return_function = ptr::null_mut();
-  check_status_or_throw!(
-    env,
-    unsafe {
-      sys::napi_create_function(
-        env,
-        c"return".as_ptr().cast(),
-        6,
-        Some(generator_return::<T>),
-        generator_ptr,
-        &mut return_function,
-      )
-    },
-    "Create next function failed"
-  );
-  let mut throw_function = ptr::null_mut();
-  check_status_or_throw!(
-    env,
-    unsafe {
-      sys::napi_create_function(
-        env,
-        c"throw".as_ptr().cast(),
-        5,
-        Some(generator_throw::<T>),
-        generator_ptr,
-        &mut throw_function,
-      )
-    },
-    "Create next function failed"
-  );
+  let next_function = unsafe {
+    create_generator_method(
+      env,
+      c"next",
+      Some(generator_next::<T>),
+      generator_ptr,
+      "Create next function failed",
+    )
+  };
+  let return_function = unsafe {
+    create_generator_method(
+      env,
+      c"return",
+      Some(generator_return::<T>),
+      generator_ptr,
+      "Create next function failed",
+    )
+  };
+  let throw_function = unsafe {
+    create_generator_method(
+      env,
+      c"throw",
+      Some(generator_throw::<T>),
+      generator_ptr,
+      "Create next function failed",
+    )
+  };
 
   check_status_or_throw!(
     env,
@@ -289,52 +272,24 @@ pub unsafe extern "C" fn symbol_async_generator<T: AsyncGenerator>(
   generator_object
 }
 
-fn throw_generator_error(env: sys::napi_env, err: crate::Error) -> sys::napi_value {
-  unsafe {
-    let js_error: JsError = err.into();
-    js_error.throw_into(env);
-  }
-  ptr::null_mut()
-}
-
 extern "C" fn generator_next<T: AsyncGenerator>(
   env: sys::napi_env,
   info: sys::napi_callback_info,
 ) -> sys::napi_value {
-  let _napi_native_borrow_barrier = crate::bindgen_runtime::NativeBorrowBarrier::new();
-  match generator_next_fn::<T>(env, info) {
-    Ok(value) => value,
-    Err(e) => throw_generator_error(env, e),
-  }
+  run_generator_callback(env, info, generator_next_fn::<T>)
 }
 
 fn generator_next_fn<T: AsyncGenerator>(
   env: sys::napi_env,
   info: sys::napi_callback_info,
 ) -> crate::Result<sys::napi_value> {
-  let mut this = ptr::null_mut();
-  let mut argv: [sys::napi_value; 1] = [ptr::null_mut()];
-  let mut argc = 1;
-  let mut generator_ptr = ptr::null_mut();
-  check_status!(
-    unsafe {
-      sys::napi_get_cb_info(
-        env,
-        info,
-        &mut argc,
-        argv.as_mut_ptr(),
-        &mut this,
-        &mut generator_ptr,
-      )
-    },
-    "Get callback info from generator function failed"
-  )?;
+  let GeneratorCall {
+    arg, generator_ptr, ..
+  } = GeneratorCall::new(env, info)?;
 
-  let input = if argc == 0 {
-    None
-  } else {
-    Some(unsafe { T::Next::from_napi_value(env, argv[0]) }?)
-  };
+  let input = arg
+    .map(|arg| unsafe { T::Next::from_napi_value(env, arg) })
+    .transpose()?;
   let g = unsafe { Box::leak(Box::from_raw(generator_ptr as *mut T)) };
   let item = g.next(input);
 
@@ -359,40 +314,20 @@ extern "C" fn generator_return<T: AsyncGenerator>(
   env: sys::napi_env,
   info: sys::napi_callback_info,
 ) -> sys::napi_value {
-  let _napi_native_borrow_barrier = crate::bindgen_runtime::NativeBorrowBarrier::new();
-  match generator_return_fn::<T>(env, info) {
-    Ok(value) => value,
-    Err(e) => throw_generator_error(env, e),
-  }
+  run_generator_callback(env, info, generator_return_fn::<T>)
 }
 
 fn generator_return_fn<T: AsyncGenerator>(
   env: sys::napi_env,
   info: sys::napi_callback_info,
 ) -> crate::Result<sys::napi_value> {
-  let mut this = ptr::null_mut();
-  let mut argv: [sys::napi_value; 1] = [ptr::null_mut()];
-  let mut argc = 1;
-  let mut generator_ptr = ptr::null_mut();
-  check_status!(
-    unsafe {
-      sys::napi_get_cb_info(
-        env,
-        info,
-        &mut argc,
-        argv.as_mut_ptr(),
-        &mut this,
-        &mut generator_ptr,
-      )
-    },
-    "Get callback info from generator function failed"
-  )?;
+  let GeneratorCall {
+    arg, generator_ptr, ..
+  } = GeneratorCall::new(env, info)?;
 
-  let input = if argc == 0 {
-    None
-  } else {
-    Some(unsafe { T::Return::from_napi_value(env, argv[0]) }?)
-  };
+  let input = arg
+    .map(|arg| unsafe { T::Return::from_napi_value(env, arg) })
+    .transpose()?;
   let g = unsafe { Box::leak(Box::from_raw(generator_ptr as *mut T)) };
   let env = Env::from_raw(env);
   let promise = env.spawn_future_with_callback(g.complete(input), |env, value| {
@@ -414,58 +349,34 @@ extern "C" fn generator_throw<T: AsyncGenerator>(
   env: sys::napi_env,
   info: sys::napi_callback_info,
 ) -> sys::napi_value {
-  let _napi_native_borrow_barrier = crate::bindgen_runtime::NativeBorrowBarrier::new();
-  match generator_throw_fn::<T>(env, info) {
-    Ok(value) => value,
-    Err(e) => throw_generator_error(env, e),
-  }
+  run_generator_callback(env, info, generator_throw_fn::<T>)
 }
 
 fn generator_throw_fn<T: AsyncGenerator>(
   env: sys::napi_env,
   info: sys::napi_callback_info,
 ) -> crate::Result<sys::napi_value> {
-  let mut this = ptr::null_mut();
-  let mut argv: [sys::napi_value; 1] = [ptr::null_mut()];
-  let mut argc = 1;
-  let mut generator_ptr = ptr::null_mut();
-  check_status!(
-    unsafe {
-      sys::napi_get_cb_info(
-        env,
-        info,
-        &mut argc,
-        argv.as_mut_ptr(),
-        &mut this,
-        &mut generator_ptr,
-      )
-    },
-    "Get callback info from generator function failed"
-  )?;
+  let GeneratorCall {
+    arg, generator_ptr, ..
+  } = GeneratorCall::new(env, info)?;
 
-  let arg = if argc == 0 {
-    let mut undefined = ptr::null_mut();
-    check_status!(
-      unsafe { sys::napi_get_undefined(env, &mut undefined) },
-      "Get undefined failed"
-    )?;
-    Unknown(
-      Value {
-        env,
-        value: undefined,
-        value_type: crate::ValueType::Undefined,
-      },
-      std::marker::PhantomData,
-    )
-  } else {
-    Unknown(
-      Value {
-        env,
-        value: argv[0],
-        value_type: crate::ValueType::Unknown,
-      },
-      std::marker::PhantomData,
-    )
+  let arg = match arg {
+    Some(arg) => unsafe { Unknown::from_raw_unchecked(env, arg) },
+    None => {
+      let mut undefined = ptr::null_mut();
+      check_status!(
+        unsafe { sys::napi_get_undefined(env, &mut undefined) },
+        "Get undefined failed"
+      )?;
+      Unknown(
+        Value {
+          env,
+          value: undefined,
+          value_type: crate::ValueType::Undefined,
+        },
+        std::marker::PhantomData,
+      )
+    }
   };
   let g = unsafe { Box::leak(Box::from_raw(generator_ptr as *mut T)) };
   let caught = g.catch(Env(env), arg);
