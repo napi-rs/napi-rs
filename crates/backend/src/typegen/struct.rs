@@ -99,6 +99,22 @@ fn js_string_output(ty: &syn::Type) -> String {
   ty_to_ts_type(ty, false, true, false).0
 }
 
+/// The `TReturn` of a sync or async iterator.
+fn iterator_return_type(ty: &Option<syn::Type>) -> String {
+  let Some(ty) = ty else {
+    return "void".to_owned();
+  };
+  // `next()` and `return()` results share this slot and JavaScript reads
+  // them, so `PathBuf` and `OsString` stay strings.
+  let _path_form = super::PathJsFormGuard::set(super::PathJsForm::JsString);
+  let ty = ty_to_ts_type(ty, false, false, false).0;
+  if ty == "undefined" {
+    "void".to_owned()
+  } else {
+    ty
+  }
+}
+
 impl ToTypeDef for NapiImpl {
   fn to_type_def(&self) -> Option<TypeDef> {
     if let Some(output_type) = &self.task_output_type {
@@ -125,37 +141,20 @@ impl ToTypeDef for NapiImpl {
       });
     }
 
-    if let Some(output_type) = &self.iterator_yield_type {
+    let (kind, def) = if let Some(output_type) = &self.iterator_yield_type {
       let next_type = if let Some(ref ty) = self.iterator_next_type {
         ty_to_ts_type(ty, false, false, false).0
       } else {
         "void".to_owned()
       };
-      let return_type = if let Some(ref ty) = self.iterator_return_type {
-        // `next()` and `return()` results share this slot and JavaScript reads
-        // them, so `PathBuf` and `OsString` stay strings.
-        let _path_form = super::PathJsFormGuard::set(super::PathJsForm::JsString);
-        let ty = ty_to_ts_type(ty, false, false, false).0;
-        if ty == "undefined" {
-          "void".to_owned()
-        } else {
-          ty
-        }
-      } else {
-        "void".to_owned()
-      };
-      Some(TypeDef {
-        kind: "extends".to_owned(),
-        name: self.js_name.to_owned(),
-        original_name: None,
-        def: format!(
+      let return_type = iterator_return_type(&self.iterator_return_type);
+      (
+        "extends",
+        format!(
           "Iterator<{yield_type}, {return_type}, {next_type}>",
           yield_type = js_string_output(output_type),
         ),
-        js_mod: self.js_mod.to_owned(),
-        js_doc: JSDoc::new::<Vec<String>, String>(Vec::default()),
-        type_refs: Default::default(),
-      })
+      )
     } else if let Some(output_type) = &self.async_iterator_yield_type {
       let yield_type = js_string_output(output_type);
       let next_type = if let Some(ref ty) = self.async_iterator_next_type {
@@ -168,38 +167,20 @@ impl ToTypeDef for NapiImpl {
       } else {
         "undefined".to_owned()
       };
-      let return_type = if let Some(ref ty) = self.async_iterator_return_type {
-        // Read by JavaScript, like the sync iterator's return slot above.
-        let _path_form = super::PathJsFormGuard::set(super::PathJsForm::JsString);
-        let ty = ty_to_ts_type(ty, false, false, false).0;
-        if ty == "undefined" {
-          "void".to_owned()
-        } else {
-          ty
-        }
-      } else {
-        "void".to_owned()
-      };
+      let return_type = iterator_return_type(&self.async_iterator_return_type);
       // Use "impl" kind to add the [Symbol.asyncIterator]() method to the class
       // instead of "extends AsyncGenerator" which is not valid TypeScript
-      Some(TypeDef {
-        kind: "impl".to_owned(),
-        name: self.js_name.to_owned(),
-        original_name: None,
-        def: format!(
+      (
+        "impl",
+        format!(
           "[Symbol.asyncIterator](): AsyncGenerator<{}, {}, {}>",
           yield_type, return_type, next_type,
         ),
-        js_mod: self.js_mod.to_owned(),
-        js_doc: JSDoc::new::<Vec<String>, String>(Vec::default()),
-        type_refs: Default::default(),
-      })
+      )
     } else {
-      Some(TypeDef {
-        kind: "impl".to_owned(),
-        name: self.js_name.to_owned(),
-        original_name: None,
-        def: self
+      (
+        "impl",
+        self
           .items
           .iter()
           .filter_map(|f| {
@@ -216,11 +197,18 @@ impl ToTypeDef for NapiImpl {
           })
           .collect::<Vec<_>>()
           .join("\n"),
-        js_mod: self.js_mod.to_owned(),
-        js_doc: JSDoc::new::<Vec<String>, String>(Vec::default()),
-        type_refs: Default::default(),
-      })
-    }
+      )
+    };
+
+    Some(TypeDef {
+      kind: kind.to_owned(),
+      name: self.js_name.to_owned(),
+      original_name: None,
+      def,
+      js_mod: self.js_mod.to_owned(),
+      js_doc: JSDoc::default(),
+      type_refs: Default::default(),
+    })
   }
 }
 
