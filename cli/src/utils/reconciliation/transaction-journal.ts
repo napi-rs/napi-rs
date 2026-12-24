@@ -29,6 +29,21 @@ export const fileSystemTransactionStateVersion = 3
 const fileSystemTransactionStateMaximumSize = 16 * 1024 * 1024
 const fileSystemTransactionMaximumEntries = 100_000
 
+type FileSystemTransactionVersion =
+  | typeof legacyFileSystemTransactionStateVersion
+  | typeof previousFileSystemTransactionStateVersion
+  | typeof fileSystemTransactionStateVersion
+
+function isSupportedFileSystemTransactionVersion(
+  version: unknown,
+): version is FileSystemTransactionVersion {
+  return (
+    version === legacyFileSystemTransactionStateVersion ||
+    version === previousFileSystemTransactionStateVersion ||
+    version === fileSystemTransactionStateVersion
+  )
+}
+
 export interface FileSystemTransactionJournalParent {
   canonicalParent: string
   dev: string
@@ -51,19 +66,13 @@ export interface FileSystemTransactionJournal {
   entries: FileSystemTransactionJournalEntry[]
   phase: 'committed' | 'prepared' | 'preparing'
   token: string
-  version:
-    | typeof legacyFileSystemTransactionStateVersion
-    | typeof previousFileSystemTransactionStateVersion
-    | typeof fileSystemTransactionStateVersion
+  version: FileSystemTransactionVersion
 }
 
 export interface FileSystemTransactionJournalOwner {
   kind: typeof fileSystemTransactionKind
   token: string
-  version:
-    | typeof legacyFileSystemTransactionStateVersion
-    | typeof previousFileSystemTransactionStateVersion
-    | typeof fileSystemTransactionStateVersion
+  version: FileSystemTransactionVersion
 }
 
 export async function writeFileSystemTransactionJournal(
@@ -204,9 +213,7 @@ function normalizeFileSystemTransactionJournal(
   if (
     typeof journal !== 'object' ||
     journal === null ||
-    (version !== legacyFileSystemTransactionStateVersion &&
-      version !== previousFileSystemTransactionStateVersion &&
-      version !== fileSystemTransactionStateVersion) ||
+    !isSupportedFileSystemTransactionVersion(version) ||
     version !== owner.version ||
     (phase !== 'prepared' &&
       phase !== 'committed' &&
@@ -222,11 +229,10 @@ function normalizeFileSystemTransactionJournal(
       `Invalid filesystem transaction journal at ${fileSystemTransactionJournalPath(root)}`,
     )
   }
-  const normalizedVersion = version as FileSystemTransactionJournal['version']
   const normalizedPhase = phase as FileSystemTransactionJournal['phase']
   const usesIdentityArtifacts =
-    normalizedVersion === previousFileSystemTransactionStateVersion ||
-    normalizedVersion === fileSystemTransactionStateVersion
+    version === previousFileSystemTransactionStateVersion ||
+    version === fileSystemTransactionStateVersion
   const isPreparing = normalizedPhase === 'preparing'
   const paths = new Set<string>()
   const entries = (journal as { entries: unknown[] }).entries.map(
@@ -452,7 +458,7 @@ function normalizeFileSystemTransactionJournal(
     entries,
     phase: normalizedPhase,
     token: owner.token,
-    version: normalizedVersion,
+    version,
   }
 }
 
@@ -475,12 +481,9 @@ export async function readFileSystemTransactionOwnerAt(journalRoot: string) {
     typeof owner !== 'object' ||
     owner === null ||
     (owner as { kind?: unknown }).kind !== fileSystemTransactionKind ||
-    ((owner as { version?: unknown }).version !==
-      legacyFileSystemTransactionStateVersion &&
-      (owner as { version?: unknown }).version !==
-        previousFileSystemTransactionStateVersion &&
-      (owner as { version?: unknown }).version !==
-        fileSystemTransactionStateVersion) ||
+    !isSupportedFileSystemTransactionVersion(
+      (owner as { version?: unknown }).version,
+    ) ||
     !isReconciliationLockToken((owner as { token?: unknown }).token)
   ) {
     throw new Error(`Invalid filesystem transaction owner at ${path}`)

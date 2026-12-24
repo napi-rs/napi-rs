@@ -16,6 +16,19 @@ import {
   type TransactionParentIdentity,
 } from './transaction-paths.js'
 
+async function openExpectedFileSystemTransactionIdentity(
+  path: string,
+  expected: FileSystemTransactionJournalFileState,
+  mismatchMessage: string,
+) {
+  const identity = await openFileSystemTransactionIdentity(path)
+  if (!fileSystemTransactionFileStatesExactlyMatch(identity.state, expected)) {
+    await identity.handle.close()
+    throw fileSystemTransactionConflictError(path, mismatchMessage)
+  }
+  return identity
+}
+
 async function restoreUnexpectedFileSystemTransactionRetirement(
   retired: string,
   destination: string,
@@ -56,11 +69,11 @@ export async function retireExactFileSystemTransactionPath(
     )
   }
 
-  const identity = await openFileSystemTransactionIdentity(path)
-  if (!fileSystemTransactionFileStatesExactlyMatch(identity.state, expected)) {
-    await identity.handle.close()
-    throw fileSystemTransactionConflictError(path, stage)
-  }
+  const identity = await openExpectedFileSystemTransactionIdentity(
+    path,
+    expected,
+    stage,
+  )
   try {
     await assertParentUnchanged()
     await assertFileSystemTransactionPathMatches(path, expected, stage)
@@ -98,14 +111,61 @@ export async function retireExactFileSystemTransactionPath(
   }
 }
 
-async function publishPreparedFileSystemTransactionReplacement(
+async function linkFileSystemTransactionIdentity(
+  source: string,
   destination: string,
+  expected: FileSystemTransactionJournalFileState,
+  assertParentUnchanged: () => Promise<void>,
+  messages: {
+    sourceChanged: string
+    destinationOccupied: string
+    linkFailed: string
+    destinationMismatch: string
+  },
+) {
+  const identity = await openExpectedFileSystemTransactionIdentity(
+    source,
+    expected,
+    messages.sourceChanged,
+  )
+  try {
+    await assertParentUnchanged()
+    try {
+      // link() is the no-replace publication primitive available in Node.
+      await link(source, destination)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
+        throw fileSystemTransactionConflictError(
+          destination,
+          messages.destinationOccupied,
+          error,
+        )
+      }
+      throw fileSystemTransactionOperationError(messages.linkFailed, error)
+    }
+    await assertParentUnchanged()
+    await syncDirectory(dirname(destination))
+    await assertFileSystemTransactionPathMatches(
+      destination,
+      identity.state,
+      messages.destinationMismatch,
+    )
+  } finally {
+    await identity.handle.close()
+  }
+}
+
+export async function commitFileSystemTransactionReplacement(
+  root: string,
+  destination: string,
+  parentIdentities: Map<string, TransactionParentIdentity>,
   expectedDestination: FileSystemTransactionJournalFileState | undefined,
   prepared: string,
   expectedPrepared: FileSystemTransactionJournalFileState,
   retired: string,
-  assertParentUnchanged: () => Promise<void>,
 ) {
+  const assertParentUnchanged = () =>
+    assertTransactionParentUnchanged(root, destination, parentIdentities)
   if (expectedDestination !== undefined) {
     await retireExactFileSystemTransactionPath(
       destination,
@@ -123,67 +183,22 @@ async function publishPreparedFileSystemTransactionReplacement(
     )
   }
 
-  const identity = await openFileSystemTransactionIdentity(prepared)
-  if (
-    !fileSystemTransactionFileStatesExactlyMatch(
-      identity.state,
-      expectedPrepared,
-    )
-  ) {
-    await identity.handle.close()
-    throw fileSystemTransactionConflictError(
-      prepared,
-      'the transaction-owned prepared replacement changed before publication',
-    )
-  }
-  try {
-    await assertParentUnchanged()
-    try {
-      // link() is the no-replace publication primitive available in Node. The
-      // prepared pathname remains as an identity anchor until the transaction
-      // has committed or rolled back, preventing inode-number ABA.
-      await link(prepared, destination)
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
-        throw fileSystemTransactionConflictError(
-          destination,
-          'a successor appeared before transaction publication',
-          error,
-        )
-      }
-      throw fileSystemTransactionOperationError(
-        `Failed to publish transaction replacement at ${destination}`,
-        error,
-      )
-    }
-    await assertParentUnchanged()
-    await syncDirectory(dirname(destination))
-    await assertFileSystemTransactionPathMatches(
-      destination,
-      identity.state,
-      'the published destination does not contain the transaction output',
-    )
-  } finally {
-    await identity.handle.close()
-  }
-}
-
-export async function commitFileSystemTransactionReplacement(
-  root: string,
-  destination: string,
-  parentIdentities: Map<string, TransactionParentIdentity>,
-  expectedDestination: FileSystemTransactionJournalFileState | undefined,
-  prepared: string,
-  expectedPrepared: FileSystemTransactionJournalFileState,
-  retired: string,
-) {
-  await publishPreparedFileSystemTransactionReplacement(
-    destination,
-    expectedDestination,
+  // The prepared pathname remains as an identity anchor until the transaction
+  // has committed or rolled back, preventing inode-number ABA.
+  await linkFileSystemTransactionIdentity(
     prepared,
+    destination,
     expectedPrepared,
-    retired,
-    () => assertTransactionParentUnchanged(root, destination, parentIdentities),
+    assertParentUnchanged,
+    {
+      sourceChanged:
+        'the transaction-owned prepared replacement changed before publication',
+      destinationOccupied:
+        'a successor appeared before transaction publication',
+      linkFailed: `Failed to publish transaction replacement at ${destination}`,
+      destinationMismatch:
+        'the published destination does not contain the transaction output',
+    },
   )
 }
 
@@ -210,39 +225,19 @@ export async function publishFileSystemTransactionIdentityAnchor(
   expected: FileSystemTransactionJournalFileState,
   assertParentUnchanged: () => Promise<void>,
 ) {
-  const identity = await openFileSystemTransactionIdentity(source)
-  if (!fileSystemTransactionFileStatesExactlyMatch(identity.state, expected)) {
-    await identity.handle.close()
-    throw fileSystemTransactionConflictError(
-      source,
-      'the transaction identity anchor changed before restoration',
-    )
-  }
-  try {
-    await assertParentUnchanged()
-    try {
-      await link(source, destination)
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
-        throw fileSystemTransactionConflictError(
-          destination,
-          'a successor appeared before transaction restoration',
-          error,
-        )
-      }
-      throw fileSystemTransactionOperationError(
-        `Failed to restore transaction identity anchor at ${destination}`,
-        error,
-      )
-    }
-    await assertParentUnchanged()
-    await syncDirectory(dirname(destination))
-    await assertFileSystemTransactionPathMatches(
-      destination,
-      identity.state,
-      'the restored destination does not contain the original transaction entry',
-    )
-  } finally {
-    await identity.handle.close()
-  }
+  await linkFileSystemTransactionIdentity(
+    source,
+    destination,
+    expected,
+    assertParentUnchanged,
+    {
+      sourceChanged:
+        'the transaction identity anchor changed before restoration',
+      destinationOccupied:
+        'a successor appeared before transaction restoration',
+      linkFailed: `Failed to restore transaction identity anchor at ${destination}`,
+      destinationMismatch:
+        'the restored destination does not contain the original transaction entry',
+    },
+  )
 }
