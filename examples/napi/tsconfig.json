@@ -11,11 +11,5 @@
     "lib": ["DOM.Iterable", "ESNext"],
     "importHelpers": false
   },
-  "exclude": [
-    "dist",
-    "electron.js",
-    "electron-renderer",
-    "index.js",
-    "index.wasi.mjs"
-  ]
+  "exclude": ["dist", "electron-renderer"]
 }
