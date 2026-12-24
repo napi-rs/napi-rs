@@ -255,13 +255,7 @@ pub(super) fn typed_array_view<T>(
       format!("Expected $name, got {typed_array_type}"),
     ));
   }
-  // From the docs of `napi_get_typedarray_info`:
-  // > [out] data: The underlying data buffer of the node::Buffer. If length is 0, this may be
-  // > NULL or any other pointer value.
-  //
-  // In order to guarantee that `slice::from_raw_parts` is sound, the pointer must be non-null, so
-  // let's make sure it always is, even in the case of `napi_get_typedarray_info` returning a null
-  // ptr. A non-empty view with a null pointer is an error, see `view_data_ptr`.
+  // `slice::from_raw_parts` needs a non-null pointer, also for an empty view.
   Ok((view_data_ptr(data, length, kind)?, length))
 }
 

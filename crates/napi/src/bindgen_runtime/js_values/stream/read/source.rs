@@ -176,7 +176,6 @@ fn construct_stream<S>(
   )?;
   underlying_source.set_named_property("cancel", cancel_fn)?;
 
-  // Register a finalizer to free the Arc when underlying_source is GC'd
   register_state_finalizer::<S>(env.raw(), underlying_source.0.value, state_ptr)?;
 
   if is_bytes {
@@ -198,15 +197,11 @@ fn construct_stream<S>(
   Ok(stream)
 }
 
-/// Shared state for ReadableStream that coordinates between pull and cancel callbacks.
-/// Uses Arc to share ownership between callbacks, Mutex to protect the stream,
-/// and AtomicBool for lock-free cancellation checks.
+/// State shared by the `pull` and `cancel` callbacks of one underlying source.
 ///
-/// Memory management: The Arc is freed by a finalizer when the underlying_source
-/// object is garbage collected. Callbacks only "borrow" the Arc using the
-/// increment+from_raw pattern, never freeing it directly. This prevents
-/// use-after-free if cancel_callback is invoked after pull_callback has
-/// already closed the stream.
+/// Only the finalizer of the underlying source object frees it. The callbacks borrow it
+/// (`borrow_state`) and never free it, because JavaScript can call `cancel` after `pull` has
+/// closed the stream.
 struct StreamState<S> {
   stream: Mutex<Option<Pin<Box<S>>>>,
   cancelled: AtomicBool,
@@ -221,9 +216,7 @@ impl<S> StreamState<S> {
   }
 }
 
-/// Finalizer that frees the Arc<StreamState> when the underlying_source
-/// object is garbage collected. This is the only place where the Arc is freed,
-/// ensuring that callbacks can safely borrow without risk of use-after-free.
+/// Frees the `StreamState` when the underlying source object is garbage collected.
 extern "C" fn finalize_state<S>(
   _env: sys::napi_env,
   finalize_data: *mut c_void,
@@ -235,8 +228,6 @@ extern "C" fn finalize_state<S>(
   }
 }
 
-/// Registers a finalizer on the underlying_source object that will free the Arc<StreamState>
-/// when the object is garbage collected.
 fn register_state_finalizer<S>(
   env: sys::napi_env,
   underlying_source: sys::napi_value,
@@ -257,9 +248,7 @@ fn register_state_finalizer<S>(
   )
 }
 
-/// Borrows the Arc behind a callback's `data` using the increment+from_raw pattern.
-/// The finalizer registered on underlying_source will free the Arc when GC'd.
-/// This prevents use-after-free if cancel is called after stream has closed.
+/// Clones the `Arc` behind a callback's `data` and leaves the finalizer's own count alone.
 ///
 /// # Safety
 ///
@@ -393,7 +382,6 @@ fn pull_callback_impl<
       }
     },
     move |env, val| {
-      // Use inner closure to ensure FunctionRef cleanup on all paths (including errors)
       let result = {
         // Re-check cancelled flag after async work completes to prevent
         // enqueueing if cancel was called while waiting for the next item
@@ -405,15 +393,14 @@ fn pull_callback_impl<
         } else {
           let close_fn = controller.close.borrow_back(env)?;
           close_fn.call(())?;
-          // Stream ended - take the inner stream to free resources early
-          // (the Arc itself is freed by the finalizer when underlying_source is GC'd)
+          // Drop the ended stream now. The state itself lives until the source object is collected.
           if let Ok(mut guard) = state.stream.try_lock() {
             let _ = guard.take();
           }
         }
         Ok::<(), Error>(())
       };
-      // Always clean up FunctionRefs regardless of success/failure
+      // On an early `?` above, the closure drops its captures instead.
       drop(controller.enqueue);
       drop(controller.close);
       result
@@ -472,7 +459,6 @@ fn pull_callback_impl_bytes<
       }
     },
     move |env, val| {
-      // Use inner closure to ensure FunctionRef cleanup on all paths (including errors)
       let result = {
         // Re-check cancelled flag after async work completes to prevent
         // enqueueing if cancel was called while waiting for the next item
@@ -484,15 +470,14 @@ fn pull_callback_impl_bytes<
         } else {
           let close_fn = controller.close.borrow_back(env)?;
           close_fn.call(())?;
-          // Stream ended - take the inner stream to free resources early
-          // (the Arc itself is freed by the finalizer when underlying_source is GC'd)
+          // Drop the ended stream now. The state itself lives until the source object is collected.
           if let Ok(mut guard) = state.stream.try_lock() {
             let _ = guard.take();
           }
         }
         Ok::<(), Error>(())
       };
-      // Always clean up FunctionRefs regardless of success/failure
+      // On an early `?` above, the closure drops its captures instead.
       drop(controller.enqueue);
       drop(controller.close);
       result

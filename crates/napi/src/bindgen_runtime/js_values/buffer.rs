@@ -42,31 +42,18 @@ pub struct BufferSlice<'env> {
 /// `napi_create_external_buffer` wrapper for the three `Buffer` creation paths
 /// below.
 ///
-/// emnapi implements `napi_create_external_buffer` as a *view* over wasm linear
-/// memory (`emnapi_create_memory_view`), unlike `napi_create_external_arraybuffer`
-/// which copies into a JS-owned `ArrayBuffer`. On a non-shared wasm memory every
-/// `memory.grow` detaches the previous `ArrayBuffer`, so a `Buffer` that JS is
-/// still holding silently turns into a zero-length view (`toString()` becomes
-/// `""`). Whether a grow lands between the call that returned the `Buffer` and
-/// the read is a layout lottery (data-segment size modulo 64 KiB), which is how
-/// a dependency bump flipped `examples/napi` `getBuffer()` red on
-/// wasm32-wasip1. A *shared* wasm memory grows in place and its already
-/// handed-out views stay valid, so those targets keep the zero-copy path.
-/// Only where the memory is not shared do we report
-/// `napi_no_external_buffers_allowed`, so every caller takes its existing
-/// `napi_create_buffer_copy` fallback (the same path Electron uses), which
-/// yields a JS-owned, growth-immune `Buffer`.
+/// Under emnapi such a `Buffer` is a view over the wasm memory (an external
+/// `ArrayBuffer` is a copy). If the memory is not shared, any later `memory.grow`
+/// detaches the view, and the `Buffer` JS still holds silently becomes empty. There
+/// this function reports `napi_no_external_buffers_allowed`, and every caller takes
+/// the `napi_create_buffer_copy` fallback that Electron needs too. A shared memory
+/// grows in place, so it keeps the zero-copy path, and with it the `BufferSlice`
+/// writes that reach JS: emnapi mirrors a copied `Buffer` from JS into wasm, not back.
 ///
-/// "Shared memory" here is `target_feature = "atomics"` -- which covers
-/// wasm32-unknown-unknown built with the atomics RUSTFLAGS -- OR
-/// `napi_wasi_threads`, emitted by this crate's build.rs for the exact cargo
-/// TARGET `wasm32-wasip1-threads`. The second half is load-bearing: rustc
-/// prints an *identical* cfg set for wasm32-wasip1 and wasm32-wasip1-threads,
-/// `atomics` among neither, so gating on `not(target_feature = "atomics")`
-/// alone silently put the threaded lane on the copy path too -- an extra copy
-/// per `Buffer`, and a `BufferSlice` whose `DerefMut` writes stopped reaching
-/// JS because emnapi mirrors a `napi_create_buffer_copy` result into wasm
-/// one-way (JS to wasm) instead of storing it in linear memory.
+/// The memory is shared with `target_feature = "atomics"` (wasm32-unknown-unknown
+/// built with it) and with `napi_wasi_threads`, which build.rs sets for
+/// `wasm32-wasip1-threads`. That target needs a cfg of its own: rustc reports the same
+/// cfg set for it as for `wasm32-wasip1`, without `atomics`.
 #[inline]
 unsafe fn create_external_buffer(
   env: sys::napi_env,
@@ -365,13 +352,7 @@ impl FromNapiValue for BufferSlice<'_> {
       unsafe { sys::napi_get_buffer_info(env, napi_val, &mut buf, &mut len) },
       "Failed to get Buffer pointer and length"
     )?;
-    // From the docs of `napi_get_buffer_info`:
-    // > [out] data: The underlying data buffer of the node::Buffer. If length is 0, this may be
-    // > NULL or any other pointer value.
-    //
-    // In order to guarantee that `slice::from_raw_parts` is sound, the pointer must be non-null, so
-    // let's make sure it always is, even in the case of `napi_get_buffer_info` returning a null
-    // ptr. A non-empty Buffer with a null pointer is an error, see `view_data_ptr`.
+    // `slice::from_raw_parts` needs a non-null pointer, also for an empty Buffer.
     let data = view_data_ptr::<u8>(buf, len, "Buffer")?;
     #[cfg(not(target_family = "wasm"))]
     return Ok(unsafe { Self::from_raw(env, napi_val, data.as_ptr(), len) });
@@ -475,10 +456,9 @@ pub struct Buffer {
 /// Unrefs and deletes `ref_`, which a dropped `Buffer` or typed array held. Must run on the
 /// JS thread of `env`.
 ///
-/// A value with a `CustomGcHandle` gets here through `CustomGcHandle::release_ref`. Under napi4
-/// the other way in (handle == None) is practically unreachable for a ref-carrying value: since
-/// #3357 `create_custom_gc` installs the per-env handle BEFORE any module-init callback runs, so
-/// any value captured via FromNapiValue on a registered JS thread records a real handle, not None.
+/// Under napi4 the callers get here through `CustomGcHandle::release_ref`. Their other path, for
+/// a value without a handle, is practically unreachable then: `create_custom_gc` installs the
+/// env's handle before any module-init callback runs (#3357).
 #[inline]
 pub(super) fn delete_held_ref(env: sys::napi_env, ref_: sys::napi_ref, kind: &str) {
   let mut ref_count = 0;
@@ -504,10 +484,6 @@ impl Drop for Buffer {
       if ref_.is_null() {
         return;
       }
-      // Buffer is sent to the other thread which is not the JavaScript thread
-      // This only happens with `napi4` feature enabled
-      // We send back the Buffer reference value into the `CustomGC` ThreadsafeFunction callback
-      // and destroy the reference in the thread where registered the `napi_register_module_v1`
       #[cfg(all(feature = "napi4", not(feature = "noop")))]
       {
         if let Some(handle) = self.custom_gc_handle.as_ref() {
@@ -627,13 +603,7 @@ impl FromNapiValue for Buffer {
       "Failed to get Buffer pointer and length"
     )?;
 
-    // From the docs of `napi_get_buffer_info`:
-    // > [out] data: The underlying data buffer of the node::Buffer. If length is 0, this may be
-    // > NULL or any other pointer value.
-    //
-    // In order to guarantee that `slice::from_raw_parts` is sound, the pointer must be non-null, so
-    // let's make sure it always is, even in the case of `napi_get_buffer_info` returning a null
-    // ptr. A non-empty Buffer with a null pointer is an error, see `view_data_ptr`.
+    // `slice::from_raw_parts` needs a non-null pointer, also for an empty Buffer.
     let inner = match view_data_ptr(buf, len, "Buffer") {
       Ok(inner) => inner,
       Err(err) => {
