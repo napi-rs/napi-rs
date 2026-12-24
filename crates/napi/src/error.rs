@@ -132,18 +132,9 @@ impl From<Unknown<'_>> for Error {
       .and_then(|a| a.into_utf8().and_then(|a| a.into_owned()));
     let maybe_cause = extract_error_cause(value).unwrap_or(None);
 
-    if let Ok(error_message) = maybe_error_message {
-      return Self {
-        status: Status::GenericFailure,
-        reason: error_message,
-        cause: maybe_cause,
-        maybe_ref: Some(std::sync::Arc::new(ErrorRef::new(result, maybe_env))),
-      };
-    }
-
     Self {
       status: Status::GenericFailure,
-      reason: "".to_string(),
+      reason: maybe_error_message.unwrap_or_default(),
       cause: maybe_cause,
       maybe_ref: Some(std::sync::Arc::new(ErrorRef::new(result, maybe_env))),
     }
@@ -153,45 +144,26 @@ impl From<Unknown<'_>> for Error {
 #[cfg(target_family = "wasm")]
 impl From<Unknown<'_>> for Error {
   fn from(value: Unknown) -> Self {
-    let value_type = value.get_type();
-
-    let maybe_error_message;
-
-    if let Ok(vt) = value_type {
-      if vt == ValueType::Object {
-        maybe_error_message = value
-          .coerce_to_object()
-          .and_then(|obj| obj.get_named_property::<Unknown>("message"))
-          .and_then(|message| {
-            message
-              .coerce_to_string()
-              .and_then(|message| message.into_utf8().and_then(|message| message.into_owned()))
-          });
-      } else {
-        maybe_error_message = value
-          .coerce_to_string()
-          .and_then(|a| a.into_utf8().and_then(|a| a.into_owned()));
-      }
+    let maybe_error_message = if matches!(value.get_type(), Ok(ValueType::Object)) {
+      value
+        .coerce_to_object()
+        .and_then(|obj| obj.get_named_property::<Unknown>("message"))
+        .and_then(|message| {
+          message
+            .coerce_to_string()
+            .and_then(|message| message.into_utf8().and_then(|message| message.into_owned()))
+        })
     } else {
-      maybe_error_message = value
+      value
         .coerce_to_string()
-        .and_then(|a| a.into_utf8().and_then(|a| a.into_owned()));
+        .and_then(|a| a.into_utf8().and_then(|a| a.into_owned()))
     };
 
     let maybe_cause = extract_error_cause(value).unwrap_or(None);
 
-    if let Ok(error_message) = maybe_error_message {
-      return Self {
-        status: Status::GenericFailure,
-        reason: error_message,
-        cause: maybe_cause,
-        maybe_ref: None,
-      };
-    }
-
     Self {
       status: Status::GenericFailure,
-      reason: "".to_string(),
+      reason: maybe_error_message.unwrap_or_default(),
       cause: maybe_cause,
       maybe_ref: None,
     }

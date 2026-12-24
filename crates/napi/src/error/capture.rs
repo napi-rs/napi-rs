@@ -41,28 +41,32 @@ pub(super) fn error_without_coercion(value: Unknown<'_>, cause_budget: usize) ->
 /// records that reads have to unwrap it.
 fn retain_value_without_coercion(value: Unknown<'_>) -> Option<std::sync::Arc<ErrorRef>> {
   let env = value.0.env;
-  let mut holder = ptr::null_mut();
-  if unsafe { sys::napi_create_object(env, &mut holder) } != sys::Status::napi_ok {
-    clear_pending_exception(env);
-    return None;
-  }
-  let properties = [data_property(
-    ERROR_VALUE_KEY,
-    value.0.value,
-    sys::PropertyAttributes::default,
-  )];
-  let status =
-    unsafe { sys::napi_define_properties(env, holder, properties.len(), properties.as_ptr()) };
-  if status != sys::Status::napi_ok {
-    clear_pending_exception(env);
-    return None;
-  }
-  let mut reference = ptr::null_mut();
-  if unsafe { sys::napi_create_reference(env, holder, 1, &mut reference) } != sys::Status::napi_ok {
-    clear_pending_exception(env);
-    return None;
-  }
+  let reference = holder_reference(
+    env,
+    &[data_property(
+      ERROR_VALUE_KEY,
+      value.0.value,
+      sys::PropertyAttributes::default,
+    )],
+  )?;
   Some(std::sync::Arc::new(ErrorRef::new_indirect(reference, env)))
+}
+
+/// A strong reference to a new object with `properties`.
+fn holder_reference(
+  env: sys::napi_env,
+  properties: &[sys::napi_property_descriptor],
+) -> Option<sys::napi_ref> {
+  let mut holder = ptr::null_mut();
+  ok_or_clear(env, unsafe { sys::napi_create_object(env, &mut holder) })?;
+  ok_or_clear(env, unsafe {
+    sys::napi_define_properties(env, holder, properties.len(), properties.as_ptr())
+  })?;
+  let mut reference = ptr::null_mut();
+  ok_or_clear(env, unsafe {
+    sys::napi_create_reference(env, holder, 1, &mut reference)
+  })?;
+  Some(reference)
 }
 
 /// Best-effort [`Error::reason`] for [`Error::from_unknown_without_coercion`],
@@ -118,11 +122,8 @@ fn cause_without_coercion(value: Unknown<'_>, budget: usize) -> Option<Box<Error
 fn is_error_without_coercion(value: Unknown<'_>) -> bool {
   let env = value.0.env;
   let mut is_error = false;
-  if unsafe { sys::napi_is_error(env, value.0.value, &mut is_error) } != sys::Status::napi_ok {
-    clear_pending_exception(env);
-    return false;
-  }
-  is_error
+  let status = unsafe { sys::napi_is_error(env, value.0.value, &mut is_error) };
+  ok_or_clear(env, status).is_some() && is_error
 }
 
 /// `napi_typeof`, reporting a failure as `None` instead of a status.
@@ -131,11 +132,68 @@ fn type_without_coercion(
   value: sys::napi_value,
 ) -> Option<sys::napi_valuetype> {
   let mut value_type = -1;
-  if unsafe { sys::napi_typeof(env, value, &mut value_type) } != sys::Status::napi_ok {
-    clear_pending_exception(env);
-    return None;
-  }
+  ok_or_clear(env, unsafe {
+    sys::napi_typeof(env, value, &mut value_type)
+  })?;
   Some(value_type)
+}
+
+/// `key` as a JavaScript string.
+fn create_string(env: sys::napi_env, key: &CStr) -> Option<sys::napi_value> {
+  let bytes = key.to_bytes();
+  let mut value = ptr::null_mut();
+  ok_or_clear(env, unsafe {
+    sys::napi_create_string_utf8(env, bytes.as_ptr().cast(), bytes.len() as isize, &mut value)
+  })?;
+  Some(value)
+}
+
+/// `object[key]` through `napi_get_named_property`, which is a `[[Get]]`.
+fn get_named_property(
+  env: sys::napi_env,
+  object: sys::napi_value,
+  key: &CStr,
+) -> Option<sys::napi_value> {
+  let mut value = ptr::null_mut();
+  ok_or_clear(env, unsafe {
+    sys::napi_get_named_property(env, object, key.as_ptr(), &mut value)
+  })?;
+  Some(value)
+}
+
+fn has_own_property(
+  env: sys::napi_env,
+  object: sys::napi_value,
+  key: sys::napi_value,
+) -> Option<bool> {
+  let mut result = false;
+  ok_or_clear(env, unsafe {
+    sys::napi_has_own_property(env, object, key, &mut result)
+  })?;
+  Some(result)
+}
+
+/// `get_own_property_descriptor.call(reflect, object, key)`.
+fn call_get_own_property_descriptor(
+  env: sys::napi_env,
+  reflect: sys::napi_value,
+  get_own_property_descriptor: sys::napi_value,
+  object: sys::napi_value,
+  key: sys::napi_value,
+) -> Option<sys::napi_value> {
+  let args = [object, key];
+  let mut descriptor = ptr::null_mut();
+  ok_or_clear(env, unsafe {
+    sys::napi_call_function(
+      env,
+      reflect,
+      get_own_property_descriptor,
+      args.len(),
+      args.as_ptr(),
+      &mut descriptor,
+    )
+  })?;
+  Some(descriptor)
 }
 
 #[cfg(not(feature = "noop"))]
@@ -204,33 +262,16 @@ unsafe extern "C" fn probe_accessor_getter(
 /// candidate is hostile enough to return a proxy — acceptable here: the probe
 /// runs at registration, the same defined moment as the `[[Get]]` of `Reflect`
 /// itself, never mid-capture, and any misbehavior (a throw, a wrong shape)
-/// fails the probe.
+/// fails the probe, which then returns `None`.
 #[cfg(not(feature = "noop"))]
 fn probe_get_own_property_descriptor(
   env: sys::napi_env,
   reflect: sys::napi_value,
   get_own_property_descriptor: sys::napi_value,
-) -> bool {
-  let create_string = |key: &CStr| -> Option<sys::napi_value> {
-    let bytes = key.to_bytes();
-    let mut value = ptr::null_mut();
-    if unsafe {
-      sys::napi_create_string_utf8(env, bytes.as_ptr().cast(), bytes.len() as isize, &mut value)
-    } != sys::Status::napi_ok
-    {
-      clear_pending_exception(env);
-      return None;
-    }
-    Some(value)
-  };
-  let Some(sentinel) = create_string(c"napi-rs reflect probe") else {
-    return false;
-  };
+) -> Option<()> {
+  let sentinel = create_string(env, c"napi-rs reflect probe")?;
   let mut probe = ptr::null_mut();
-  if unsafe { sys::napi_create_object(env, &mut probe) } != sys::Status::napi_ok {
-    clear_pending_exception(env);
-    return false;
-  }
+  ok_or_clear(env, unsafe { sys::napi_create_object(env, &mut probe) })?;
   let properties = [
     data_property(c"data", sentinel, sys::PropertyAttributes::default),
     sys::napi_property_descriptor {
@@ -244,98 +285,51 @@ fn probe_get_own_property_descriptor(
       data: ptr::null_mut(),
     },
   ];
-  if unsafe { sys::napi_define_properties(env, probe, properties.len(), properties.as_ptr()) }
-    != sys::Status::napi_ok
-  {
-    clear_pending_exception(env);
-    return false;
-  }
-  let call_candidate = |key: &CStr| -> Option<sys::napi_value> {
-    let key_value = create_string(key)?;
-    let args = [probe, key_value];
-    let mut descriptor = ptr::null_mut();
-    if unsafe {
-      sys::napi_call_function(
-        env,
-        reflect,
-        get_own_property_descriptor,
-        args.len(),
-        args.as_ptr(),
-        &mut descriptor,
-      )
-    } != sys::Status::napi_ok
-    {
-      clear_pending_exception(env);
-      return None;
-    }
-    Some(descriptor)
+  ok_or_clear(env, unsafe {
+    sys::napi_define_properties(env, probe, properties.len(), properties.as_ptr())
+  })?;
+  let call_candidate = |key: &CStr| {
+    let key = create_string(env, key)?;
+    call_get_own_property_descriptor(env, reflect, get_own_property_descriptor, probe, key)
   };
-  let has_own = |object: sys::napi_value, key: &CStr| -> Option<bool> {
-    let key_value = create_string(key)?;
-    let mut result = false;
-    if unsafe { sys::napi_has_own_property(env, object, key_value, &mut result) }
-      != sys::Status::napi_ok
-    {
-      clear_pending_exception(env);
-      return None;
-    }
-    Some(result)
-  };
+  let has_own =
+    |object: sys::napi_value, key: &CStr| has_own_property(env, object, create_string(env, key)?);
   let hits_before = PROBE_ACCESSOR_HITS.with(|hits| hits.get());
 
   // A data property must come back as a descriptor whose own `value` is the
   // sentinel, verbatim.
-  let Some(descriptor) = call_candidate(c"data") else {
-    return false;
-  };
-  if type_without_coercion(env, descriptor) != Some(sys::ValueType::napi_object) {
-    return false;
-  }
-  if has_own(descriptor, c"value") != Some(true) {
-    return false;
-  }
-  let mut reported = ptr::null_mut();
-  if unsafe { sys::napi_get_named_property(env, descriptor, c"value".as_ptr(), &mut reported) }
-    != sys::Status::napi_ok
+  let descriptor = call_candidate(c"data")?;
+  if type_without_coercion(env, descriptor)? != sys::ValueType::napi_object
+    || !has_own(descriptor, c"value")?
   {
-    clear_pending_exception(env);
-    return false;
+    return None;
   }
+  let reported = get_named_property(env, descriptor, c"value")?;
   let mut is_sentinel = false;
-  if unsafe { sys::napi_strict_equals(env, reported, sentinel, &mut is_sentinel) }
-    != sys::Status::napi_ok
-  {
-    clear_pending_exception(env);
-    return false;
-  }
+  ok_or_clear(env, unsafe {
+    sys::napi_strict_equals(env, reported, sentinel, &mut is_sentinel)
+  })?;
   if !is_sentinel {
-    return false;
+    return None;
   }
 
   // An accessor property must be *described*, never *read*: an own `get`, no
   // own `value`, and the native getter untouched.
-  let Some(descriptor) = call_candidate(c"accessor") else {
-    return false;
-  };
-  if type_without_coercion(env, descriptor) != Some(sys::ValueType::napi_object) {
-    return false;
-  }
-  if has_own(descriptor, c"value") != Some(false) {
-    return false;
-  }
-  if has_own(descriptor, c"get") != Some(true) {
-    return false;
+  let descriptor = call_candidate(c"accessor")?;
+  if type_without_coercion(env, descriptor)? != sys::ValueType::napi_object
+    || has_own(descriptor, c"value")?
+    || !has_own(descriptor, c"get")?
+  {
+    return None;
   }
 
   // A missing property must yield `undefined`, not a fabricated descriptor.
-  let Some(descriptor) = call_candidate(c"missing") else {
-    return false;
-  };
-  if type_without_coercion(env, descriptor) != Some(sys::ValueType::napi_undefined) {
-    return false;
+  let descriptor = call_candidate(c"missing")?;
+  if type_without_coercion(env, descriptor)? != sys::ValueType::napi_undefined {
+    return None;
   }
 
-  PROBE_ACCESSOR_HITS.with(|hits| hits.get()) == hits_before
+  (PROBE_ACCESSOR_HITS.with(|hits| hits.get()) == hits_before).then_some(())
 }
 
 /// Resolves and caches the env's `Reflect` / `Reflect.getOwnPropertyDescriptor`
@@ -380,78 +374,49 @@ pub(crate) fn cache_reflect_intrinsics_for_env(
   env: sys::napi_env,
   registration: crate::bindgen_runtime::env_registration::RegistrationId,
 ) {
-  let mut global = ptr::null_mut();
-  if unsafe { sys::napi_get_global(env, &mut global) } != sys::Status::napi_ok {
-    clear_pending_exception(env);
+  let Some(reference) = resolve_reflect_intrinsics(env) else {
     return;
-  }
-  let mut reflect = ptr::null_mut();
-  if unsafe { sys::napi_get_named_property(env, global, c"Reflect".as_ptr(), &mut reflect) }
-    != sys::Status::napi_ok
-  {
-    clear_pending_exception(env);
-    return;
-  }
-  if type_without_coercion(env, reflect) != Some(sys::ValueType::napi_object) {
-    return;
-  }
-  let mut get_own_property_descriptor = ptr::null_mut();
-  if unsafe {
-    sys::napi_get_named_property(
-      env,
-      reflect,
-      c"getOwnPropertyDescriptor".as_ptr(),
-      &mut get_own_property_descriptor,
-    )
-  } != sys::Status::napi_ok
-  {
-    clear_pending_exception(env);
-    return;
-  }
-  if type_without_coercion(env, get_own_property_descriptor) != Some(sys::ValueType::napi_function)
-  {
-    return;
-  }
-  // Registration-time sanity probe: only a candidate that behaves like the
-  // intrinsic on an object of known, non-interposable shape is cached. A
-  // failing candidate is dropped here — this env then has no cache, so its
-  // captures degrade to an empty reason/cause — rather than being invoked
-  // during every capture.
-  if !probe_get_own_property_descriptor(env, reflect, get_own_property_descriptor) {
-    return;
-  }
-  // Pin both behind one reference: a holder object whose own data properties
-  // are the pair, exactly the `ERROR_VALUE_KEY` retention pattern.
-  let mut holder = ptr::null_mut();
-  if unsafe { sys::napi_create_object(env, &mut holder) } != sys::Status::napi_ok {
-    clear_pending_exception(env);
-    return;
-  }
-  let properties = [
-    data_property(c"Reflect", reflect, sys::PropertyAttributes::default),
-    data_property(
-      c"getOwnPropertyDescriptor",
-      get_own_property_descriptor,
-      sys::PropertyAttributes::default,
-    ),
-  ];
-  if unsafe { sys::napi_define_properties(env, holder, properties.len(), properties.as_ptr()) }
-    != sys::Status::napi_ok
-  {
-    clear_pending_exception(env);
-    return;
-  }
-  let mut reference = ptr::null_mut();
-  if unsafe { sys::napi_create_reference(env, holder, 1, &mut reference) } != sys::Status::napi_ok {
-    clear_pending_exception(env);
-    return;
-  }
+  };
   // The record keeps the reference and deletes it at `env`'s teardown. If the
   // record is already gone, nothing would delete it, so drop it now.
   if !crate::bindgen_runtime::env_registration::set_reflect_intrinsics(registration, reference) {
     let _ = unsafe { sys::napi_delete_reference(env, reference) };
     clear_pending_exception(env);
   }
+}
+
+/// The holder [`cache_reflect_intrinsics_for_env`] caches, or `None` when the env gets no cache.
+#[cfg(not(feature = "noop"))]
+fn resolve_reflect_intrinsics(env: sys::napi_env) -> Option<sys::napi_ref> {
+  let mut global = ptr::null_mut();
+  ok_or_clear(env, unsafe { sys::napi_get_global(env, &mut global) })?;
+  let reflect = get_named_property(env, global, c"Reflect")?;
+  if type_without_coercion(env, reflect)? != sys::ValueType::napi_object {
+    return None;
+  }
+  let get_own_property_descriptor = get_named_property(env, reflect, c"getOwnPropertyDescriptor")?;
+  if type_without_coercion(env, get_own_property_descriptor)? != sys::ValueType::napi_function {
+    return None;
+  }
+  // Registration-time sanity probe: only a candidate that behaves like the
+  // intrinsic on an object of known, non-interposable shape is cached. A
+  // failing candidate is dropped here — this env then has no cache, so its
+  // captures degrade to an empty reason/cause — rather than being invoked
+  // during every capture.
+  probe_get_own_property_descriptor(env, reflect, get_own_property_descriptor)?;
+  // Pin both behind one reference: a holder object whose own data properties
+  // are the pair, exactly the `ERROR_VALUE_KEY` retention pattern.
+  holder_reference(
+    env,
+    &[
+      data_property(c"Reflect", reflect, sys::PropertyAttributes::default),
+      data_property(
+        c"getOwnPropertyDescriptor",
+        get_own_property_descriptor,
+        sys::PropertyAttributes::default,
+      ),
+    ],
+  )
 }
 
 /// Resolves the env's **cached** `Reflect.getOwnPropertyDescriptor`, returning
@@ -489,37 +454,16 @@ fn reflect_get_own_property_descriptor(
 ) -> Option<(sys::napi_value, sys::napi_value)> {
   let holder = crate::bindgen_runtime::env_registration::reflect_intrinsics(env)?;
   let mut holder_value = ptr::null_mut();
-  if unsafe { sys::napi_get_reference_value(env, holder, &mut holder_value) }
-    != sys::Status::napi_ok
-  {
-    clear_pending_exception(env);
-    return None;
-  }
+  ok_or_clear(env, unsafe {
+    sys::napi_get_reference_value(env, holder, &mut holder_value)
+  })?;
   if holder_value.is_null() {
     return None;
   }
-  let mut reflect = ptr::null_mut();
-  if unsafe { sys::napi_get_named_property(env, holder_value, c"Reflect".as_ptr(), &mut reflect) }
-    != sys::Status::napi_ok
-  {
-    clear_pending_exception(env);
-    return None;
-  }
-  let mut get_own_property_descriptor = ptr::null_mut();
-  if unsafe {
-    sys::napi_get_named_property(
-      env,
-      holder_value,
-      c"getOwnPropertyDescriptor".as_ptr(),
-      &mut get_own_property_descriptor,
-    )
-  } != sys::Status::napi_ok
-  {
-    clear_pending_exception(env);
-    return None;
-  }
-  if type_without_coercion(env, get_own_property_descriptor) != Some(sys::ValueType::napi_function)
-  {
+  let reflect = get_named_property(env, holder_value, c"Reflect")?;
+  let get_own_property_descriptor =
+    get_named_property(env, holder_value, c"getOwnPropertyDescriptor")?;
+  if type_without_coercion(env, get_own_property_descriptor)? != sys::ValueType::napi_function {
     return None;
   }
   Some((reflect, get_own_property_descriptor))
@@ -552,75 +496,32 @@ fn data_property_without_get(
 ) -> Option<sys::napi_value> {
   let (reflect, get_own_property_descriptor) = reflect_get_own_property_descriptor(env)?;
 
-  let key_bytes = key.to_bytes();
-  let mut key_value = ptr::null_mut();
-  if unsafe {
-    sys::napi_create_string_utf8(
-      env,
-      key_bytes.as_ptr().cast(),
-      key_bytes.len() as isize,
-      &mut key_value,
-    )
-  } != sys::Status::napi_ok
-  {
-    clear_pending_exception(env);
-    return None;
-  }
-  let mut value_key = ptr::null_mut();
-  if unsafe { sys::napi_create_string_utf8(env, c"value".as_ptr(), 5, &mut value_key) }
-    != sys::Status::napi_ok
-  {
-    clear_pending_exception(env);
-    return None;
-  }
+  let key_value = create_string(env, key)?;
+  let value_key = create_string(env, c"value")?;
 
   let mut current = object;
   for _ in 0..MAX_PROTOTYPE_DEPTH {
-    let args = [current, key_value];
-    let mut descriptor = ptr::null_mut();
-    if unsafe {
-      sys::napi_call_function(
-        env,
-        reflect,
-        get_own_property_descriptor,
-        args.len(),
-        args.as_ptr(),
-        &mut descriptor,
-      )
-    } != sys::Status::napi_ok
-    {
-      clear_pending_exception(env);
-      return None;
-    }
+    let descriptor = call_get_own_property_descriptor(
+      env,
+      reflect,
+      get_own_property_descriptor,
+      current,
+      key_value,
+    )?;
 
     if type_without_coercion(env, descriptor)? == sys::ValueType::napi_object {
-      let mut is_data_descriptor = false;
-      if unsafe { sys::napi_has_own_property(env, descriptor, value_key, &mut is_data_descriptor) }
-        != sys::Status::napi_ok
-      {
-        clear_pending_exception(env);
-        return None;
-      }
-      if !is_data_descriptor {
+      if !has_own_property(env, descriptor, value_key)? {
         // An accessor descriptor. Stop here without calling the getter.
         return None;
       }
-      let mut property = ptr::null_mut();
-      if unsafe { sys::napi_get_named_property(env, descriptor, c"value".as_ptr(), &mut property) }
-        != sys::Status::napi_ok
-      {
-        clear_pending_exception(env);
-        return None;
-      }
-      return Some(property);
+      return get_named_property(env, descriptor, c"value");
     }
 
     // Not an own property of `current`; continue up the prototype chain.
     let mut prototype = ptr::null_mut();
-    if unsafe { sys::napi_get_prototype(env, current, &mut prototype) } != sys::Status::napi_ok {
-      clear_pending_exception(env);
-      return None;
-    }
+    ok_or_clear(env, unsafe {
+      sys::napi_get_prototype(env, current, &mut prototype)
+    })?;
     if !matches!(
       type_without_coercion(env, prototype)?,
       sys::ValueType::napi_object | sys::ValueType::napi_function
@@ -656,19 +557,16 @@ fn owned_string_without_coercion(env: sys::napi_env, value: sys::napi_value) -> 
   }
 
   let mut len = 0;
-  if unsafe { sys::napi_get_value_string_utf8(env, value, ptr::null_mut(), 0, &mut len) }
-    != sys::Status::napi_ok
-  {
-    clear_pending_exception(env);
-    return None;
-  }
+  ok_or_clear(env, unsafe {
+    sys::napi_get_value_string_utf8(env, value, ptr::null_mut(), 0, &mut len)
+  })?;
 
   // `+= 1` for the NUL terminator `napi_get_value_string_utf8` writes after the string bytes
   len += 1;
   let mut bytes: Vec<u8> = Vec::with_capacity(len);
 
   let mut written_byte_count = 0;
-  let status = unsafe {
+  ok_or_clear(env, unsafe {
     sys::napi_get_value_string_utf8(
       env,
       value,
@@ -676,11 +574,7 @@ fn owned_string_without_coercion(env: sys::napi_env, value: sys::napi_value) -> 
       len,
       &mut written_byte_count,
     )
-  };
-  if status != sys::Status::napi_ok {
-    clear_pending_exception(env);
-    return None;
-  }
+  })?;
 
   debug_assert!(written_byte_count < len);
   // SAFETY: `napi_get_value_string_utf8` initialized the first `written_byte_count` bytes,
@@ -699,4 +593,13 @@ fn owned_string_without_coercion(env: sys::napi_env, value: sys::napi_value) -> 
 /// poisoned environment back to the caller either.
 fn clear_pending_exception(env: sys::napi_env) {
   let _ = take_pending_exception(env);
+}
+
+/// `Some` when `status` is `napi_ok`. Else drops the exception the call left pending.
+fn ok_or_clear(env: sys::napi_env, status: sys::napi_status) -> Option<()> {
+  if status != sys::Status::napi_ok {
+    clear_pending_exception(env);
+    return None;
+  }
+  Some(())
 }
