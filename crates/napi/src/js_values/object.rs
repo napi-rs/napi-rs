@@ -3,14 +3,12 @@ use std::ffi::c_void;
 #[cfg(feature = "napi5")]
 use std::ptr;
 
-#[cfg(feature = "napi5")]
-use super::check_status;
 use crate::{
   bindgen_prelude::{FromNapiValue, ToNapiValue, TypeName, ValidateNapiValue},
   sys, Result, Value, ValueType,
 };
 #[cfg(feature = "napi5")]
-use crate::{bindgen_runtime::FinalizeContext, Env};
+use crate::{bindgen_runtime::FinalizeContext, check_status, Env};
 
 #[deprecated(since = "3.0.0", note = "Use `napi::bindgen_prelude::Object` instead")]
 #[derive(Clone, Copy)]
