@@ -13,7 +13,7 @@ use super::{lock, RuntimeState};
 /// this example can put a task somewhere other than the JavaScript thread: everywhere else on
 /// wasm it polls tasks inline and runs blocking work inline too. A task parked here is dropped
 /// by the worker, on the worker, which is the cross-thread cancellation the napi cancel mailbox
-/// exists for (`crates/napi/src/tokio_runtime.rs`, `WASM_CANCEL_MAILBOX`).
+/// exists for (`WASM_CANCEL_MAILBOX` in `crates/napi/src/tokio_runtime/wasm_disposal.rs`).
 #[derive(Default)]
 pub(crate) struct ParkedTaskState {
   /// Written by the JavaScript thread, taken by the worker.

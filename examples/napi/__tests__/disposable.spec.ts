@@ -225,9 +225,8 @@ test('disposal tracking uses exact object identity without invoking Symbol.hasIn
   )
   t.truthy(fakeReadErr)
   t.false(fakeReadErr!.message.includes('has already been disposed'))
-  // Free function goes through `FromNapiRef` -> `map_class_unwrap_error` ->
-  // `is_disposed_class_instance` even on Node.js native (bypasses V8's
-  // prototype method FunctionTemplate brand check).
+  // A free function reaches napi's own class check (`FromNapiRef`) on Node.js too: V8's
+  // FunctionTemplate brand check only guards prototype methods.
   const fakeFnReadErr = t.throws(() => readDisposableRef(fake as never))
   t.truthy(fakeFnReadErr)
   t.false(fakeFnReadErr!.message.includes('has already been disposed'))

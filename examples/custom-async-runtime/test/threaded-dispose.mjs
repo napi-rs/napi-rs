@@ -23,8 +23,8 @@ export async function testThreadedDispose() {
   //
   // napi parks those cross-thread cancellations while the barrier is up and
   // replays them on the JavaScript thread before the barrier is lowered
-  // (`crates/napi/src/tokio_runtime.rs`, `WASM_CANCEL_MAILBOX`), so the
-  // rejection lands the same way it does on the threadless artifact.
+  // (`WASM_CANCEL_MAILBOX` in `crates/napi/src/tokio_runtime/wasm_disposal.rs`),
+  // so the rejection lands the same way it does on the threadless artifact.
   const packageDirectory = dirname(dirname(fileURLToPath(import.meta.url)))
   const threadedLoaderPath = join(
     packageDirectory,

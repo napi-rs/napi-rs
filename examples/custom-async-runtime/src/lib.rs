@@ -60,11 +60,6 @@ fn init() {
 
 #[napi(module_exports)]
 pub fn module_exports_hook(_exports: Object, _env: Env) -> Result<()> {
-  // NOTE: the old SPI branch wrapped a marker value here to prove that napi
-  // leaves the exports wrap slot to the addon. The minimal SPI base still
-  // owns that slot for its wasm env-cleanup bookkeeping, so wrapping the
-  // exports object would fail module registration on WASI targets.
-
   // Registration runs with a live `Env`, so an addon can start async work here
   // and *then* fail, leaving a task in flight while instantiation unwinds into
   // the loader's initialization-rollback path. The barrier cancels that task and

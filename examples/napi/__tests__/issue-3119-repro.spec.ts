@@ -7,10 +7,8 @@ test.after(() => {
   shutdownRuntime()
 })
 
-// Exact reproduction of issue #3119
-// This test should fail/crash with the current implementation
-// Expected behavior: completes 5000 iterations
-// Actual behavior with bug: crashes at ~559 iterations with "malloc(): unaligned tcache chunk detected"
+// Regression test for issue #3119, a use-after-free: the process crashed after about 559 of the
+// 5000 iterations with "malloc(): unaligned tcache chunk detected".
 test.skipIf(noTokioAsync)(
   'CounterRepro should complete without crashing (issue #3119)',
   async (t) => {
