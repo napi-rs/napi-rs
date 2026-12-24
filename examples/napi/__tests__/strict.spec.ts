@@ -145,11 +145,7 @@ test('should validate Map', (t) => {
   })
 })
 
-test('should validate promise', async (t) => {
-  if (noTokioAsync) {
-    t.pass()
-    return
-  }
+test.skipIf(noTokioAsync)('should validate promise', async (t) => {
   t.is(
     await validatePromise(
       new Promise((resolve) => {
@@ -228,15 +224,14 @@ test('should return undefined if arg is invalid', (t) => {
   t.is(returnUndefinedIfInvalid(1), undefined)
 })
 
-test('should return Promise.reject() if arg is not Promise', async (t) => {
-  if (noTokioAsync) {
-    t.pass()
-    return
-  }
-  t.is(await returnUndefinedIfInvalidPromise(Promise.resolve(true)), false)
-  // @ts-expect-error
-  await t.throwsAsync(() => returnUndefinedIfInvalidPromise(1))
-})
+test.skipIf(noTokioAsync)(
+  'should return Promise.reject() if arg is not Promise',
+  async (t) => {
+    t.is(await returnUndefinedIfInvalidPromise(Promise.resolve(true)), false)
+    // @ts-expect-error
+    await t.throwsAsync(() => returnUndefinedIfInvalidPromise(1))
+  },
+)
 
 test('should validate Option<T>', (t) => {
   t.is(validateOptional(null, null), false)

@@ -28,26 +28,18 @@ async function teardownDelta(counter: () => number, loads: number) {
 }
 
 for (const loads of [1, 3]) {
-  test.serial(
+  test.serial.skipIf(Boolean(process.env.WASI_TEST))(
     `env teardown deletes the Reflect cache of each of ${loads} load(s)`,
     async (t) => {
-      if (process.env.WASI_TEST) {
-        t.pass()
-        return
-      }
       t.is(await teardownDelta(reflectRefsDeletedAtTeardown, loads), loads)
     },
   )
 }
 
 for (const loads of [1, 3]) {
-  test.serial(
+  test.serial.skipIf(Boolean(process.env.WASI_TEST))(
     `env teardown releases the custom-GC threadsafe function of each of ${loads} load(s)`,
     async (t) => {
-      if (process.env.WASI_TEST) {
-        t.pass()
-        return
-      }
       t.is(await teardownDelta(customGcTsfnsReleasedAtTeardown, loads), loads)
     },
   )
@@ -57,13 +49,9 @@ for (const loads of [1, 3]) {
 // keeps the env's custom-GC handle alive by then (here: nothing is used at all). Node never frees
 // a reference the addon created, so a missed one leaks 48 B per env.
 for (const loads of [1, 3]) {
-  test.serial(
+  test.serial.skipIf(Boolean(process.env.WASI_TEST))(
     `env teardown deletes the late sentinel of each of ${loads} load(s)`,
     async (t) => {
-      if (process.env.WASI_TEST) {
-        t.pass()
-        return
-      }
       t.is(
         await teardownDelta(
           () => customGcRefCounts().sentinelRefsDeleted,
@@ -75,13 +63,9 @@ for (const loads of [1, 3]) {
   )
 }
 
-test.serial(
+test.serial.skipIf(Boolean(process.env.WASI_TEST))(
   'env teardown deletes the class constructors of each load',
   async (t) => {
-    if (process.env.WASI_TEST) {
-      t.pass()
-      return
-    }
     const one = await teardownDelta(classRefsDeletedAtTeardown, 1)
     t.true(one > 0)
     t.is(await teardownDelta(classRefsDeletedAtTeardown, 3), 3 * one)
@@ -130,13 +114,9 @@ async function terminateAfterMessage(source: string) {
   await worker.terminate()
 }
 
-test.serial(
+test.serial.skipIf(Boolean(process.env.WASI_TEST))(
   'references released off-thread before a worker is terminated are all deleted',
   async (t) => {
-    if (process.env.WASI_TEST) {
-      t.pass()
-      return
-    }
     const before = customGcRefCounts()
     await terminateAfterMessage(`
       ${LOAD_IN_WORKER}
@@ -155,13 +135,9 @@ test.serial(
 
 // More than one TSFN dispatch (1000 items) could deliver at terminate: when each reference was
 // its own TSFN item, Node handed the overflow to the callback with a null env, and it leaked.
-test.serial(
+test.serial.skipIf(Boolean(process.env.WASI_TEST))(
   'more than 1000 references waiting in a blocked worker are all deleted at terminate',
   async (t) => {
-    if (process.env.WASI_TEST) {
-      t.pass()
-      return
-    }
     const before = customGcRefCounts()
     await terminateAfterMessage(`
       ${LOAD_IN_WORKER}
@@ -179,13 +155,9 @@ test.serial(
 
 // A class instance alive at teardown is finalized after the env's cleanup hook ran, and drops
 // the Uint8Array it holds (one reference each) there. The late sentinel deletes them.
-test.serial(
+test.serial.skipIf(Boolean(process.env.WASI_TEST))(
   'env teardown deletes the references that class finalizers release',
   async (t) => {
-    if (process.env.WASI_TEST) {
-      t.pass()
-      return
-    }
     const before = customGcRefCounts()
     await runInWorker(`
       ${LOAD_IN_WORKER}
@@ -203,13 +175,9 @@ test.serial(
   },
 )
 
-test.serial(
+test.serial.skipIf(Boolean(process.env.WASI_TEST))(
   'a large backlog of off-thread releases is deleted over several callbacks',
   async (t) => {
-    if (process.env.WASI_TEST) {
-      t.pass()
-      return
-    }
     const before = customGcRefCounts()
     const deleted = await runInWorker(`
       ${LOAD_IN_WORKER}

@@ -7,100 +7,98 @@ test.after(() => {
   shutdownRuntime()
 })
 
-test('[[InstanceRef]] should be hidden from enumeration', async (t) => {
-  if (noTokioAsync) {
-    t.pass()
-    return
-  }
-  const counter = new CounterRepro(10)
-  const iterator = counter[Symbol.asyncIterator]()
+test.skipIf(noTokioAsync)(
+  '[[InstanceRef]] should be hidden from enumeration',
+  async (t) => {
+    const counter = new CounterRepro(10)
+    const iterator = counter[Symbol.asyncIterator]()
 
-  // The [[InstanceRef]] property should not be enumerable
-  const keys = Object.keys(iterator)
-  t.false(
-    keys.includes('[[InstanceRef]]'),
-    '[[InstanceRef]] should not appear in Object.keys()',
-  )
-
-  // Should not show up in for-in loop
-  const forInKeys: string[] = []
-  for (const key in iterator) {
-    forInKeys.push(key)
-  }
-  t.false(
-    forInKeys.includes('[[InstanceRef]]'),
-    '[[InstanceRef]] should not appear in for-in',
-  )
-
-  // Verify the property descriptor shows it's truly hidden
-  // Note: Object.getOwnPropertyNames() WILL show non-enumerable properties,
-  // but what matters is that [[InstanceRef]] doesn't show in Object.keys() or for-in (which we tested above)
-  const descriptor = Object.getOwnPropertyDescriptor(
-    iterator,
-    '[[InstanceRef]]',
-  )
-  if (descriptor) {
-    t.false(descriptor.enumerable, '[[InstanceRef]] should be non-enumerable')
-    t.false(descriptor.writable, '[[InstanceRef]] should be non-writable')
+    // The [[InstanceRef]] property should not be enumerable
+    const keys = Object.keys(iterator)
     t.false(
-      descriptor.configurable,
-      '[[InstanceRef]] should be non-configurable',
+      keys.includes('[[InstanceRef]]'),
+      '[[InstanceRef]] should not appear in Object.keys()',
     )
-  }
 
-  // The iterator should still work correctly
-  const first = await iterator.next()
-  t.deepEqual(first, { value: 0, done: false })
-})
+    // Should not show up in for-in loop
+    const forInKeys: string[] = []
+    for (const key in iterator) {
+      forInKeys.push(key)
+    }
+    t.false(
+      forInKeys.includes('[[InstanceRef]]'),
+      '[[InstanceRef]] should not appear in for-in',
+    )
 
-test('[[InstanceRef]] should be non-writable and non-configurable', async (t) => {
-  if (noTokioAsync) {
-    t.pass()
-    return
-  }
-  const counter = new CounterRepro(10)
-  const iterator = counter[Symbol.asyncIterator]()
+    // Verify the property descriptor shows it's truly hidden
+    // Note: Object.getOwnPropertyNames() WILL show non-enumerable properties,
+    // but what matters is that [[InstanceRef]] doesn't show in Object.keys() or for-in (which we tested above)
+    const descriptor = Object.getOwnPropertyDescriptor(
+      iterator,
+      '[[InstanceRef]]',
+    )
+    if (descriptor) {
+      t.false(descriptor.enumerable, '[[InstanceRef]] should be non-enumerable')
+      t.false(descriptor.writable, '[[InstanceRef]] should be non-writable')
+      t.false(
+        descriptor.configurable,
+        '[[InstanceRef]] should be non-configurable',
+      )
+    }
 
-  const originalValue = (iterator as any)['[[InstanceRef]]']
+    // The iterator should still work correctly
+    const first = await iterator.next()
+    t.deepEqual(first, { value: 0, done: false })
+  },
+)
 
-  // Try to assign a new value (should throw in strict mode)
-  const assignError = t.throws(
-    () => {
-      'use strict'
-      ;(iterator as any)['[[InstanceRef]]'] = 'hacked'
-    },
-    { instanceOf: TypeError },
-  )
+test.skipIf(noTokioAsync)(
+  '[[InstanceRef]] should be non-writable and non-configurable',
+  async (t) => {
+    const counter = new CounterRepro(10)
+    const iterator = counter[Symbol.asyncIterator]()
 
-  t.truthy(
-    assignError,
-    'Assignment to non-writable property should throw TypeError',
-  )
+    const originalValue = (iterator as any)['[[InstanceRef]]']
 
-  // Value should remain unchanged
-  t.is((iterator as any)['[[InstanceRef]]'], originalValue)
+    // Try to assign a new value (should throw in strict mode)
+    const assignError = t.throws(
+      () => {
+        'use strict'
+        ;(iterator as any)['[[InstanceRef]]'] = 'hacked'
+      },
+      { instanceOf: TypeError },
+    )
 
-  // Try to delete the property (should throw in strict mode for non-configurable property)
-  const deleteError = t.throws(
-    () => {
-      'use strict'
-      delete (iterator as any)['[[InstanceRef]]']
-    },
-    { instanceOf: TypeError },
-  )
+    t.truthy(
+      assignError,
+      'Assignment to non-writable property should throw TypeError',
+    )
 
-  t.truthy(
-    deleteError,
-    'Deleting non-configurable property should throw TypeError',
-  )
+    // Value should remain unchanged
+    t.is((iterator as any)['[[InstanceRef]]'], originalValue)
 
-  // Property should still exist
-  t.is((iterator as any)['[[InstanceRef]]'], originalValue)
+    // Try to delete the property (should throw in strict mode for non-configurable property)
+    const deleteError = t.throws(
+      () => {
+        'use strict'
+        delete (iterator as any)['[[InstanceRef]]']
+      },
+      { instanceOf: TypeError },
+    )
 
-  // The iterator should still work correctly
-  const first = await iterator.next()
-  t.deepEqual(first, { value: 0, done: false })
-})
+    t.truthy(
+      deleteError,
+      'Deleting non-configurable property should throw TypeError',
+    )
+
+    // Property should still exist
+    t.is((iterator as any)['[[InstanceRef]]'], originalValue)
+
+    // The iterator should still work correctly
+    const first = await iterator.next()
+    t.deepEqual(first, { value: 0, done: false })
+  },
+)
 
 test('visible properties should still be accessible', async (t) => {
   const counter = new CounterRepro(10)

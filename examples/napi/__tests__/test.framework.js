@@ -81,6 +81,7 @@ if (bun) {
       fn(testContext)
     })
   }
+  testRunner.skipIf = (condition) => (condition ? testRunner.skip : testRunner)
   testRunner.after = (fn) => {
     afterAll(fn)
   }

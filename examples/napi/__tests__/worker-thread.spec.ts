@@ -65,11 +65,7 @@ test('should be able to require in worker thread', async (t) => {
   )
 })
 
-test('custom GC works on worker_threads', async (t) => {
-  if (noTokioAsync) {
-    t.pass()
-    return
-  }
+test.skipIf(noTokioAsync)('custom GC works on worker_threads', async (t) => {
   await Promise.all(
     Array.from({ length: concurrency }).map(() =>
       Promise.all([
@@ -116,42 +112,41 @@ test('custom GC works on worker_threads', async (t) => {
 
 // (A) off-thread cross-isolate drop. buffer sub-worker: env:process.env + IMMEDIATE terminate
 // (F2/F3 owner-teardown stress). arraybuffer sub-worker: execArgv:[] + setTimeout(100) then terminate.
-test('custom GC cross-isolate off-thread drop (napi-rs#3357)', async (t) => {
-  if (noTokioAsync) {
-    t.pass()
-    return
-  }
-  await Promise.all(
-    Array.from({ length: concurrency }).map(() =>
-      Promise.all([
-        new Promise<Worker>((resolve, reject) => {
-          const w = new Worker(join(__dirname, 'worker.js'), {
-            env: process.env,
-            execArgv: [],
-          })
-          w.postMessage({ type: 'async:buffer:consume' })
-          w.on('message', (msg) => {
-            t.is(msg, 'done')
-            resolve(w)
-          })
-          w.on('error', reject)
-        }).then((w) => w.terminate()),
-        new Promise<Worker>((resolve, reject) => {
-          const w = new Worker(join(__dirname, 'worker.js'), { execArgv: [] })
-          w.postMessage({ type: 'async:arraybuffer:consume' })
-          w.on('message', (msg) => {
-            t.is(msg, 'done')
-            resolve(w)
-          })
-          w.on('error', reject)
-        }).then(async (w) => {
-          await setTimeout(100)
-          return w.terminate()
-        }),
-      ]),
-    ),
-  )
-})
+test.skipIf(noTokioAsync)(
+  'custom GC cross-isolate off-thread drop (napi-rs#3357)',
+  async (t) => {
+    await Promise.all(
+      Array.from({ length: concurrency }).map(() =>
+        Promise.all([
+          new Promise<Worker>((resolve, reject) => {
+            const w = new Worker(join(__dirname, 'worker.js'), {
+              env: process.env,
+              execArgv: [],
+            })
+            w.postMessage({ type: 'async:buffer:consume' })
+            w.on('message', (msg) => {
+              t.is(msg, 'done')
+              resolve(w)
+            })
+            w.on('error', reject)
+          }).then((w) => w.terminate()),
+          new Promise<Worker>((resolve, reject) => {
+            const w = new Worker(join(__dirname, 'worker.js'), { execArgv: [] })
+            w.postMessage({ type: 'async:arraybuffer:consume' })
+            w.on('message', (msg) => {
+              t.is(msg, 'done')
+              resolve(w)
+            })
+            w.on('error', reject)
+          }).then(async (w) => {
+            await setTimeout(100)
+            return w.terminate()
+          }),
+        ]),
+      ),
+    )
+  },
+)
 
 // (B) same-thread post-teardown drop (guards must_fix #1). Worker stashes JS-origin Buffers in a
 // Rust thread_local on its OWN JS thread; on terminate the env tears down (aborted=true), then the
@@ -183,36 +178,35 @@ test('custom GC same-thread post-teardown drop (napi-rs#3357 must_fix #1)', asyn
 // routed through the custom GC like buffers (napi-rs#3368). Each worker interleaves
 // off-thread Error drops (spawned thread / async-runtime rejection / try_clone
 // siblings) with JS-thread GlobalHandles churn.
-test('JS-derived Error released off-thread (napi-rs#3368)', async (t) => {
-  if (isEmscripten) {
-    t.pass()
-    return
-  }
-  await Promise.all(
-    Array.from({ length: concurrency }).map(() =>
-      Promise.all(
-        [
-          'error:value:offthread',
-          'error:reject:offthread',
-          'error:clone:threads',
-        ].map((type) =>
-          new Promise<Worker>((resolve, reject) => {
-            const w = new Worker(join(__dirname, 'worker.js'), {
-              env: process.env,
-              execArgv: [],
-            })
-            w.postMessage({ type })
-            w.on('message', (msg) => {
-              t.is(msg, 'done')
-              resolve(w)
-            })
-            w.on('error', reject)
-          }).then((w) => w.terminate()),
+test.skipIf(isEmscripten)(
+  'JS-derived Error released off-thread (napi-rs#3368)',
+  async (t) => {
+    await Promise.all(
+      Array.from({ length: concurrency }).map(() =>
+        Promise.all(
+          [
+            'error:value:offthread',
+            'error:reject:offthread',
+            'error:clone:threads',
+          ].map((type) =>
+            new Promise<Worker>((resolve, reject) => {
+              const w = new Worker(join(__dirname, 'worker.js'), {
+                env: process.env,
+                execArgv: [],
+              })
+              w.postMessage({ type })
+              w.on('message', (msg) => {
+                t.is(msg, 'done')
+                resolve(w)
+              })
+              w.on('error', reject)
+            }).then((w) => w.terminate()),
+          ),
         ),
       ),
-    ),
-  )
-})
+    )
+  },
+)
 
 // (D) same-thread post-teardown Error drop: stashed on the worker's own JS thread,
 // dropped at thread-exit after env teardown -> aborted (leak) path (napi-rs#3368).

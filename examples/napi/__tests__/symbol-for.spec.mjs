@@ -117,44 +117,43 @@ test('symbols are absent from string lookup and enumeration but remain reflectab
 
 // wasm32-unknown-emscripten: an eval worker require()s index.cjs, which cannot
 // load the ESM-only Emscripten loader.
-test('symbol registrations work in concurrent workers and after worker teardown', async (t) => {
-  if (isEmscripten) {
-    t.pass()
-    return
-  }
-  const filename = fileURLToPath(new URL('../index.cjs', import.meta.url))
-  async function runWorker() {
-    return new Promise((resolve, reject) => {
-      const worker = new Worker(
-        `
+test.skipIf(isEmscripten)(
+  'symbol registrations work in concurrent workers and after worker teardown',
+  async (t) => {
+    const filename = fileURLToPath(new URL('../index.cjs', import.meta.url))
+    async function runWorker() {
+      return new Promise((resolve, reject) => {
+        const worker = new Worker(
+          `
         const { parentPort, workerData } = require('node:worker_threads')
         const { SymbolNamedClass } = require(workerData)
         const value = new SymbolNamedClass(10)
         value[Symbol.for('_value')] = 20
         parentPort.postMessage([value[Symbol.for('_value')], value[Symbol.for('napi.test.field')]])
       `,
-        // Same as worker-thread.spec.ts: do not inherit ava's
-        // `--import @oxc-node/core/register`.
-        { eval: true, execArgv: [], workerData: filename },
-      )
-      let result
-      worker.on('message', (message) => {
-        result = message
+          // Same as worker-thread.spec.ts: do not inherit ava's
+          // `--import @oxc-node/core/register`.
+          { eval: true, execArgv: [], workerData: filename },
+        )
+        let result
+        worker.on('message', (message) => {
+          result = message
+        })
+        worker.on('error', reject)
+        worker.on('exit', (code) => {
+          if (code === 0) resolve(result)
+          else reject(new Error(`Worker exited with code ${code}`))
+        })
       })
-      worker.on('error', reject)
-      worker.on('exit', (code) => {
-        if (code === 0) resolve(result)
-        else reject(new Error(`Worker exited with code ${code}`))
-      })
-    })
-  }
-  t.deepEqual(await Promise.all([runWorker(), runWorker()]), [
-    [20, 10],
-    [20, 10],
-  ])
-  t.deepEqual(await runWorker(), [20, 10])
-  t.is(new SymbolNamedClass(30)[valueKey], 30)
-})
+    }
+    t.deepEqual(await Promise.all([runWorker(), runWorker()]), [
+      [20, 10],
+      [20, 10],
+    ])
+    t.deepEqual(await runWorker(), [20, 10])
+    t.is(new SymbolNamedClass(30)[valueKey], 30)
+  },
+)
 
 test('declarations omit symbol members and retain constructor arguments', async (t) => {
   const declarations = await readFile(

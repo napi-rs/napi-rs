@@ -37,15 +37,14 @@ const OWN_ERROR = {
 }
 
 // The code is an own data property: an assignment ran the setter, and the promise stayed pending.
-test('a throwing setter on Error.prototype.code does not stop a rejection', (t) => {
-  if (noTokioAsync) {
-    t.pass()
-    return
-  }
-  const { result, output, report } = run('code-setter')
-  t.is(result.status, 0, output)
-  t.deepEqual(report, OWN_ERROR, output)
-})
+test.skipIf(noTokioAsync)(
+  'a throwing setter on Error.prototype.code does not stop a rejection',
+  (t) => {
+    const { result, output, report } = run('code-setter')
+    t.is(result.status, 0, output)
+    t.deepEqual(report, OWN_ERROR, output)
+  },
+)
 
 // Node, Bun and Deno define the property natively. emnapi (WASI) builds a JavaScript descriptor
 // object, which inherits `get` and is then invalid: the define call throws, and the promise is
@@ -64,16 +63,15 @@ test('an accessor key on Object.prototype does not leave a rejection pending', (
 })
 
 // No `Error` is built around a value thrown during conversion, so the pollution cannot replace it.
-test('a value thrown while an async fn result is converted survives a polluted Object.prototype', (t) => {
-  if (noTokioAsync) {
-    t.pass()
-    return
-  }
-  const { result, output, report } = run('conversion-descriptor-get')
-  t.is(result.status, 0, output)
-  t.deepEqual(
-    report,
-    { settled: 'rejected', value: 'thrown in conversion', uncaught: [] },
-    output,
-  )
-})
+test.skipIf(noTokioAsync)(
+  'a value thrown while an async fn result is converted survives a polluted Object.prototype',
+  (t) => {
+    const { result, output, report } = run('conversion-descriptor-get')
+    t.is(result.status, 0, output)
+    t.deepEqual(
+      report,
+      { settled: 'rejected', value: 'thrown in conversion', uncaught: [] },
+      output,
+    )
+  },
+)
