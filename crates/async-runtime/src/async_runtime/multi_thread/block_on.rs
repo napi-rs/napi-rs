@@ -35,11 +35,8 @@ impl MultiThreadExecutor {
     if ON_POOL_WORKER.with(std::cell::Cell::get) == Some(self.id) {
       // Re-entrant call from a pool worker OF THIS EXECUTOR: parking here would
       // freeze a worker that the awaited future may itself need to make
-      // progress. Drive the queue cooperatively instead (mirrors the
-      // CurrentThread drive loop). The id check mirrors the
-      // `BlockingOwnerToken.executor_id` gate: a worker of a DIFFERENT executor
-      // owns none of this executor's accounting, so it must take the parking
-      // path below rather than drive these queues as an unaccounted driver.
+      // progress, so drive the queue cooperatively. A worker of a DIFFERENT
+      // executor takes the parking path below; see `ON_POOL_WORKER`.
       self.cooperative_block_on(future)
     } else {
       // Non-pool (e.g. napi caller) thread, or a pool worker of another
@@ -248,20 +245,17 @@ impl MultiThreadExecutor {
       parker: &parker,
       can_run_blocking,
     };
-    // WAKE-DOMAIN SPLIT: the awaited future is polled with
-    // THIS driver's own parker as its waker, so a future-wake targets exactly
-    // the driver that awaits it -- delivered as a stored permit (skip next
-    // park) when this driver is currently running, so it is never lost.
+    // The awaited future's waker is THIS driver's own parker, so a future-wake
+    // is never lost and wakes no other driver; see the module docs of `parker`.
     let waker = std::task::Waker::from(Arc::clone(&parker));
     let mut cx = Context::from_waker(&waker);
-    // Consecutive `run_one` successes since the last yield point: the
-    // cooperative loop mirrors `drain`'s RUNNABLE_BUDGET streak cap. Without
-    // it, a hot slot chain (each runnable schedules a successor into this
-    // worker's slot, which `run_one` pops BEFORE the FIFO) would keep this
-    // loop inside `run_one` forever and the shared FIFO would never be
-    // reached from this thread -- a deadlock on a 1-worker pool when the
-    // awaited future depends on a FIFO task.
     let mut runnable_streak = 0usize;
+    // Work units run since the last yield point; they mirror `drain`'s
+    // RUNNABLE_BUDGET cap. Without it, a hot slot chain (each runnable
+    // schedules a successor into this worker's slot, which is popped BEFORE the
+    // FIFO) would keep this loop busy forever and this thread would never reach
+    // the shared FIFO -- a deadlock on a 1-worker pool when the awaited future
+    // depends on a FIFO task.
     let mut work_streak = 0usize;
     let mut force_fifo = false;
     loop {
@@ -301,10 +295,10 @@ impl MultiThreadExecutor {
       if ran_work {
         work_streak += 1;
         if work_streak >= Self::RUNNABLE_BUDGET {
-          // Budget yield: move a hot slot occupant to the shared FIFO (with
-          // a wake), so the next `run_one` pops the FIFO front (the oldest
-          // work) and other workers can steal the chain. The awaited future
-          // is polled every iteration regardless, so it is never starved.
+          // Budget yield: move a hot slot occupant to the shared FIFO (with a
+          // wake), so other workers can steal the chain, and take the FIFO
+          // front (the oldest work) next. The awaited future is polled every
+          // iteration regardless, so it is never starved.
           self.flush_lifo_slot();
           work_streak = 0;
           force_fifo = true;
@@ -313,10 +307,10 @@ impl MultiThreadExecutor {
       }
       runnable_streak = 0;
       work_streak = 0;
-      // MANDATORY pre-park flush. Defensive on every
-      // currently reachable path: `run_one` above popped the slot and no user
-      // code ran since -- but parking with a stranded slot runnable would
-      // silently lose that task, so the invariant is upheld unconditionally.
+      // MANDATORY pre-park flush (see the stranding invariant at `LIFO_SLOT`).
+      // Defensive on every currently reachable path: the claim above popped the
+      // slot and no user code ran since. It stays unconditional because parking
+      // with a stranded slot runnable would silently lose that task.
       self.flush_lifo_slot();
       // Park protocol: register FIRST, then re-check, then park -- the
       // waiter-side mirror of the push-then-wake schedule side. See the
@@ -357,53 +351,44 @@ impl MultiThreadExecutor {
       match self.park_deadline {
         None => parker.park(),
         Some(deadline) => {
-          // Deadline-bounded cooperative park with PROGRESS-BASED reset: a
-          // candidate deadlock only when a
-          // FULL deadline window passes with zero executor progress. The
-          // foreign-thread whole-build park in `block_on`'s else-branch is
-          // exempt by design.
+          // Progress-based deadline: a candidate deadlock only when a FULL
+          // window passes with zero executor progress.
           let deadlock_publications = self.deadlock_state.publications();
           match park_with_deadline(&parker, deadline, &self.metrics) {
             DeadlineParkOutcome::Woken => {}
             DeadlineParkOutcome::Expired(armed) => {
               #[cfg(test)]
               run_deadline_expiry_test_hook();
-              // EXPIRY DECISION. While this parker was
-              // registered, a racing `wake_one` may have popped it, stored
-              // its permit and reported the wake as DELIVERED (so the
-              // scheduler spawned no drainer) -- panicking now would swallow
-              // a healthy wake and kill a live build. Deregister FIRST so no
-              // FURTHER wake can be counted against this parker, then
-              // re-check every way a wake could have landed around the
-              // expiry:
-              //   * permit: a `wake_one` (or direct future-wake) that landed
-              //     while still registered MUST be acted on;
-              //   * queued work: the work behind such a wake was pushed BEFORE
-              //     `wake_one` popped us, and that pop precedes our
-              //     `deregister` on the registry mutex, so the queue re-check
-              //     sees it even if its `unpark` is still in flight;
-              //   * pending timers: arming a timer bumps NO progress counter
-              //     by design, so a registration racing this already-
-              //     committed park (it read an empty heap before parking) is
-              //     invisible to every other re-check -- yet its wake (the
-              //     fire) is wall-clock-guaranteed, so this park is healthy.
-              //     The loop then re-parks TIMER-BOUNDED (see above) and
-              //     fires the timer itself if needed;
-              //   * fingerprint: the verdict requires ZERO progress, and the
-              //     read inside `park_with_deadline` is stale by the time we
-              //     get here -- re-read as the LAST step. Both ENQUEUE
-              //     counters are in the fingerprint (`runnable_schedules`
-              //     and `blocking_tasks_scheduled`, both bumped before the
-              //     push), so a submission of EITHER kind
-              //     landing after the queue re-check above is still caught
-              //     here.
-              // Any hit => not a deadlock: continue the cooperative loop
-              // (fresh future poll, `run_one` picks up the work, and the
-              // next park arms a fresh FULL deadline window). The residue is
-              // exactly a BARE direct future-wake -- no queue push, no
-              // counter movement -- landing in the few instructions after
-              // these re-checks: the inherent, unclosable residue of any
-              // timing-based detector, one reason the deadline is opt-in.
+              // EXPIRY DECISION. While this parker was registered, a racing
+              // `wake_one` may have popped it, stored its permit and counted
+              // the wake as DELIVERED, so the scheduler spawned no drainer.
+              // Panicking now would swallow a healthy wake and kill a live
+              // build. Deregister FIRST, so that no FURTHER wake can be counted
+              // against this parker, then re-check every way a wake could have
+              // landed around the expiry:
+              //
+              // * permit: a `wake_one` or direct future-wake that landed while
+              //   still registered MUST be acted on;
+              // * queued work: the work behind such a wake was pushed BEFORE
+              //   `wake_one` popped us, and that pop precedes our `deregister`
+              //   on the registry mutex, so this sees it even if the `unpark`
+              //   is still in flight;
+              // * fingerprint: the read inside `park_with_deadline` is stale by
+              //   now. Both ENQUEUE counters (`runnable_schedules`,
+              //   `blocking_tasks_scheduled`) are bumped before the push, so a
+              //   submission of EITHER kind that lands after the queue re-check
+              //   is still caught here;
+              // * pending timers, LAST: arming a timer bumps NO progress
+              //   counter by design, so a registration that raced this park (it
+              //   read an empty heap) is invisible to every other re-check, yet
+              //   its wake is guaranteed by the wall clock.
+              //
+              // Any hit means the park was healthy: continue the loop, which
+              // picks up the work and arms a fresh FULL window (or a
+              // timer-bounded park) next time. The residue is a BARE direct
+              // future-wake or a timer registration in the few instructions
+              // after the last re-check. No timing-based detector can close it,
+              // one reason the deadline is opt-in.
               self.parked_drivers.deregister(&parker);
               if parker.consume_permit() || self.has_queued_work_for_role(can_run_blocking) {
                 continue;
@@ -415,19 +400,14 @@ impl MultiThreadExecutor {
               if self.metrics.progress_fingerprint() != armed {
                 continue;
               }
-              // Pending-timer re-check LAST, after even the fingerprint: arming
-              // a timer bumps no counter, so it is the one healthy wake source
-              // that can land after every earlier re-check and still be
-              // invisible to the fingerprint read above. (A registration racing
-              // the instructions after this line is the same inherent residue
-              // class as the bare future-wake -- and its timer is still served:
-              // `note_earlier_timer` unparks the timekeeper thread, whatever
-              // happens to this driver.)
+              // Pending timers LAST, as explained above. A timer registered
+              // after this line is still served: `note_earlier_timer` unparks
+              // the timekeeper thread, whatever happens to this driver.
               if self.next_timer_deadline().is_some() {
                 continue;
               }
-              // Test-only seam for a cross-thread scheduler admission after
-              // every legacy final check and before the synchronized verdict.
+              // Test-only seam for a cross-thread scheduler admission between
+              // the re-checks above and the synchronized verdict.
               #[cfg(test)]
               run_deadline_final_verdict_test_hook();
               let Some(verdict) = self.try_begin_deadlock_verdict() else {
@@ -451,13 +431,13 @@ impl MultiThreadExecutor {
                 .expect("a deadline verdict requires exact-owner publication");
               #[cfg(test)]
               run_deadline_exact_owner_verdict_test_hook(&parker);
-              // The closed gate excludes later publications. Any admission
-              // that began earlier either remains counted (so gate acquisition
-              // failed above) or completed before this recheck and advanced
-              // the publication epoch. The stop-publication guard also keeps
-              // the lifecycle in Running if this verdict linearized first. The
-              // exact-owner publication guard similarly orders reservation
-              // release and targeted handoff with the final predicates below.
+              // The closed gate excludes later publications. An admission that
+              // began earlier is either still counted (then gate acquisition
+              // failed above) or completed before this recheck and advanced the
+              // publication epoch. The stop-publication guard keeps the
+              // lifecycle in Running if this verdict linearized first. The
+              // exact-owner guard orders reservation release and targeted
+              // handoff against the final predicates below.
               if self.has_exact_owner_work_for_role(
                 &parker,
                 &dependency.dependency,
