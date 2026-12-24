@@ -3,7 +3,12 @@ import type { BigIntStats } from 'node:fs'
 import { basename, dirname, extname, join } from 'node:path'
 import { performance } from 'node:perf_hooks'
 
-import { errorMessage, pathExistsAsync, statIdentitiesMatch } from '../fs.js'
+import {
+  errnoError,
+  errorMessage,
+  pathExistsAsync,
+  statIdentitiesMatch,
+} from '../fs.js'
 import { debug } from '../log.js'
 import {
   assertReconciliationLockAcquisitionTimeRemaining,
@@ -531,12 +536,10 @@ function reconciliationOwnerCannotBeVerifiedError(
   reason: string,
 ) {
   const candidatePath = join(dirname(path), owner.candidate)
-  const error = new Error(
+  return errnoError(
     `Filesystem reconciliation state at ${path} cannot be safely reclaimed: ${reason}. Verify on the owner system that PID ${owner.pid} no longer uses this filesystem, then manually remove ${path} and, if it still exists, ${candidatePath}`,
-  ) as NodeJS.ErrnoException
-  error.code = 'ENOTRECOVERABLE'
-  error.path = path
-  return error
+    { code: 'ENOTRECOVERABLE', path },
+  )
 }
 
 // Reclamation is permitted only when execution identities are comparable and

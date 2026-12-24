@@ -3,7 +3,7 @@ import { constants, type BigIntStats } from 'node:fs'
 import { createHash, randomUUID } from 'node:crypto'
 import { basename, dirname, extname, join, resolve } from 'node:path'
 
-import { lstatIfExists, statIdentitiesMatch } from '../fs.js'
+import { errnoError, lstatIfExists, statIdentitiesMatch } from '../fs.js'
 import {
   canonicalizeReconciliationPath,
   managedPackagePathIsWithin,
@@ -162,22 +162,14 @@ export async function assertReconciliationRequestedPathUnchanged(
   try {
     currentPath = await canonicalizeReconciliationPath(identity.requestedPath)
   } catch {
-    throw reconciliationAnchorError(
-      identity.requestedPath,
-      'changed after lock identity was captured',
-      'ESTALE',
-    )
+    throw reconciliationAnchorChangedError(identity.requestedPath)
   }
   const currentStats = await lstatIfExists(currentPath, { bigint: true })
   if (
     !currentStats?.isDirectory() ||
     !statIdentitiesMatch(identity, currentStats)
   ) {
-    throw reconciliationAnchorError(
-      identity.requestedPath,
-      'changed after lock identity was captured',
-      'ESTALE',
-    )
+    throw reconciliationAnchorChangedError(identity.requestedPath)
   }
 }
 
@@ -189,11 +181,7 @@ export async function assertReconciliationAnchorUnchanged(
     anchorStats = await lstat(identity.anchorPath, { bigint: true })
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-      throw reconciliationAnchorError(
-        identity.anchorPath,
-        'changed after lock identity was captured',
-        'ESTALE',
-      )
+      throw reconciliationAnchorChangedError(identity.anchorPath)
     }
     throw error
   }
@@ -201,11 +189,7 @@ export async function assertReconciliationAnchorUnchanged(
     !anchorStats.isDirectory() ||
     !statIdentitiesMatch(identity, anchorStats)
   ) {
-    throw reconciliationAnchorError(
-      identity.anchorPath,
-      'changed after lock identity was captured',
-      'ESTALE',
-    )
+    throw reconciliationAnchorChangedError(identity.anchorPath)
   }
 }
 
@@ -222,11 +206,7 @@ export async function assertReconciliationLockRootUnchanged(
       lockRootStats,
     )
   ) {
-    throw reconciliationAnchorError(
-      identity.lockRootPath,
-      'changed after lock identity was captured',
-      'ESTALE',
-    )
+    throw reconciliationAnchorChangedError(identity.lockRootPath)
   }
 }
 
@@ -235,12 +215,18 @@ function reconciliationAnchorError(
   message: string,
   code: string,
 ) {
-  const error = new Error(
-    `Filesystem reconciliation root ${anchorPath} ${message}`,
-  ) as NodeJS.ErrnoException
-  error.code = code
-  error.path = anchorPath
-  return error
+  return errnoError(`Filesystem reconciliation root ${anchorPath} ${message}`, {
+    code,
+    path: anchorPath,
+  })
+}
+
+function reconciliationAnchorChangedError(path: string) {
+  return reconciliationAnchorError(
+    path,
+    'changed after lock identity was captured',
+    'ESTALE',
+  )
 }
 
 export function reconciliationLockPath(identity: ReconciliationLockIdentity) {
@@ -292,13 +278,13 @@ export function reconciliationPathCollisionError(
   path: string,
   message: string,
 ) {
-  const error = new Error(
-    `Filesystem reconciliation reserved path ${path} ${message}`,
-  ) as NodeJS.ErrnoException & { reconciliationCollision: true }
-  error.code = 'EEXIST'
-  error.path = path
-  error.reconciliationCollision = true
-  return error
+  return Object.assign(
+    errnoError(`Filesystem reconciliation reserved path ${path} ${message}`, {
+      code: 'EEXIST',
+      path,
+    }),
+    { reconciliationCollision: true },
+  )
 }
 
 export function isReconciliationPathCollisionError(error: unknown) {

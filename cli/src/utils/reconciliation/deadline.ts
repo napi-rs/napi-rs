@@ -1,6 +1,8 @@
 import { performance } from 'node:perf_hooks'
 import { setTimeout as delay } from 'node:timers/promises'
 
+import { errnoError } from '../fs.js'
+
 export interface ReconciliationLockDeadline {
   expiresAt: number
   timeout: number
@@ -15,11 +17,10 @@ export function assertReconciliationLockAcquisitionTimeRemaining(
   if (performance.now() < acquisitionDeadline.expiresAt) {
     return
   }
-  const error = new Error(
+  throw errnoError(
     `Timed out after ${acquisitionDeadline.timeout}ms waiting for filesystem reconciliation lock: ${key}`,
-  ) as NodeJS.ErrnoException
-  error.code = 'ETIMEDOUT'
-  throw error
+    { code: 'ETIMEDOUT' },
+  )
 }
 
 export async function delayReconciliationLockRetry(

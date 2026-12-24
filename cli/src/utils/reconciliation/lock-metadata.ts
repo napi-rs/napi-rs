@@ -5,7 +5,12 @@ import { performance } from 'node:perf_hooks'
 import { setTimeout as scheduleTimeout } from 'node:timers'
 import { setTimeout as delay } from 'node:timers/promises'
 
-import { errorMessage, lstatIfExists, statIdentitiesMatch } from '../fs.js'
+import {
+  errnoError,
+  errorMessage,
+  lstatIfExists,
+  statIdentitiesMatch,
+} from '../fs.js'
 import { debug } from '../log.js'
 import {
   assertReconciliationLockRootUnchanged,
@@ -475,13 +480,13 @@ export async function reconciliationMetadataAlreadyExists(
 }
 
 function reconciliationCandidateCollisionError(path: string) {
-  const error = new Error(
-    `Filesystem reconciliation publication candidate already exists: ${path}`,
-  ) as NodeJS.ErrnoException & { reconciliationCandidateCollision: true }
-  error.code = 'EEXIST'
-  error.path = path
-  error.reconciliationCandidateCollision = true
-  return error
+  return Object.assign(
+    errnoError(
+      `Filesystem reconciliation publication candidate already exists: ${path}`,
+      { code: 'EEXIST', path },
+    ),
+    { reconciliationCandidateCollision: true },
+  )
 }
 
 export function isReconciliationCandidateCollisionError(error: unknown) {
@@ -492,13 +497,13 @@ export function isReconciliationCandidateCollisionError(error: unknown) {
 }
 
 function reconciliationMetadataExistsError(path: string) {
-  const error = new Error(
-    `Filesystem reconciliation metadata already exists: ${path}`,
-  ) as NodeJS.ErrnoException & { reconciliationMetadataExists: true }
-  error.code = 'EEXIST'
-  error.path = path
-  error.reconciliationMetadataExists = true
-  return error
+  return Object.assign(
+    errnoError(`Filesystem reconciliation metadata already exists: ${path}`, {
+      code: 'EEXIST',
+      path,
+    }),
+    { reconciliationMetadataExists: true },
+  )
 }
 
 function isUnsupportedReconciliationHardLinkError(error: unknown) {
@@ -516,11 +521,8 @@ function reconciliationHardLinkRequiredError(path: string, cause: unknown) {
   // complete fsynced candidate visible without replacing a successor. Writing
   // the canonical path directly exposes partial JSON; rename() can clobber a
   // lock published concurrently, so neither is a safe fallback.
-  const error = new Error(
+  return errnoError(
     `Filesystem reconciliation requires hard-link support in ${dirname(path)} to atomically publish complete lock state without replacing another owner`,
-    { cause },
-  ) as NodeJS.ErrnoException
-  error.code = 'ENOTSUP'
-  error.path = path
-  return error
+    { cause, code: 'ENOTSUP', path },
+  )
 }

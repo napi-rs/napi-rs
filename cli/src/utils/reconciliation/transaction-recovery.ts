@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path'
 
 import {
   atomicTemporaryPath,
+  errnoError,
   errorMessage,
   lstatIfExists,
   syncDirectory,
@@ -256,12 +257,10 @@ async function recoverLegacyFileSystemTransaction(
         journalStats,
         owner.token,
       )
-      const error = new Error(
+      throw errnoError(
         `Legacy filesystem transaction journal v1 cannot prove ownership of ${path}. It was quarantined at ${quarantined} so future reconciliation is not permanently blocked; inspect the preserved backups before removing it`,
-      ) as NodeJS.ErrnoException
-      error.code = 'ENOTRECOVERABLE'
-      error.path = quarantined
-      throw error
+        { code: 'ENOTRECOVERABLE', path: quarantined },
+      )
     }
   }
   await removeFileSystemTransactionJournal(root, owner.token, journalStats)
@@ -502,12 +501,10 @@ export async function recoverFileSystemTransaction(root: string) {
   const statePath = join(journalRoot, fileSystemTransactionStateName)
   const stateStats = await lstatIfExists(statePath)
   if (!stateStats) {
-    const error = new Error(
+    throw errnoError(
       `Filesystem transaction recovery state is incomplete because its journal is missing: ${statePath}`,
-    ) as NodeJS.ErrnoException
-    error.code = 'ENOTRECOVERABLE'
-    error.path = statePath
-    throw error
+      { code: 'ENOTRECOVERABLE', path: statePath },
+    )
   }
   const journal = await readFileSystemTransactionJournal(root, owner)
   if (journal.version === legacyFileSystemTransactionStateVersion) {

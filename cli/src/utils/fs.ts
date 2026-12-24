@@ -196,6 +196,21 @@ export function errorMessage(error: unknown) {
   return error instanceof Error ? error.message : String(error)
 }
 
+export function errnoError(
+  message: string,
+  { cause, code, path }: { cause?: unknown; code: string; path?: string },
+): NodeJS.ErrnoException {
+  const error = new Error(
+    message,
+    cause === undefined ? undefined : { cause },
+  ) as NodeJS.ErrnoException
+  error.code = code
+  if (path !== undefined) {
+    error.path = path
+  }
+  return error
+}
+
 export function fileExists(path: string): Promise<boolean> {
   return access(path).then(
     () => true,

@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { performance } from 'node:perf_hooks'
 import { setTimeout as scheduleTimeout } from 'node:timers'
 
-import { errorMessage, pathExistsAsync } from '../fs.js'
+import { errnoError, errorMessage, pathExistsAsync } from '../fs.js'
 import { debug } from '../log.js'
 import {
   assertReconciliationLockAcquisitionTimeRemaining,
@@ -445,11 +445,10 @@ function maintainReconciliationLock(
         lockStats,
         token,
       )
-      const error = new Error(
+      throw errnoError(
         `Filesystem reconciliation lock cleanup was blocked by a reclaimer: ${key}`,
-      ) as NodeJS.ErrnoException
-      error.code = 'EBUSY'
-      throw error
+        { code: 'EBUSY' },
+      )
     }
     if (anchorError !== undefined) {
       throw anchorError
@@ -690,9 +689,8 @@ function reconciliationExecutionIdentityUnavailableError(
   key: string,
   identity: ProcessExecutionIdentity,
 ) {
-  const error = new Error(
+  return errnoError(
     `Filesystem reconciliation lock was not created for ${key}: the system did not provide a complete machine, boot-session, and process-namespace identity (missing: ${missingProcessExecutionIdentityComponents(identity)}), and an existing reconciliation lock cannot be evaluated without it. On Windows this means reg.exe or powershell.exe was blocked or too slow; retry the build or unblock those tools`,
-  ) as NodeJS.ErrnoException
-  error.code = 'EAGAIN'
-  return error
+    { code: 'EAGAIN' },
+  )
 }

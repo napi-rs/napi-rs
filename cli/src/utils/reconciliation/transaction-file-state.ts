@@ -2,7 +2,7 @@ import { lstat, open, type FileHandle } from 'node:fs/promises'
 import { constants } from 'node:fs'
 import { createHash } from 'node:crypto'
 
-import { lstatIfExists, statIdentitiesMatch } from '../fs.js'
+import { errnoError, lstatIfExists, statIdentitiesMatch } from '../fs.js'
 
 export interface FileSystemTransactionJournalFileState {
   dev?: string
@@ -173,13 +173,10 @@ export function fileSystemTransactionConflictError(
   message: string,
   cause?: unknown,
 ) {
-  const error = new Error(
+  return errnoError(
     `Filesystem transaction conflict at ${path}: ${message}; the transaction refused to overwrite or discard the unexpected entry`,
-    cause === undefined ? undefined : { cause },
-  ) as NodeJS.ErrnoException
-  error.code = 'ESTALE'
-  error.path = path
-  return error
+    { cause, code: 'ESTALE', path },
+  )
 }
 
 export function fileSystemTransactionOperationError(
