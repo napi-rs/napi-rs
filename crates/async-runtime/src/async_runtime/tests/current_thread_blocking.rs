@@ -8,9 +8,8 @@ fn current_thread_blocking_work_completes_inline() {
   )));
   let registration = backend.work.try_register_work().unwrap();
 
-  let value =
-    futures::executor::block_on(backend.spawn_registered_blocking(|| 7, registration, &metrics))
-      .expect("blocking task should complete");
+  let value = futures::executor::block_on(backend.spawn_registered_blocking(|| 7, registration))
+    .expect("blocking task should complete");
 
   assert_eq!(value, 7);
   assert_eq!(metrics.blocking_tasks_started.load(Ordering::Relaxed), 1);

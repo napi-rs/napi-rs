@@ -374,7 +374,7 @@ impl RuntimeController {
     if let Some((backend, registration)) = self.fast_register(|w| w.try_register_work()) {
       #[cfg(test)]
       run_after_blocking_work_registration_test_hook();
-      return Ok(backend.spawn_registered_blocking(function, registration, &self.metrics));
+      return Ok(backend.spawn_registered_blocking(function, registration));
     }
 
     let (backend, registration) = {
@@ -400,7 +400,7 @@ impl RuntimeController {
     };
     #[cfg(test)]
     run_after_blocking_work_registration_test_hook();
-    Ok(backend.spawn_registered_blocking(function, registration, &self.metrics))
+    Ok(backend.spawn_registered_blocking(function, registration))
   }
 
   pub(super) fn try_spawn_blocking<F, T>(

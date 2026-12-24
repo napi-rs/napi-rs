@@ -130,7 +130,6 @@ impl RuntimeBackend {
     &self,
     function: F,
     registration: GenerationWorkGuard,
-    metrics: &Arc<RuntimeMetrics>,
   ) -> JoinHandle<T>
   where
     F: FnOnce() -> T + Send + 'static,
@@ -138,13 +137,11 @@ impl RuntimeBackend {
   {
     match &self.executor {
       RuntimeExecutor::CurrentThread(executor) => {
-        let _ = metrics;
         executor.schedule_blocking(function, registration)
       }
       #[cfg(napi_runtime_os_threads)]
       RuntimeExecutor::MultiThread(executor) => {
         let generation = self.generation();
-        let _ = metrics;
         let function = RegisteredBlockingFunction::new(function, registration, generation);
         executor.schedule_blocking_result(move || function.run())
       }

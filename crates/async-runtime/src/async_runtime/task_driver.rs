@@ -580,7 +580,7 @@ impl CurrentThreadTaskDriverRegistry {
             .accepted = true;
         }
         for dispatch in retired.into_iter().flatten() {
-          Self::retire_unreferenced_dispatch(&mut state, Some(dispatch));
+          Self::retire_unreferenced_dispatch(&mut state, dispatch);
         }
         planned_deliveries
       }
@@ -795,7 +795,7 @@ impl CurrentThreadTaskDriverRegistry {
       .references
       .checked_sub(removed_references)
       .expect("CurrentThread dispatch reference count underflow");
-    Self::retire_unreferenced_dispatch(&mut state, Some(dispatch));
+    Self::retire_unreferenced_dispatch(&mut state, dispatch);
   }
 
   pub(super) fn fail_delivery(&self, capability: u64) -> CurrentThreadTaskDeliveryCompletion {
@@ -912,7 +912,7 @@ impl CurrentThreadTaskDriverRegistry {
       return;
     };
     dispatch_state.publications = publications;
-    Self::retire_unreferenced_dispatch(&mut state, Some(dispatch));
+    Self::retire_unreferenced_dispatch(&mut state, dispatch);
   }
 
   pub(super) fn rearm_failed_publication(&self, failure: CurrentThreadTaskDispatchFailure) -> bool {
@@ -955,13 +955,7 @@ impl CurrentThreadTaskDriverRegistry {
       })
   }
 
-  fn retire_unreferenced_dispatch(
-    state: &mut CurrentThreadTaskDriverRegistryState,
-    dispatch: Option<u64>,
-  ) {
-    let Some(dispatch) = dispatch else {
-      return;
-    };
+  fn retire_unreferenced_dispatch(state: &mut CurrentThreadTaskDriverRegistryState, dispatch: u64) {
     if Self::has_dispatch_reference(state, dispatch) {
       return;
     }
