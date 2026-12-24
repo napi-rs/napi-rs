@@ -533,23 +533,6 @@ fn multi_thread_hot_lifo_pair_does_not_wedge_queued_blocking_job() {
 fn infinite_hot_runnable_yields_to_blocking_fifo() {
   use std::sync::mpsc;
 
-  struct HotFuture {
-    stop: Arc<AtomicBool>,
-  }
-
-  impl Future for HotFuture {
-    type Output = ();
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-      if self.stop.load(Ordering::SeqCst) {
-        Poll::Ready(())
-      } else {
-        cx.waker().wake_by_ref();
-        Poll::Pending
-      }
-    }
-  }
-
   let executor = multi_thread_executor("blocking-fairness", 2, 1);
   let stop = Arc::new(AtomicBool::new(false));
   let (runnable, task) = task_on(

@@ -192,33 +192,13 @@ fn zero_work_lifecycle_cycles_preserve_lazy_configuration() {
 fn failed_initial_submission_destruction_blocks_retry_and_shutdown() {
   use std::sync::mpsc;
 
-  struct BlockingDropFuture {
-    entered: mpsc::Sender<()>,
-    release: mpsc::Receiver<()>,
-  }
-
-  impl Future for BlockingDropFuture {
-    type Output = ();
-
-    fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
-      Poll::Pending
-    }
-  }
-
-  impl Drop for BlockingDropFuture {
-    fn drop(&mut self) {
-      self.entered.send(()).unwrap();
-      self.release.recv().unwrap();
-    }
-  }
-
   let controller = Arc::new(current_thread_controller("failed-initial-submission-drop"));
   let (drop_entered_tx, drop_entered_rx) = mpsc::channel();
   let (release_drop_tx, release_drop_rx) = mpsc::channel();
   let submit_controller = Arc::clone(&controller);
   let submitter = std::thread::spawn(move || {
     FAIL_NEXT_RUNTIME_BACKEND_CREATION.with(|fail| fail.set(true));
-    let result = futures::executor::block_on(submit_controller.spawn(BlockingDropFuture {
+    let result = futures::executor::block_on(submit_controller.spawn(BlockingDrop {
       entered: drop_entered_tx,
       release: release_drop_rx,
     }));
@@ -296,26 +276,6 @@ fn failed_initial_submission_destruction_blocks_retry_and_shutdown() {
 fn stopped_shutdown_blocks_restart_until_rejected_destruction_retires() {
   use std::sync::mpsc;
 
-  struct BlockingDropFuture {
-    entered: mpsc::Sender<()>,
-    release: mpsc::Receiver<()>,
-  }
-
-  impl Future for BlockingDropFuture {
-    type Output = ();
-
-    fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
-      Poll::Pending
-    }
-  }
-
-  impl Drop for BlockingDropFuture {
-    fn drop(&mut self) {
-      self.entered.send(()).unwrap();
-      self.release.recv().unwrap();
-    }
-  }
-
   let controller = Arc::new(current_thread_controller("stopped-submission-drop"));
   let old_generation = controller.backend().generation();
   controller.shutdown().unwrap();
@@ -324,7 +284,7 @@ fn stopped_shutdown_blocks_restart_until_rejected_destruction_retires() {
   let (release_drop_tx, release_drop_rx) = mpsc::channel();
   let submit_controller = Arc::clone(&controller);
   let submitter = std::thread::spawn(move || {
-    let result = futures::executor::block_on(submit_controller.spawn(BlockingDropFuture {
+    let result = futures::executor::block_on(submit_controller.spawn(BlockingDrop {
       entered: drop_entered_tx,
       release: release_drop_rx,
     }));

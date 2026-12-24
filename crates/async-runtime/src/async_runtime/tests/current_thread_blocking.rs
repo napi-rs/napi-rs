@@ -158,23 +158,6 @@ fn current_thread_nested_blocking_reuses_the_active_lane() {
 fn current_thread_hot_runnable_yields_to_exact_blocking_dependency() {
   use std::sync::mpsc;
 
-  struct HotFuture {
-    stop: Arc<AtomicBool>,
-  }
-
-  impl Future for HotFuture {
-    type Output = ();
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-      if self.stop.load(Ordering::SeqCst) {
-        Poll::Ready(())
-      } else {
-        cx.waker().wake_by_ref();
-        Poll::Pending
-      }
-    }
-  }
-
   let stop = Arc::new(AtomicBool::new(false));
   let (ready_tx, ready_rx) = mpsc::channel();
   let (exact_tx, exact_rx) = mpsc::channel();
@@ -837,28 +820,7 @@ fn current_thread_shutdown_cancels_waiting_blocking_work() {
 #[cfg(all(napi_runtime_os_threads, panic = "unwind"))]
 #[test]
 fn current_thread_blocking_result_panic_payload_retains_generation_identity() {
-  use std::{panic::panic_any, sync::mpsc};
-
-  struct ReentrantPayload {
-    controller: Arc<RuntimeController>,
-    result: mpsc::Sender<(Option<u64>, Result<(), RuntimeConfigError>)>,
-  }
-
-  impl Drop for ReentrantPayload {
-    fn drop(&mut self) {
-      let generation = ACTIVE_RUNTIME_GENERATION.with(std::cell::Cell::get);
-      let shutdown = self.controller.shutdown();
-      self.result.send((generation, shutdown)).unwrap();
-    }
-  }
-
-  struct PanicPayloadOnDrop(Option<ReentrantPayload>);
-
-  impl Drop for PanicPayloadOnDrop {
-    fn drop(&mut self) {
-      panic_any(self.0.take().expect("the result must panic only once"));
-    }
-  }
+  use std::sync::mpsc;
 
   let controller = Arc::new(current_thread_controller(
     "current-thread-panic-payload-generation",

@@ -395,6 +395,87 @@ impl Drop for PanickingCancelDropTimerDriver {
   }
 }
 
+/// Wakes itself on every poll until `stop` is set.
+struct HotFuture {
+  stop: Arc<AtomicBool>,
+}
+
+impl Future for HotFuture {
+  type Output = ();
+
+  fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+    if self.stop.load(Ordering::SeqCst) {
+      Poll::Ready(())
+    } else {
+      cx.waker().wake_by_ref();
+      Poll::Pending
+    }
+  }
+}
+
+/// Wakes itself on every poll, `remaining` times.
+struct SelfWakingFuture {
+  remaining: usize,
+}
+
+impl Future for SelfWakingFuture {
+  type Output = ();
+
+  fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    if self.remaining == 0 {
+      return Poll::Ready(());
+    }
+    self.remaining -= 1;
+    cx.waker().wake_by_ref();
+    Poll::Pending
+  }
+}
+
+/// Its destructor reports on `entered` and then waits for `release`. As a future
+/// it never completes.
+struct BlockingDrop {
+  entered: std::sync::mpsc::Sender<()>,
+  release: std::sync::mpsc::Receiver<()>,
+}
+
+impl Future for BlockingDrop {
+  type Output = ();
+
+  fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+    Poll::Pending
+  }
+}
+
+impl Drop for BlockingDrop {
+  fn drop(&mut self) {
+    self.entered.send(()).unwrap();
+    self.release.recv().unwrap();
+  }
+}
+
+/// Reports the generation that destroys it, and what a shutdown from there does.
+struct ReentrantPayload {
+  controller: Arc<RuntimeController>,
+  result: std::sync::mpsc::Sender<(Option<u64>, Result<(), RuntimeConfigError>)>,
+}
+
+impl Drop for ReentrantPayload {
+  fn drop(&mut self) {
+    let generation = ACTIVE_RUNTIME_GENERATION.with(std::cell::Cell::get);
+    let shutdown = self.controller.shutdown();
+    self.result.send((generation, shutdown)).unwrap();
+  }
+}
+
+/// Panics in its destructor, with a payload whose own destructor reports.
+struct PanicPayloadOnDrop(Option<ReentrantPayload>);
+
+impl Drop for PanicPayloadOnDrop {
+  fn drop(&mut self) {
+    std::panic::panic_any(self.0.take().expect("the result must panic only once"));
+  }
+}
+
 #[track_caller]
 fn assert_registry_empty(registry: &CurrentThreadTaskDriverRegistry) {
   let state = registry.state.lock_unpoisoned();

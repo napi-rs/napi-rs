@@ -376,18 +376,6 @@ fn current_thread_recovery_reservation_blocks_new_host_publication() {
 fn current_thread_terminal_dispatch_failure_keeps_blocking_capture_registered_until_drop() {
   use std::sync::mpsc;
 
-  struct BlockingDrop {
-    entered: mpsc::Sender<()>,
-    release: mpsc::Receiver<()>,
-  }
-
-  impl Drop for BlockingDrop {
-    fn drop(&mut self) {
-      self.entered.send(()).unwrap();
-      self.release.recv().unwrap();
-    }
-  }
-
   reset_current_thread_recovery_host_dispatches();
   let (executor, metrics) = current_thread_executor(count_current_thread_recovery_host_dispatch);
   let backend =

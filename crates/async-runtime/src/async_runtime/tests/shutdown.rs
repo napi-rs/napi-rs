@@ -2,52 +2,26 @@ use super::*;
 
 #[test]
 fn multi_thread_parking_shutdown_wake_does_not_repoll_user_future() {
-  use std::sync::mpsc;
-
-  let executor = multi_thread_executor("parking-stop-before-poll", 2, 2);
-  let polls = Arc::new(AtomicUsize::new(0));
-  let (first_poll_tx, first_poll_rx) = mpsc::channel();
-  let (outcome_tx, outcome_rx) = mpsc::channel();
-  let driver_executor = Arc::clone(&executor);
-  let driver_polls = Arc::clone(&polls);
-  let driver = std::thread::spawn(move || {
-    let mut future = std::pin::pin!(StopPollProbe {
-      polls: driver_polls,
-      first_poll: Some(first_poll_tx)
-    });
-    outcome_tx
-      .send(driver_executor.block_on(future.as_mut()))
-      .unwrap();
-  });
-
-  first_poll_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-  wait_for_generation_parker_to_sleep(&executor.stop);
-  executor.stop.begin_shutdown();
-
-  assert_eq!(
-    outcome_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
-    BlockOnOutcome::Stopped
-  );
-  driver.join().unwrap();
-  assert_eq!(
-    polls.load(Ordering::SeqCst),
-    1,
-    "a shutdown wake must be checked before the next parking block_on user poll"
-  );
+  assert_shutdown_wake_does_not_repoll("parking-stop-before-poll", false);
 }
 
 #[test]
 fn multi_thread_cooperative_shutdown_wake_does_not_repoll_user_future() {
+  assert_shutdown_wake_does_not_repoll("cooperative-stop-before-poll", true);
+}
+
+/// `block_on` parks on a caller's thread and cooperates on a pool worker.
+fn assert_shutdown_wake_does_not_repoll(thread_name_prefix: &str, on_pool_worker: bool) {
   use std::sync::mpsc;
 
-  let executor = multi_thread_executor("cooperative-stop-before-poll", 2, 2);
+  let executor = multi_thread_executor(thread_name_prefix, 2, 2);
   let polls = Arc::new(AtomicUsize::new(0));
   let (first_poll_tx, first_poll_rx) = mpsc::channel();
   let (outcome_tx, outcome_rx) = mpsc::channel();
   let driver_executor = Arc::clone(&executor);
   let driver_polls = Arc::clone(&polls);
   let driver = std::thread::spawn(move || {
-    let _on_pool = OnPoolWorkerGuard::enter(driver_executor.id);
+    let _on_pool = on_pool_worker.then(|| OnPoolWorkerGuard::enter(driver_executor.id));
     let mut future = std::pin::pin!(StopPollProbe {
       polls: driver_polls,
       first_poll: Some(first_poll_tx)
@@ -69,7 +43,7 @@ fn multi_thread_cooperative_shutdown_wake_does_not_repoll_user_future() {
   assert_eq!(
     polls.load(Ordering::SeqCst),
     1,
-    "a shutdown wake must be checked before the next cooperative user poll"
+    "a shutdown wake must be checked before the next user poll"
   );
 }
 
@@ -792,18 +766,6 @@ fn multi_thread_lifo_claim_after_stop_publication_cancels_without_polling() {
 fn current_thread_shutdown_publishes_stop_before_queued_destructor_cleanup() {
   use std::sync::mpsc;
 
-  struct BlockingDrop {
-    entered: mpsc::Sender<()>,
-    release: mpsc::Receiver<()>,
-  }
-
-  impl Drop for BlockingDrop {
-    fn drop(&mut self) {
-      self.entered.send(()).unwrap();
-      self.release.recv().unwrap();
-    }
-  }
-
   struct TwoPollProbe {
     first_poll: Option<mpsc::Sender<()>>,
     release_first_poll: mpsc::Receiver<()>,
@@ -1394,7 +1356,7 @@ fn rejected_destructor_holds_stopping_generation_until_drop_finishes() {
 #[cfg(all(napi_runtime_os_threads, panic = "unwind"))]
 #[test]
 fn shutdown_contains_hostile_caught_panic_payload() {
-  use std::{panic::panic_any, sync::mpsc};
+  use std::sync::mpsc;
 
   struct PanicAgain;
   impl Drop for PanicAgain {
@@ -1407,7 +1369,7 @@ fn shutdown_contains_hostile_caught_panic_payload() {
   impl Drop for PanicPayloadOnDrop {
     fn drop(&mut self) {
       let _ = self.0.send(());
-      panic_any(PanicAgain);
+      std::panic::panic_any(PanicAgain);
     }
   }
 
@@ -1577,28 +1539,7 @@ fn multi_thread_shutdown_contains_panicking_queued_blocking_destructor_and_resta
 #[cfg(all(napi_runtime_os_threads, panic = "unwind"))]
 #[test]
 fn multi_thread_dropped_blocking_result_panic_does_not_strand_shutdown() {
-  use std::{panic::panic_any, sync::mpsc};
-
-  struct ReentrantPayload {
-    controller: Arc<RuntimeController>,
-    result: mpsc::Sender<(Option<u64>, Result<(), RuntimeConfigError>)>,
-  }
-
-  impl Drop for ReentrantPayload {
-    fn drop(&mut self) {
-      let generation = ACTIVE_RUNTIME_GENERATION.with(std::cell::Cell::get);
-      let shutdown = self.controller.shutdown();
-      self.result.send((generation, shutdown)).unwrap();
-    }
-  }
-
-  struct PanicPayloadOnDrop(Option<ReentrantPayload>);
-
-  impl Drop for PanicPayloadOnDrop {
-    fn drop(&mut self) {
-      panic_any(self.0.take().expect("the result must panic only once"));
-    }
-  }
+  use std::sync::mpsc;
 
   let controller = Arc::new(multi_thread_controller("blocking-result-drop-panic", 2, 1));
   let generation = controller.backend().generation();

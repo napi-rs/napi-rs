@@ -597,27 +597,34 @@ fn deep_dependency_liveness_chain_is_iterative() {
 }
 
 #[cfg(all(napi_runtime_os_threads, panic = "unwind"))]
-#[test]
-fn task_dependency_set_contains_panicking_waiter() {
+fn assert_contains_panicking_waiter<T>(
+  dependency: &TaskDependency,
+  what: &str,
+  operation: impl FnOnce() -> T,
+) {
   struct PanicWake;
   impl std::task::Wake for PanicWake {
     fn wake(self: Arc<Self>) {
-      panic!("intentional TaskDependency::set waiter panic");
+      panic!("intentional TaskDependency waiter panic");
     }
   }
 
+  dependency.register_waiter(&Waker::from(Arc::new(PanicWake)));
+  assert!(
+    catch_unwind(AssertUnwindSafe(operation)).is_ok(),
+    "{what} notification must not unwind its caller"
+  );
+}
+
+#[cfg(all(napi_runtime_os_threads, panic = "unwind"))]
+#[test]
+fn task_dependency_set_contains_panicking_waiter() {
   let dependency = TaskDependency::default();
   let blocking = BlockingDependency {
     job: BlockingJobId(u64::MAX),
     owner: None,
   };
-  dependency.register_waiter(&Waker::from(Arc::new(PanicWake)));
-
-  let result = catch_unwind(AssertUnwindSafe(|| dependency.set_owned(blocking)));
-  assert!(
-    result.is_ok(),
-    "set notification must not unwind its caller"
-  );
+  assert_contains_panicking_waiter(&dependency, "set", || dependency.set_owned(blocking));
   assert_eq!(
     dependency.get_dependency(),
     Some(blocking),
@@ -628,25 +635,12 @@ fn task_dependency_set_contains_panicking_waiter() {
 #[cfg(all(napi_runtime_os_threads, panic = "unwind"))]
 #[test]
 fn task_dependency_clear_contains_panicking_waiter() {
-  struct PanicWake;
-  impl std::task::Wake for PanicWake {
-    fn wake(self: Arc<Self>) {
-      panic!("intentional TaskDependency::clear waiter panic");
-    }
-  }
-
   let dependency = TaskDependency::default();
   dependency.set_owned(BlockingDependency {
     job: BlockingJobId(u64::MAX),
     owner: None,
   });
-  dependency.register_waiter(&Waker::from(Arc::new(PanicWake)));
-
-  let result = catch_unwind(AssertUnwindSafe(|| dependency.clear()));
-  assert!(
-    result.is_ok(),
-    "clear notification must not unwind its caller"
-  );
+  assert_contains_panicking_waiter(&dependency, "clear", || dependency.clear());
   assert_eq!(
     dependency.get_dependency(),
     None,
@@ -657,26 +651,13 @@ fn task_dependency_clear_contains_panicking_waiter() {
 #[cfg(all(napi_runtime_os_threads, panic = "unwind"))]
 #[test]
 fn task_dependency_clear_if_contains_panicking_waiter() {
-  struct PanicWake;
-  impl std::task::Wake for PanicWake {
-    fn wake(self: Arc<Self>) {
-      panic!("intentional TaskDependency::clear_if waiter panic");
-    }
-  }
-
   let dependency = TaskDependency::default();
   let blocking = BlockingDependency {
     job: BlockingJobId(u64::MAX),
     owner: None,
   };
   let sequence = dependency.set_owned(blocking);
-  dependency.register_waiter(&Waker::from(Arc::new(PanicWake)));
-
-  let result = catch_unwind(AssertUnwindSafe(|| dependency.retire(sequence)));
-  assert!(
-    result.is_ok(),
-    "retire notification must not unwind its caller"
-  );
+  assert_contains_panicking_waiter(&dependency, "retire", || dependency.retire(sequence));
   assert_eq!(
     dependency.get_dependency(),
     None,
@@ -685,33 +666,36 @@ fn task_dependency_clear_if_contains_panicking_waiter() {
 }
 
 #[cfg(all(napi_runtime_os_threads, panic = "unwind"))]
+struct PanicOnDropWake {
+  dropped: std::sync::mpsc::Sender<Option<u64>>,
+}
+
+#[cfg(all(napi_runtime_os_threads, panic = "unwind"))]
+#[expect(
+  clippy::manual_noop_waker,
+  reason = "the test observes the waker payload's Drop"
+)]
+impl std::task::Wake for PanicOnDropWake {
+  fn wake(self: Arc<Self>) {}
+}
+
+#[cfg(all(napi_runtime_os_threads, panic = "unwind"))]
+impl Drop for PanicOnDropWake {
+  fn drop(&mut self) {
+    self
+      .dropped
+      .send(ACTIVE_RUNTIME_GENERATION.with(std::cell::Cell::get))
+      .unwrap();
+    panic!("intentional dependency waiter destructor panic");
+  }
+}
+
+#[cfg(all(napi_runtime_os_threads, panic = "unwind"))]
 #[test]
 fn task_dependency_waiter_replacement_contains_panicking_drop() {
   use std::sync::mpsc;
 
   const GENERATION: u64 = u64::MAX - 20;
-
-  struct PanicOnDropWake {
-    dropped: mpsc::Sender<Option<u64>>,
-  }
-
-  #[expect(
-    clippy::manual_noop_waker,
-    reason = "the test observes the waker payload's Drop"
-  )]
-  impl std::task::Wake for PanicOnDropWake {
-    fn wake(self: Arc<Self>) {}
-  }
-
-  impl Drop for PanicOnDropWake {
-    fn drop(&mut self) {
-      self
-        .dropped
-        .send(ACTIVE_RUNTIME_GENERATION.with(std::cell::Cell::get))
-        .unwrap();
-      panic!("intentional replaced dependency waiter destructor panic");
-    }
-  }
 
   let dependency = TaskDependency::new(GENERATION, None);
   let (dropped_tx, dropped_rx) = mpsc::channel();
@@ -742,28 +726,6 @@ fn task_dependency_retirement_contains_stored_waiter_drop() {
   use std::sync::mpsc;
 
   const GENERATION: u64 = u64::MAX - 21;
-
-  struct PanicOnDropWake {
-    dropped: mpsc::Sender<Option<u64>>,
-  }
-
-  #[expect(
-    clippy::manual_noop_waker,
-    reason = "the test observes the waker payload's Drop"
-  )]
-  impl std::task::Wake for PanicOnDropWake {
-    fn wake(self: Arc<Self>) {}
-  }
-
-  impl Drop for PanicOnDropWake {
-    fn drop(&mut self) {
-      self
-        .dropped
-        .send(ACTIVE_RUNTIME_GENERATION.with(std::cell::Cell::get))
-        .unwrap();
-      panic!("intentional stored dependency waiter destructor panic");
-    }
-  }
 
   let dependency = TaskDependency::new(GENERATION, None);
   let (dropped_tx, dropped_rx) = mpsc::channel();

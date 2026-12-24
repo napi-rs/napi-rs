@@ -19,23 +19,6 @@ impl CurrentThreadTaskDriver for FailDuringPublication {
 fn current_thread_shutdown_waits_for_continuation_dispatch_publication() {
   use std::sync::mpsc;
 
-  struct SelfWakingFuture {
-    remaining: usize,
-  }
-
-  impl Future for SelfWakingFuture {
-    type Output = ();
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-      if self.remaining == 0 {
-        return Poll::Ready(());
-      }
-      self.remaining -= 1;
-      cx.waker().wake_by_ref();
-      Poll::Pending
-    }
-  }
-
   let controller = Arc::new(current_thread_controller("host-continuation-shutdown"));
   let old_generation = controller.backend().generation();
   controller

@@ -4,23 +4,6 @@ use super::*;
 fn multi_thread_hot_runnable_yields_to_exact_blocking_dependency() {
   use std::sync::mpsc;
 
-  struct HotFuture {
-    stop: Arc<AtomicBool>,
-  }
-
-  impl Future for HotFuture {
-    type Output = ();
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-      if self.stop.load(Ordering::SeqCst) {
-        Poll::Ready(())
-      } else {
-        cx.waker().wake_by_ref();
-        Poll::Pending
-      }
-    }
-  }
-
   let executor = multi_thread_executor("exact-dependency-fairness", 1, 1);
   let stop = Arc::new(AtomicBool::new(false));
   let (queued_tx, queued_rx) = mpsc::channel();

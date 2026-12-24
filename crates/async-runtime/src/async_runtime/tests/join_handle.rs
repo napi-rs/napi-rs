@@ -193,9 +193,18 @@ fn join_handle_shutdown_contains_panicking_awaiter_wake_and_drop() {
   }
 }
 
-#[test]
-fn join_handle_awaiter_completion_retains_its_registered_generation_after_restart() {
-  let controller = multi_thread_controller("join-awaiter-completion-generation", 2, 1);
+/// Registers an awaiter on a pending handle in one generation and restarts the
+/// runtime. The awaiter's waker then records who destroys it.
+struct RestartedAwaiter {
+  controller: RuntimeController,
+  handle: JoinHandle<()>,
+  state: Arc<JoinAwaiterWakerState>,
+  old_generation: u64,
+  new_generation: u64,
+}
+
+fn restart_with_registered_awaiter(thread_name_prefix: &str) -> RestartedAwaiter {
+  let controller = multi_thread_controller(thread_name_prefix, 2, 1);
   let mut handle = controller.spawn(std::future::pending::<()>());
   let old_generation = controller.backend().generation();
   let state = Arc::new(JoinAwaiterWakerState {
@@ -222,6 +231,24 @@ fn join_handle_awaiter_completion_retains_its_registered_generation_after_restar
   let new_generation = controller.backend().generation();
   assert_ne!(new_generation, old_generation);
   state.clear();
+  RestartedAwaiter {
+    controller,
+    handle,
+    state,
+    old_generation,
+    new_generation,
+  }
+}
+
+#[test]
+fn join_handle_awaiter_completion_retains_its_registered_generation_after_restart() {
+  let RestartedAwaiter {
+    controller,
+    mut handle,
+    state,
+    old_generation,
+    new_generation,
+  } = restart_with_registered_awaiter("join-awaiter-completion-generation");
 
   let replacement = futures::task::noop_waker();
   {
@@ -251,33 +278,13 @@ fn join_handle_awaiter_completion_retains_its_registered_generation_after_restar
 
 #[test]
 fn dropping_join_handle_retains_awaiter_generation_after_restart() {
-  let controller = multi_thread_controller("join-awaiter-drop-generation", 2, 1);
-  let mut handle = controller.spawn(std::future::pending::<()>());
-  let old_generation = controller.backend().generation();
-  let state = Arc::new(JoinAwaiterWakerState {
-    events: Mutex::new(Vec::new()),
-  });
-  let waker = {
-    let _generation = RuntimeGenerationGuard::enter(old_generation);
-    join_awaiter_waker(Arc::clone(&state))
-  };
-  {
-    let _generation = RuntimeGenerationGuard::enter(old_generation);
-    let mut cx = Context::from_waker(&waker);
-    assert!(Pin::new(&mut handle).poll(&mut cx).is_pending());
-  }
-  {
-    let _generation = RuntimeGenerationGuard::enter(old_generation);
-    drop(waker);
-  }
-
-  controller
-    .shutdown()
-    .expect("the first generation must stop");
-  controller.start().expect("the runtime must restart");
-  let new_generation = controller.backend().generation();
-  assert_ne!(new_generation, old_generation);
-  state.clear();
+  let RestartedAwaiter {
+    controller,
+    handle,
+    state,
+    old_generation,
+    new_generation,
+  } = restart_with_registered_awaiter("join-awaiter-drop-generation");
 
   {
     let _generation = RuntimeGenerationGuard::enter(new_generation);

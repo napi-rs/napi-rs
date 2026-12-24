@@ -728,32 +728,6 @@ fn a_restart_after_a_settled_phase_one_still_joins_its_workers() {
   );
 }
 
-/// A rejected submission whose destructor is parked until `release` is sent.
-/// The counted window (`rejected_drops`) stays open for the whole of that
-/// `Drop`, which is the state phase 1 must refuse to wait on.
-#[cfg(napi_runtime_os_threads)]
-struct ParkedRejectedDropFuture {
-  entered: std::sync::mpsc::Sender<()>,
-  release: std::sync::mpsc::Receiver<()>,
-}
-
-#[cfg(napi_runtime_os_threads)]
-impl Future for ParkedRejectedDropFuture {
-  type Output = ();
-
-  fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
-    Poll::Pending
-  }
-}
-
-#[cfg(napi_runtime_os_threads)]
-impl Drop for ParkedRejectedDropFuture {
-  fn drop(&mut self) {
-    self.entered.send(()).unwrap();
-    self.release.recv().unwrap();
-  }
-}
-
 /// Reject one submission on a spawned thread and return once its destructor
 /// has been entered, so the caller runs with `rejected_drops != 0` held open
 /// by a thread that is not it.
@@ -771,7 +745,7 @@ fn park_a_rejected_destructor(
     if fail_backend_creation {
       FAIL_NEXT_RUNTIME_BACKEND_CREATION.with(|fail| fail.set(true));
     }
-    let result = futures::executor::block_on(submit_controller.spawn(ParkedRejectedDropFuture {
+    let result = futures::executor::block_on(submit_controller.spawn(BlockingDrop {
       entered: drop_entered_tx,
       release: release_drop_rx,
     }));

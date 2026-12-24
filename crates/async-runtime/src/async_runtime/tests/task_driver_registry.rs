@@ -1,5 +1,13 @@
 use super::*;
 
+struct RejectProvisional;
+
+impl CurrentThreadTaskDriver for RejectProvisional {
+  fn dispatch(&self, _delivery: CurrentThreadTaskDelivery) -> bool {
+    false
+  }
+}
+
 enum TestCurrentThreadTaskDriverBehavior {
   Healthy,
   PanicInLivenessAndSweep,
@@ -585,14 +593,6 @@ fn current_thread_publication_retains_accepted_failure_until_provisionals_resolv
     }
   }
 
-  struct RejectProvisional;
-
-  impl CurrentThreadTaskDriver for RejectProvisional {
-    fn dispatch(&self, _delivery: CurrentThreadTaskDelivery) -> bool {
-      false
-    }
-  }
-
   let registry = Arc::new(CurrentThreadTaskDriverRegistry::default());
   registry.register(Arc::new(RejectProvisional));
   // Newest-first publication calls the accepted-then-failing host while the
@@ -626,14 +626,6 @@ fn current_thread_publication_retains_accepted_failure_until_provisionals_resolv
 
 #[test]
 fn current_thread_publication_distinguishes_no_host_acceptance_from_accepted_failure() {
-  struct RejectProvisional;
-
-  impl CurrentThreadTaskDriver for RejectProvisional {
-    fn dispatch(&self, _delivery: CurrentThreadTaskDelivery) -> bool {
-      false
-    }
-  }
-
   let registry = CurrentThreadTaskDriverRegistry::default();
   registry.register(Arc::new(RejectProvisional));
   registry.register(Arc::new(RejectProvisional));

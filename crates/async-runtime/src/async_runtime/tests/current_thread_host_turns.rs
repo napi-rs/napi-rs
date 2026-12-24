@@ -697,23 +697,6 @@ fn current_thread_host_admission_serializes_dispatch_publication() {
 fn current_thread_host_turn_yields_after_runnable_budget() {
   static HOST_DISPATCHES: AtomicUsize = AtomicUsize::new(0);
 
-  struct SelfWakingFuture {
-    remaining: usize,
-  }
-
-  impl Future for SelfWakingFuture {
-    type Output = ();
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-      if self.remaining == 0 {
-        return Poll::Ready(());
-      }
-      self.remaining -= 1;
-      cx.waker().wake_by_ref();
-      Poll::Pending
-    }
-  }
-
   let (executor, metrics) = current_thread_executor(|_dispatch| {
     HOST_DISPATCHES.fetch_add(1, Ordering::SeqCst);
     CurrentThreadHostDispatchResult::Accepted
