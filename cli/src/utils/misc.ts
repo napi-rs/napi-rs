@@ -1,9 +1,15 @@
-import { isAbsolute, relative, resolve } from 'node:path'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { isAbsolute, join, relative, resolve } from 'node:path'
 
 import pkgJson from '../../package.json' with { type: 'json' }
 import { fileExists, readFileAsync, writeFileAsync } from './fs.js'
 import { debug } from './log.js'
 import { managedPackagePathIsWithin } from './reconciliation/paths.js'
+import {
+  commitFileSystemTransaction,
+  type FileSystemTransactionWrite,
+} from './reconciliation/transaction-commit.js'
 import { serializeJson } from './serialize.js'
 
 export {
@@ -114,6 +120,40 @@ export function resolveArtifactRelativePath(
     throw new Error(`${description} escapes its output directory: ${entry}`)
   }
   return { absolute, relative: relativePath }
+}
+
+export interface StagedFileSystemWrite {
+  content: Buffer | string
+  destination: string
+  mode?: number
+  removeBeforeWrite?: string
+}
+
+/**
+ * Write the contents to a temporary directory, then move them to their
+ * destinations and delete `removals` in one filesystem transaction.
+ */
+export async function commitStagedFileSystemTransaction(
+  root: string,
+  stagingPrefix: string,
+  writes: StagedFileSystemWrite[],
+  removals: string[],
+) {
+  if (writes.length === 0 && removals.length === 0) {
+    return
+  }
+  const stagingRoot = await mkdtemp(join(tmpdir(), stagingPrefix))
+  try {
+    const stagedWrites: FileSystemTransactionWrite[] = []
+    for (const [index, { content, ...write }] of writes.entries()) {
+      const source = join(stagingRoot, String(index))
+      await writeFile(source, content, { mode: write.mode })
+      stagedWrites.push({ ...write, source })
+    }
+    await commitFileSystemTransaction(root, stagedWrites, removals)
+  } finally {
+    await rm(stagingRoot, { force: true, recursive: true })
+  }
 }
 
 export const CLI_VERSION = pkgJson.version

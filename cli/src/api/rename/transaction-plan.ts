@@ -1,9 +1,3 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-
-import { commitFileSystemTransaction } from '../../utils/index.js'
-
 interface PreparedWrite {
   content: Buffer
   destination: string
@@ -45,34 +39,5 @@ export class RenameTransactionPlan {
 
   hasWrite(destination: string) {
     return this.writes.has(destination)
-  }
-}
-
-export async function executeRenameTransaction(
-  projectRoot: string,
-  plan: RenameTransactionPlan,
-) {
-  if (plan.writes.size === 0 && plan.removals.size === 0) {
-    return
-  }
-
-  const stagingRoot = await mkdtemp(join(tmpdir(), 'napi-rename-stage-'))
-  try {
-    const writes = []
-    let sequence = 0
-    for (const prepared of plan.writes.values()) {
-      const source = join(stagingRoot, String(sequence++))
-      await writeFile(source, prepared.content, { mode: prepared.mode })
-      writes.push({
-        destination: prepared.destination,
-        mode: prepared.mode,
-        removeBeforeWrite: prepared.removeBeforeWrite,
-        source,
-      })
-    }
-
-    await commitFileSystemTransaction(projectRoot, writes, [...plan.removals])
-  } finally {
-    await rm(stagingRoot, { force: true, recursive: true })
   }
 }

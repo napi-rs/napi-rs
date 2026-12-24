@@ -8,6 +8,7 @@ import { isNil, omitBy, pick } from 'es-toolkit'
 import { applyDefaultRenameOptions, type RenameOptions } from '../def/rename.js'
 import {
   asRecord,
+  commitStagedFileSystemTransaction,
   readConfig,
   readFileAsync,
   resolvePackageReconciliationPaths,
@@ -52,10 +53,7 @@ import {
   resolveProjectEntry,
   revalidateRenameReconciliationPaths,
 } from './rename/paths.js'
-import {
-  executeRenameTransaction,
-  RenameTransactionPlan,
-} from './rename/transaction-plan.js'
+import { RenameTransactionPlan } from './rename/transaction-plan.js'
 
 async function renameProjectUnlocked(
   userOptions: RenameOptions,
@@ -405,7 +403,12 @@ async function renameProjectUnlocked(
     }
   }
 
-  await executeRenameTransaction(projectRoot, plan)
+  await commitStagedFileSystemTransaction(
+    projectRoot,
+    'napi-rename-stage-',
+    [...plan.writes.values()],
+    [...plan.removals],
+  )
 }
 
 export async function renameProject(userOptions: RenameOptions) {

@@ -1,5 +1,4 @@
-import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { realpath } from 'node:fs/promises'
 import { dirname, join, relative, resolve } from 'node:path'
 
 import * as colors from 'colorette'
@@ -9,7 +8,7 @@ import {
   type ArtifactsOptions,
 } from '../def/artifacts.js'
 import {
-  commitFileSystemTransaction,
+  commitStagedFileSystemTransaction,
   emscriptenEnvironmentSupportsBrowser,
   readFileAsync,
   readNapiConfig,
@@ -337,43 +336,20 @@ async function collectArtifactsUnlocked(
     protectedSourcePaths,
   )
 
-  await commitArtifactReconciliation(
+  for (const [destination, { source }] of pendingWrites) {
+    debug.info(
+      `Write [${colors.yellowBright(source)}] to [${colors.yellowBright(
+        destination,
+      )}]`,
+    )
+  }
+  await commitStagedFileSystemTransaction(
     resolvedPaths.boundary,
-    pendingWrites,
+    'napi-rs-artifacts-stage-',
+    [...pendingWrites].map(([destination, { content }]) => ({
+      content,
+      destination,
+    })),
     staleManagedDestinations,
   )
-}
-
-async function commitArtifactReconciliation(
-  reconciliationRoot: string,
-  pendingWrites: Map<string, PendingWrite>,
-  staleManagedDestinations: string[],
-) {
-  const stagingRoot = await mkdtemp(join(tmpdir(), 'napi-rs-artifacts-stage-'))
-  try {
-    const writes = await Promise.all(
-      [...pendingWrites].map(
-        async ([destination, { content, source }], index) => {
-          const stagedSource = join(stagingRoot, String(index))
-          await writeFile(stagedSource, content)
-          debug.info(
-            `Write [${colors.yellowBright(source)}] to [${colors.yellowBright(
-              destination,
-            )}]`,
-          )
-          return { destination, source: stagedSource }
-        },
-      ),
-    )
-    if (writes.length === 0 && staleManagedDestinations.length === 0) {
-      return
-    }
-    await commitFileSystemTransaction(
-      reconciliationRoot,
-      writes,
-      staleManagedDestinations,
-    )
-  } finally {
-    await rm(stagingRoot, { force: true, recursive: true })
-  }
 }

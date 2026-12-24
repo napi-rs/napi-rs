@@ -1,13 +1,5 @@
-import {
-  mkdtemp,
-  readFile,
-  readdir,
-  rm,
-  rmdir,
-  writeFile,
-} from 'node:fs/promises'
+import { readFile, readdir, rmdir } from 'node:fs/promises'
 import { createRequire } from 'node:module'
-import { tmpdir } from 'node:os'
 import { basename, isAbsolute, join, resolve } from 'node:path'
 
 import {
@@ -17,7 +9,7 @@ import {
 import { lstatIfExists } from '../utils/fs.js'
 import {
   asRecord,
-  commitFileSystemTransaction,
+  commitStagedFileSystemTransaction,
   createWasmModuleTypeDef,
   emscriptenEnvironmentSupportsBrowser,
   emscriptenPackageLayout,
@@ -35,7 +27,7 @@ import {
   wasiPackageLayout,
   wasiTargetHasThreads,
   withFileSystemReconciliation,
-  type FileSystemTransactionWrite,
+  type StagedFileSystemWrite,
   type Target,
   type CommonPackageJsonFields,
 } from '../utils/index.js'
@@ -60,11 +52,6 @@ const MANAGED_WASI_PACKAGE_TARGETS = new Map([
   ['wasm32-wasip1', 'wasm32-wasip1'],
 ])
 const MANAGED_WASI_PACKAGE_DIRS = [...MANAGED_WASI_PACKAGE_TARGETS.keys()]
-
-interface PendingMetadataWrite {
-  content: string
-  destination: string
-}
 
 interface ManagedPackageDirectory {
   name: string
@@ -313,32 +300,6 @@ async function collectStaleWasiPackageRemovals(
   return removals
 }
 
-async function publishPackageMetadata(
-  reconciliationRoot: string,
-  pendingWrites: PendingMetadataWrite[],
-  removals: string[],
-) {
-  const stagingRoot = await mkdtemp(
-    join(tmpdir(), 'napi-rs-create-npm-dirs-stage-'),
-  )
-  try {
-    const writes: FileSystemTransactionWrite[] = []
-    for (const [index, pendingWrite] of pendingWrites.entries()) {
-      const source = join(stagingRoot, String(index))
-      await writeFile(source, pendingWrite.content)
-      writes.push({
-        destination: pendingWrite.destination,
-        source,
-      })
-    }
-    if (writes.length > 0 || removals.length > 0) {
-      await commitFileSystemTransaction(reconciliationRoot, writes, removals)
-    }
-  } finally {
-    await rm(stagingRoot, { force: true, recursive: true })
-  }
-}
-
 async function removeEmptyStalePackageDirectories(
   directories: ManagedPackageDirectory[],
 ) {
@@ -414,7 +375,7 @@ async function createNpmDirsUnlocked(
         )
       : undefined,
   ])
-  const pendingWrites: PendingMetadataWrite[] = []
+  const pendingWrites: StagedFileSystemWrite[] = []
 
   for (const target of targets) {
     const targetDir = packageDirectories.get(target.platformArchABI)!.path
@@ -557,8 +518,9 @@ async function createNpmDirsUnlocked(
     return
   }
 
-  await publishPackageMetadata(
+  await commitStagedFileSystemTransaction(
     initialPaths.boundary,
+    'napi-rs-create-npm-dirs-stage-',
     pendingWrites,
     staleWasiRemovals,
   )
