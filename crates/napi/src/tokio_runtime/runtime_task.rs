@@ -24,8 +24,7 @@ pub(super) type AsyncRuntimeTaskCancelCallback = Box<dyn FnOnce(Error) + Send + 
 /// rejection instead of unwinding into backend code.
 fn invoke_cancel_callback(on_cancel: AsyncRuntimeTaskCancelCallback, error: Error) {
   // On wasm the environment cleanup barrier may want this rejection settled on the JavaScript
-  // thread instead of here; see [`WASM_CANCEL_MAILBOX`]. Everywhere else — and whenever the
-  // mailbox is closed — this is the unchanged direct invocation.
+  // thread instead of here, see `wasm_disposal`.
   #[cfg(target_family = "wasm")]
   let (on_cancel, error) = match park_cancel_for_js_thread(on_cancel, error) {
     Ok(()) => return,

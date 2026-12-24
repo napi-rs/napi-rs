@@ -186,13 +186,9 @@ fn execute_erased_future(
   #[cfg(target_family = "wasm")]
   let fut = TaskFuture { fut: Some(fut) };
 
-  // Past the wasm environment cleanup barrier the runtime is gone for good: the custom backend
-  // has been shut down and, on the built-in Tokio path, `RT` has been drained (where `spawn`
-  // would `.expect` on the empty slot and trap the instance). Reject rather than dispatch, so a
-  // call made from a JavaScript callback that runs during disposal gets a defined, settled
-  // promise instead of one that is stranded when `Context.destroy()` arrives. The rejection goes
-  // through the ordinary settle path: made on this thread outside the barrier it is queued and
-  // therefore counted, so the loader's drain waits for it and it reaches JavaScript before the
+  // Past the wasm cleanup barrier, see `wasm_disposal`: reject rather than dispatch. The rejection
+  // goes through the ordinary settle path: made on this thread outside the barrier it is queued
+  // and therefore counted, so the loader's drain waits for it and it reaches JavaScript before the
   // environment is destroyed.
   #[cfg(all(target_family = "wasm", not(feature = "noop")))]
   if wasm_env_disposing() {

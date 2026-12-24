@@ -47,12 +47,9 @@ use super::{register_async_runtime, AsyncRuntime};
 /// So, you need to call `shutdown_async_runtime` function to manually shutdown the async runtime.
 /// In some scenarios, you may want to start the async runtime again like in tests.
 pub fn start_async_runtime() {
-  // Past the wasm environment cleanup barrier this is a no-op, so an addon export called from a
-  // JavaScript callback that runs during disposal cannot bring the runtime back up behind the
-  // loader's back — neither the custom backend (through `activate`) nor the built-in Tokio
-  // runtime the teardown drained. See [`WASM_ENV_DISPOSING`]. Module registration releases the
-  // latch before calling this, so a new environment still starts normally.
-  // On the hosted loop without `async-runtime` nothing follows it.
+  // Past the wasm cleanup barrier, see `wasm_disposal`. Module registration releases the latch
+  // before calling this, so a new environment still starts normally.
+  // On the hosted loop without `async-runtime` nothing follows the `return`.
   #[cfg(all(target_family = "wasm", not(feature = "noop")))]
   #[allow(clippy::needless_return)]
   if wasm_env_disposing() {
@@ -126,15 +123,10 @@ pub fn start_async_runtime() {
 /// no rejection, because that environment can no longer run JavaScript. On wasm the promises of
 /// dropped tasks stay pending.
 pub fn shutdown_async_runtime() {
-  // Past the wasm environment cleanup barrier the loader owns the teardown, so this must not
-  // perform the join itself. The two-phase handshake yields real event-loop turns between
-  // `napi_prepare_wasm_env_cleanup_begin` and `…_finish`, and an addon export called from one of
-  // those turns would otherwise wait for backend work on the JavaScript thread — the same thread
-  // a parked blocking closure needs a turn from — wedging the disposal that was split apart to
-  // avoid exactly that. Returning here loses nothing: phase 1 already published the stop, and the
-  // `finish` the loader still owes performs the join. The cleanup exports never reach this
-  // function (they call `begin_shutdown_async_runtime` / `finish_shutdown_async_runtime`
-  // directly), so the guard cannot disarm the teardown it protects. See `WASM_ENV_DISPOSING`.
+  // Past the wasm cleanup barrier, see `wasm_disposal`: the `finish` the loader owes performs the
+  // join. An addon export called between the two phases must not: it would wait on the JavaScript
+  // thread for backend work that may need a turn from that very thread. The cleanup exports do not
+  // call this function, so the guard cannot disarm the teardown it protects.
   #[cfg(all(target_family = "wasm", not(feature = "noop")))]
   if wasm_env_disposing() {
     return;
@@ -208,8 +200,7 @@ fn drain_tokio_peer_after_backend_shutdown() {
 /// re-report the poll instead of reaching this.
 ///
 /// With no custom backend the built-in Tokio teardown is `shutdown_background`, which never
-/// waits either, so it belongs entirely to this phase and phase 2 has nothing left to do — the
-/// `tokio_rt`-only path keeps its exact current behaviour.
+/// waits either, so it belongs entirely to this phase and phase 2 has nothing left to do.
 #[cfg(target_family = "wasm")]
 pub(crate) fn begin_shutdown_async_runtime() -> bool {
   #[cfg(feature = "async-runtime")]

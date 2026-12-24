@@ -63,25 +63,19 @@ extern "C" fn node_api_module_get_api_version_v1() -> i32 {
 ///
 /// # Delivery, and the part that still needs the loader
 ///
-/// `napi_call_threadsafe_function` only *appends* to the queue; on wasm the queue is dispatched
-/// by the host, and `@emnapi/core` dispatches a main-thread call from a *macrotask*, two
-/// coalescing turns later. Calling this export and `Context::destroy()` back to back — with no
-/// turn of the event loop between them — would therefore strand every promise, because
-/// `destroy()` runs the threadsafe function's cleanup hook, which drains the queue with a null
-/// env and discards the settles.
-///
-/// So a settle made on this thread while this export is running does not go through the queue
-/// at all: it runs straight into the promise, with the environment still fully alive. That
-/// covers `wasm32-wasip1` outright, and every `wasm32-wasip1-threads` task whose cancellation
-/// runs on the JavaScript thread. A host that cannot yield — a raw synchronous
+/// A settle made on this thread while this export is running does not go through the
+/// threadsafe-function queue: it runs straight into the promise, with the environment still fully
+/// alive. That covers `wasm32-wasip1` outright, and every `wasm32-wasip1-threads` task whose
+/// cancellation runs on the JavaScript thread. A host that cannot yield — a raw synchronous
 /// `Context::destroy()`, a Node `process.on('exit')` handler — gets those promises settled.
 ///
 /// What it cannot cover is a settle produced on *another* thread, which has no way to reach the
-/// promise except the queue. [`napi_wasm_env_cleanup_pending`] counts exactly those. A loader
-/// that can yield must, after this returns, yield real event-loop turns until that count reports
-/// zero and only then destroy the environment; the generated loaders do. A host that cannot
-/// yield still cannot get that half of the guarantee — it is the documented limitation of
-/// `process.on('exit')`.
+/// promise except the queue. The host dispatches that queue from a later macrotask, and
+/// `Context::destroy()` discards what is still in it (see `tokio_runtime::wasm_disposal`).
+/// [`napi_wasm_env_cleanup_pending`] counts exactly those settles. A loader that can yield must,
+/// after this returns, yield real event-loop turns until that count reports zero and only then
+/// destroy the environment; the generated loaders do. A host that cannot yield still cannot get
+/// that half of the guarantee — it is the documented limitation of `process.on('exit')`.
 ///
 /// The built-in Tokio path keeps `shutdown_async_runtime`'s existing best-effort
 /// `shutdown_background` semantics: it starts the drain here instead of
@@ -94,21 +88,14 @@ extern "C" fn node_api_module_get_api_version_v1() -> i32 {
 ///
 /// Calling this declares the environment to be disposing, and that declaration outlives the
 /// call: the runtime is latched against restart until a *new* environment registers this addon
-/// image. Yielding to the event loop — which the drain above requires — lets arbitrary
-/// JavaScript run, and an addon export called from it would otherwise restart the runtime this
-/// just quiesced, behind the back of a drain that has no way to see the new work. From here on,
-/// `start_async_runtime` is a no-op and every runtime-backed call returns a promise rejected
-/// with [`Status::Cancelled`](crate::Status) rather than starting work the environment is about
-/// to destroy.
+/// image, because the drain above lets arbitrary JavaScript run (see
+/// `tokio_runtime::wasm_disposal`). From here on, `start_async_runtime` is a no-op and every
+/// runtime-backed call returns a promise rejected with [`Status::Cancelled`](crate::Status)
+/// rather than starting work the environment is about to destroy.
 ///
 /// Synchronous exports keep working, with one exception: the built-in Tokio compatibility
-/// helpers (`napi::spawn`, `napi::block_on`, `napi::spawn_blocking`) hand back a `JoinHandle`
-/// or the future's own output, so they have no way to answer "declined" — they panic instead of
-/// accepting work the environment is about to destroy. That is what they already did in every
-/// configuration whose runtime the teardown actually drained; the latch extends it to the
-/// combined `async-runtime` + `tokio_rt` build, where the built-in runtime is typically never
-/// constructed and a post-barrier call would otherwise construct one. See
-/// `tokio_runtime::built_in_tokio::refuse_tokio_helper_during_wasm_env_disposal`.
+/// helpers (`napi::spawn`, `napi::block_on`, `napi::spawn_blocking`) have no way to answer
+/// "declined", so they panic instead of accepting work the environment is about to destroy.
 ///
 /// Repeated calls are harmless — the loaders guard against them anyway, and the env cleanup hook
 /// that `Context.destroy()` runs later performs the same idempotent teardown.
@@ -120,9 +107,9 @@ extern "C" fn node_api_module_get_api_version_v1() -> i32 {
 /// blocking closure may be waiting for a turn from. [`napi_prepare_wasm_env_cleanup_begin`],
 /// [`napi_wasm_runtime_work_pending`] and [`napi_prepare_wasm_env_cleanup_finish`] are the same
 /// teardown split so a loader can put real event-loop turns between the two halves. This export
-/// is exactly `begin(); finish();` — a host that cannot yield keeps calling it and keeps
-/// today's behaviour, and a loader that has not been taught the split keeps working unchanged.
-/// The barrier spans both halves, so the delivery guarantee above is the same either way.
+/// is exactly `begin(); finish();`, for a host that cannot yield and for a loader that does not
+/// know the split. The barrier spans both halves, so the delivery guarantee above is the same
+/// either way.
 ///
 /// A loader must feature-detect the split (`typeof … === 'function'`) and fall back to this
 /// export, for the same reason it already feature-detects this one: `napi-build` and `napi` are
@@ -134,11 +121,7 @@ extern "C" fn napi_prepare_wasm_env_cleanup() {
     feature = "napi4"
   ))]
   {
-    // Byte for byte the sequence this export has always run, now expressed as its two halves
-    // back to back with nothing in between: open the mailbox, latch, raise the barrier, shut the
-    // backend down, drain the mailbox, lower the barrier. The split exports exist so a loader
-    // can put event-loop turns in the middle; a host that cannot yield calls this one and gets
-    // exactly today's behaviour.
+    // The two halves back to back.
     let _ = wasm_env_cleanup_begin();
     wasm_env_cleanup_finish();
   }
@@ -169,8 +152,8 @@ extern "C" fn napi_prepare_wasm_env_cleanup() {
 /// performs its whole teardown here and reports 0, which is exactly the single-call behaviour.
 ///
 /// Calling `finish` is not optional. It is the call that joins, so a loader that gives up on the
-/// poll must still make it — the degradation is back to today's blocking teardown, never to a
-/// stranded promise.
+/// poll must still make it — the degradation is to a blocking teardown, never to a stranded
+/// promise.
 #[no_mangle]
 extern "C" fn napi_prepare_wasm_env_cleanup_begin() -> u32 {
   #[cfg(all(
@@ -310,28 +293,15 @@ fn wasm_env_cleanup_begin() -> u32 {
   if WASM_ENV_CLEANUP_BEGUN.load(Ordering::SeqCst) {
     return wasm_env_cleanup_work_pending();
   }
-  // Park, then replay on this thread: a backend that drops a cancelled task on one of its own
-  // worker threads (the `napi-async-runtime` crate's MultiThread flavor on
-  // `wasm32-wasip1-threads` routinely does) would otherwise reject that task's promise from
-  // the worker, where the settle can only go into the threadsafe-function queue — and a host
-  // that calls the raw, synchronous `Context.destroy()` drains that queue with a null env and
-  // discards it. Opening before the shutdown covers every cancellation it produces; draining in
-  // `finish`, still inside the barrier, is what makes each of those rejections settle its
-  // promise directly. See `tokio_runtime::wasm_disposal::WASM_CANCEL_MAILBOX`.
+  // Why each step below exists is in the module docs of `tokio_runtime::wasm_disposal`. The mailbox
+  // opens before the shutdown, so it covers every cancellation the shutdown produces.
   #[cfg(feature = "async-runtime")]
   crate::tokio_runtime::open_wasm_cancel_mailbox();
-  // Latch *before* the shutdown, and leave it latched after this returns: the drain that
-  // follows is an event loop, so the rejections this shutdown delivers run their JavaScript
-  // handlers while the environment is still alive, and an addon export called from one of them
-  // would otherwise restart the very runtime that just quiesced — behind the back of a drain
-  // that cannot see the restarted work. Runtime-backed calls made from here on reject with a
-  // defined error instead.
+  // Latch *before* the shutdown, and leave it latched after this returns: the loader's drain runs
+  // JavaScript, which may call an addon export.
   crate::tokio_runtime::latch_wasm_env_disposal();
-  // Deliver, do not queue: for as long as the barrier is raised, a `JsDeferred` settled on this
-  // thread settles its promise directly instead of appending to a queue the host dispatches two
-  // macrotasks later — which a caller that destroys the environment synchronously never
-  // reaches. It stays raised across the host's turns and is lowered by `finish`, so ordinary
-  // settles after the teardown go back through the queue.
+  // Deliver, do not queue. The barrier stays raised across the host's turns and is lowered by
+  // `finish`, so ordinary settles after the teardown go back through the queue.
   crate::js_values::enter_wasm_env_cleanup_barrier();
   // Record the outstanding phase BEFORE the backend call: that call runs cancellation callbacks,
   // and anything they reach must see a handshake in progress.

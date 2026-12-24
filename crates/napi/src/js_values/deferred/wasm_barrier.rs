@@ -64,14 +64,11 @@ pub(crate) fn in_wasm_env_cleanup() -> bool {
 /// [`leave_wasm_env_cleanup_barrier`], a `JsDeferred` settled on this thread delivers instead
 /// of queueing.
 ///
-/// `napi_prepare_wasm_env_cleanup` raises it across the backend shutdown. The tasks that
-/// shutdown cancels reject their deferreds from inside it, on this very thread, and
-/// `napi_call_threadsafe_function` would merely *append* those rejections to a queue
-/// `@emnapi/core` dispatches from a macrotask two turns later — which a host that destroys the
-/// environment in the same turn never reaches. Settling straight through, while the
-/// environment is still fully alive, is what makes a purely synchronous `Context.destroy()`
-/// work. Those settles never enter the queue, so they never enter
-/// [`PENDING_DEFERRED_SETTLES`] either, and the loader's drain sees zero and returns at once.
+/// `napi_prepare_wasm_env_cleanup` raises it across the backend shutdown, whose cancelled tasks
+/// reject their deferreds from inside it. Settling those straight through, while the environment is
+/// still fully alive, is what makes a purely synchronous `Context.destroy()` work. They never enter
+/// the queue, so they never enter [`PENDING_DEFERRED_SETTLES`] either, and the loader's drain sees
+/// zero and returns at once.
 ///
 /// # Why this is a pair of calls and not a stack guard
 ///
@@ -80,8 +77,7 @@ pub(crate) fn in_wasm_env_cleanup() -> bool {
 /// exports so the host can turn its event loop in between. The barrier has to span *both*, and
 /// a guard whose lifetime is a single Rust stack frame cannot: each export returns to
 /// JavaScript. The counter is the state that outlives the frame, so it is raised and lowered
-/// explicitly. The single-call export is the same two calls back to back, so it behaves exactly
-/// as the guard did.
+/// explicitly.
 ///
 /// Every caller is on the JavaScript thread (the exports are entered from it), and the counter
 /// is a thread local, so nesting is per-thread and a `wasm32-wasip1-threads` worker never

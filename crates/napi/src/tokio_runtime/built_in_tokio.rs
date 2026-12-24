@@ -197,33 +197,18 @@ pub(super) fn shutdown_tokio_runtime(rt: Runtime) {
 }
 
 /// Refuse a built-in Tokio compatibility helper for the remainder of a wasm environment's
-/// disposal.
+/// disposal (see `wasm_disposal`).
 ///
-/// [`spawn`], [`block_on`] and [`spawn_blocking`] hand back a `JoinHandle` or the future's own
-/// output. Neither can express "declined": a `JoinHandle` cannot be built without a runtime to
-/// build it on, and `F::Output` cannot be conjured at all. So unlike an async export — which
-/// [`execute_future_impl`] degrades to a promise rejected with [`crate::Status::Cancelled`] — a call
-/// made past the barrier has only three possible answers: accept the work, drop it, or panic.
-///
-/// Accepting it is the bug this exists to close: in a combined `async-runtime` + `tokio_rt`
-/// build a custom backend owns the runtime lifecycle, so [`RT`]'s `LazyLock` is typically never
-/// forced and `shutdown_async_runtime` has nothing to drain — a helper called after the barrier
-/// would *construct a brand-new Tokio runtime* and run work on it, work no threadsafe-function
-/// queue entry represents, so `napi_wasm_env_cleanup_pending` reads zero, the drain stops, and
-/// `Context.destroy()` arrives with the work still live. Dropping it would silently lose work
-/// the caller is holding a handle to. That leaves the panic.
-///
-/// It is not a new failure mode. Every *other* configuration already panics here: once the
-/// barrier's `shutdown_async_runtime` has taken the runtime out of [`RT`], the `.expect` below
-/// fires on the empty slot, which is the documented post-`shutdown_async_runtime` behaviour of
-/// these helpers. This only makes the one configuration that silently deviated behave like the
-/// rest, and replaces "Access tokio runtime failed in spawn" with a message that says what
-/// actually happened.
+/// Unlike an async export, which [`execute_future_impl`] degrades to a promise rejected with
+/// [`crate::Status::Cancelled`], [`spawn`], [`block_on`] and [`spawn_blocking`] cannot answer
+/// "declined": a `JoinHandle` cannot be built without a runtime to build it on, and `F::Output`
+/// cannot be conjured at all. Accepting the work would run it on a Tokio runtime the loader's drain
+/// cannot see, and dropping it would silently lose work the caller holds a handle to. That leaves
+/// the panic.
 ///
 /// On WASI a panic aborts to an `unreachable` trap. On Emscripten it unwinds to a thrown error
 /// under `#[napi(catch_unwind)]`, and aborts at the `extern "C"` boundary without it. Either way
-/// JavaScript sees a thrown error from the offending call — loud, attributable, and
-/// exactly what a call that cannot be answered deserves.
+/// JavaScript sees a thrown error from the offending call.
 ///
 /// [`execute_future_impl`]: super::execute_future_impl
 #[cfg(target_family = "wasm")]
@@ -244,10 +229,8 @@ pub fn spawn<F>(fut: F) -> tokio::task::JoinHandle<F::Output>
 where
   F: 'static + Send + Future<Output = ()>,
 {
-  // Checked before `RT` is touched, because touching it is the problem: reading it forces the
-  // `LazyLock`, and in a combined build that has never used a Tokio helper that construction
-  // happens *after* the cleanup barrier declared the environment quiescent. See
-  // [`WASM_ENV_DISPOSING`].
+  // Past the wasm cleanup barrier, see `wasm_disposal`. Checked before `RT` is touched, because
+  // reading it forces the `LazyLock`, which can construct the runtime.
   #[cfg(all(target_family = "wasm", not(feature = "noop")))]
   if wasm_env_disposing() {
     refuse_tokio_helper_during_wasm_env_disposal("spawn");
@@ -331,11 +314,9 @@ where
 /// In combined `tokio_rt` + `async-runtime` builds this established helper stays Tokio-backed,
 /// so Cargo feature unification cannot silently change its routing.
 pub fn within_runtime_if_available<F: FnOnce() -> T, T>(f: F) -> T {
-  // Past the wasm environment cleanup barrier the built-in runtime has been drained, and the
-  // `.expect` below would abort on the empty slot — a wasm trap that poisons the whole instance,
-  // from a synchronous export a disposal-time JavaScript callback is free to call. Run the
-  // closure without a runtime context instead; it is the same thing this helper does when no
-  // runtime is available at all. See [`WASM_ENV_DISPOSING`].
+  // Past the wasm cleanup barrier, see `wasm_disposal`: a synchronous export still has to run, and
+  // the `.expect` below would panic on the drained slot. Run the closure without a runtime context,
+  // as this helper does when no runtime is available at all.
   #[cfg(all(target_family = "wasm", not(feature = "noop")))]
   if wasm_env_disposing() {
     return f();

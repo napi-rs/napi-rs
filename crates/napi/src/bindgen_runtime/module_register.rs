@@ -374,13 +374,9 @@ pub unsafe extern "C" fn napi_register_module_v1(
   // must not make the new environment's first `begin` a no-op, leave it dispatching into a
   // backend that already stopped, or hand it a raised barrier and a mailbox holding the previous
   // environment's cancellations. This runs before any module-init callback, so no addon code can
-  // observe the half-unwound state in between — and before the latch release below, so the
-  // runtime stays refused for the whole of it (see `tokio_runtime::wasm_disposal::WASM_ENV_DISPOSING`).
-  //
-  // Two outcomes, neither of which joins: with no backend work pending it completes the
-  // abandoned phase 2 and registration continues; with work still pending it cannot complete
-  // anything without blocking this thread forever, so it leaves the owed `finish` standing and
-  // registration fails loudly instead. See `unwind_abandoned_wasm_env_cleanup`.
+  // observe the half-unwound state in between, and before the latch release below, so the
+  // runtime stays refused for the whole of it. It never joins: with backend work still pending
+  // the registration fails instead (see `unwind_abandoned_wasm_env_cleanup`).
   #[cfg(all(
     target_family = "wasm",
     not(feature = "noop"),
@@ -392,10 +388,8 @@ pub unsafe extern "C" fn napi_register_module_v1(
     return ptr::null_mut();
   }
   // A new environment is registering this addon image, so whatever disposal latched the runtime
-  // against restart is over. This is the only release point, and the only one that is safe:
-  // emnapi runs module registration on the main thread only, so a `wasm32-wasip1-threads` worker
-  // sharing this linear memory can never reach it mid-disposal. See
-  // `tokio_runtime::wasm_disposal::WASM_ENV_DISPOSING`.
+  // against restart is over. This is the only safe release point, see
+  // `tokio_runtime::wasm_disposal`.
   #[cfg(all(
     target_family = "wasm",
     any(feature = "tokio_rt", feature = "async-runtime"),

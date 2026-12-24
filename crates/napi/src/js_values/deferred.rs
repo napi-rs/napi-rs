@@ -545,12 +545,10 @@ impl<Data: ToNapiValue, Resolver: FnOnce(Env) -> Result<Data>> JsDeferred<Data, 
       finalize_callback: inner.finalize_callback.clone(),
     };
 
-    // Inside `napi_prepare_wasm_env_cleanup`, on the thread that owns this deferred: settle
-    // now, while the environment is still fully alive, instead of appending to a queue the
-    // host dispatches two macrotasks later. A caller that destroys the environment in the same
-    // synchronous turn — `emnapiContext.destroy()` called by hand, a `process.on('exit')`
-    // handler — never reaches that dispatch, and the promise this settle owns would be
-    // discarded with the rest of the queue.
+    // Inside the wasm environment cleanup barrier, on the thread that owns this deferred: settle
+    // now, while the environment is still fully alive. A caller that destroys the environment in
+    // the same synchronous turn (`emnapiContext.destroy()` called by hand, a `process.on('exit')`
+    // handler) never reaches the dispatch of the queue (see `PENDING_DEFERRED_SETTLES`).
     //
     // The lock is released first, deliberately. Delivering releases the threadsafe function's
     // last thread count, which can run `deferred_finalize_cb` — and that takes this very lock.
@@ -582,7 +580,7 @@ impl<Data: ToNapiValue, Resolver: FnOnce(Env) -> Result<Data>> JsDeferred<Data, 
           return;
         }
         // No scope, so nothing here may create a `napi_value`. Fall back to the queue: worse,
-        // never wrong — this is the behaviour every caller had before the barrier delivered.
+        // never wrong.
         None => data,
       }
     } else {

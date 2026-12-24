@@ -177,11 +177,9 @@ impl AsyncRuntimeRegistry {
   /// `Starting` proceeds without waiting; spawning before `start` completes is
   /// contract-legal (see [`AsyncRuntime::spawn`]).
   ///
-  /// Past the wasm environment cleanup barrier this claims nothing: the `Idle` phase there is
-  /// the one the barrier's teardown left behind, and restarting the backend from a JavaScript
-  /// callback that runs during disposal would create resources the already-returned `shutdown`
-  /// can never stop (see `WASM_ENV_DISPOSING`). The dispatch then proceeds against the
-  /// stopped backend, exactly like a dispatch that races a teardown.
+  /// Past the wasm cleanup barrier this claims nothing (see `wasm_disposal`): a restart would
+  /// create resources the already-returned `shutdown` can never stop. The dispatch then proceeds
+  /// against the stopped backend, exactly like a dispatch that races a teardown.
   pub(super) fn ensure_started(&self, backend: &dyn AsyncRuntime) {
     #[cfg(all(target_family = "wasm", not(feature = "noop")))]
     if wasm_env_disposing() {
@@ -218,10 +216,8 @@ impl AsyncRuntimeRegistry {
     not(feature = "noop")
   ))]
   fn within_runtime<F: FnOnce() -> T, T>(&self, f: F) -> T {
-    // Past the wasm environment cleanup barrier the backend has been shut down and must not be
-    // brought back up or entered again (see [`WASM_ENV_DISPOSING`]). A synchronous export still
-    // has to run — it has a value to return — so it runs without the runtime context, exactly
-    // like it would on a build with no backend registered.
+    // Past the wasm cleanup barrier, see `wasm_disposal`. A synchronous export still has a value
+    // to return, so it runs without the runtime context, as with no backend registered.
     #[cfg(all(target_family = "wasm", not(feature = "noop")))]
     if wasm_env_disposing() {
       return f();
@@ -334,8 +330,8 @@ impl AsyncRuntimeRegistry {
   /// this thread held a non-reentrant lock would hang the instance rather than merely misbehave.
   /// Nothing is lost by releasing it — the exclusion is against `run_claimed_start`, whose two
   /// callers (`start_async_runtime` and [`Self::ensure_started`]) both return early on wasm for
-  /// the whole window, because phase 1 sets the disposal latch before it takes the lock. See
-  /// `WASM_ENV_DISPOSING`.
+  /// the whole window, because phase 1 sets the disposal latch before it takes the lock (see
+  /// `wasm_disposal`).
   ///
   /// Whether a phase 1 is outstanding is tracked by the caller (the cleanup exports in
   /// `bindgen_runtime::module_register::wasm_exports`), which is the one latch for it; this function does not
