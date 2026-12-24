@@ -462,39 +462,21 @@ async function createNpmDirsUnlocked(
     }
     if (target.arch !== 'wasm32') {
       scopedPackageJson.os = [target.platform]
-    } else if (target.platform === 'emscripten') {
-      const layout = emscriptenPackageLayout(
-        binaryName,
-        target.platformArchABI,
-        emscriptenEnvironmentSupportsBrowser(wasm?.emscripten?.environment),
-      )
-      wasmModuleTypeDef = layout.wasmTypeDef
-      scopedPackageJson.main = layout.loader
-      scopedPackageJson.types = layout.loaderTypeDef
-      if (layout.browser) {
-        scopedPackageJson.browser = layout.browser
-      }
-      scopedPackageJson.type = 'module'
-      scopedPackageJson.files = layout.packageFiles
-      scopedPackageJson.exports = layout.exports
-      scopedPackageJson.engines = {
-        ...scopedPackageJson.engines,
-        node: scopedPackageJson.engines?.node
-          ? restrictWasiNodeEngine(scopedPackageJson.engines.node)
-          : MINIMUM_WASI_NODE_VERSION,
-      }
-      scopedPackageJson.dependencies = {
-        '@emnapi/runtime': emnapiVersion!,
-        ...(asyncRuntimeResolution
-          ? { '@napi-rs/async-runtime': `^${asyncRuntimeResolution.version}` }
-          : {}),
-      }
     } else {
-      const layout = wasiPackageLayout(
-        binaryName,
-        target.platformArchABI,
-        wasiTargetHasThreads(target),
-      )
+      const layout =
+        target.platform === 'emscripten'
+          ? emscriptenPackageLayout(
+              binaryName,
+              target.platformArchABI,
+              emscriptenEnvironmentSupportsBrowser(
+                wasm?.emscripten?.environment,
+              ),
+            )
+          : wasiPackageLayout(
+              binaryName,
+              target.platformArchABI,
+              wasiTargetHasThreads(target),
+            )
       wasmModuleTypeDef = layout.wasmTypeDef
       scopedPackageJson.main = layout.loader
       scopedPackageJson.types = layout.loaderTypeDef
@@ -508,26 +490,32 @@ async function createNpmDirsUnlocked(
           ? restrictWasiNodeEngine(scopedPackageJson.engines.node)
           : MINIMUM_WASI_NODE_VERSION,
       }
-      scopedPackageJson.dependencies = {
-        // Runtime minor releases can target a different emnapi generation.
-        // Keep generated packages on the resolved minor while allowing fixes,
-        // or pin exact when resolved locally alongside a prerelease emnapi.
-        '@napi-rs/wasm-runtime': formatWasmRuntimeDependencyVersion(
-          wasmRuntimeResolution!,
-          emnapiVersion!,
-        ),
-        '@emnapi/core': emnapiVersion!,
-        '@emnapi/runtime': emnapiVersion!,
-        // The compatibility axis is the host contract version (4), which is
-        // stable across a semver major, so a caret range is correct here.
-        ...(asyncRuntimeResolution
+      // The compatibility axis is the host contract version (4), which is
+      // stable across a semver major, so a caret range is correct here.
+      const asyncRuntimeDependency: Record<string, string> =
+        asyncRuntimeResolution
           ? { '@napi-rs/async-runtime': `^${asyncRuntimeResolution.version}` }
-          : {}),
-        ...(wasm?.browser?.buffer === true &&
-        (wasm.browser.fs !== true || !wasiTargetHasThreads(target))
-          ? { buffer: WASI_BUFFER_DEPENDENCY }
-          : {}),
-      }
+          : {}
+      scopedPackageJson.dependencies =
+        target.platform === 'emscripten'
+          ? { '@emnapi/runtime': emnapiVersion!, ...asyncRuntimeDependency }
+          : {
+              // Runtime minor releases can target a different emnapi
+              // generation. Keep generated packages on the resolved minor
+              // while allowing fixes, or pin exact when resolved locally
+              // alongside a prerelease emnapi.
+              '@napi-rs/wasm-runtime': formatWasmRuntimeDependencyVersion(
+                wasmRuntimeResolution!,
+                emnapiVersion!,
+              ),
+              '@emnapi/core': emnapiVersion!,
+              '@emnapi/runtime': emnapiVersion!,
+              ...asyncRuntimeDependency,
+              ...(wasm?.browser?.buffer === true &&
+              (wasm.browser.fs !== true || !wasiTargetHasThreads(target))
+                ? { buffer: WASI_BUFFER_DEPENDENCY }
+                : {}),
+            }
     }
 
     if (target.abi === 'gnu') {
