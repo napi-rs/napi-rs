@@ -2,7 +2,6 @@ use super::*;
 #[cfg(not(target_family = "wasm"))]
 use crate::test_support::{run_cases_in_subprocesses, run_in_subprocess};
 
-#[cfg(feature = "napi-timer-host")]
 #[derive(Default)]
 struct TestPendingRelayState {
   pending: std::sync::Mutex<rustc_hash::FxHashMap<crate::async_runtime::TimerId, PendingHostTimer>>,
@@ -11,7 +10,6 @@ struct TestPendingRelayState {
   panic_on_cancel: std::sync::atomic::AtomicBool,
 }
 
-#[cfg(feature = "napi-timer-host")]
 impl PendingRelayState for TestPendingRelayState {
   fn take_pending_relay(
     &self,
@@ -71,7 +69,6 @@ impl PendingRelayState for TestPendingRelayState {
   }
 }
 
-#[cfg(feature = "napi-timer-host")]
 fn test_pending_relay_guard(
   state: &std::sync::Arc<TestPendingRelayState>,
   id: crate::async_runtime::TimerId,
@@ -109,7 +106,6 @@ fn test_pending_relay_guard(
   )
 }
 
-#[cfg(feature = "napi-timer-host")]
 struct BudgetBoundaryTimerWait {
   state: std::sync::Arc<TestPendingRelayState>,
   timer_id: crate::async_runtime::TimerId,
@@ -117,7 +113,6 @@ struct BudgetBoundaryTimerWait {
   registered: bool,
 }
 
-#[cfg(feature = "napi-timer-host")]
 impl std::future::Future for BudgetBoundaryTimerWait {
   type Output = ();
 
@@ -143,7 +138,6 @@ impl std::future::Future for BudgetBoundaryTimerWait {
   }
 }
 
-#[cfg(feature = "napi-timer-host")]
 #[test]
 fn relay_ids_fail_closed_without_reuse_at_u32_exhaustion() {
   let allocator = RelayIdAllocator::default();
@@ -182,7 +176,6 @@ fn relay_ids_fail_closed_without_reuse_at_u32_exhaustion() {
   );
 }
 
-#[cfg(feature = "napi-timer-host")]
 #[test]
 fn host_timer_wake_and_drop_panics_are_contained_separately() {
   struct PanickingWakeAndDrop;
@@ -207,7 +200,6 @@ fn host_timer_wake_and_drop_panics_are_contained_separately() {
   wake_host_timer_safely(waker);
 }
 
-#[cfg(feature = "napi-timer-host")]
 #[test]
 fn relay_drop_guard_cleans_only_its_matching_pending_relay() {
   struct CountingWake(std::sync::Arc<std::sync::atomic::AtomicUsize>);
@@ -334,7 +326,6 @@ fn relay_drop_guard_cleans_only_its_matching_pending_relay() {
   drop(disarmed_pending);
 }
 
-#[cfg(feature = "napi-timer-host")]
 #[test]
 fn relay_callback_completion_precedes_delivery_and_closes_terminal_drop_window() {
   struct CountingWake(std::sync::Arc<std::sync::atomic::AtomicUsize>);
@@ -378,7 +369,6 @@ fn relay_callback_completion_precedes_delivery_and_closes_terminal_drop_window()
   assert_eq!(wakes.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
-#[cfg(feature = "napi-timer-host")]
 #[test]
 fn relay_callback_completion_finishes_cleanup_that_won_before_js_returned() {
   struct CountingWake(std::sync::Arc<std::sync::atomic::AtomicUsize>);
@@ -422,7 +412,6 @@ fn relay_callback_completion_finishes_cleanup_that_won_before_js_returned() {
   assert_eq!(wakes.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
-#[cfg(feature = "napi-timer-host")]
 #[test]
 fn relay_terminal_cleanup_contains_cancel_panics_and_still_wakes() {
   struct CountingWake(std::sync::Arc<std::sync::atomic::AtomicUsize>);
@@ -463,7 +452,6 @@ fn relay_terminal_cleanup_contains_cancel_panics_and_still_wakes() {
   );
 }
 
-#[cfg(feature = "napi-timer-host")]
 #[test]
 fn relay_native_cancellation_settles_before_fallible_host_cancellation() {
   use futures::FutureExt as _;
@@ -500,7 +488,6 @@ fn relay_native_cancellation_settles_before_fallible_host_cancellation() {
   );
 }
 
-#[cfg(feature = "napi-timer-host")]
 #[test]
 fn relay_bulk_eviction_contains_each_cancel_panic_and_wakes_every_timer() {
   struct CountingWake(std::sync::Arc<std::sync::atomic::AtomicUsize>);
@@ -547,7 +534,6 @@ fn relay_bulk_eviction_contains_each_cancel_panic_and_wakes_every_timer() {
   );
 }
 
-#[cfg(feature = "napi-timer-host")]
 #[test]
 fn failed_relay_retirement_cancels_only_after_the_schedule_callback_returns() {
   struct CountingWake(std::sync::Arc<std::sync::atomic::AtomicUsize>);
@@ -600,7 +586,7 @@ fn failed_relay_retirement_cancels_only_after_the_schedule_callback_returns() {
   );
 }
 
-#[cfg(all(feature = "napi-timer-host", not(target_family = "wasm")))]
+#[cfg(not(target_family = "wasm"))]
 #[test]
 fn host_timer_cleanup_contains_panicking_payload_drop_across_ffi() {
   if run_in_subprocess(
@@ -632,7 +618,6 @@ fn host_timer_cleanup_contains_panicking_payload_drop_across_ffi() {
   }
 }
 
-#[cfg(feature = "napi-timer-host")]
 #[test]
 fn host_timer_failure_recovery_precedes_and_survives_diagnostic_panics() {
   struct PanickingDiagnostic;
@@ -655,7 +640,6 @@ fn host_timer_failure_recovery_precedes_and_survives_diagnostic_panics() {
   );
 }
 
-#[cfg(feature = "napi-timer-host")]
 #[test]
 fn host_timer_registry_drops_wakers_after_unlock() {
   struct LockCheckingDrop {
@@ -735,7 +719,6 @@ fn host_timer_registry_drops_wakers_after_unlock() {
   assert!(evicted_waker_dropped.load(std::sync::atomic::Ordering::SeqCst));
 }
 
-#[cfg(feature = "napi-timer-host")]
 #[test]
 fn host_timer_eviction_prevents_pending_registration_after_its_drain() {
   let pending = std::sync::Arc::new(std::sync::Mutex::new(rustc_hash::FxHashMap::default()));
@@ -778,7 +761,6 @@ fn host_timer_eviction_prevents_pending_registration_after_its_drain() {
   );
 }
 
-#[cfg(feature = "napi-timer-host")]
 #[test]
 fn host_driver_installation_allows_reentrant_eviction_before_publication() {
   let dead = std::sync::atomic::AtomicBool::new(false);
@@ -823,7 +805,7 @@ fn host_driver_installation_allows_reentrant_eviction_before_publication() {
   assert!(registration.lock().unwrap().is_none());
 }
 
-#[cfg(all(feature = "napi-timer-host", not(target_family = "wasm")))]
+#[cfg(not(target_family = "wasm"))]
 #[test]
 fn timer_relay_terminal_drop_at_host_turn_budget_settles_without_later_work() {
   const HOST_TURN_RUNNABLE_BUDGET: usize = 64;
@@ -987,7 +969,6 @@ fn timer_relay_terminal_drop_at_host_turn_budget_settles_without_later_work() {
 /// napi 3.10 error.rs), so message matching is forgeable by a live
 /// callback. The two authorities: the unforgeable `Closing` status, and
 /// the liveness probe.
-#[cfg(feature = "napi-timer-host")]
 #[test]
 fn relay_eviction_is_decided_by_status_and_probe_never_by_message() {
   use napi::Status;
@@ -1034,7 +1015,6 @@ fn relay_eviction_is_decided_by_status_and_probe_never_by_message() {
   );
 }
 
-#[cfg(feature = "napi-timer-host")]
 #[test]
 fn cancellation_failures_share_the_three_strike_budget_without_cleanup_double_counting() {
   use std::sync::atomic::{AtomicU32, Ordering};
@@ -1074,7 +1054,6 @@ fn cancellation_failures_share_the_three_strike_budget_without_cleanup_double_co
   );
 }
 
-#[cfg(feature = "napi-timer-host")]
 #[test]
 fn a_same_relay_success_cannot_erase_its_recorded_failure() {
   use std::sync::atomic::{AtomicU32, Ordering};

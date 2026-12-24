@@ -14,7 +14,6 @@ use crate::async_runtime::{
   request_current_thread_task_drain, unregister_current_thread_task_driver,
 };
 
-#[cfg(feature = "napi-task-host")]
 fn current_thread_task_host_napi_result(
   status: napi::sys::napi_status,
   context: &'static str,
@@ -26,7 +25,6 @@ fn current_thread_task_host_napi_result(
   }
 }
 
-#[cfg(feature = "napi-task-host")]
 pub(super) fn contain_current_thread_task_host_unwind<T>(
   operation: impl FnOnce() -> T,
 ) -> Option<T> {
@@ -42,7 +40,7 @@ pub(super) fn contain_current_thread_task_host_unwind<T>(
   }
 }
 
-#[cfg(all(test, feature = "napi-task-host"))]
+#[cfg(test)]
 thread_local! {
   static NATIVE_TASK_HOST_AFTER_DRIVE_TEST_HOOK:
     std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
@@ -52,14 +50,14 @@ thread_local! {
       const { std::cell::RefCell::new(None) };
 }
 
-#[cfg(all(test, feature = "napi-task-host"))]
+#[cfg(test)]
 fn run_native_task_host_after_drive_test_hook() {
   if let Some(hook) = NATIVE_TASK_HOST_AFTER_DRIVE_TEST_HOOK.with(|slot| slot.borrow_mut().take()) {
     hook();
   }
 }
 
-#[cfg(all(test, feature = "napi-task-host"))]
+#[cfg(test)]
 fn run_native_task_host_after_payload_drop_test_hook() {
   if let Some(hook) =
     NATIVE_TASK_HOST_AFTER_PAYLOAD_DROP_TEST_HOOK.with(|slot| slot.borrow_mut().take())
@@ -68,7 +66,6 @@ fn run_native_task_host_after_payload_drop_test_hook() {
   }
 }
 
-#[cfg(feature = "napi-task-host")]
 unsafe extern "C" fn finalize_native_current_thread_task_host(
   _env: napi::sys::napi_env,
   finalize_data: *mut std::ffi::c_void,
@@ -87,7 +84,6 @@ unsafe extern "C" fn finalize_native_current_thread_task_host(
   });
 }
 
-#[cfg(feature = "napi-task-host")]
 unsafe extern "C" fn call_native_current_thread_task_host(
   env: napi::sys::napi_env,
   _js_callback: napi::sys::napi_value,
@@ -132,14 +128,12 @@ unsafe extern "C" fn call_native_current_thread_task_host(
   let _ = contain_current_thread_task_host_unwind(|| drop(callback_lease));
 }
 
-#[cfg(feature = "napi-task-host")]
 struct NativeCurrentThreadTaskHostPayload {
   delivery: CurrentThreadTaskDelivery,
   #[cfg(test)]
   drop_observer: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
 }
 
-#[cfg(feature = "napi-task-host")]
 impl NativeCurrentThreadTaskHostPayload {
   fn new(delivery: CurrentThreadTaskDelivery) -> Self {
     Self {
@@ -161,7 +155,7 @@ impl NativeCurrentThreadTaskHostPayload {
   }
 }
 
-#[cfg(all(test, feature = "napi-task-host"))]
+#[cfg(test)]
 impl Drop for NativeCurrentThreadTaskHostPayload {
   fn drop(&mut self) {
     if let Some(observer) = &self.drop_observer {
@@ -171,12 +165,10 @@ impl Drop for NativeCurrentThreadTaskHostPayload {
 }
 
 // See the implementation notes in this crate's README.
-#[cfg(feature = "napi-task-host")]
 struct NativeCurrentThreadTaskHost {
   inner: std::sync::Arc<NativeCurrentThreadTaskHostInner>,
 }
 
-#[cfg(feature = "napi-task-host")]
 pub(super) struct NativeCurrentThreadTaskHostInner {
   threadsafe_function: std::sync::Mutex<Option<usize>>,
   dead: std::sync::atomic::AtomicBool,
@@ -185,12 +177,10 @@ pub(super) struct NativeCurrentThreadTaskHostInner {
   registration: std::sync::Mutex<Option<CurrentThreadTaskDriverId>>,
 }
 
-#[cfg(feature = "napi-task-host")]
 static NATIVE_CURRENT_THREAD_TASK_HOSTS: std::sync::LazyLock<
   std::sync::Mutex<rustc_hash::FxHashMap<u64, std::sync::Weak<NativeCurrentThreadTaskHostInner>>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(rustc_hash::FxHashMap::default()));
 
-#[cfg(feature = "napi-task-host")]
 pub(super) fn registered_current_thread_task_host(
   id: u64,
 ) -> Option<std::sync::Arc<NativeCurrentThreadTaskHostInner>> {
@@ -204,7 +194,6 @@ pub(super) fn registered_current_thread_task_host(
   inner
 }
 
-#[cfg(feature = "napi-task-host")]
 impl NativeCurrentThreadTaskHostInner {
   fn new(env: &napi::Env, host_registration: u64) -> napi::Result<std::sync::Arc<Self>> {
     const ASYNC_RESOURCE_NAME: &[u8] = b"napi_async_runtime_current_thread_task_host";
@@ -442,7 +431,6 @@ impl NativeCurrentThreadTaskHostInner {
   }
 }
 
-#[cfg(feature = "napi-task-host")]
 impl CurrentThreadTaskDriver for NativeCurrentThreadTaskHost {
   fn dispatch(&self, delivery: CurrentThreadTaskDelivery) -> bool {
     self.inner.dispatch(delivery)
@@ -459,7 +447,6 @@ impl CurrentThreadTaskDriver for NativeCurrentThreadTaskHost {
   }
 }
 
-#[cfg(feature = "napi-task-host")]
 fn reject_current_thread_task_host_callback(dispatch: Option<Unknown<'_>>) -> napi::Result<()> {
   if dispatch.is_none() {
     Ok(())
@@ -471,7 +458,6 @@ fn reject_current_thread_task_host_callback(dispatch: Option<Unknown<'_>>) -> na
   }
 }
 
-#[cfg(feature = "napi-task-host")]
 #[napi(ts_args_type = "registrationHigh: number, registrationLow: number, dispatch?: never")]
 /// Install a native-owned host turn used to poll CurrentThread runnables
 /// without re-entering arbitrary future waker locks. Called once per importing
@@ -513,7 +499,6 @@ pub fn register_current_thread_task_host(
   Ok(())
 }
 
-#[cfg(feature = "napi-task-host")]
 #[napi]
 /// Evict exactly one native host installed by `registerCurrentThreadTaskHost`.
 /// Managed workerd disposal uses this before environment cleanup so a later

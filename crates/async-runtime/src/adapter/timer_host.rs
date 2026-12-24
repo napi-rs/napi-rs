@@ -37,18 +37,15 @@ use crate::js_callback::{InvalidReturnValue, JsCallback};
 /// function's `aborted` flag) and by relay-call failure. Eviction wakes every
 /// sleep armed here so each re-polls onto the registry's next live registrant
 /// (see `TimerDriverRegistry`).
-#[cfg(feature = "napi-timer-host")]
 struct JsTimerHost {
   inner: std::sync::Arc<JsTimerHostInner>,
 }
 
-#[cfg(feature = "napi-timer-host")]
 #[derive(Default)]
 struct RelayIdAllocator {
   next: std::sync::atomic::AtomicU64,
 }
 
-#[cfg(feature = "napi-timer-host")]
 impl RelayIdAllocator {
   fn reserve(&self) -> Result<u32, RelayIdExhausted> {
     self
@@ -63,11 +60,9 @@ impl RelayIdAllocator {
   }
 }
 
-#[cfg(feature = "napi-timer-host")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RelayIdExhausted;
 
-#[cfg(feature = "napi-timer-host")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 enum RelayCancellationAccounting {
@@ -75,13 +70,11 @@ enum RelayCancellationAccounting {
   CleanupOnly = 1,
 }
 
-#[cfg(feature = "napi-timer-host")]
 struct HostTimerRelayHealth {
   cancellation_accounting: std::sync::atomic::AtomicU8,
   failure_recorded: std::sync::atomic::AtomicBool,
 }
 
-#[cfg(feature = "napi-timer-host")]
 impl Default for HostTimerRelayHealth {
   fn default() -> Self {
     Self {
@@ -93,7 +86,6 @@ impl Default for HostTimerRelayHealth {
   }
 }
 
-#[cfg(feature = "napi-timer-host")]
 impl HostTimerRelayHealth {
   fn set_cancellation_accounting(&self, accounting: RelayCancellationAccounting) {
     self
@@ -141,7 +133,6 @@ impl HostTimerRelayHealth {
 /// failures the host is evicted anyway (announced in the log). Reset on any
 /// successful relay. Small on purpose: each strike costs one wasted arm/wake
 /// round-trip for the affected sleep.
-#[cfg(feature = "napi-timer-host")]
 const HOST_TIMER_MAX_TRANSIENT_FAILURES: u32 = 3;
 
 /// Does this relay error mean the HOST IS GONE (evict immediately), as
@@ -171,12 +162,10 @@ const HOST_TIMER_MAX_TRANSIENT_FAILURES: u32 = 3;
 /// at the next selection, or by the next relay failure (which will probe
 /// dead) -> bounded, correct. A LIVE host's failure -- whatever its message
 /// says -- takes the strike path.
-#[cfg(feature = "napi-timer-host")]
 fn should_evict_for_relay_error(status: napi::Status, host_is_live: bool) -> bool {
   status == napi::Status::Closing || !host_is_live
 }
 
-#[cfg(feature = "napi-timer-host")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HostTimerFailureAction {
   Duplicate,
@@ -185,7 +174,6 @@ enum HostTimerFailureAction {
   Retry(u32),
 }
 
-#[cfg(feature = "napi-timer-host")]
 fn record_host_timer_failure(
   transient_failures: &std::sync::atomic::AtomicU32,
   relay_health: &HostTimerRelayHealth,
@@ -206,7 +194,6 @@ fn record_host_timer_failure(
   }
 }
 
-#[cfg(feature = "napi-timer-host")]
 fn reset_host_timer_failures_after_success(
   transient_failures: &std::sync::atomic::AtomicU32,
   relay_health: &HostTimerRelayHealth,
@@ -216,7 +203,6 @@ fn reset_host_timer_failures_after_success(
   }
 }
 
-#[cfg(feature = "napi-timer-host")]
 struct JsTimerHostInner {
   callback: JsCallback<FnArgs<(u32, f64)>, Promise<()>>,
   cancel_callback: JsCallback<FnArgs<(u32,)>, ()>,
@@ -238,12 +224,10 @@ struct JsTimerHostInner {
   transient_failures: std::sync::atomic::AtomicU32,
 }
 
-#[cfg(feature = "napi-timer-host")]
 static JS_TIMER_HOSTS: std::sync::LazyLock<
   std::sync::Mutex<rustc_hash::FxHashMap<u64, std::sync::Weak<JsTimerHostInner>>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(rustc_hash::FxHashMap::default()));
 
-#[cfg(feature = "napi-timer-host")]
 fn registered_timer_host(id: u64) -> Option<std::sync::Arc<JsTimerHostInner>> {
   let mut registrations = JS_TIMER_HOSTS
     .lock()
@@ -255,12 +239,10 @@ fn registered_timer_host(id: u64) -> Option<std::sync::Arc<JsTimerHostInner>> {
   inner
 }
 
-#[cfg(feature = "napi-timer-host")]
 pub(super) fn is_timer_host_registration_active(id: u64) -> bool {
   registered_timer_host(id).is_some_and(|inner| inner.is_live())
 }
 
-#[cfg(feature = "napi-timer-host")]
 struct PendingHostTimer {
   cancellation: Option<futures::channel::oneshot::Sender<()>>,
   relay_health: std::sync::Arc<HostTimerRelayHealth>,
@@ -269,7 +251,6 @@ struct PendingHostTimer {
   schedule_state: RelayScheduleState,
 }
 
-#[cfg(feature = "napi-timer-host")]
 impl PendingHostTimer {
   fn signal_native_cancellation(&mut self) {
     if let Some(sender) = self.cancellation.take() {
@@ -278,14 +259,12 @@ impl PendingHostTimer {
   }
 }
 
-#[cfg(feature = "napi-timer-host")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RelayScheduleState {
   AwaitingCallback,
   CallbackComplete,
 }
 
-#[cfg(feature = "napi-timer-host")]
 trait PendingRelayState: Send + Sync + 'static {
   fn take_pending_relay(
     &self,
@@ -304,7 +283,6 @@ trait PendingRelayState: Send + Sync + 'static {
   );
 }
 
-#[cfg(feature = "napi-timer-host")]
 struct PendingRelayDropGuard<T: PendingRelayState> {
   state: std::sync::Arc<T>,
   id: TimerId,
@@ -312,7 +290,6 @@ struct PendingRelayDropGuard<T: PendingRelayState> {
   cleanup_on_drop: bool,
 }
 
-#[cfg(feature = "napi-timer-host")]
 impl<T: PendingRelayState> PendingRelayDropGuard<T> {
   fn new(state: std::sync::Arc<T>, id: TimerId, relay_id: u32) -> Self {
     Self {
@@ -328,7 +305,6 @@ impl<T: PendingRelayState> PendingRelayDropGuard<T> {
   }
 }
 
-#[cfg(feature = "napi-timer-host")]
 impl<T: PendingRelayState> Drop for PendingRelayDropGuard<T> {
   fn drop(&mut self) {
     if !self.cleanup_on_drop {
@@ -348,7 +324,6 @@ impl<T: PendingRelayState> Drop for PendingRelayDropGuard<T> {
   }
 }
 
-#[cfg(feature = "napi-timer-host")]
 enum PendingHostTimerRegistration {
   Refreshed(std::task::Waker),
   Armed {
@@ -359,7 +334,6 @@ enum PendingHostTimerRegistration {
   Exhausted(std::task::Waker),
 }
 
-#[cfg(feature = "napi-timer-host")]
 fn register_pending_host_timer_locked(
   pending: &mut rustc_hash::FxHashMap<TimerId, PendingHostTimer>,
   relay_ids: &RelayIdAllocator,
@@ -391,7 +365,7 @@ fn register_pending_host_timer_locked(
   }
 }
 
-#[cfg(all(test, feature = "napi-timer-host"))]
+#[cfg(test)]
 fn register_pending_host_timer(
   pending: &std::sync::Mutex<rustc_hash::FxHashMap<TimerId, PendingHostTimer>>,
   relay_ids: &RelayIdAllocator,
@@ -404,7 +378,6 @@ fn register_pending_host_timer(
   register_pending_host_timer_locked(&mut pending, relay_ids, id, waker)
 }
 
-#[cfg(feature = "napi-timer-host")]
 fn register_pending_host_timer_if_live(
   pending: &std::sync::Mutex<rustc_hash::FxHashMap<TimerId, PendingHostTimer>>,
   relay_ids: &RelayIdAllocator,
@@ -426,7 +399,6 @@ fn register_pending_host_timer_if_live(
   ))
 }
 
-#[cfg(feature = "napi-timer-host")]
 fn take_pending_host_timers(
   pending: &std::sync::Mutex<rustc_hash::FxHashMap<TimerId, PendingHostTimer>>,
   accounting: RelayCancellationAccounting,
@@ -440,7 +412,6 @@ fn take_pending_host_timers(
   std::mem::take(&mut *pending)
 }
 
-#[cfg(feature = "napi-timer-host")]
 fn take_pending_host_timer(
   pending: &std::sync::Mutex<rustc_hash::FxHashMap<TimerId, PendingHostTimer>>,
   id: TimerId,
@@ -465,7 +436,6 @@ fn take_pending_host_timer(
   }
 }
 
-#[cfg(feature = "napi-timer-host")]
 fn run_host_timer_cleanup_safely(cleanup: impl FnOnce()) {
   if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(cleanup))
     && let Err(nested_payload) =
@@ -478,7 +448,6 @@ fn run_host_timer_cleanup_safely(cleanup: impl FnOnce()) {
   }
 }
 
-#[cfg(feature = "napi-timer-host")]
 fn retire_pending_relay<T: PendingRelayState>(
   state: &std::sync::Arc<T>,
   mut pending: PendingHostTimer,
@@ -494,7 +463,6 @@ fn retire_pending_relay<T: PendingRelayState>(
   wake_host_timer_safely(pending.waker);
 }
 
-#[cfg(feature = "napi-timer-host")]
 fn retire_pending_relays<T: PendingRelayState>(
   state: &std::sync::Arc<T>,
   pending: rustc_hash::FxHashMap<TimerId, PendingHostTimer>,
@@ -504,7 +472,6 @@ fn retire_pending_relays<T: PendingRelayState>(
   }
 }
 
-#[cfg(feature = "napi-timer-host")]
 fn complete_relay_schedule_callback<T: PendingRelayState, R>(
   state: &std::sync::Arc<T>,
   id: TimerId,
@@ -525,7 +492,6 @@ fn complete_relay_schedule_callback<T: PendingRelayState, R>(
   run_host_timer_cleanup_safely(|| deliver(result));
 }
 
-#[cfg(feature = "napi-timer-host")]
 fn normalize_timer_schedule_result(
   result: napi::Result<napi::Either<Promise<()>, InvalidReturnValue>>,
 ) -> napi::Result<Promise<()>> {
@@ -542,7 +508,6 @@ fn normalize_timer_schedule_result(
   }
 }
 
-#[cfg(feature = "napi-timer-host")]
 fn wake_host_timer_safely(waker: std::task::Waker) {
   // Host eviction runs from a napi env cleanup hook. A custom RawWaker must
   // not unwind through that FFI boundary or abort the remaining timer drain.
@@ -552,12 +517,10 @@ fn wake_host_timer_safely(waker: std::task::Waker) {
   run_host_timer_cleanup_safely(|| drop(waker));
 }
 
-#[cfg(feature = "napi-timer-host")]
 fn drop_host_timer_waker_safely(waker: std::task::Waker) {
   run_host_timer_cleanup_safely(|| drop(waker));
 }
 
-#[cfg(feature = "napi-timer-host")]
 fn recover_host_timer_failure(recover: impl FnOnce(), diagnostic: std::fmt::Arguments<'_>) {
   recover();
   run_host_timer_cleanup_safely(|| {
@@ -566,7 +529,6 @@ fn recover_host_timer_failure(recover: impl FnOnce(), diagnostic: std::fmt::Argu
   });
 }
 
-#[cfg(feature = "napi-timer-host")]
 impl JsTimerHostInner {
   fn lock_pending(
     &self,
@@ -795,7 +757,6 @@ impl JsTimerHostInner {
   }
 }
 
-#[cfg(feature = "napi-timer-host")]
 impl PendingRelayState for JsTimerHostInner {
   fn take_pending_relay(
     &self,
@@ -819,7 +780,6 @@ impl PendingRelayState for JsTimerHostInner {
   }
 }
 
-#[cfg(feature = "napi-timer-host")]
 impl TimerDriver for JsTimerHost {
   fn register(&self, id: TimerId, deadline: std::time::Instant, waker: std::task::Waker) {
     if !self.inner.is_live() {
@@ -1023,7 +983,6 @@ impl TimerDriver for JsTimerHost {
   }
 }
 
-#[cfg(feature = "napi-timer-host")]
 fn install_host_driver_registration<T>(
   dead: &std::sync::atomic::AtomicBool,
   registration: &std::sync::Mutex<Option<T>>,
@@ -1054,7 +1013,6 @@ fn install_host_driver_registration<T>(
   }
 }
 
-#[cfg(feature = "napi-timer-host")]
 #[napi(
   ts_args_type = "registrationHigh: number, registrationLow: number, schedule: (id: number, ms: number) => Promise<void>, cancel: (id: number) => void"
 )]
@@ -1117,7 +1075,6 @@ pub fn register_timer_host(
   Ok(())
 }
 
-#[cfg(feature = "napi-timer-host")]
 #[napi]
 /// Evict exactly one callback installed by `registerTimerHost`.
 /// Pending sleeps are woken so they can reselect another live environment.

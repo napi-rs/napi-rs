@@ -7,7 +7,6 @@ use crate::async_runtime::{
   configured_options, metrics, reset_metrics,
 };
 
-#[cfg(feature = "napi-js-config")]
 #[napi(object)]
 pub struct BindingRuntimeOptions {
   pub flavor: Option<BindingRuntimeFlavor>,
@@ -17,7 +16,6 @@ pub struct BindingRuntimeOptions {
   pub max_blocking_tasks: Option<f64>,
 }
 
-#[cfg(feature = "napi-js-config")]
 impl TryFrom<BindingRuntimeOptions> for RuntimeOptionsPatch {
   type Error = napi::Error;
 
@@ -41,7 +39,6 @@ impl TryFrom<BindingRuntimeOptions> for RuntimeOptionsPatch {
   }
 }
 
-#[cfg(feature = "napi-js-config")]
 fn validate_binding_thread_count(
   field: &str,
   value: Option<f64>,
@@ -71,7 +68,6 @@ fn validate_binding_thread_count(
     .transpose()
 }
 
-#[cfg(feature = "napi-js-config")]
 #[napi(object)]
 pub struct BindingRuntimeConfig {
   pub flavor: BindingRuntimeFlavor,
@@ -82,7 +78,6 @@ pub struct BindingRuntimeConfig {
   pub drain_linger_us: u32,
 }
 
-#[cfg(feature = "napi-js-config")]
 impl From<RuntimeOptions> for BindingRuntimeConfig {
   fn from(value: RuntimeOptions) -> Self {
     Self {
@@ -96,7 +91,6 @@ impl From<RuntimeOptions> for BindingRuntimeConfig {
   }
 }
 
-#[cfg(feature = "napi-js-config")]
 #[napi(object)]
 pub struct BindingRuntimeMetrics {
   pub flavor: BindingRuntimeFlavor,
@@ -117,7 +111,6 @@ pub struct BindingRuntimeMetrics {
   pub max_active_blocking_tasks: f64,
 }
 
-#[cfg(feature = "napi-js-config")]
 impl From<RuntimeMetricsSnapshot> for BindingRuntimeMetrics {
   fn from(value: RuntimeMetricsSnapshot) -> Self {
     Self {
@@ -141,15 +134,12 @@ impl From<RuntimeMetricsSnapshot> for BindingRuntimeMetrics {
   }
 }
 
-#[cfg(feature = "napi-js-config")]
 fn saturating_u32(value: u64) -> u32 {
   u32::try_from(value).unwrap_or(u32::MAX)
 }
 
-#[cfg(feature = "napi-js-config")]
 const MAX_SAFE_JS_INTEGER: u64 = (1_u64 << 53) - 1;
 
-#[cfg(feature = "napi-js-config")]
 #[expect(
   clippy::cast_precision_loss,
   reason = "the value is clamped to JavaScript's exactly representable integer range"
@@ -158,7 +148,6 @@ fn safe_js_number(value: u64) -> f64 {
   value.min(MAX_SAFE_JS_INTEGER) as f64
 }
 
-#[cfg(feature = "napi-js-config")]
 #[napi]
 /// Override the shared async runtime's flavor and thread counts.
 ///
@@ -168,7 +157,6 @@ pub fn configure_async_runtime(options: BindingRuntimeOptions) -> napi::Result<(
     .map_err(|error| napi::Error::from_reason(error.to_string()))
 }
 
-#[cfg(feature = "napi-js-config")]
 #[napi]
 /// Return the effective async runtime configuration.
 ///
@@ -179,14 +167,12 @@ pub fn get_async_runtime_config() -> BindingRuntimeConfig {
   configured_options().into()
 }
 
-#[cfg(feature = "napi-js-config")]
 #[napi]
 /// Return a snapshot of the shared async runtime's task and scheduler counters.
 pub fn get_async_runtime_metrics() -> BindingRuntimeMetrics {
   metrics().into()
 }
 
-#[cfg(feature = "napi-js-config")]
 #[napi]
 /// Reset cumulative async runtime event counters to zero.
 ///
@@ -200,7 +186,6 @@ pub fn reset_async_runtime_metrics() {
 mod tests {
   use super::*;
 
-  #[cfg(feature = "napi-js-config")]
   #[test]
   fn binding_runtime_options_convert_to_a_partial_core_patch() {
     use crate::async_runtime::{RuntimeFlavor, RuntimeOptionsPatch};
@@ -217,7 +202,6 @@ mod tests {
     assert_eq!(patch.max_blocking_tasks, Some(7));
   }
 
-  #[cfg(feature = "napi-js-config")]
   #[test]
   fn binding_runtime_options_reject_unsafe_thread_counts() {
     use crate::async_runtime::RuntimeOptionsPatch;
@@ -263,7 +247,6 @@ mod tests {
     }
   }
 
-  #[cfg(feature = "napi-js-config")]
   #[test]
   fn runtime_metrics_preserve_safe_javascript_integer_range() {
     const BEYOND_U32_JS_NUMBER: f64 = 4_294_967_296.0;

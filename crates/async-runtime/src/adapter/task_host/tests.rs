@@ -2,7 +2,6 @@ use super::*;
 #[cfg(not(target_family = "wasm"))]
 use crate::test_support::run_in_subprocess;
 
-#[cfg(feature = "napi-task-host")]
 fn native_task_host_with_raw_owner(raw: usize) -> NativeCurrentThreadTaskHostInner {
   NativeCurrentThreadTaskHostInner {
     threadsafe_function: std::sync::Mutex::new(Some(raw)),
@@ -13,7 +12,6 @@ fn native_task_host_with_raw_owner(raw: usize) -> NativeCurrentThreadTaskHostInn
   }
 }
 
-#[cfg(feature = "napi-task-host")]
 #[test]
 fn native_task_host_competing_release_paths_retire_the_raw_owner_once() {
   let inner = std::sync::Arc::new(native_task_host_with_raw_owner(1));
@@ -52,7 +50,6 @@ fn native_task_host_competing_release_paths_retire_the_raw_owner_once() {
   );
 }
 
-#[cfg(feature = "napi-task-host")]
 #[test]
 fn native_task_host_closing_call_retires_owner_without_a_second_release() {
   let inner = native_task_host_with_raw_owner(1);
@@ -84,7 +81,7 @@ fn native_task_host_closing_call_retires_owner_without_a_second_release() {
   );
 }
 
-#[cfg(all(feature = "napi-task-host", not(target_family = "wasm")))]
+#[cfg(not(target_family = "wasm"))]
 #[test]
 fn native_task_host_null_env_retires_payload_and_recovers_exact_delivery() {
   if run_in_subprocess(
@@ -199,7 +196,7 @@ fn native_task_host_null_env_retires_payload_and_recovers_exact_delivery() {
   }
 }
 
-#[cfg(all(feature = "napi-task-host", not(target_family = "wasm")))]
+#[cfg(not(target_family = "wasm"))]
 #[test]
 fn native_task_host_callback_lease_covers_ack_payload_and_restart() {
   if run_in_subprocess(

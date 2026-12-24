@@ -15,35 +15,29 @@ use super::task_host::contain_current_thread_task_host_unwind;
 /// `isCurrentThreadHostRegistrationActive`, and cleaned up on env teardown or
 /// `unregisterTimerHost`), while a CurrentThread `sleep_until` still hits the
 /// scheduler's "no live timer driver" panic.
-#[cfg(all(feature = "napi-timer-host-stub", not(feature = "napi-timer-host")))]
 static TIMER_HOST_REGISTRATIONS: std::sync::LazyLock<std::sync::Mutex<rustc_hash::FxHashSet<u64>>> =
   std::sync::LazyLock::new(|| std::sync::Mutex::new(rustc_hash::FxHashSet::default()));
 
-#[cfg(all(feature = "napi-timer-host-stub", not(feature = "napi-timer-host")))]
 fn timer_host_registrations() -> std::sync::MutexGuard<'static, rustc_hash::FxHashSet<u64>> {
   TIMER_HOST_REGISTRATIONS
     .lock()
     .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-#[cfg(all(feature = "napi-timer-host-stub", not(feature = "napi-timer-host")))]
 pub(super) fn is_timer_host_registration_active(id: u64) -> bool {
   timer_host_registrations().contains(&id)
 }
 
-#[cfg(all(feature = "napi-timer-host-stub", not(feature = "napi-timer-host")))]
 fn record_timer_host_registration(id: u64) {
   timer_host_registrations().insert(id);
 }
 
-#[cfg(all(feature = "napi-timer-host-stub", not(feature = "napi-timer-host")))]
 fn forget_timer_host_registration(id: u64) {
   timer_host_registrations().remove(&id);
 }
 
 // Kept crate-private (with an explicit `js_name`) so enabling `napi-timer-host`
 // via Cargo feature unification never swaps a public Rust function signature.
-#[cfg(all(feature = "napi-timer-host-stub", not(feature = "napi-timer-host")))]
 #[allow(dead_code)]
 #[napi(
   js_name = "registerTimerHost",
@@ -73,7 +67,6 @@ fn register_timer_host_stub(
 
 // Kept crate-private (with an explicit `js_name`) so `napi-timer-host-stub`
 // stays strictly additive under Cargo feature unification.
-#[cfg(all(feature = "napi-timer-host-stub", not(feature = "napi-timer-host")))]
 #[allow(dead_code)]
 #[napi(js_name = "unregisterTimerHost")]
 /// Evict one registration made by `registerTimerHost`.
@@ -87,7 +80,6 @@ fn unregister_timer_host_stub(registration_high: u32, registration_low: u32) {
 mod tests {
   use super::*;
 
-  #[cfg(all(feature = "napi-timer-host-stub", not(feature = "napi-timer-host")))]
   #[test]
   fn timer_host_stub_tracks_liveness_without_installing_a_timer_driver() {
     use crate::adapter::{
