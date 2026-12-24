@@ -616,8 +616,7 @@ impl MultiThreadExecutor {
     // below cannot hide slot work from `ensure_drainer`.
     self.active_drainers.fetch_sub(1, Ordering::AcqRel);
     let has_runnable = self.has_queued_runnable();
-    let has_blocking = self.active_blocking.load(Ordering::Acquire) < self.max_blocking
-      && !self.blocking_queue.lock_unpoisoned().is_empty();
+    let has_blocking = self.has_admissible_blocking_work();
     if has_runnable || has_blocking {
       self.ensure_drainer();
     }
@@ -839,9 +838,7 @@ impl MultiThreadExecutor {
     if self.stop.is_stopping() {
       return;
     }
-    if self.active_blocking.load(Ordering::Acquire) < self.max_blocking
-      && !self.blocking_queue.lock_unpoisoned().is_empty()
-    {
+    if self.has_admissible_blocking_work() {
       // This driver may have absorbed the queue wake that made its awaited
       // future ready. Runnable and blocking residue are independent. If no
       // other blocking-capable driver is available, merely spawning a Rayon
@@ -850,8 +847,7 @@ impl MultiThreadExecutor {
       // Consume one admitted job before exit, then hand any residue to another
       // blocking-capable driver.
       let consumed = can_run_blocking && self.run_one_blocking();
-      let has_residue = self.active_blocking.load(Ordering::Acquire) < self.max_blocking
-        && !self.blocking_queue.lock_unpoisoned().is_empty();
+      let has_residue = self.has_admissible_blocking_work();
       if !self.stop.is_stopping() && (!consumed || has_residue) {
         self.wake_for_blocking_work();
       }
@@ -867,6 +863,12 @@ impl MultiThreadExecutor {
     // on park/quiesce decision paths, never the per-task hot path.
     std::sync::atomic::fence(Ordering::SeqCst);
     !self.injector.is_empty()
+  }
+
+  #[inline]
+  fn has_admissible_blocking_work(&self) -> bool {
+    self.active_blocking.load(Ordering::Acquire) < self.max_blocking
+      && !self.blocking_queue.lock_unpoisoned().is_empty()
   }
 
   /// Pop the next queued blocking job FIFO within the cap. Any blocking-capable

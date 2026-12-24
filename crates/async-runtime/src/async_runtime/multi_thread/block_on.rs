@@ -503,9 +503,7 @@ impl MultiThreadExecutor {
     if self.has_queued_runnable() {
       return true;
     }
-    can_run_blocking
-      && self.active_blocking.load(Ordering::Acquire) < self.max_blocking
-      && !self.blocking_queue.lock_unpoisoned().is_empty()
+    can_run_blocking && self.has_admissible_blocking_work()
   }
 }
 

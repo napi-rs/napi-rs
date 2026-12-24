@@ -180,7 +180,7 @@ pub(super) struct QueuedBlocking {
 pub(super) struct BlockingQueueNode {
   previous: Option<BlockingJobId>,
   next: Option<BlockingJobId>,
-  run: Box<dyn FnOnce() + Send + 'static>,
+  run: BlockingClosure,
 }
 
 #[cfg(napi_runtime_os_threads)]
@@ -216,11 +216,11 @@ impl BlockingQueue {
     self.tail = Some(job.id);
   }
 
-  pub(super) fn pop_front(&mut self) -> Option<Box<dyn FnOnce() + Send + 'static>> {
+  pub(super) fn pop_front(&mut self) -> Option<BlockingClosure> {
     self.head.and_then(|id| self.remove(id))
   }
 
-  pub(super) fn remove(&mut self, id: BlockingJobId) -> Option<Box<dyn FnOnce() + Send + 'static>> {
+  pub(super) fn remove(&mut self, id: BlockingJobId) -> Option<BlockingClosure> {
     let node = self.jobs.remove(&id)?;
     if let Some(previous) = node.previous {
       self
@@ -249,7 +249,7 @@ impl BlockingQueue {
     self.jobs.is_empty()
   }
 
-  pub(super) fn take_all(&mut self) -> Vec<Box<dyn FnOnce() + Send + 'static>> {
+  pub(super) fn take_all(&mut self) -> Vec<BlockingClosure> {
     self.head = None;
     self.tail = None;
     std::mem::take(&mut self.jobs)
