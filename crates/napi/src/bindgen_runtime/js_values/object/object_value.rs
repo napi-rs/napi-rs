@@ -4,8 +4,8 @@ use std::ptr;
 #[cfg(feature = "napi5")]
 use super::finalize::finalize_callback;
 use crate::{
-  bindgen_prelude::*, check_status, finalize_tagged_object, register_payload, sys,
-  unregister_payload, unwrap_tagged_object, Callback, TaggedObject,
+  bindgen_prelude::*, check_status, remove_wrapped_tagged_object, sys, unwrap_tagged_object,
+  wrap_tagged_object, Callback,
 };
 
 pub trait JsObjectValue<'env>: JsValue<'env> {
@@ -547,28 +547,7 @@ pub trait JsObjectValue<'env>: JsValue<'env> {
   /// Wrap the native value `T` to this `Object`
   /// the `T` will be dropped when this `Object` is finalized
   fn wrap<T: 'static>(&mut self, native_object: T, size_hint: Option<usize>) -> Result<()> {
-    let env = self.value().env;
-    let value = self.raw();
-    let tagged_object = Box::into_raw(Box::new(TaggedObject::new(native_object)));
-    let size_hint_ptr = Box::into_raw(Box::new(size_hint.unwrap_or(0) as i64));
-    if let Err(err) = check_status!(unsafe {
-      sys::napi_wrap(
-        env,
-        value,
-        tagged_object.cast(),
-        Some(finalize_tagged_object::<T>),
-        size_hint_ptr.cast(),
-        ptr::null_mut(),
-      )
-    }) {
-      drop(unsafe { Box::from_raw(tagged_object) });
-      drop(unsafe { Box::from_raw(size_hint_ptr) });
-      return Err(err);
-    }
-    // Register the payload so `unwrap`/`remove_wrapped` can confirm it is a
-    // live `TaggedObject` produced by this API before dereferencing it.
-    register_payload(tagged_object.cast());
-    Ok(())
+    unsafe { wrap_tagged_object(self.value().env, self.raw(), native_object, size_hint) }
   }
 
   /// Get the wrapped native value from the `Object`
@@ -593,18 +572,7 @@ pub trait JsObjectValue<'env>: JsValue<'env> {
   ///
   /// Return the `InvalidArg` error if the `Object` is not wrapped the `T`
   fn remove_wrapped<T: 'static>(&mut self) -> Result<()> {
-    let env = self.value().env;
-    let value = self.raw();
-    unsafe {
-      // Validate before detaching: on mismatch the wrap and its finalizer must
-      // stay intact.
-      unwrap_tagged_object::<T>(env, value)?;
-      let mut detached = ptr::null_mut();
-      check_status!(sys::napi_remove_wrap(env, value, &mut detached))?;
-      unregister_payload(detached);
-      drop(Box::from_raw(detached as *mut TaggedObject<T>));
-      Ok(())
-    }
+    unsafe { remove_wrapped_tagged_object::<T>(self.value().env, self.raw()) }
   }
 
   #[cfg(feature = "napi5")]

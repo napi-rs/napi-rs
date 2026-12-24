@@ -459,25 +459,7 @@ impl Env {
     native_object: T,
     size_hint: Option<usize>,
   ) -> Result<()> {
-    let tagged_object = Box::into_raw(Box::new(TaggedObject::new(native_object)));
-    let size_hint_ptr = Box::into_raw(Box::new(size_hint.unwrap_or(0) as i64));
-    if let Err(err) = check_status!(unsafe {
-      sys::napi_wrap(
-        self.0,
-        js_object.0.value,
-        tagged_object.cast(),
-        Some(finalize_tagged_object::<T>),
-        size_hint_ptr.cast(),
-        ptr::null_mut(),
-      )
-    }) {
-      drop(unsafe { Box::from_raw(tagged_object) });
-      drop(unsafe { Box::from_raw(size_hint_ptr) });
-      return Err(err);
-    }
-    // Same payload registry as `JsObjectValue::wrap`; see that method.
-    register_payload(tagged_object.cast());
-    Ok(())
+    unsafe { wrap_tagged_object(self.0, js_object.0.value, native_object, size_hint) }
   }
 
   #[deprecated(since = "3.0.0", note = "Please use `JsObjectValue::unwrap` instead")]
@@ -499,20 +481,7 @@ impl Env {
     note = "Please use `JsObjectValue::drop_wrapped` instead"
   )]
   pub fn drop_wrapped<T: 'static>(&self, js_object: &JsObject) -> Result<()> {
-    unsafe {
-      // Validate before detaching: on mismatch the wrap and its finalizer must
-      // stay intact.
-      unwrap_tagged_object::<T>(self.0, js_object.0.value)?;
-      let mut detached = ptr::null_mut();
-      check_status!(sys::napi_remove_wrap(
-        self.0,
-        js_object.0.value,
-        &mut detached,
-      ))?;
-      unregister_payload(detached);
-      drop(Box::from_raw(detached as *mut TaggedObject<T>));
-      Ok(())
-    }
+    unsafe { remove_wrapped_tagged_object::<T>(self.0, js_object.0.value) }
   }
 
   #[deprecated(since = "3.0.0", note = "Please use `Ref::new` instead")]

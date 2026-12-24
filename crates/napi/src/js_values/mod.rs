@@ -86,10 +86,11 @@ pub use string::*;
 pub use symbol::*;
 #[cfg(feature = "napi6")]
 pub(crate) use tagged_object::unregister_native_payload;
+#[cfg(any(feature = "napi6", feature = "compat-mode"))]
+pub(crate) use tagged_object::TaggedObject;
 pub(crate) use tagged_object::{
-  finalize_external_payload, finalize_tagged_object, is_registered_native_payload,
-  register_native_payload, register_payload, unregister_payload, unwrap_tagged_object,
-  TaggedObject,
+  finalize_external_payload, is_registered_native_payload, register_native_payload,
+  remove_wrapped_tagged_object, unwrap_tagged_object, wrap_tagged_object,
 };
 #[cfg(feature = "compat-mode")]
 pub use undefined::JsUndefined;
