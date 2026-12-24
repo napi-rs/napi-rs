@@ -162,26 +162,21 @@ pub struct ThreadsafeFunctionCallJsBackData<T, Return = Unknown<'static>> {
 /// use std::thread;
 /// use std::sync::Arc;
 ///
-/// use napi::{
-///     threadsafe_function::{
-///         ThreadSafeCallContext, ThreadsafeFunctionCallMode, ThreadsafeFunctionReleaseMode,
-///     },
-/// };
+/// use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
 /// use napi_derive::napi;
 ///
 /// #[napi]
-/// pub fn call_threadsafe_function(callback: Arc<ThreadsafeFunction<(u32, bool, String), ()>>) {
+/// pub fn call_threadsafe_function(tsfn: Arc<ThreadsafeFunction<(u32, bool, String), ()>>) {
 ///   let tsfn_cloned = tsfn.clone();
 ///
 ///   thread::spawn(move || {
-///       let output: Vec<u32> = vec![0, 1, 2, 3];
 ///       // It's okay to call a threadsafe function multiple times.
 ///       tsfn.call(Ok((1, false, "NAPI-RS".into())), ThreadsafeFunctionCallMode::Blocking);
 ///       tsfn.call(Ok((2, true, "NAPI-RS".into())), ThreadsafeFunctionCallMode::NonBlocking);
 ///   });
 ///
 ///   thread::spawn(move || {
-///       tsfn_cloned.call((3, false, "NAPI-RS".into())), ThreadsafeFunctionCallMode::NonBlocking);
+///       tsfn_cloned.call(Ok((3, false, "NAPI-RS".into())), ThreadsafeFunctionCallMode::NonBlocking);
 ///   });
 /// }
 /// ```
