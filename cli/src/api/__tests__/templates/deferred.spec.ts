@@ -96,10 +96,7 @@ test('deferred loader claims caller memory exactly once and rejects shared memor
   )
   // The claim is taken before instantiation can fail, so a failed attempt
   // cannot hand the same half-written bytes to a second instance.
-  const resolver = code.slice(
-    code.indexOf('function __resolveInstanceMemory('),
-    code.indexOf('\n}\n', code.indexOf('function __resolveInstanceMemory(')),
-  )
+  const resolver = generatedFunction(code, '__resolveInstanceMemory')
   t.true(resolver.includes('__claimedMemories.add(__provided)'))
   // The loader-allocated Memory is claimed too: the handle publishes it as
   // `instance.memory`, and two live instances on one linear memory each
@@ -109,10 +106,7 @@ test('deferred loader claims caller memory exactly once and rejects shared memor
 
 test('deferred loader rejects a cross-realm memory before claiming it', (t) => {
   const code = createWasiDeferredBrowserBinding('test')
-  const resolver = code.slice(
-    code.indexOf('function __resolveInstanceMemory('),
-    code.indexOf('\n}\n', code.indexOf('function __resolveInstanceMemory(')),
-  )
+  const resolver = generatedFunction(code, '__resolveInstanceMemory')
   // The intrinsic getters accept a genuine Memory from any realm, but
   // `WASI.setMemory` and emnapi identify one with a realm-local `instanceof`.
   t.true(resolver.includes('if (!(__provided instanceof WebAssembly.Memory))'))

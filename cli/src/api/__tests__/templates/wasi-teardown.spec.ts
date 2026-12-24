@@ -12,6 +12,7 @@ import {
   asyncRuntimeDeferredCode,
   asyncRuntimeLoaderCases,
   generatedFunction,
+  generatedFunctions,
 } from './helpers.js'
 
 const wasiLoaderCases: Array<{
@@ -100,22 +101,20 @@ for (const { name, code, install } of asyncRuntimeLoaderCases) {
   })
 }
 
+const threadedLoaderCases = [
+  { name: 'node cjs', code: createWasiBinding('test', '@scope/test') },
+  { name: 'browser esm', code: createWasiBrowserBinding('test') },
+]
+
 // `@emnapi/wasi-threads` records a worker exit as expected only when ITS thread
 // manager performed the termination. A bare `worker.terminate()` reaches the
 // manager's own 'exit' listener, which reports the exit as a worker failure and
 // rethrows inside the emit — aborting the `once('exit')` that backs the
 // terminate promise, so `dispose()` never settles.
-for (const { name, code } of [
-  { name: 'node cjs', code: createWasiBinding('test', '@scope/test') },
-  { name: 'browser esm', code: createWasiBrowserBinding('test') },
-]) {
+for (const { name, code } of threadedLoaderCases) {
   test(`pool workers are terminated through the thread manager: ${name}`, (t) => {
-    const start = code.indexOf('function __terminateWasiWorkers() {')
-    t.true(start > 0)
-    const body = code.slice(
-      start,
-      code.indexOf('function __finishWasiDisposal() {'),
-    )
+    const body = generatedFunction(code, '__terminateWasiWorkers')
+    t.true(body.length > 0)
     const mark = body.indexOf('result = threadManager.terminateWorker(worker)')
     const terminate = body.indexOf('result = worker.terminate()')
     t.true(terminate > 0)
@@ -143,15 +142,9 @@ for (const { name, code } of [
 // The pool workers are unreferenced on purpose, and emnapi unreferences them
 // again when one reports `async-thread-ready`, so a pending termination has no
 // handle of its own to hold the loop open with.
-for (const { name, code } of [
-  { name: 'node cjs', code: createWasiBinding('test', '@scope/test') },
-  { name: 'browser esm', code: createWasiBrowserBinding('test') },
-]) {
+for (const { name, code } of threadedLoaderCases) {
   test(`a pending termination holds the event loop open: ${name}`, (t) => {
-    const body = code.slice(
-      code.indexOf('function __terminateWasiWorkers() {'),
-      code.indexOf('function __finishWasiDisposal() {'),
-    )
+    const body = generatedFunction(code, '__terminateWasiWorkers')
     t.true(
       body.includes(
         '__keepEventLoopAliveUntil(Promise.all(pending)).then(finish)',
@@ -249,11 +242,6 @@ for (const { name, code, kind } of wasiLoaderCases) {
   })
 }
 
-const EAGER_ROLLBACK_SIGNATURE = 'function __rollbackWasiInitialization() {'
-// The threaded node loader keeps the rollback's body under this name and makes
-// `__rollbackWasiInitialization` the wrapper that stops it after a crash.
-const LATCHED_ROLLBACK_SIGNATURE =
-  'function __runWasiInitializationRollbackSteps() {'
 const DEFERRED_ROLLBACK_SIGNATURE = "__lifecycleState = 'failed'"
 const DRAIN_CALL_BY_ROLLBACK_FLAVOR = {
   eager: '__drainWasmEnvCleanup',
@@ -261,32 +249,23 @@ const DRAIN_CALL_BY_ROLLBACK_FLAVOR = {
 } as const
 
 /**
- * The body of a loader's initialization-failure path: `__rollbackWasiInitialization`
- * (its steps, in the threaded node loader) for the eager loaders, `__createInstance`'s catch for the deferred one.
+ * The initialization-failure path of a loader. Eager loaders have it in
+ * `__rollbackWasiInitialization`, which the threaded ones make a wrapper around
+ * `__runWasiInitializationRollbackSteps`. The deferred loader has it in the
+ * catch of `__createInstance`.
  * Sliced rather than searched whole-file, so a drain that only runs on the
  * ordinary disposal path cannot satisfy the assertion.
  */
 function initializationRollbackBody(code: string): string {
-  const latchedStart = code.indexOf(LATCHED_ROLLBACK_SIGNATURE)
-  const eagerStart =
-    latchedStart !== -1 ? latchedStart : code.indexOf(EAGER_ROLLBACK_SIGNATURE)
-  if (eagerStart !== -1) {
-    return code.slice(eagerStart, code.indexOf('\n}', eagerStart))
+  const eagerRollback =
+    generatedFunction(code, '__runWasiInitializationRollbackSteps') ||
+    generatedFunction(code, '__rollbackWasiInitialization')
+  if (eagerRollback !== '') {
+    return eagerRollback
   }
   const deferredStart = code.indexOf(DEFERRED_ROLLBACK_SIGNATURE)
   return code.slice(deferredStart, code.indexOf('throw error', deferredStart))
 }
-
-/**
- * The body of `__startWasiDisposal`, sliced so that "the drain runs on the
- * disposal path" cannot be satisfied by a call somewhere else in the file.
- */
-function disposalStartBody(code: string): string {
-  const start = code.indexOf(DISPOSAL_START_SIGNATURE)
-  return start === -1 ? '' : code.slice(start, code.indexOf('\n}', start))
-}
-
-const DISPOSAL_START_SIGNATURE = 'function __startWasiDisposal() {'
 
 /**
  * `napi_async_work` is the one thing the settlement barrier above does not
@@ -364,14 +343,16 @@ for (const { name, code } of eagerWasiLoaderCases) {
       ),
       'the async-work wait must yield with a real timer',
     )
+    // Sliced, so that a call elsewhere in the file cannot satisfy this.
+    const startDisposal = generatedFunction(code, '__startWasiDisposal')
     t.true(
-      disposalStartBody(code).includes('__drainWasiAsyncWork'),
+      startDisposal.includes('__drainWasiAsyncWork'),
       'disposal must drain outstanding async work',
     )
     // Ordering is the whole point: the completion callbacks run addon code, and
     // the barrier, `Context.destroy()` and the termination each take that away.
     t.false(
-      disposalStartBody(code).includes('__prepareWasmEnvCleanup'),
+      startDisposal.includes('__prepareWasmEnvCleanup'),
       'the async-work drain must run before the barrier, not beside it',
     )
     t.true(
@@ -487,9 +468,11 @@ for (const { name, code, kind } of wasiLoaderCases) {
       2,
       'and exactly one caller: the poll loop, which owns it for its own run',
     )
-    const yieldStart = code.indexOf('function __yieldWasmRuntimePollTurn(')
-    t.true(yieldStart > 0, 'the poll must yield through one shared turn helper')
-    const yieldTurn = code.slice(yieldStart, code.indexOf('\n}\n', yieldStart))
+    const yieldTurn = generatedFunction(code, '__yieldWasmRuntimePollTurn')
+    t.true(
+      yieldTurn.length > 0,
+      'the poll must yield through one shared turn helper',
+    )
     t.true(
       yieldTurn.includes('__scheduleTimer(') &&
         yieldTurn.includes('__scheduleMacrotask('),
@@ -513,14 +496,11 @@ for (const { name, code, kind } of wasiLoaderCases) {
       yieldTurn.includes('__armWasmRuntimePollStallBackup('),
       'every turn must keep a stall backup outstanding, armed while the timers still work',
     )
-    const backupStart = code.indexOf(
-      'function __armWasmRuntimePollStallBackup(',
+    const stallBackup = generatedFunction(
+      code,
+      '__armWasmRuntimePollStallBackup',
     )
-    t.true(backupStart > 0, 'the backup must be one shared helper')
-    const stallBackup = code.slice(
-      backupStart,
-      code.indexOf('\n}\n', backupStart),
-    )
+    t.true(stallBackup.length > 0, 'the backup must be one shared helper')
     t.true(
       stallBackup.includes('pace.arrivals = 0'),
       'a turn the backup has to end proves the timers stopped: the poll goes back to arming both',
@@ -773,10 +753,9 @@ for (const {
       'the createContext result must be wrapped before anything can reach it',
     )
     // Ordering is the whole point: barrier first, real destroy second.
-    const wrapperStart = code.indexOf(CONTEXT_DESTROY_WRAP_SIGNATURE)
-    const wrapper = code.slice(
-      wrapperStart,
-      code.indexOf('\n}\n', wrapperStart),
+    const wrapper = generatedFunction(
+      code,
+      '__wrapEmnapiContextDestroyForSettlement',
     )
     t.true(
       wrapper.indexOf('prepareEnvCleanup?.()') <
@@ -819,10 +798,9 @@ for (const {
       1,
       'a destroy reentered while the barrier is in flight must return without running the barrier or the real destroy',
     )
-    const wrapperStart = code.indexOf(CONTEXT_DESTROY_WRAP_SIGNATURE)
-    const wrapper = code.slice(
-      wrapperStart,
-      code.indexOf('\n}\n', wrapperStart),
+    const wrapper = generatedFunction(
+      code,
+      '__wrapEmnapiContextDestroyForSettlement',
     )
     t.true(
       wrapper.indexOf('isPreparingEnvCleanup?.()') <
@@ -978,16 +956,12 @@ test('Node CJS and deferred WASI loaders only remove legacy emnapi beforeExit li
 
   // Deferred loader runner using a real Node EventEmitter as `process`.
   const deferredFnSource =
-    generatedFunction(
-      deferredLoader,
+    generatedFunctions(deferredLoader, [
       '__wrapEmnapiContextDestroyForSettlement',
-    ) +
-    '\n' +
-    generatedFunction(deferredLoader, '__supportsContextAutoDestroyOption') +
-    '\n' +
-    generatedFunction(deferredLoader, '__captureEmnapiAutoDestroyListener') +
-    '\n' +
-    generatedFunction(deferredLoader, '__attachCleanupError') +
+      '__supportsContextAutoDestroyOption',
+      '__captureEmnapiAutoDestroyListener',
+      '__attachCleanupError',
+    ]) +
     '\nasync ' +
     generatedFunction(deferredLoader, '__createManagedEmnapiContext')
 
@@ -1019,9 +993,10 @@ return __createManagedEmnapiContext(undefined, undefined)
   )
   t.true(nodeEnd > nodeStart)
   const nodeFnSource =
-    generatedFunction(nodeLoader, '__supportsContextAutoDestroyOption') +
-    '\n' +
-    generatedFunction(nodeLoader, '__captureEmnapiAutoDestroyListener') +
+    generatedFunctions(nodeLoader, [
+      '__supportsContextAutoDestroyOption',
+      '__captureEmnapiAutoDestroyListener',
+    ]) +
     '\nlet __emnapiContext\n' +
     nodeLoader.slice(nodeStart, nodeEnd)
 
