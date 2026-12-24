@@ -359,36 +359,16 @@ fn multi_thread_drain_budget_completes_large_runnable_batch() {
 #[cfg(all(napi_runtime_os_threads, panic = "unwind"))]
 #[test]
 fn multi_thread_spawned_panic_surfaces_as_join_error() {
-  // A panicking spawned future must surface as `Err(JoinError)` carrying the
-  // panic payload's message. We mirror the production `spawn` wrapper LOCALLY
-  // (catch_unwind the future, map the panic via `JoinError::from_panic`) and
-  // drive the resulting `JoinHandle` on this executor -- without touching the
-  // global `RUNTIME`. `JoinError::from_panic` downcasts a `&str` payload, so the
-  // `panic!("x")` message round-trips as `"x"`.
+  // `JoinError` keeps the `&str` payload, so the message round-trips as "x".
   use std::sync::mpsc;
   use std::time::Duration;
 
   let (done_tx, done_rx) = mpsc::channel();
   let runner = std::thread::spawn(move || {
-    let executor = multi_thread_executor("rd9-panic", 2, 2);
-
-    let scheduler = Arc::clone(&executor);
-    let wrapped = async {
-      AssertUnwindSafe(async { panic!("x") })
-        .catch_unwind()
-        .await
-        .map(|()| ContainedTaskOutput::new((), u64::MAX))
-        .map_err(panic_payload_to_join_error)
-    };
-    let (runnable, task) = async_task::spawn(wrapped, move |r| scheduler.schedule(r));
-    executor.schedule(runnable);
-
+    let controller = multi_thread_controller("rd9-panic", 2, 2);
     let result: Result<(), JoinError> =
-      futures::executor::block_on(JoinHandle(JoinHandleInner::Task {
-        task: task.fallible(),
-        awaiter: None,
-        dependency: Arc::new(TaskDependency::default()),
-      }));
+      futures::executor::block_on(controller.spawn(async { panic!("x") }));
+    controller.shutdown().expect("the runtime must stop");
     let _ = done_tx.send(result);
   });
 
