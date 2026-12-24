@@ -13,6 +13,7 @@ use super::{
 use crate::bindgen_prelude::{custom_gc_handle_for_env, CustomGcHandle};
 use crate::{
   bindgen_prelude::{FromNapiValue, ToNapiValue, TypeName, ValidateNapiValue},
+  bindgen_runtime::js_values::buffer::delete_held_ref,
   check_status, sys, Error, Result, Status,
 };
 
@@ -49,44 +50,12 @@ macro_rules! impl_typed_array {
               // On the env's JS thread while the env runs: delete now. Anywhere else, the handle
               // keeps the reference for the JS thread to delete.
               CustomGcHandle::release_ref(handle, ref_, || {
-                let mut ref_count = 0;
-                crate::check_status_or_throw!(
-                  env,
-                  unsafe { sys::napi_reference_unref(env, ref_, &mut ref_count) },
-                  "Failed to unref ArrayBuffer reference in drop"
-                );
-                debug_assert!(
-                  ref_count == 0,
-                  "ArrayBuffer reference count in ArrayBuffer::drop is not zero"
-                );
-                crate::check_status_or_throw!(
-                  env,
-                  unsafe { sys::napi_delete_reference(env, ref_) },
-                  "Failed to delete ArrayBuffer reference in drop"
-                );
+                delete_held_ref(env, ref_, "ArrayBuffer")
               });
               return;
             }
-            // handle == None -> fall through (under napi4 this is practically unreachable
-            // for a ref-carrying value: since #3357 `create_custom_gc` installs the per-env
-            // handle BEFORE any module-init callback runs, so any value captured via
-            // FromNapiValue on a registered JS thread records a real handle, not None).
           }
-          let mut ref_count = 0;
-          crate::check_status_or_throw!(
-            env,
-            unsafe { sys::napi_reference_unref(env, ref_, &mut ref_count) },
-            "Failed to unref ArrayBuffer reference in drop"
-          );
-          debug_assert!(
-            ref_count == 0,
-            "ArrayBuffer reference count in ArrayBuffer::drop is not zero"
-          );
-          crate::check_status_or_throw!(
-            env,
-            unsafe { sys::napi_delete_reference(env, ref_) },
-            "Failed to delete ArrayBuffer reference in drop"
-          );
+          delete_held_ref(env, ref_, "ArrayBuffer");
           return;
         }
         // If the `finalizer_notify` is not null, it means the data is external, and we call the finalizer instead of the `Vec::from_raw_parts`

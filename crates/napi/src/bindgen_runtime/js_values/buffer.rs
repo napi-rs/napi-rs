@@ -472,6 +472,32 @@ pub struct Buffer {
   custom_gc_handle: Option<std::sync::Arc<CustomGcHandle>>,
 }
 
+/// Unrefs and deletes `ref_`, which a dropped `Buffer` or typed array held. Must run on the
+/// JS thread of `env`.
+///
+/// A value with a `CustomGcHandle` gets here through `CustomGcHandle::release_ref`. Under napi4
+/// the other way in (handle == None) is practically unreachable for a ref-carrying value: since
+/// #3357 `create_custom_gc` installs the per-env handle BEFORE any module-init callback runs, so
+/// any value captured via FromNapiValue on a registered JS thread records a real handle, not None.
+#[inline]
+pub(super) fn delete_held_ref(env: sys::napi_env, ref_: sys::napi_ref, kind: &str) {
+  let mut ref_count = 0;
+  check_status_or_throw!(
+    env,
+    unsafe { sys::napi_reference_unref(env, ref_, &mut ref_count) },
+    "Failed to unref {kind} reference in drop"
+  );
+  debug_assert!(
+    ref_count == 0,
+    "{kind} reference count in {kind}::drop is not zero"
+  );
+  check_status_or_throw!(
+    env,
+    unsafe { sys::napi_delete_reference(env, ref_) },
+    "Failed to delete {kind} reference in drop"
+  );
+}
+
 impl Drop for Buffer {
   fn drop(&mut self) {
     if let Some((ref_, env)) = self.raw {
@@ -487,45 +513,11 @@ impl Drop for Buffer {
         if let Some(handle) = self.custom_gc_handle.as_ref() {
           // On the env's JS thread while the env runs: delete now. Anywhere else, the handle
           // keeps the reference for the JS thread to delete.
-          CustomGcHandle::release_ref(handle, ref_, || {
-            let mut ref_count = 0;
-            check_status_or_throw!(
-              env,
-              unsafe { sys::napi_reference_unref(env, ref_, &mut ref_count) },
-              "Failed to unref Buffer reference in drop"
-            );
-            debug_assert!(
-              ref_count == 0,
-              "Buffer reference count in Buffer::drop is not zero"
-            );
-            check_status_or_throw!(
-              env,
-              unsafe { sys::napi_delete_reference(env, ref_) },
-              "Failed to delete Buffer reference in drop"
-            );
-          });
+          CustomGcHandle::release_ref(handle, ref_, || delete_held_ref(env, ref_, "Buffer"));
           return;
         }
-        // handle == None -> fall through (under napi4 this is practically unreachable
-        // for a ref-carrying value: since #3357 `create_custom_gc` installs the per-env
-        // handle BEFORE any module-init callback runs, so any value captured via
-        // FromNapiValue on a registered JS thread records a real handle, not None).
       }
-      let mut ref_count = 0;
-      check_status_or_throw!(
-        env,
-        unsafe { sys::napi_reference_unref(env, ref_, &mut ref_count) },
-        "Failed to unref Buffer reference in drop"
-      );
-      debug_assert!(
-        ref_count == 0,
-        "Buffer reference count in Buffer::drop is not zero"
-      );
-      check_status_or_throw!(
-        env,
-        unsafe { sys::napi_delete_reference(env, ref_) },
-        "Failed to delete Buffer reference in drop"
-      );
+      delete_held_ref(env, ref_, "Buffer");
     } else {
       unsafe { Vec::from_raw_parts(self.inner.as_ptr(), self.len, self.capacity) };
     }

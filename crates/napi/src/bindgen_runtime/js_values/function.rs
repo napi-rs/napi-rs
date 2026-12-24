@@ -494,26 +494,22 @@ impl<Args: JsValuesTupleIntoVec, Return> FunctionRef<Args, Return> {
 
 impl<Args: JsValuesTupleIntoVec, Return> Drop for FunctionRef<Args, Return> {
   fn drop(&mut self) {
-    // Release on the owning JS thread directly, or route through the env's
-    // custom-GC TSFN when this last drop lands on another thread — otherwise
-    // `napi_delete_reference` mutates V8's `GlobalHandles` off-thread and
-    // corrupts the heap (surfaces later as a SIGSEGV/SIGBUS inside V8/napi).
+    let env = self.env;
+    let inner = self.inner;
+    let delete = || {
+      let status = unsafe { sys::napi_delete_reference(env, inner) };
+      debug_assert_eq!(status, sys::Status::napi_ok, "Drop FunctionRef failed");
+    };
     #[cfg(all(feature = "napi4", not(feature = "noop")))]
     if let Some(handle) = self.custom_gc.take() {
-      let env = self.env;
-      let inner = self.inner;
       // On the env's JS thread while the env runs: delete now. Anywhere else, the
       // handle keeps the reference for the JS thread to delete.
-      crate::bindgen_prelude::CustomGcHandle::release_ref(&handle, inner, || {
-        let status = unsafe { sys::napi_delete_reference(env, inner) };
-        debug_assert_eq!(status, sys::Status::napi_ok, "Drop FunctionRef failed");
-      });
+      crate::bindgen_prelude::CustomGcHandle::release_ref(&handle, inner, delete);
       return;
     }
     // No custom-GC handle captured (pre-napi4 / noop build, or the ref was created
     // before module registration): previous behavior, correct on the owning thread.
-    let status = unsafe { sys::napi_delete_reference(self.env, self.inner) };
-    debug_assert_eq!(status, sys::Status::napi_ok, "Drop FunctionRef failed");
+    delete();
   }
 }
 
