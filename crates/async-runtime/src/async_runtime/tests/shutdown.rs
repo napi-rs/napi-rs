@@ -1,6 +1,5 @@
 use super::*;
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn multi_thread_parking_shutdown_wake_does_not_repoll_user_future() {
   use std::sync::mpsc;
@@ -37,7 +36,6 @@ fn multi_thread_parking_shutdown_wake_does_not_repoll_user_future() {
   );
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn multi_thread_cooperative_shutdown_wake_does_not_repoll_user_future() {
   use std::sync::mpsc;
@@ -88,7 +86,6 @@ fn multi_thread_cooperative_shutdown_wake_does_not_repoll_user_future() {
 /// to leave the notifier. This pins that shape: a closed-queue rejection
 /// added to `schedule` that dropped the runnable inline would deadlock
 /// here, exactly as the CurrentThread executor did.
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn multi_thread_shutdown_does_not_drop_in_flight_rejected_runnable_inline() {
   use std::{
@@ -228,7 +225,6 @@ fn std_runs_tls_destructors_before_join() -> bool {
   ran.load(Ordering::SeqCst)
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn accepted_current_thread_submission_destruction_blocks_shutdown_and_restart() {
   use std::sync::mpsc;
@@ -360,7 +356,6 @@ fn accepted_current_thread_submission_destruction_blocks_shutdown_and_restart() 
   controller.shutdown().unwrap();
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn accepted_multi_thread_blocking_destruction_blocks_shutdown_and_restart() {
   use std::sync::mpsc;
@@ -496,7 +491,6 @@ fn accepted_multi_thread_blocking_destruction_blocks_shutdown_and_restart() {
   controller.shutdown().unwrap();
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn multi_thread_shutdown_waits_for_worker_tls_destructors() {
   // Invariant: `shutdown()`'s worker retirement is a JOIN barrier that
@@ -647,7 +641,6 @@ fn worker_tls_destructor_lifecycle_reentry_fails_fast_without_self_join() {
   }
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn multi_thread_shutdown_cancels_an_accepted_pending_task() {
   use std::sync::mpsc;
@@ -681,7 +674,6 @@ fn multi_thread_shutdown_cancels_an_accepted_pending_task() {
     .expect("shutdown must drop the accepted task future before returning");
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn current_thread_shutdown_outranks_perpetual_self_wake() {
   use std::sync::mpsc;
@@ -739,7 +731,6 @@ fn current_thread_shutdown_outranks_perpetual_self_wake() {
   shutdown.join().unwrap();
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn multi_thread_fifo_claim_after_stop_publication_cancels_without_polling() {
   use std::sync::mpsc;
@@ -823,7 +814,6 @@ fn multi_thread_fifo_claim_after_stop_publication_cancels_without_polling() {
   drop(handle);
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn multi_thread_lifo_claim_after_stop_publication_cancels_without_polling() {
   use std::sync::mpsc;
@@ -906,7 +896,6 @@ fn multi_thread_lifo_claim_after_stop_publication_cancels_without_polling() {
   drop(task);
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn current_thread_shutdown_publishes_stop_before_queued_destructor_cleanup() {
   use std::sync::mpsc;
@@ -1241,7 +1230,6 @@ fn panicking_detached_output_drop_is_contained_before_async_task_drop() {
   }
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn current_thread_shutdown_waits_for_host_driven_detached_output_drop() {
   use std::sync::mpsc;
@@ -1371,7 +1359,6 @@ fn current_thread_shutdown_waits_for_host_driven_detached_output_drop() {
   controller.shutdown().unwrap();
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn queued_destructor_reentrant_shutdown_is_generation_rejected() {
   use std::sync::mpsc;
@@ -1429,7 +1416,6 @@ fn queued_destructor_reentrant_shutdown_is_generation_rejected() {
   assert!(futures::executor::block_on(queued).is_err());
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn rejected_destructor_holds_stopping_generation_until_drop_finishes() {
   use std::sync::mpsc;
@@ -1605,7 +1591,6 @@ fn shutdown_contains_hostile_caught_panic_payload() {
   assert!(futures::executor::block_on(queued).is_err());
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn multi_thread_shutdown_drops_queued_blocking_and_waits_for_running_blocking() {
   use std::sync::mpsc;
@@ -1931,7 +1916,6 @@ fn multi_thread_shutdown_contains_panicking_timer_waker_and_restarts() {
   controller.shutdown().unwrap();
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn multi_thread_restart_waits_for_old_generation_worker_exit() {
   use std::sync::mpsc;
@@ -2011,7 +1995,6 @@ fn multi_thread_restart_waits_for_old_generation_worker_exit() {
   controller.shutdown().unwrap();
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn shutdown_from_runtime_work_is_rejected_instead_of_self_deadlocking() {
   let controller = Arc::new(multi_thread_controller("lifecycle-self-stop", 2, 1));

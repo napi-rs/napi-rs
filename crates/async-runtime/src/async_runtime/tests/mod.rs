@@ -26,27 +26,38 @@ use crate::test_support::run_in_subprocess;
 // (13 tests).
 
 mod configuration;
+#[cfg(panic = "unwind")]
 mod containment;
 mod current_thread_blocking;
 mod current_thread_dispatch_failure;
 mod current_thread_host_turns;
 mod current_thread_publication;
+#[cfg(napi_runtime_os_threads)]
 mod current_thread_rejected_work;
 mod deadlock_detection;
 mod generation;
 mod host_sleep;
+#[cfg(napi_runtime_os_threads)]
 mod join_handle;
 mod lifecycle;
+#[cfg(napi_runtime_os_threads)]
 mod lifo_slot;
 mod metrics;
+#[cfg(napi_runtime_os_threads)]
 mod multi_thread_block_on;
+#[cfg(napi_runtime_os_threads)]
 mod multi_thread_pool;
+#[cfg(napi_runtime_os_threads)]
 mod owner_lending;
+#[cfg(napi_runtime_os_threads)]
 mod parked_drivers;
+#[cfg(napi_runtime_os_threads)]
 mod shutdown;
+#[cfg(napi_runtime_os_threads)]
 mod task_dependency;
 mod task_driver_registry;
 mod timer_driver_registry;
+#[cfg(napi_runtime_os_threads)]
 mod timers;
 mod two_phase_shutdown;
 #[cfg(target_family = "wasm")]

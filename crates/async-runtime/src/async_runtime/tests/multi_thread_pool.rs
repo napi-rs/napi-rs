@@ -1,6 +1,5 @@
 use super::*;
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn every_rayon_worker_is_classified_without_enabling_the_lifo_slot() {
   use std::{sync::mpsc, time::Duration};
@@ -38,7 +37,6 @@ fn every_rayon_worker_is_classified_without_enabling_the_lifo_slot() {
   );
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn lingering_drainer_periodic_work_does_not_starve_rayon_jobs() {
   // Idle-linger residence bound (adversarial rayon-starvation shape).
@@ -171,7 +169,6 @@ fn lingering_drainer_periodic_work_does_not_starve_rayon_jobs() {
   }
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn multi_thread_controller_reports_its_exact_physical_worker_count() {
   let controller = multi_thread_controller("lifecycle-physical", 1, 8);
@@ -200,7 +197,6 @@ fn multi_thread_controller_reports_its_exact_physical_worker_count() {
 // `recv_timeout`, so a regression that hangs is reported as a failure instead of
 // wedging the whole suite.
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn multi_thread_blocking_active_never_exceeds_max_blocking() {
   // Blocking-cap invariant: `take_blocking` refuses to pop or run a queued
@@ -325,7 +321,6 @@ fn multi_thread_blocking_active_never_exceeds_max_blocking() {
   );
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn multi_thread_drain_budget_completes_large_runnable_batch() {
   // `drain` processes at most `RUNNABLE_BUDGET` (64) runnables per pass, then
@@ -456,7 +451,6 @@ fn multi_thread_spawned_panic_surfaces_as_join_error() {
   assert_eq!(error.to_string(), "x");
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn multi_thread_pool_starts_and_joins_every_worker() {
   // The disposal order the WASI loader depends on, as a unit test: every

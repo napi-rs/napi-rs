@@ -1,6 +1,5 @@
 use super::*;
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn blocking_dependency_propagates_through_async_join_lineage() {
   use std::sync::mpsc;
@@ -49,7 +48,6 @@ fn blocking_dependency_propagates_through_async_join_lineage() {
   runner.join().unwrap();
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn blocking_dependency_does_not_escape_a_serviced_runnable() {
   use std::sync::mpsc;
@@ -106,7 +104,6 @@ fn blocking_dependency_does_not_escape_a_serviced_runnable() {
   controller.shutdown().unwrap();
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn dropping_pending_join_handle_clears_parent_blocking_dependency() {
   let parent = Arc::new(TaskDependency::default());
@@ -135,7 +132,6 @@ fn dropping_pending_join_handle_clears_parent_blocking_dependency() {
   drop(sender);
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn dropping_owner_enriched_blocking_handle_clears_parent_dependency() {
   let owner = BlockingOwnerToken {
@@ -175,7 +171,6 @@ fn dropping_owner_enriched_blocking_handle_clears_parent_dependency() {
   drop(sender);
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn one_poll_preserves_every_observed_blocking_dependency() {
   let parent = Arc::new(TaskDependency::default());
@@ -219,7 +214,6 @@ fn one_poll_preserves_every_observed_blocking_dependency() {
   drop(second_sender);
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn double_polled_then_detached_handle_does_not_outrank_a_live_dependency() {
   let owner = BlockingOwnerToken {
@@ -281,7 +275,6 @@ fn double_polled_then_detached_handle_does_not_outrank_a_live_dependency() {
   drop((s1, s2));
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn handle_polled_under_a_nested_frame_retires_both_publications() {
   let owner = BlockingOwnerToken {
@@ -340,7 +333,6 @@ fn handle_polled_under_a_nested_frame_retires_both_publications() {
   drop((s1, s2));
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn a_pending_handle_does_not_retain_the_frames_it_has_left() {
   const FRAME_COUNT: usize = 64;
@@ -378,7 +370,6 @@ fn a_pending_handle_does_not_retain_the_frames_it_has_left() {
   drop(sender);
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn repolling_a_handle_does_not_reorder_it_behind_a_later_dependency() {
   // H1 -> H2 -> H1 in one poll pass. `select_for_owner` picks the LOWEST live
@@ -429,7 +420,6 @@ fn repolling_a_handle_does_not_reorder_it_behind_a_later_dependency() {
   drop((h1, h2, s1, s2));
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn a_handle_carried_through_reused_frames_keeps_a_bounded_history() {
   // Frames here are RETAINED (as a completed task's `JoinHandle` retains its
@@ -471,7 +461,6 @@ fn a_handle_carried_through_reused_frames_keeps_a_bounded_history() {
   drop(sender);
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn mass_detach_of_pending_blocking_handles_stays_linear() {
   // A cancelled fan-out: N blocking handles are polled Pending inside ONE
@@ -535,7 +524,6 @@ fn mass_detach_of_pending_blocking_handles_stays_linear() {
   drop(senders);
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn dependency_tls_borrow_is_released_before_reentrant_wake() {
   use std::sync::mpsc;
@@ -579,7 +567,6 @@ fn dependency_tls_borrow_is_released_before_reentrant_wake() {
     .expect("dependency clearing must permit reentrant TLS context access");
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn dependency_free_begin_poll_does_not_lock_state() {
   use std::sync::mpsc;
@@ -813,7 +800,6 @@ fn task_dependency_retirement_contains_stored_waiter_drop() {
   );
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn detaching_task_clears_dependency_waiter_parent_retention() {
   struct RetainingWake {
@@ -856,7 +842,6 @@ fn detaching_task_clears_dependency_waiter_parent_retention() {
   drop(runnable);
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn detaching_task_clears_many_parent_publications_linearly() {
   const PUBLICATION_COUNT: usize = 1024;

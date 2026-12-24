@@ -6,7 +6,6 @@ use super::*;
 // driver) and run hang-prone workloads on a child thread bounded by
 // `recv_timeout`, so a regression fails loudly instead of wedging the suite.
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn multi_thread_timer_registration_holds_deadlock_admission_until_heap_publication() {
   use std::sync::mpsc;
@@ -55,7 +54,6 @@ fn multi_thread_timer_registration_holds_deadlock_admission_until_heap_publicati
   executor.wait_until_scheduler_idle();
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[derive(Clone, Copy, Debug)]
 enum TimerFireAdmissionPath {
   Timekeeper,
@@ -63,7 +61,6 @@ enum TimerFireAdmissionPath {
   Shutdown,
 }
 
-#[cfg(napi_runtime_os_threads)]
 struct ScheduleAfterTimerWakeRelease {
   executor: Arc<MultiThreadExecutor>,
   runnable: Mutex<Option<Runnable>>,
@@ -72,7 +69,6 @@ struct ScheduleAfterTimerWakeRelease {
   scheduled: std::sync::mpsc::Sender<()>,
 }
 
-#[cfg(napi_runtime_os_threads)]
 impl ScheduleAfterTimerWakeRelease {
   fn publish(&self) {
     self.entered.send(()).unwrap();
@@ -94,7 +90,6 @@ impl ScheduleAfterTimerWakeRelease {
   }
 }
 
-#[cfg(napi_runtime_os_threads)]
 impl std::task::Wake for ScheduleAfterTimerWakeRelease {
   fn wake(self: Arc<Self>) {
     self.publish();
@@ -105,7 +100,6 @@ impl std::task::Wake for ScheduleAfterTimerWakeRelease {
   }
 }
 
-#[cfg(napi_runtime_os_threads)]
 fn insert_timer_for_fire_admission_test(
   executor: &MultiThreadExecutor,
   id: TimerId,
@@ -122,7 +116,6 @@ fn insert_timer_for_fire_admission_test(
   inner.queue.push(deadline, id);
 }
 
-#[cfg(napi_runtime_os_threads)]
 fn assert_timer_fire_path_holds_deadlock_admission(path: TimerFireAdmissionPath) {
   use std::sync::mpsc;
 
@@ -198,7 +191,6 @@ fn assert_timer_fire_path_holds_deadlock_admission(path: TimerFireAdmissionPath)
   executor.wait_until_scheduler_idle();
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn multi_thread_timer_fire_paths_hold_deadlock_admission_through_wake_publication() {
   for path in [
@@ -210,7 +202,6 @@ fn multi_thread_timer_fire_paths_hold_deadlock_admission_through_wake_publicatio
   }
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn multi_thread_sleep_fires_from_foreign_block_on() {
   // The napi-caller shape: a NON-pool thread parks in
@@ -242,7 +233,6 @@ fn multi_thread_sleep_fires_from_foreign_block_on() {
   }
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn pending_timer_does_not_reduce_single_worker_scheduler_capacity() {
   // A long timer waits on the dedicated timer thread, leaving the sole
@@ -314,7 +304,6 @@ fn pending_timer_does_not_reduce_single_worker_scheduler_capacity() {
   }
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn multi_thread_timekeeper_starts_only_after_a_timer_is_polled() {
   let executor = multi_thread_executor(2, None, "timer-lazy-start");
@@ -337,7 +326,6 @@ fn multi_thread_timekeeper_starts_only_after_a_timer_is_polled() {
   );
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn closed_timer_heap_does_not_wait_for_the_thread_handle_mutex() {
   use std::sync::mpsc;
@@ -361,7 +349,6 @@ fn closed_timer_heap_does_not_wait_for_the_thread_handle_mutex() {
   ensure.join().unwrap();
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn cancelling_non_earliest_timers_keeps_the_deadline_heap_bounded() {
   const TIMERS: u64 = 4096;
@@ -484,7 +471,6 @@ fn timer_registration_is_transactional_when_timekeeper_start_fails() {
   );
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn pending_timer_preserves_every_configured_rayon_worker() {
   use std::sync::mpsc;
@@ -552,7 +538,6 @@ fn pending_timer_preserves_every_configured_rayon_worker() {
   );
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn timekeeper_never_enters_a_blocking_closure() {
   use std::{
@@ -599,7 +584,6 @@ fn timekeeper_never_enters_a_blocking_closure() {
   assert!(Pin::new(&mut sleep).poll(&mut cx).is_ready());
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn nested_block_on_services_timer_wake_while_other_worker_is_blocked() {
   use std::sync::mpsc;
@@ -694,7 +678,6 @@ fn nested_block_on_services_timer_wake_while_other_worker_is_blocked() {
   futures::executor::block_on(timer_task);
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn multi_thread_rearming_to_earlier_deadline_rewakes_timekeeper() {
   // Task requirement: a NEW earliest deadline (heap peek changes) must
@@ -756,7 +739,6 @@ fn multi_thread_rearming_to_earlier_deadline_rewakes_timekeeper() {
   }
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn multi_thread_sleep_cancels_registration_on_drop() {
   // `tokio::select!` losing-arm semantics: dropping the Sleep must retire
@@ -799,7 +781,6 @@ fn multi_thread_sleep_cancels_registration_on_drop() {
   );
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn cancelling_last_timer_rearms_timekeeper_to_idle_immediately() {
   let executor = multi_thread_executor(2, None, "timer-cancel-retire");
@@ -837,7 +818,6 @@ fn cancelling_last_timer_rearms_timekeeper_to_idle_immediately() {
   );
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn timer_waker_replacement_drops_outside_heap_lock() {
   use std::sync::mpsc;
@@ -892,7 +872,6 @@ fn timer_waker_replacement_drops_outside_heap_lock() {
   runner.join().unwrap();
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn timer_thread_can_drop_the_final_executor_arc_from_a_waker() {
   use std::sync::mpsc;
@@ -1050,7 +1029,6 @@ fn multi_thread_shutdown_with_pending_timers_drain_fires() {
   }
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn multi_thread_pending_timer_longer_than_park_deadline_does_not_panic() {
   // Timer-wait/deadline invariant: the park deadline is armed
@@ -1106,7 +1084,6 @@ fn multi_thread_pending_timer_longer_than_park_deadline_does_not_panic() {
   }
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn multi_thread_timer_registered_at_verdict_edge_is_not_reported_as_deadlock() {
   // Timer-registration/verdict race, deterministic via the verdict hook: a

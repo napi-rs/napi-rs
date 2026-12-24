@@ -1,12 +1,10 @@
 use super::*;
 
-#[cfg(napi_runtime_os_threads)]
 struct PanickingJoinAwaiter {
   wakes: Arc<AtomicUsize>,
   drops: Arc<AtomicUsize>,
 }
 
-#[cfg(napi_runtime_os_threads)]
 impl std::task::Wake for PanickingJoinAwaiter {
   fn wake(self: Arc<Self>) {
     self.wakes.fetch_add(1, Ordering::SeqCst);
@@ -19,7 +17,6 @@ impl std::task::Wake for PanickingJoinAwaiter {
   }
 }
 
-#[cfg(napi_runtime_os_threads)]
 impl Drop for PanickingJoinAwaiter {
   fn drop(&mut self) {
     self.drops.fetch_add(1, Ordering::SeqCst);
@@ -27,12 +24,10 @@ impl Drop for PanickingJoinAwaiter {
   }
 }
 
-#[cfg(napi_runtime_os_threads)]
 fn panicking_join_awaiter_waker(wakes: Arc<AtomicUsize>, drops: Arc<AtomicUsize>) -> Waker {
   Waker::from(Arc::new(PanickingJoinAwaiter { wakes, drops }))
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum JoinAwaiterWakerEventKind {
   Clone,
@@ -41,12 +36,10 @@ enum JoinAwaiterWakerEventKind {
   Drop,
 }
 
-#[cfg(napi_runtime_os_threads)]
 struct JoinAwaiterWakerState {
   events: Mutex<Vec<(JoinAwaiterWakerEventKind, Option<u64>)>>,
 }
 
-#[cfg(napi_runtime_os_threads)]
 impl JoinAwaiterWakerState {
   fn record(&self, kind: JoinAwaiterWakerEventKind) {
     self
@@ -73,12 +66,10 @@ impl JoinAwaiterWakerState {
   }
 }
 
-#[cfg(napi_runtime_os_threads)]
 struct JoinAwaiterWakerToken {
   state: Arc<JoinAwaiterWakerState>,
 }
 
-#[cfg(napi_runtime_os_threads)]
 unsafe fn clone_join_awaiter_waker(data: *const ()) -> std::task::RawWaker {
   let token = unsafe { &*data.cast::<JoinAwaiterWakerToken>() };
   token.state.record(JoinAwaiterWakerEventKind::Clone);
@@ -88,25 +79,21 @@ unsafe fn clone_join_awaiter_waker(data: *const ()) -> std::task::RawWaker {
   std::task::RawWaker::new(Box::into_raw(clone).cast(), &JOIN_AWAITER_WAKER_VTABLE)
 }
 
-#[cfg(napi_runtime_os_threads)]
 unsafe fn wake_join_awaiter_waker(data: *const ()) {
   let token = unsafe { Box::from_raw(data.cast_mut().cast::<JoinAwaiterWakerToken>()) };
   token.state.record(JoinAwaiterWakerEventKind::Wake);
 }
 
-#[cfg(napi_runtime_os_threads)]
 unsafe fn wake_join_awaiter_waker_by_ref(data: *const ()) {
   let token = unsafe { &*data.cast::<JoinAwaiterWakerToken>() };
   token.state.record(JoinAwaiterWakerEventKind::WakeByRef);
 }
 
-#[cfg(napi_runtime_os_threads)]
 unsafe fn drop_join_awaiter_waker(data: *const ()) {
   let token = unsafe { Box::from_raw(data.cast_mut().cast::<JoinAwaiterWakerToken>()) };
   token.state.record(JoinAwaiterWakerEventKind::Drop);
 }
 
-#[cfg(napi_runtime_os_threads)]
 static JOIN_AWAITER_WAKER_VTABLE: std::task::RawWakerVTable = std::task::RawWakerVTable::new(
   clone_join_awaiter_waker,
   wake_join_awaiter_waker,
@@ -114,7 +101,6 @@ static JOIN_AWAITER_WAKER_VTABLE: std::task::RawWakerVTable = std::task::RawWake
   drop_join_awaiter_waker,
 );
 
-#[cfg(napi_runtime_os_threads)]
 fn join_awaiter_waker(state: Arc<JoinAwaiterWakerState>) -> Waker {
   let token = Box::new(JoinAwaiterWakerToken { state });
   let raw = std::task::RawWaker::new(Box::into_raw(token).cast(), &JOIN_AWAITER_WAKER_VTABLE);
@@ -123,7 +109,6 @@ fn join_awaiter_waker(state: Arc<JoinAwaiterWakerState>) -> Waker {
 
 // Builds the `JoinHandleInner::Task` literal directly, whose `dependency`
 // field only exists where the MultiThread machinery is compiled in.
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn dropping_join_handle_detaches_task_like_tokio() {
   let completed = Arc::new(AtomicBool::new(false));
@@ -217,7 +202,6 @@ fn join_handle_shutdown_contains_panicking_awaiter_wake_and_drop() {
   }
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn join_handle_awaiter_completion_retains_its_registered_generation_after_restart() {
   let controller = multi_thread_controller("join-awaiter-completion-generation", 2, 1);
@@ -274,7 +258,6 @@ fn join_handle_awaiter_completion_retains_its_registered_generation_after_restar
     .expect("the replacement generation must stop");
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn dropping_join_handle_retains_awaiter_generation_after_restart() {
   let controller = multi_thread_controller("join-awaiter-drop-generation", 2, 1);

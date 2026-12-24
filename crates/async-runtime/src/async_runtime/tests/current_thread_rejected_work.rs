@@ -287,7 +287,6 @@ impl CurrentThreadTaskDriver for SustainedProducerCurrentThreadTaskDriver {
 /// stack is still under `wakers`. Nothing may be dropped there: B's future
 /// owns a clone of the same `Shared`, whose destructor re-locks `wakers`.
 /// The transition moves B aside and reopens; the next host turn cancels B.
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn current_thread_synchronous_dispatch_failure_does_not_sweep_on_the_waker_stack() {
   use std::{sync::mpsc, time::Duration};
@@ -413,7 +412,6 @@ fn current_thread_synchronous_dispatch_failure_does_not_sweep_on_the_waker_stack
 /// Poll `future` with a no-op waker until it is ready or `timeout` passes.
 /// The tests below drive the executor by hand, so readiness is produced on
 /// this thread and a wait can only fail by design, never by scheduling.
-#[cfg(napi_runtime_os_threads)]
 fn poll_ready_within<F: Future + Unpin>(
   future: &mut F,
   timeout: std::time::Duration,
@@ -438,7 +436,6 @@ fn poll_ready_within<F: Future + Unpin>(
 /// was queued when the failure happened (B) before it runs the new task.
 /// Nothing else prompts the executor: no drain request, no re-registration,
 /// no shutdown.
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn current_thread_submission_after_waker_stack_failure_is_delivered_to_a_healthy_host() {
   use std::{sync::mpsc, time::Duration};
@@ -580,7 +577,6 @@ fn current_thread_submission_after_waker_stack_failure_is_delivered_to_a_healthy
 /// an unrelated entry -- no later submission, no drain request, no
 /// unregistration, no shutdown. The host only services the delivery the
 /// transition published for ITSELF.
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn current_thread_waker_stack_failure_publishes_its_own_retirement_turn() {
   use std::{sync::mpsc, time::Duration};
@@ -734,7 +730,6 @@ fn current_thread_waker_stack_failure_publishes_its_own_retirement_turn() {
 /// the frame that owns the publication, which publishes a fifth delivery for
 /// it once D3 has unwound. Nothing in this test supplies an unrelated entry:
 /// no later submission, no drain request, no unregistration, no shutdown.
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn current_thread_nested_retirement_failure_keeps_its_continuation() {
   use std::{sync::mpsc, time::Duration};
@@ -934,7 +929,6 @@ fn current_thread_nested_retirement_failure_keeps_its_continuation() {
 /// drain request, no unregistration -- and that is what
 /// `current_thread_final_retirement_offer_outlives_a_producer_that_spends_the_budget`
 /// pins from the other side, where the host accepts the final offer.
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn current_thread_rejected_work_retirement_is_bounded_under_a_sustained_producer() {
   use std::{sync::mpsc, time::Duration};
@@ -1155,7 +1149,6 @@ fn current_thread_rejected_work_retirement_is_bounded_under_a_sustained_producer
 /// is the depth-0 stack that retires everything the wake moved aside.
 /// Nothing here supplies any other entry: no submission after the wake, no
 /// drain request, no unregistration, no shutdown.
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn current_thread_final_retirement_offer_outlives_a_producer_that_spends_the_budget() {
   use std::{sync::mpsc, time::Duration};
@@ -1362,7 +1355,6 @@ fn current_thread_final_retirement_offer_outlives_a_producer_that_spends_the_bud
 /// dispatch outstanding. Reading that instead of a flag makes both routes
 /// one route, and this host -- which refuses the wake's publication, its
 /// replacement and the first offer, and accepts the second -- is served.
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn current_thread_rejected_work_retirement_offers_again_when_the_host_refuses() {
   use std::{sync::mpsc, time::Duration};
@@ -1518,7 +1510,6 @@ fn current_thread_rejected_work_retirement_offers_again_when_the_host_refuses() 
 ///
 /// Nothing here supplies any other entry: no submission after the wake, no
 /// drain request, no unregistration, no shutdown.
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn current_thread_final_retirement_offer_serviced_inside_dispatch_leaves_a_continuation() {
   use std::{sync::mpsc, time::Duration};
@@ -1691,7 +1682,6 @@ fn current_thread_final_retirement_offer_serviced_inside_dispatch_leaves_a_conti
 /// and its `GenerationWorkGuard` stayed active. Nothing here supplies a
 /// later entry: no drain request, no host turn, no unregistration, no
 /// shutdown.
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn current_thread_submission_dispatch_failure_cancels_on_the_submitter_stack() {
   use std::time::Duration;

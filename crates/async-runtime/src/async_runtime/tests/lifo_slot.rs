@@ -1,6 +1,5 @@
 use super::*;
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn lifo_slot_same_worker_schedule_runs_before_older_fifo_work() {
   // LIFO locality invariant: a runnable scheduled from a pool worker of the SAME
@@ -61,7 +60,6 @@ fn lifo_slot_same_worker_schedule_runs_before_older_fifo_work() {
   );
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn drain_fifo_runnable_does_not_inherit_blocking_owner() {
   let options = RuntimeOptions {
@@ -103,7 +101,6 @@ fn drain_fifo_runnable_does_not_inherit_blocking_owner() {
   );
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn lifo_slot_drain_runs_slot_before_older_fifo_work() {
   // Drain integration: with one worker, task P scheduling
@@ -187,7 +184,6 @@ fn lifo_slot_drain_runs_slot_before_older_fifo_work() {
   }
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn lifo_slot_displaced_occupant_falls_back_to_fifo() {
   // Single-slot displacement invariant: two same-executor schedules from one worker -- the
@@ -243,7 +239,6 @@ fn lifo_slot_displaced_occupant_falls_back_to_fifo() {
   executor.active_drainers.store(0, Ordering::SeqCst);
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn lifo_slot_is_executor_scoped() {
   // Executor-scoping invariant: the slot is tagged with the executor id (mirroring the
@@ -324,7 +319,6 @@ fn lifo_slot_is_executor_scoped() {
   exec2.active_drainers.store(0, Ordering::SeqCst);
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn lifo_slot_flushed_on_budget_exhaustion_completes_long_chains() {
   // LIFO chain flush invariant: a 200-link chain in which each task schedules the
@@ -397,7 +391,6 @@ fn lifo_slot_flushed_on_budget_exhaustion_completes_long_chains() {
   }
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn lifo_slot_flush_moves_slot_runnable_to_shared_fifo() {
   // Direct flush primitive test: pin the flush behavior used at drain
@@ -455,7 +448,6 @@ fn lifo_slot_flush_moves_slot_runnable_to_shared_fifo() {
   executor.active_drainers.store(0, Ordering::SeqCst);
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn lifo_slot_runnable_does_not_inherit_blocking_owner() {
   // Blocking-owner isolation must cover the LIFO slot path: a runnable
@@ -517,7 +509,6 @@ fn lifo_slot_runnable_does_not_inherit_blocking_owner() {
 // that worker's LIFO slot, keeping the slot hot indefinitely. A task
 // finishes when `stop` is raised (or `stop_after` polls happened), releasing
 // its partner's stored waker so both complete.
-#[cfg(napi_runtime_os_threads)]
 struct PingPongShared {
   count: AtomicU64,
   stop: AtomicBool,
@@ -525,13 +516,11 @@ struct PingPongShared {
   wakers: Mutex<[Option<std::task::Waker>; 2]>,
 }
 
-#[cfg(napi_runtime_os_threads)]
 struct PingPong {
   shared: Arc<PingPongShared>,
   me: usize,
 }
 
-#[cfg(napi_runtime_os_threads)]
 impl Future for PingPong {
   type Output = ();
   fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
@@ -554,7 +543,6 @@ impl Future for PingPong {
   }
 }
 
-#[cfg(napi_runtime_os_threads)]
 fn spawn_ping_pong_pair(
   executor: &Arc<MultiThreadExecutor>,
   shared: &Arc<PingPongShared>,
@@ -575,7 +563,6 @@ fn spawn_ping_pong_pair(
   tasks
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn lifo_slot_ping_pong_does_not_starve_queued_fifo_task() {
   // LIFO streak-cap invariant: slot pops share `drain`'s RUNNABLE_BUDGET, so
@@ -652,7 +639,6 @@ fn lifo_slot_ping_pong_does_not_starve_queued_fifo_task() {
   }
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn multi_thread_hot_lifo_pair_does_not_wedge_queued_blocking_job() {
   // Runnable/blocking fairness invariant: runnables (slot included) outrank blocking work per
@@ -711,7 +697,6 @@ fn multi_thread_hot_lifo_pair_does_not_wedge_queued_blocking_job() {
   }
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn infinite_hot_runnable_yields_to_blocking_fifo() {
   use std::sync::mpsc;
@@ -776,7 +761,6 @@ fn infinite_hot_runnable_yields_to_blocking_fifo() {
   assert!(executor.run_one_fair(&mut runnable_streak));
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn cooperative_exit_flushes_slot_work_spawned_by_final_poll() {
   // Final-poll slot-flush invariant: the awaited future's FINAL poll can
@@ -855,7 +839,6 @@ fn cooperative_exit_flushes_slot_work_spawned_by_final_poll() {
 /// Perpetual same-executor chain: each link schedules its successor from
 /// the pool worker (so every link lands in the LIFO slot) until `stop` is
 /// raised. `hops` counts executed links.
-#[cfg(napi_runtime_os_threads)]
 fn spawn_hot_chain(
   executor: &Arc<MultiThreadExecutor>,
   stop: Arc<AtomicBool>,
@@ -875,7 +858,6 @@ fn spawn_hot_chain(
   task.detach();
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn cooperative_block_on_budget_prevents_slot_chain_starving_fifo() {
   // Runnable-budget invariant: `cooperative_block_on`'s loop must mirror
@@ -959,7 +941,6 @@ fn cooperative_block_on_budget_prevents_slot_chain_starving_fifo() {
   }
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn cooperative_budget_forces_fifo_after_future_refills_lifo_slot() {
   use std::sync::mpsc;
@@ -1033,7 +1014,6 @@ fn cooperative_budget_forces_fifo_after_future_refills_lifo_slot() {
   runner.join().unwrap();
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn blocking_closure_spawn_is_not_stranded_in_slot() {
   // Blocking-closure scheduling invariant: ON_POOL_WORKER spans the whole

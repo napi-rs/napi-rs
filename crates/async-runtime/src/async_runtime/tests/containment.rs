@@ -1,6 +1,5 @@
 use super::*;
 
-#[cfg(panic = "unwind")]
 #[test]
 fn caught_panic_payload_destructor_runs() {
   struct DropSignal(Arc<AtomicBool>);
@@ -24,7 +23,6 @@ fn caught_panic_payload_destructor_runs() {
   );
 }
 
-#[cfg(panic = "unwind")]
 #[test]
 fn hostile_caught_panic_payload_destructor_remains_contained() {
   struct PanicOnDrop(Arc<AtomicBool>);
@@ -56,7 +54,6 @@ fn hostile_caught_panic_payload_destructor_remains_contained() {
   );
 }
 
-#[cfg(panic = "unwind")]
 #[test]
 fn contained_waker_separates_wake_and_drop_panics() {
   struct PanicWakeAndDrop;

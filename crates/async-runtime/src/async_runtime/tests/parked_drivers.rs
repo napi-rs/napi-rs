@@ -1,6 +1,5 @@
 use super::*;
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 #[ignore = "microbenchmark: run explicitly in release mode"]
 fn parked_drivers_registry_cycle_microbench() {
@@ -54,7 +53,6 @@ fn parked_drivers_registry_cycle_microbench() {
   }
 }
 
-#[cfg(napi_runtime_os_threads)]
 fn run_claim_with_deadlock_gate_assertion<T: Send + 'static>(
   executor: &Arc<MultiThreadExecutor>,
   start_counter: &AtomicU64,
@@ -126,7 +124,6 @@ fn run_claim_with_deadlock_gate_assertion<T: Send + 'static>(
   output
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn multi_thread_runnable_claims_hold_deadlock_admission_until_start() {
   let executor = multi_thread_executor(1, Some(Duration::from_secs(1)), "runnable-claim-admission");
@@ -215,7 +212,6 @@ fn multi_thread_runnable_claims_hold_deadlock_admission_until_start() {
   executor.wait_until_scheduler_idle();
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn multi_thread_blocking_claims_hold_deadlock_admission_until_start() {
   let executor = multi_thread_executor(1, Some(Duration::from_secs(1)), "blocking-claim-admission");
@@ -282,7 +278,6 @@ fn multi_thread_blocking_claims_hold_deadlock_admission_until_start() {
   executor.wait_until_scheduler_idle();
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn parked_drivers_wake_one_with_no_parked_drivers_skips_the_lock() {
   // Empty-registry behavior: with nothing registered, `wake_one` must return
@@ -349,7 +344,6 @@ fn parked_drivers_wake_one_with_no_parked_drivers_skips_the_lock() {
   );
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn driver_parker_permit_granted_while_running_is_not_lost() {
   // Stored-permit behavior: a wake delivered while the driver is RUNNING (not
@@ -392,7 +386,6 @@ fn driver_parker_permit_granted_while_running_is_not_lost() {
   driver.join().unwrap();
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn driver_parker_unrepresentable_timeout_remains_wakeable() {
   use std::sync::mpsc;
@@ -431,7 +424,6 @@ fn driver_parker_unrepresentable_timeout_remains_wakeable() {
   driver.join().unwrap();
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn parked_drivers_wake_one_wakes_exactly_one() {
   // Single-wake behavior: 2 parked drivers + 1 wake -> exactly one wakes, the
@@ -484,7 +476,6 @@ fn parked_drivers_wake_one_wakes_exactly_one() {
   }
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn parked_driver_dependency_retirement_drops_waiter_outside_registry_lock() {
   use std::sync::mpsc;
@@ -534,7 +525,6 @@ fn parked_driver_dependency_retirement_drops_waiter_outside_registry_lock() {
   retiring.join().unwrap();
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn owner_handoff_dependency_predicate_runs_outside_registry_lock() {
   use std::sync::mpsc;
@@ -583,7 +573,6 @@ fn owner_handoff_dependency_predicate_runs_outside_registry_lock() {
   assert_eq!(parker.take_owner_handoff(), Some(owner));
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn owner_handoff_skips_newer_untagged_dependency() {
   let registry = ParkedDrivers::default();
@@ -621,7 +610,6 @@ fn owner_handoff_skips_newer_untagged_dependency() {
   registry.deregister(&untagged);
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn withdrawn_owner_handoff_rearms_next_same_owner_dependency() {
   let executor = multi_thread_executor(2, None, "withdrawn-owner-handoff");
@@ -666,7 +654,6 @@ fn withdrawn_owner_handoff_rearms_next_same_owner_dependency() {
   );
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn direct_future_wake_cannot_overtake_owner_handoff_publication() {
   use std::sync::mpsc;
@@ -971,7 +958,6 @@ fn cooperative_panic_compensates_absorbed_queue_wake() {
   executor.active_drainers.store(0, Ordering::SeqCst);
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn wake_path_wake_one_vs_park_interleaving_loses_no_wakeups() {
   // Targeted-wake stress: N rounds of {producer: publish work,

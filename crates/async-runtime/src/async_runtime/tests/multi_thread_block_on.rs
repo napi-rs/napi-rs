@@ -1,6 +1,5 @@
 use super::*;
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn multi_thread_block_on_does_not_park_pool_worker() {
   // Pool-worker reentrancy invariant: a task that calls `block_on` on an inner
@@ -62,7 +61,6 @@ fn multi_thread_block_on_does_not_park_pool_worker() {
   }
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn multi_thread_block_on_from_caller_thread_still_parks() {
   // The non-pool (napi caller) path must keep using the plain parking
@@ -86,7 +84,6 @@ fn multi_thread_block_on_from_caller_thread_still_parks() {
   assert_eq!(output, Some(42));
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn multi_thread_block_on_from_caller_thread_receives_pool_produced_value() {
   // Cross-thread liveness guard for the NON-pool (napi-caller) path of
@@ -207,7 +204,6 @@ fn multi_thread_block_on_from_caller_thread_receives_pool_produced_value() {
   }
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn multi_thread_block_on_wakes_parked_driver_after_workers_park() {
   // Parked-driver wake invariant: a pool-worker task may park in `block_on`
@@ -281,7 +277,6 @@ fn multi_thread_block_on_wakes_parked_driver_after_workers_park() {
   }
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn multi_thread_future_wake_targets_its_own_parked_driver() {
   // Future-wake targeting invariant: a future-wake must reach the driver that
@@ -409,7 +404,6 @@ fn multi_thread_future_wake_targets_its_own_parked_driver() {
   }
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn multi_thread_cooperative_exit_hands_absorbed_wake_to_parked_driver() {
   // Miss-compensation invariant: a driver that exits `cooperative_block_on`
@@ -491,7 +485,6 @@ fn multi_thread_cooperative_exit_hands_absorbed_wake_to_parked_driver() {
   }
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn cooperative_exit_compensates_blocking_only_residue() {
   use std::sync::mpsc;
@@ -608,7 +601,6 @@ fn cooperative_exit_compensates_blocking_only_residue() {
   futures::executor::block_on(timer_task);
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn cooperative_exit_compensation_does_not_start_blocking_after_stop() {
   let options = RuntimeOptions {

@@ -1,6 +1,5 @@
 use super::*;
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn multi_thread_hot_runnable_yields_to_exact_blocking_dependency() {
   use std::sync::mpsc;
@@ -80,7 +79,6 @@ fn multi_thread_hot_runnable_yields_to_exact_blocking_dependency() {
   );
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn multi_thread_exact_dependency_precedes_last_slot_fifo_admission() {
   use std::sync::mpsc;
@@ -248,7 +246,6 @@ fn multi_thread_exact_dependency_precedes_last_slot_fifo_admission() {
   );
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn blocking_saturation_preserves_a_runnable_execution_lane() {
   use std::{sync::mpsc, time::Duration};
@@ -305,7 +302,6 @@ fn blocking_saturation_preserves_a_runnable_execution_lane() {
     .expect("queued blocking work must run after the occupied slot is released");
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn multi_thread_nested_spawn_blocking_does_not_deadlock_when_saturated() {
   // Saturated nested-blocking invariant: a blocking closure re-enters
@@ -364,7 +360,6 @@ fn multi_thread_nested_spawn_blocking_does_not_deadlock_when_saturated() {
   }
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn scheduler_unclaimed_worker_cannot_infer_sole_blocking_owner() {
   let executor = multi_thread_executor(2, None, "no-owner-cardinality-inference");
@@ -401,7 +396,6 @@ fn scheduler_unclaimed_worker_cannot_infer_sole_blocking_owner() {
   );
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn owner_lending_is_exact_frame_scoped_with_two_saturated_owners() {
   use std::sync::{Barrier, mpsc};
@@ -499,7 +493,6 @@ fn owner_lending_is_exact_frame_scoped_with_two_saturated_owners() {
   futures::executor::block_on(unrelated).unwrap();
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn parked_unrelated_rayon_worker_cannot_block_later_lending_or_idle() {
   use std::sync::{Mutex, mpsc};
@@ -586,7 +579,6 @@ fn parked_unrelated_rayon_worker_cannot_block_later_lending_or_idle() {
   idle_waiter.join().unwrap();
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn same_owner_lending_rearms_one_parked_dependency_per_completion() {
   use std::sync::{Condvar, Mutex, mpsc};
@@ -694,7 +686,6 @@ fn same_owner_lending_rearms_one_parked_dependency_per_completion() {
   assert_eq!(results, vec![0, 1]);
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn failed_exact_claim_rearms_parked_same_owner_dependency() {
   let executor = multi_thread_executor(2, None, "failed-claim-owner-handoff");
@@ -738,7 +729,6 @@ fn failed_exact_claim_rearms_parked_same_owner_dependency() {
   );
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn exact_owner_lending_does_not_start_blocking_after_stop() {
   use std::sync::mpsc;
@@ -809,7 +799,6 @@ fn exact_owner_lending_does_not_start_blocking_after_stop() {
   assert!(!ran.load(Ordering::SeqCst));
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn exact_owner_lending_attempts_scale_linearly_with_topology() {
   const DEPENDENCY_COUNT: usize = 1024;
@@ -863,7 +852,6 @@ fn exact_owner_lending_attempts_scale_linearly_with_topology() {
   assert_eq!(queue.tail, None);
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn one_dependency_interspersed_owner_publications_stays_linear() {
   const PUBLICATION_COUNT: usize = 1024;
@@ -940,7 +928,6 @@ fn one_dependency_interspersed_owner_publications_stays_linear() {
   assert!(executor.blocking_queue.lock().unwrap().is_empty());
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn binding_unowned_dependency_updates_exact_owner_predicate() {
   let owner = BlockingOwnerToken {
@@ -975,7 +962,6 @@ fn binding_unowned_dependency_updates_exact_owner_predicate() {
   assert!(!dependency.has_live_owner_dependency(owner, OwnerDependencyMode::Exact));
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn owner_selection_preserves_unowned_and_exact_publication_order() {
   let owner = BlockingOwnerToken {
@@ -1012,7 +998,6 @@ fn owner_selection_preserves_unowned_and_exact_publication_order() {
   assert_eq!(selected.publication.dependency, second);
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn blocking_queue_exact_removal_reclaims_fifo_links() {
   const JOB_COUNT: u64 = 4096;
@@ -1107,7 +1092,6 @@ fn dependency_lending_keeps_public_blocking_metrics_within_cap() {
   }
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn nested_blocking_runs_exact_awaited_job_before_same_owner_sibling() {
   use std::sync::mpsc;
@@ -1165,7 +1149,6 @@ fn nested_blocking_runs_exact_awaited_job_before_same_owner_sibling() {
   runner.join().unwrap();
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn multi_thread_block_on_respects_blocking_cap_for_non_owner_driver() {
   // Non-owner blocking-cap invariant: a plain pool-worker runnable driver
@@ -1265,7 +1248,6 @@ fn multi_thread_block_on_respects_blocking_cap_for_non_owner_driver() {
   );
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn multi_thread_block_on_runnable_driven_by_owner_respects_cap() {
   // Blocking-owner isolation invariant: a counted blocking OWNER that
@@ -1364,7 +1346,6 @@ fn multi_thread_block_on_runnable_driven_by_owner_respects_cap() {
   );
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn multi_thread_over_cap_escape_runs_only_owner_job_not_unrelated() {
   // The over-cap fallback must select the exact pending JoinHandle job, not
@@ -1468,7 +1449,6 @@ fn multi_thread_over_cap_escape_runs_only_owner_job_not_unrelated() {
   );
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn multi_thread_over_cap_escape_is_dependency_and_executor_scoped() {
   use std::sync::{Barrier, mpsc};
@@ -1570,7 +1550,6 @@ fn multi_thread_over_cap_escape_is_dependency_and_executor_scoped() {
   }
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn ambiguous_active_owners_do_not_authorize_untagged_dependency() {
   let executor = multi_thread_executor(2, None, "untagged-owner-dependency");
@@ -1608,7 +1587,6 @@ fn ambiguous_active_owners_do_not_authorize_untagged_dependency() {
   );
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn owner_lending_claims_live_dependency_not_stale_snapshot() {
   let executor = multi_thread_executor(2, None, "live-parked-dependency");
@@ -1670,7 +1648,6 @@ fn owner_lending_claims_live_dependency_not_stale_snapshot() {
   assert_eq!(remaining, vec![stale]);
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn cancelled_child_publication_cannot_be_claimed_after_parent_publish() {
   let executor = multi_thread_executor(2, None, "cancelled-child-publication");
@@ -1720,7 +1697,6 @@ fn cancelled_child_publication_cannot_be_claimed_after_parent_publish() {
   assert!(ran.load(Ordering::SeqCst));
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn intermediate_repoll_does_not_cancel_child_source_claim() {
   let executor = multi_thread_executor(2, None, "intermediate-repoll-source-claim");
@@ -1777,7 +1753,6 @@ fn intermediate_repoll_does_not_cancel_child_source_claim() {
   assert!(ran.load(Ordering::SeqCst));
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn exact_claim_linearizes_before_concurrent_source_withdrawal() {
   use std::sync::mpsc;
@@ -1846,7 +1821,6 @@ fn exact_claim_linearizes_before_concurrent_source_withdrawal() {
   assert!(ran.load(Ordering::SeqCst));
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn multi_thread_block_on_cooperative_branch_is_executor_scoped() {
   // Pool-worker-marker scoping invariant: `block_on` may take the cooperative
@@ -1956,7 +1930,6 @@ fn multi_thread_block_on_cooperative_branch_is_executor_scoped() {
   while exec2.steal_one().is_some() {}
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[test]
 fn multi_thread_rd2_long_lived_blocking_consumer_does_not_starve_async_producers() {
   // A long-lived blocking consumer may consume the entire configured
