@@ -191,7 +191,7 @@ To close this, `Env<'env>` must act as a **unique capability token (`&mut Env<'e
 
 ### Current State
 
-- `crates/napi` exports `napi_register_module_v1` ([`crates/napi/src/bindgen_runtime/module_register.rs`](../crates/napi/src/bindgen_runtime/module_register.rs)) and `napi_register_wasm_v1` ([`module_register/wasm_exports.rs`](../crates/napi/src/bindgen_runtime/module_register/wasm_exports.rs)), but does **not** define or export `node_api_module_get_api_version_v1`.
+- `crates/napi` exports `napi_register_module_v1` ([`crates/napi/src/bindgen_runtime/module_register.rs`](../crates/napi/src/bindgen_runtime/module_register.rs)) and `napi_register_wasm_v1` ([`module_register/wasm_exports.rs`](../crates/napi/src/bindgen_runtime/module_register/wasm_exports.rs)). It defines `node_api_module_get_api_version_v1` only on Emscripten, in the same file, where it always returns 8 because emnapi's `emnapiInit()` calls it without a guard. Native and WASI builds do **not** define or export it.
 - `setup` in [`crates/build/src/wasi.rs`](../crates/build/src/wasi.rs) already emits `--export-if-defined=node_api_module_get_api_version_v1` for WASI, so the linker plumbing on wasm is ready, while native targets automatically export `#[no_mangle] pub extern "C"` symbols.
 - Without `node_api_module_get_api_version_v1`, Node.js treats every addon as **Node-API v8** even when the crate enables the `napi9` or `napi10` Cargo feature (noted in `call_js_cb_raw` in [`crates/napi/src/threadsafe_function.rs`](../crates/napi/src/threadsafe_function.rs)).
 

@@ -85,11 +85,12 @@ export function assertBindingTargetIdentFree(idents: string[]): void {
  *   a module-level `const` and are unaffected. See `a frozen addon keeps
  *   __napiBindingTarget importable, just undefined` in
  *   `build-binding-target-loader.spec.ts`.
- * - A loader stamps once, after the async runtime host installation, which
- *   hands the object to addon functions that may reshape it, and inside the
- *   `try` that undoes a failed load.
- * - Node 12 syntax, valid in sloppy CJS and in strict ESM: every generated
- *   loader emits it verbatim.
+ * - A WASI or Emscripten loader stamps once, after the async runtime host
+ *   installation, which hands the object to addon functions that may reshape
+ *   it, and inside the `try` that undoes a failed load. The root CommonJS
+ *   loader has neither and stamps at top level, before the alias.
+ * - Node 12 syntax, valid in sloppy CJS and in strict ESM: every loader that
+ *   stamps emits it verbatim. The root ESM loader only exports the value.
  */
 export const BINDING_TARGET_STAMP_HELPER = `function ${NAPI_BINDING_TARGET_STAMP_FN}(exportsObject, target) {
   if (

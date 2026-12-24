@@ -1492,9 +1492,10 @@ test('node WASI crash error takes its cause from the worker error listener', asy
   }
 })
 
-// Loader text that only the crash latch emits. A threadless loader has no pool
-// workers and must not reference any of it: a name the exit listener cannot
-// resolve would throw on every process exit.
+// Loader text that, of the eager loaders, only the threaded ones emit: their
+// pool workers and the crash latch. A threadless loader must not reference any
+// of it: a name the exit listener cannot resolve would throw on every process
+// exit.
 const CRASH_LATCH_TEXT = [
   'SharedArrayBuffer',
   'new Worker(',
