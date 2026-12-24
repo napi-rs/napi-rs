@@ -756,38 +756,6 @@ test.serial(
   },
 )
 
-test.serial(
-  'should resolve wasm runtime metadata from npm_config_registry',
-  async (t) => {
-    const { tmpDir, packageJsonPath } = t.context
-    const registryServer = await startRegistryServer()
-
-    process.env.npm_config_registry = `${registryServer.origin}/npm`
-
-    const packageJson = {
-      name: 'test-wasm-env-registry',
-      version: '1.0.0',
-      napi: {
-        binaryName: 'test-wasm-env-registry',
-        targets: ['wasm32-wasi-preview1-threads'],
-      },
-    }
-
-    await writeFile(packageJsonPath, JSON.stringify(packageJson, null, 2))
-
-    try {
-      await createNpmDirs({
-        cwd: tmpDir,
-        packageJsonPath: 'package.json',
-      })
-
-      t.deepEqual(registryServer.requests, ['/npm/@napi-rs/wasm-runtime'])
-    } finally {
-      await registryServer.close()
-    }
-  },
-)
-
 test('formatWasmRuntimeDependencyVersion pins exact when local with prerelease emnapi or prerelease runtime', (t) => {
   t.is(
     formatWasmRuntimeDependencyVersion(

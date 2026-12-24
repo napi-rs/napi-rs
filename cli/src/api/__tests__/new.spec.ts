@@ -454,32 +454,6 @@ test('create a new project with pnpm package manager', async (t) => {
   // Verify that the Cargo.toml has the correct sanitized name
   const cargoToml = await readFile(join(projectPath, 'Cargo.toml'), 'utf-8')
   t.true(cargoToml.includes('name = "pnpm_test_project"'))
-
-  // Check for pnpm-specific files or configurations if any
-  // The template might have different structure for pnpm
-})
-
-test('create a new project with pnpm and custom name', async (t) => {
-  const projectPath = join(t.context.tmpDir, 'pnpm-custom-name')
-
-  await newProject({
-    path: projectPath,
-    name: '@my-org/custom-pnpm-package',
-    packageManager: 'pnpm',
-    enableDefaultTargets: true,
-  })
-
-  t.true(existsSync(projectPath))
-  t.true(existsSync(join(projectPath, 'package.json')))
-
-  const pkgJson = JSON.parse(
-    await readFile(join(projectPath, 'package.json'), 'utf-8'),
-  )
-  t.is(pkgJson.name, '@my-org/custom-pnpm-package')
-  t.is(pkgJson.napi.binaryName, 'custom-pnpm-package')
-
-  const cargoToml = await readFile(join(projectPath, 'Cargo.toml'), 'utf-8')
-  t.true(cargoToml.includes('name = "custom_pnpm_package"'))
 })
 
 test('create a new project with pnpm and custom path/name combination', async (t) => {

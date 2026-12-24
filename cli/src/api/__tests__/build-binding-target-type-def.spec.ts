@@ -1784,27 +1784,14 @@ test('the binding target declaration follows the loaders a build emits', (t) => 
       exports: ['sum'],
       expected: true,
     },
-  ] as const
-
-  for (const shape of shapes) {
-    const declares = bindingTargetDeclarationPredicate(shape)
-    t.is(declares(shape.exports), shape.expected, shape.name)
-  }
-})
-
-test('the binding target reservation asks the same predicate as the declaration', (t) => {
-  // `Builder.generateTypeDef` reserves `__napiBindingTarget` exactly when it
-  // declares it, so the reservation inherits these answers. The predicate reads
-  // only the *length* of the export list, never the names in it — which is what
-  // lets one decision stand for both.
-  const claimed = ['__napiBindingTarget']
-  const shapes = [
+    // `Builder.generateTypeDef` reserves the name with the same predicate, so an
+    // addon that exports it itself must not change the answer.
     {
       name: 'a plain `napi build` reserves nothing',
       rootLoaderCandidate: false,
       hasWasiFallback: false,
       emitsWasmLoader: false,
-      exports: claimed,
+      exports: ['__napiBindingTarget'],
       expected: false,
     },
     {
@@ -1812,7 +1799,7 @@ test('the binding target reservation asks the same predicate as the declaration'
       rootLoaderCandidate: false,
       hasWasiFallback: true,
       emitsWasmLoader: false,
-      exports: claimed,
+      exports: ['__napiBindingTarget'],
       expected: false,
     },
     {
@@ -1820,7 +1807,7 @@ test('the binding target reservation asks the same predicate as the declaration'
       rootLoaderCandidate: true,
       hasWasiFallback: false,
       emitsWasmLoader: false,
-      exports: claimed,
+      exports: ['__napiBindingTarget'],
       expected: true,
     },
     {
@@ -1834,10 +1821,7 @@ test('the binding target reservation asks the same predicate as the declaration'
   ] as const
 
   for (const shape of shapes) {
-    t.is(
-      bindingTargetDeclarationPredicate(shape)(shape.exports),
-      shape.expected,
-      shape.name,
-    )
+    const declares = bindingTargetDeclarationPredicate(shape)
+    t.is(declares(shape.exports), shape.expected, shape.name)
   }
 })
