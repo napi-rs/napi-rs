@@ -852,15 +852,16 @@ fn failed_ensure_rooted_rolls_back_and_retries_on_later_claim() {
   storage.roots.clear();
 }
 
+/// Counts its calls in the `AtomicUsize` at `ptr`.
+unsafe fn count_finalize(_env: sys::napi_env, ptr: *mut c_void) -> Result<()> {
+  let counter = unsafe { &*(ptr as *const std::sync::atomic::AtomicUsize) };
+  counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+  Ok(())
+}
+
 #[test]
 fn dispose_is_immediate_without_holds_and_deferred_under_shared_or_exclusive_borrows() {
   use std::sync::atomic::{AtomicUsize, Ordering};
-
-  unsafe fn count_finalize(_env: sys::napi_env, ptr: *mut c_void) -> Result<()> {
-    let counter = unsafe { &*(ptr as *const AtomicUsize) };
-    counter.fetch_add(1, Ordering::SeqCst);
-    Ok(())
-  }
 
   let env = 0x2000usize as sys::napi_env;
   let counter = AtomicUsize::new(0);
@@ -891,12 +892,6 @@ fn dispose_is_immediate_without_holds_and_deferred_under_shared_or_exclusive_bor
 #[test]
 fn release_work_is_skipped_only_when_nothing_is_pending() {
   use std::sync::atomic::{AtomicUsize, Ordering};
-
-  unsafe fn count_finalize(_env: sys::napi_env, ptr: *mut c_void) -> Result<()> {
-    let counter = unsafe { &*(ptr as *const AtomicUsize) };
-    counter.fetch_add(1, Ordering::SeqCst);
-    Ok(())
-  }
 
   let env = 0x2000usize as sys::napi_env;
   let mut plain = 1u32;
@@ -946,12 +941,6 @@ fn release_work_is_skipped_only_when_nothing_is_pending() {
 #[test]
 fn dispose_respects_class_instance_pins_and_barriers() {
   use std::sync::atomic::{AtomicUsize, Ordering};
-
-  unsafe fn count_finalize(_env: sys::napi_env, ptr: *mut c_void) -> Result<()> {
-    let counter = unsafe { &*(ptr as *const AtomicUsize) };
-    counter.fetch_add(1, Ordering::SeqCst);
-    Ok(())
-  }
 
   let env = 0x2000usize as sys::napi_env;
   let counter = AtomicUsize::new(0);
@@ -1063,12 +1052,6 @@ fn pin_disposable_in_active_frame_pins_barrier_and_collecting_scope() {
 fn dispose_coordinates_live_refs_and_borrows_in_both_completion_orders() {
   use std::sync::atomic::{AtomicUsize, Ordering};
 
-  unsafe fn count_finalize(_env: sys::napi_env, ptr: *mut c_void) -> Result<()> {
-    let counter = unsafe { &*(ptr as *const AtomicUsize) };
-    counter.fetch_add(1, Ordering::SeqCst);
-    Ok(())
-  }
-
   let env = 0x2000usize as sys::napi_env;
   let counter = AtomicUsize::new(0);
   let ptr = (&counter as *const AtomicUsize).cast_mut().cast::<c_void>();
@@ -1149,12 +1132,6 @@ fn deferred_finalize_can_reenter_same_borrow_shard_without_deadlocking() {
   assert_eq!(counter.load(Ordering::SeqCst), 3);
 }
 
-unsafe fn count_finalize_3748(_env: sys::napi_env, ptr: *mut c_void) -> Result<()> {
-  let counter = unsafe { &*(ptr as *const std::sync::atomic::AtomicUsize) };
-  counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-  Ok(())
-}
-
 #[test]
 fn wrap_finalizer_waits_for_the_last_borrow_or_pin() {
   use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1165,15 +1142,15 @@ fn wrap_finalizer_waits_for_the_last_borrow_or_pin() {
   let key = ptr as usize;
 
   // Nothing holds the instance: the finalizer frees it now.
-  assert!(!defer_finalize_while_held(env, ptr, count_finalize_3748));
+  assert!(!defer_finalize_while_held(env, ptr, count_finalize));
   assert!(!native_borrows(key).contains_key(&key));
 
   // Shared borrows: the last release on the owner thread, with the env, finalizes.
   let g1 = acquire_native_borrow_with_env(env, ptr, false).unwrap();
   let g2 = acquire_native_borrow_with_env(env, ptr, false).unwrap();
-  assert!(defer_finalize_while_held(env, ptr, count_finalize_3748));
+  assert!(defer_finalize_while_held(env, ptr, count_finalize));
   // A second call finds the stored finalize and does not replace it.
-  assert!(defer_finalize_while_held(env, ptr, count_finalize_3748));
+  assert!(defer_finalize_while_held(env, ptr, count_finalize));
   drop(g1);
   assert_eq!(counter.load(Ordering::SeqCst), 0);
   drop(g2);
@@ -1182,14 +1159,14 @@ fn wrap_finalizer_waits_for_the_last_borrow_or_pin() {
 
   // An exclusive borrow.
   let ex = acquire_native_borrow_with_env(env, ptr, true).unwrap();
-  assert!(defer_finalize_while_held(env, ptr, count_finalize_3748));
+  assert!(defer_finalize_while_held(env, ptr, count_finalize));
   drop(ex);
   assert_eq!(counter.load(Ordering::SeqCst), 2);
   assert!(!native_borrows(key).contains_key(&key));
 
   // A disposable `ClassInstance` pin.
   let pin = DisposePinGuard::acquire(ptr).unwrap();
-  assert!(defer_finalize_while_held(env, ptr, count_finalize_3748));
+  assert!(defer_finalize_while_held(env, ptr, count_finalize));
   let pending = pin
     .release_inner()
     .expect("the pin release runs the finalize");
@@ -1218,7 +1195,7 @@ fn wrap_finalizer_deferred_at_teardown_leaks_on_a_foreign_release() {
   scope.finish();
   let release = NativeBorrowScopeRelease::new(scope);
 
-  assert!(defer_finalize_while_held(env, ptr, count_finalize_3748));
+  assert!(defer_finalize_while_held(env, ptr, count_finalize));
   // The borrow is still active: an exclusive borrow of the kept instance conflicts.
   assert!(acquire_native_borrow(ptr, true).is_err());
 

@@ -29,6 +29,24 @@ struct BackendProbe {
   running: TestAtomicBool,
 }
 
+/// The required methods of a mock [`AsyncRuntime`] that runs everything on the calling thread.
+macro_rules! inline_spawn_and_block_on {
+  () => {
+    fn spawn(
+      &self,
+      task: AsyncRuntimeTask,
+    ) -> std::result::Result<(), AsyncRuntimeRejection<AsyncRuntimeTask>> {
+      futures::executor::block_on(task);
+      Ok(())
+    }
+
+    fn block_on(&self, future: Pin<&mut dyn Future<Output = ()>>) -> Result<()> {
+      futures::executor::block_on(future);
+      Ok(())
+    }
+  };
+}
+
 struct MockRuntime {
   probe: Arc<BackendProbe>,
   fail_start: bool,
@@ -122,18 +140,7 @@ struct PanicOnEnterRuntime {
 
 #[cfg(not(feature = "tokio_rt"))]
 unsafe impl AsyncRuntime for PanicOnEnterRuntime {
-  fn spawn(
-    &self,
-    task: AsyncRuntimeTask,
-  ) -> std::result::Result<(), AsyncRuntimeRejection<AsyncRuntimeTask>> {
-    futures::executor::block_on(task);
-    Ok(())
-  }
-
-  fn block_on(&self, future: Pin<&mut dyn Future<Output = ()>>) -> Result<()> {
-    futures::executor::block_on(future);
-    Ok(())
-  }
+  inline_spawn_and_block_on!();
 
   fn start(&self) -> Result<()> {
     self.probe.start_calls.fetch_add(1, AtomicOrdering::SeqCst);
@@ -233,18 +240,7 @@ struct GuardDropPanicRuntime {
 
 #[cfg(not(feature = "tokio_rt"))]
 unsafe impl AsyncRuntime for GuardDropPanicRuntime {
-  fn spawn(
-    &self,
-    task: AsyncRuntimeTask,
-  ) -> std::result::Result<(), AsyncRuntimeRejection<AsyncRuntimeTask>> {
-    futures::executor::block_on(task);
-    Ok(())
-  }
-
-  fn block_on(&self, future: Pin<&mut dyn Future<Output = ()>>) -> Result<()> {
-    futures::executor::block_on(future);
-    Ok(())
-  }
+  inline_spawn_and_block_on!();
 
   fn start(&self) -> Result<()> {
     Ok(())
@@ -439,17 +435,8 @@ fn rejection_returns_task_untouched() {
 fn spawn_blocking_default_declines_with_work_returned() {
   struct SpawnOnlyRuntime;
   unsafe impl AsyncRuntime for SpawnOnlyRuntime {
-    fn spawn(
-      &self,
-      task: AsyncRuntimeTask,
-    ) -> std::result::Result<(), AsyncRuntimeRejection<AsyncRuntimeTask>> {
-      futures::executor::block_on(task);
-      Ok(())
-    }
-    fn block_on(&self, future: Pin<&mut dyn Future<Output = ()>>) -> Result<()> {
-      futures::executor::block_on(future);
-      Ok(())
-    }
+    inline_spawn_and_block_on!();
+
     fn shutdown(&self) -> Result<()> {
       Ok(())
     }
@@ -702,18 +689,7 @@ fn deactivate_waits_out_inflight_start() {
   }
 
   unsafe impl AsyncRuntime for GatedStartRuntime {
-    fn spawn(
-      &self,
-      task: AsyncRuntimeTask,
-    ) -> std::result::Result<(), AsyncRuntimeRejection<AsyncRuntimeTask>> {
-      futures::executor::block_on(task);
-      Ok(())
-    }
-
-    fn block_on(&self, future: Pin<&mut dyn Future<Output = ()>>) -> Result<()> {
-      futures::executor::block_on(future);
-      Ok(())
-    }
+    inline_spawn_and_block_on!();
 
     fn start(&self) -> Result<()> {
       self.events.lock().unwrap().push("start:enter");
@@ -872,18 +848,7 @@ fn panicking_payload_drop_from_start_is_contained() {
   }
 
   unsafe impl AsyncRuntime for PanicOnFirstStartRuntime {
-    fn spawn(
-      &self,
-      task: AsyncRuntimeTask,
-    ) -> std::result::Result<(), AsyncRuntimeRejection<AsyncRuntimeTask>> {
-      futures::executor::block_on(task);
-      Ok(())
-    }
-
-    fn block_on(&self, future: Pin<&mut dyn Future<Output = ()>>) -> Result<()> {
-      futures::executor::block_on(future);
-      Ok(())
-    }
+    inline_spawn_and_block_on!();
 
     fn start(&self) -> Result<()> {
       if self.probe.start_calls.fetch_add(1, AtomicOrdering::SeqCst) == 0 {

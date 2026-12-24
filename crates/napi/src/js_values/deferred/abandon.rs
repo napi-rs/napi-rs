@@ -227,17 +227,19 @@ mod abandon_action_tests {
   }
 }
 
-/// The order of the abandon in the `Drop` of the last [`DeferredInner`], with a fake queue call:
-/// no napi call is made (the drop runs on a thread other than the deferred's, with the item
-/// accepted).
+/// The abandon in the `Drop` of the last [`DeferredInner`], with a fake queue call: no napi call
+/// is made (the drop runs on a thread other than the deferred's, with the item accepted). Each
+/// test has its own statics: the tests of one binary run in parallel.
 #[cfg(test)]
-mod abandon_order_tests {
+mod tests {
   use std::ptr;
   use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
   use std::sync::{Arc, Mutex, RwLock};
 
   use super::super::{handle::DeferredHandle, DeferredInner, FinalizeCallback};
   use super::*;
+
+  const FAKE_TSFN: sys::napi_threadsafe_function = 0x1000usize as _;
 
   /// What the fake queue call saw: 0 not called, 1 the callback was already dropped, 2 it was not.
   static QUEUED: AtomicU8 = AtomicU8::new(0);
@@ -267,9 +269,13 @@ mod abandon_order_tests {
   }
 
   /// The last clone of a deferred that `owner_thread` made, its slot holding `tsfn`, and its
-  /// settle-time callback slot holding a callback that sets `CALLBACK_DROPPED` when dropped.
+  /// settle-time callback slot holding a callback that owns `capture`.
   #[allow(clippy::arc_with_non_send_sync)]
-  fn last_clone(tsfn: Option<sys::napi_threadsafe_function>) -> (DeferredInner, FinalizeCallback) {
+  fn last_clone<T: 'static>(
+    tsfn: Option<sys::napi_threadsafe_function>,
+    capture: T,
+    abandon: QueueAbandon,
+  ) -> (DeferredInner, FinalizeCallback) {
     let owner_thread = std::thread::spawn(|| std::thread::current().id())
       .join()
       .unwrap();
@@ -281,8 +287,7 @@ mod abandon_order_tests {
       origin: AtomicU8::new(ORIGIN_TASK_RETURNED),
       teardown_cancel: std::sync::OnceLock::new(),
     });
-    let guard = SetOnDrop;
-    let callback: Box<dyn FnOnce(sys::napi_env)> = Box::new(move |_| drop(guard));
+    let callback: Box<dyn FnOnce(sys::napi_env)> = Box::new(move |_| drop(capture));
     let finalize_callback: FinalizeCallback = Arc::new(RwLock::new(Some(callback)));
     let inner = DeferredInner {
       handle,
@@ -290,7 +295,7 @@ mod abandon_order_tests {
       #[cfg(feature = "deferred_trace")]
       trace: None,
       finalize_callback: finalize_callback.clone(),
-      abandon: fake_queue,
+      abandon,
     };
     (inner, finalize_callback)
   }
@@ -300,7 +305,7 @@ mod abandon_order_tests {
   fn abandon_drops_the_callback_before_queuing_and_leaves_a_settles() {
     // Dropped unsettled on another thread: the rejection is queued after the settle-time
     // callback (and the borrows it holds) is gone.
-    let (inner, slot) = last_clone(Some(0x1000usize as sys::napi_threadsafe_function));
+    let (inner, slot) = last_clone(Some(FAKE_TSFN), SetOnDrop, fake_queue);
     drop(inner);
     assert_eq!(
       QUEUED.load(Ordering::SeqCst),
@@ -313,7 +318,7 @@ mod abandon_order_tests {
     // Settled: the queued settle (here `slot`) owns the callback, which stays in the slot.
     QUEUED.store(0, Ordering::SeqCst);
     CALLBACK_DROPPED.store(false, Ordering::SeqCst);
-    let (inner, slot) = last_clone(None);
+    let (inner, slot) = last_clone(None, SetOnDrop, fake_queue);
     drop(inner);
     assert_eq!(QUEUED.load(Ordering::SeqCst), 0);
     assert!(!CALLBACK_DROPPED.load(Ordering::SeqCst));
@@ -321,20 +326,6 @@ mod abandon_order_tests {
     drop(slot);
     assert!(CALLBACK_DROPPED.load(Ordering::SeqCst));
   }
-}
-
-/// The abandon in the `Drop` of the last [`DeferredInner`] when its settle-time callback holds a
-/// capture whose `Drop` panics: the abandon still runs (the rejection is queued and the slot
-/// emptied), and the panic still reaches the caller, afterwards. Own statics: the tests of one
-/// binary run in parallel.
-#[cfg(test)]
-mod abandon_panicking_callback_tests {
-  use std::ptr;
-  use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
-  use std::sync::{Arc, Mutex, RwLock};
-
-  use super::super::{handle::DeferredHandle, DeferredInner, FinalizeCallback};
-  use super::*;
 
   static QUEUE_CALLS: AtomicUsize = AtomicUsize::new(0);
 
@@ -346,7 +337,7 @@ mod abandon_panicking_callback_tests {
     }
   }
 
-  unsafe fn fake_queue(
+  unsafe fn count_queue(
     _tsfn: sys::napi_threadsafe_function,
     _target: SettleTarget,
     _trace: MaybeTrace,
@@ -356,32 +347,12 @@ mod abandon_panicking_callback_tests {
     sys::Status::napi_ok
   }
 
+  /// The settle-time callback holds a capture whose `Drop` panics: the abandon still runs (the
+  /// rejection is queued and the slot emptied), and the panic still reaches the caller, afterwards.
   #[test]
-  #[allow(clippy::arc_with_non_send_sync)]
   fn a_panicking_callback_drop_does_not_skip_the_abandon() {
-    // Made on another thread: the drop below queues the rejection (no napi call).
-    let owner_thread = std::thread::spawn(|| std::thread::current().id())
-      .join()
-      .unwrap();
-    let handle = Arc::new(DeferredHandle {
-      pending_tsfn: Mutex::new(Some(0x1000usize as sys::napi_threadsafe_function)),
-      owners: AtomicUsize::new(1),
-      env: ptr::null_mut(),
-      owner_thread,
-      origin: AtomicU8::new(ORIGIN_TASK_RETURNED),
-      teardown_cancel: std::sync::OnceLock::new(),
-    });
-    let guard = PanicOnDrop;
-    let callback: Box<dyn FnOnce(sys::napi_env)> = Box::new(move |_| drop(guard));
-    let finalize_callback: FinalizeCallback = Arc::new(RwLock::new(Some(callback)));
-    let inner = DeferredInner {
-      handle: handle.clone(),
-      target: SettleTarget::Deferred(ptr::null_mut()),
-      #[cfg(feature = "deferred_trace")]
-      trace: None,
-      finalize_callback: finalize_callback.clone(),
-      abandon: fake_queue,
-    };
+    let (inner, slot) = last_clone(Some(FAKE_TSFN), PanicOnDrop, count_queue);
+    let handle = inner.handle.clone();
 
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(inner)));
     let payload = result.expect_err("the capture's panic reaches the caller");
@@ -396,6 +367,6 @@ mod abandon_panicking_callback_tests {
     );
     assert!(!handle.pending_tsfn.is_poisoned());
     assert!(handle.pending_tsfn.lock().unwrap().is_none());
-    assert!(finalize_callback.read().unwrap().is_none());
+    assert!(slot.read().unwrap().is_none());
   }
 }
