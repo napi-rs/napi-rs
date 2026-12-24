@@ -5,7 +5,6 @@ use super::*;
 /// The timekeeper is a dedicated lifecycle-managed OS thread. It never enters
 /// Rayon and therefore cannot consume one of the configured CPU workers while
 /// a long timer is armed.
-#[cfg(napi_runtime_os_threads)]
 pub(in crate::async_runtime) struct TimerHeap {
   pub(in crate::async_runtime) inner: Arc<Mutex<TimerHeapInner>>,
   parker: Arc<DriverParker>,
@@ -18,7 +17,6 @@ pub(in crate::async_runtime) struct TimerHeap {
   thread_name: String,
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[derive(Default)]
 pub(in crate::async_runtime) struct TimerHeapInner {
   /// Indexed min-heap of `(deadline, id)`. Cancellation removes its node in
@@ -36,7 +34,6 @@ pub(in crate::async_runtime) struct TimerHeapInner {
   closed: bool,
 }
 
-#[cfg(napi_runtime_os_threads)]
 pub(in crate::async_runtime) struct HeapTimerEntry {
   pub(in crate::async_runtime) waker: Waker,
   /// Shared with the owning [`Sleep`]: set (under the heap lock) when this
@@ -46,14 +43,12 @@ pub(in crate::async_runtime) struct HeapTimerEntry {
   pub(in crate::async_runtime) fired: Arc<AtomicBool>,
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[derive(Default)]
 pub(in crate::async_runtime) struct TimerDeadlineQueue {
   nodes: Vec<(Instant, TimerId)>,
   positions: FxHashMap<TimerId, usize>,
 }
 
-#[cfg(napi_runtime_os_threads)]
 impl TimerDeadlineQueue {
   #[cfg(test)]
   pub(in crate::async_runtime) fn len(&self) -> usize {
@@ -153,14 +148,12 @@ impl TimerDeadlineQueue {
   }
 }
 
-#[cfg(napi_runtime_os_threads)]
 impl TimerHeapInner {
   fn next_deadline(&self) -> Option<Instant> {
     self.queue.peek().map(|(deadline, _)| deadline)
   }
 }
 
-#[cfg(napi_runtime_os_threads)]
 impl TimerHeap {
   pub(in crate::async_runtime) fn new(
     generation: u64,
@@ -301,7 +294,6 @@ impl TimerHeap {
   }
 }
 
-#[cfg(napi_runtime_os_threads)]
 impl Drop for TimerHeap {
   fn drop(&mut self) {
     let mut admission = self.deadlock_state.begin_admission();
@@ -320,7 +312,6 @@ impl Drop for TimerHeap {
   }
 }
 
-#[cfg(napi_runtime_os_threads)]
 fn timer_timekeeper_main(
   inner: &Mutex<TimerHeapInner>,
   parker: &Arc<DriverParker>,
@@ -381,7 +372,6 @@ fn timer_timekeeper_main(
   }
 }
 
-#[cfg(napi_runtime_os_threads)]
 impl MultiThreadExecutor {
   /// Arm (or waker-refresh) heap timer `id` at `deadline`. `fired` is the
   /// owning `Sleep`'s completion flag: set under the heap lock on fire and on

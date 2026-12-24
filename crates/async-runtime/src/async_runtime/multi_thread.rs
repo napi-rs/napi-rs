@@ -9,14 +9,12 @@ pub(super) use deadlock::*;
 pub(super) use parked_drivers::*;
 pub(super) use worker::*;
 
-#[cfg(napi_runtime_os_threads)]
 enum RunnableClaim {
   Empty,
   Run(Runnable),
   Cancel(Runnable),
 }
 
-#[cfg(napi_runtime_os_threads)]
 pub(super) struct MultiThreadExecutor {
   pub(super) generation: u64,
   pub(super) stop: Arc<GenerationStop>,
@@ -92,7 +90,6 @@ pub(super) struct MultiThreadExecutor {
   pub(super) metrics: Arc<RuntimeMetrics>,
 }
 
-#[cfg(napi_runtime_os_threads)]
 impl MultiThreadExecutor {
   /// Max work units before a drainer yields. Cooperative drivers use the same
   /// value as the LIFO streak cap.
@@ -984,10 +981,8 @@ impl MultiThreadExecutor {
 /// thread-local slot of a thread that is about to return to rayon. Normal
 /// drain exits flush explicitly BEFORE `finish_draining`; this drop is then a
 /// no-op (the slot is already empty).
-#[cfg(napi_runtime_os_threads)]
 struct LifoSlotFlushGuard<'a>(&'a Arc<MultiThreadExecutor>);
 
-#[cfg(napi_runtime_os_threads)]
 impl Drop for LifoSlotFlushGuard<'_> {
   fn drop(&mut self) {
     self.0.flush_lifo_slot();
@@ -1000,13 +995,11 @@ impl Drop for LifoSlotFlushGuard<'_> {
 /// generation-stop registration so `begin_shutdown` cuts a linger short
 /// instead of `wait_until_scheduler_idle` waiting out the idle budget. The
 /// registration guard deregisters on drop when the drain frame exits.
-#[cfg(napi_runtime_os_threads)]
 struct DrainLinger {
   parker: Arc<DriverParker>,
   _stop_registration: GenerationStopGuard,
 }
 
-#[cfg(napi_runtime_os_threads)]
 impl DrainLinger {
   fn new(executor: &MultiThreadExecutor) -> Self {
     let parker = Arc::new(DriverParker::default());

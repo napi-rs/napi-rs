@@ -1,20 +1,17 @@
 use super::*;
 
-#[cfg(napi_runtime_os_threads)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct BlockingDependency {
   pub(super) job: BlockingJobId,
   pub(super) owner: Option<BlockingOwnerToken>,
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[derive(Debug)]
 pub(super) struct DependencyClaim {
   claimed: AtomicBool,
   transition: Mutex<()>,
 }
 
-#[cfg(napi_runtime_os_threads)]
 impl DependencyClaim {
   pub(super) fn new() -> Self {
     Self {
@@ -50,14 +47,12 @@ impl DependencyClaim {
   }
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[derive(Debug)]
 pub(super) struct DependencyLink {
   live: AtomicBool,
   parent: Option<Weak<DependencyLink>>,
 }
 
-#[cfg(napi_runtime_os_threads)]
 impl DependencyLink {
   pub(super) fn root() -> Arc<Self> {
     Arc::new(Self {
@@ -102,7 +97,6 @@ impl DependencyLink {
   }
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct DependencyPublicationIdentity {
   job: BlockingJobId,
@@ -110,7 +104,6 @@ struct DependencyPublicationIdentity {
   link: *const DependencyLink,
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[derive(Clone, Debug)]
 pub(super) struct DependencyPublication {
   pub(super) dependency: BlockingDependency,
@@ -118,7 +111,6 @@ pub(super) struct DependencyPublication {
   link: Arc<DependencyLink>,
 }
 
-#[cfg(napi_runtime_os_threads)]
 impl DependencyPublication {
   fn owned(dependency: BlockingDependency) -> Self {
     Self {
@@ -183,26 +175,22 @@ impl DependencyPublication {
   }
 }
 
-#[cfg(napi_runtime_os_threads)]
 pub(super) struct TaskDependencyEntry {
   sequence: u64,
   pub(super) publication: DependencyPublication,
 }
 
-#[cfg(napi_runtime_os_threads)]
 pub(super) struct SelectedDependencyPublication {
   sequence: u64,
   pub(super) publication: DependencyPublication,
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[derive(Clone, Copy)]
 pub(super) enum OwnerDependencyMode {
   Available,
   Exact,
 }
 
-#[cfg(napi_runtime_os_threads)]
 #[derive(Default)]
 pub(super) struct TaskDependencyState {
   pub(super) current: VecDeque<TaskDependencyEntry>,
@@ -221,7 +209,6 @@ pub(super) struct TaskDependencyState {
   waiter: Option<Waker>,
 }
 
-#[cfg(napi_runtime_os_threads)]
 impl TaskDependencyState {
   /// Publish `publication` and return the sequence it was filed under, so the
   /// publisher can retire exactly this entry later in O(1).
@@ -297,7 +284,6 @@ impl TaskDependencyState {
   }
 }
 
-#[cfg(napi_runtime_os_threads)]
 pub(super) struct TaskDependency {
   pub(super) state: Mutex<TaskDependencyState>,
   owner_hint: Option<BlockingOwnerToken>,
@@ -307,14 +293,12 @@ pub(super) struct TaskDependency {
   entry_visits: AtomicUsize,
 }
 
-#[cfg(napi_runtime_os_threads)]
 impl Default for TaskDependency {
   fn default() -> Self {
     Self::new(u64::MAX, None)
   }
 }
 
-#[cfg(napi_runtime_os_threads)]
 impl TaskDependency {
   pub(super) fn new(generation: u64, owner_hint: Option<BlockingOwnerToken>) -> Self {
     Self {
@@ -637,7 +621,7 @@ impl TaskDependency {
     owner: BlockingOwnerToken,
     mode: OwnerDependencyMode,
   ) -> bool {
-    #[cfg(all(test, napi_runtime_os_threads))]
+    #[cfg(test)]
     run_dependency_predicate_test_hook();
     let mut state = self
       .state
@@ -766,7 +750,6 @@ impl TaskDependency {
   }
 }
 
-#[cfg(napi_runtime_os_threads)]
 impl Drop for TaskDependency {
   fn drop(&mut self) {
     let state = self
@@ -783,16 +766,13 @@ impl Drop for TaskDependency {
   }
 }
 
-#[cfg(napi_runtime_os_threads)]
 thread_local! {
   static CURRENT_DEPENDENCY_STACK: std::cell::RefCell<Vec<Arc<TaskDependency>>> =
     const { std::cell::RefCell::new(Vec::new()) };
 }
 
-#[cfg(napi_runtime_os_threads)]
 pub(super) struct TaskDependencyGuard(Arc<TaskDependency>);
 
-#[cfg(napi_runtime_os_threads)]
 impl TaskDependencyGuard {
   pub(super) fn enter(dependency: &Arc<TaskDependency>) -> Self {
     let dependency = Arc::clone(dependency);
@@ -801,7 +781,6 @@ impl TaskDependencyGuard {
   }
 }
 
-#[cfg(napi_runtime_os_threads)]
 impl Drop for TaskDependencyGuard {
   fn drop(&mut self) {
     CURRENT_DEPENDENCY_STACK.with(|stack| {
@@ -814,13 +793,11 @@ impl Drop for TaskDependencyGuard {
   }
 }
 
-#[cfg(napi_runtime_os_threads)]
 pub(super) struct BlockOnDependencyGuard {
   pub(super) dependency: Arc<TaskDependency>,
   _context: TaskDependencyGuard,
 }
 
-#[cfg(napi_runtime_os_threads)]
 impl BlockOnDependencyGuard {
   pub(super) fn enter(generation: u64) -> Self {
     let owner = BLOCKING_OWNER.with(std::cell::Cell::get);
@@ -851,7 +828,6 @@ impl BlockOnDependencyGuard {
 /// frames over its life, and holding each one alive to remember it would retain
 /// one dead `TaskDependency`, with its deque and index maps, per frame the
 /// handle has ever seen.
-#[cfg(napi_runtime_os_threads)]
 pub(super) struct PublishedBlockingDependency {
   pub(super) state: Weak<TaskDependency>,
   pub(super) sequence: u64,
@@ -875,14 +851,12 @@ pub(super) struct PublishedBlockingDependency {
 /// in the frame it was called on, so nothing was forgotten; a handle that
 /// remembered only its newest publication would forget both a repeat poll in
 /// one frame and a poll under a nested frame.
-#[cfg(napi_runtime_os_threads)]
 #[derive(Default)]
 pub(super) struct PublishedBlockingDependencies {
   pub(super) first: Option<PublishedBlockingDependency>,
   pub(super) rest: Vec<PublishedBlockingDependency>,
 }
 
-#[cfg(napi_runtime_os_threads)]
 impl PublishedBlockingDependency {
   /// Whether this publication is still worth remembering.
   ///
@@ -906,7 +880,6 @@ impl PublishedBlockingDependency {
   }
 }
 
-#[cfg(napi_runtime_os_threads)]
 impl PublishedBlockingDependencies {
   /// Forget publications whose frame is gone.
   ///
@@ -1010,7 +983,6 @@ impl PublishedBlockingDependencies {
   }
 }
 
-#[cfg(napi_runtime_os_threads)]
 pub(super) fn record_blocking_dependency(
   published: &mut PublishedBlockingDependencies,
   dependency: BlockingDependency,
@@ -1027,7 +999,6 @@ pub(super) fn record_blocking_dependency(
   }
 }
 
-#[cfg(napi_runtime_os_threads)]
 pub(super) fn propagate_blocking_dependency(publication: DependencyPublication) {
   let current = CURRENT_DEPENDENCY_STACK.with(|stack| stack.borrow().last().cloned());
   if let Some(current) = current {
@@ -1037,7 +1008,6 @@ pub(super) fn propagate_blocking_dependency(publication: DependencyPublication) 
   }
 }
 
-#[cfg(napi_runtime_os_threads)]
 pub(super) fn clear_blocking_dependency(published: PublishedBlockingDependencies) {
   // Retire against the states that were published to, NOT against whatever
   // frame happens to be on top of the stack at drop time. The frame that
@@ -1045,7 +1015,6 @@ pub(super) fn clear_blocking_dependency(published: PublishedBlockingDependencies
   published.retire_all();
 }
 
-#[cfg(napi_runtime_os_threads)]
 pub(super) fn clear_propagated_blocking_dependencies(publications: &[DependencyPublication]) {
   let current = CURRENT_DEPENDENCY_STACK.with(|stack| stack.borrow().last().cloned());
   if let Some(current) = current {

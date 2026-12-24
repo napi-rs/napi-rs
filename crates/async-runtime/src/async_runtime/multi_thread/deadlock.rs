@@ -1,6 +1,5 @@
 use super::*;
 
-#[cfg(napi_runtime_os_threads)]
 pub(in crate::async_runtime) struct MultiThreadDeadlockState {
   enabled: bool,
   verdict_closed: AtomicBool,
@@ -9,7 +8,6 @@ pub(in crate::async_runtime) struct MultiThreadDeadlockState {
   owner_handoff_publication: Mutex<()>,
 }
 
-#[cfg(napi_runtime_os_threads)]
 impl MultiThreadDeadlockState {
   pub(super) fn new(enabled: bool) -> Self {
     Self {
@@ -77,20 +75,17 @@ impl MultiThreadDeadlockState {
   }
 }
 
-#[cfg(napi_runtime_os_threads)]
 pub(in crate::async_runtime) struct MultiThreadDeadlockAdmissionGuard {
   state: Arc<MultiThreadDeadlockState>,
   published: bool,
 }
 
-#[cfg(napi_runtime_os_threads)]
 impl MultiThreadDeadlockAdmissionGuard {
   pub(in crate::async_runtime) fn mark_published(&mut self) {
     self.published = true;
   }
 }
 
-#[cfg(napi_runtime_os_threads)]
 impl Drop for MultiThreadDeadlockAdmissionGuard {
   fn drop(&mut self) {
     if self.published {
@@ -102,10 +97,8 @@ impl Drop for MultiThreadDeadlockAdmissionGuard {
   }
 }
 
-#[cfg(napi_runtime_os_threads)]
 pub(in crate::async_runtime) struct MultiThreadDeadlockVerdictGuard(Arc<MultiThreadDeadlockState>);
 
-#[cfg(napi_runtime_os_threads)]
 impl Drop for MultiThreadDeadlockVerdictGuard {
   fn drop(&mut self) {
     self.0.verdict_closed.store(false, Ordering::SeqCst);

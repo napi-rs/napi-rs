@@ -12,7 +12,6 @@ use super::*;
 // global executor used in production these ids always match, so this is a
 // defensive scoping gate (consistent with the blocking-owner machinery), not a
 // reachable production change.
-#[cfg(napi_runtime_os_threads)]
 thread_local! {
   pub(in crate::async_runtime) static ON_POOL_WORKER: std::cell::Cell<Option<u64>> =
     const { std::cell::Cell::new(None) };
@@ -28,14 +27,12 @@ thread_local! {
 // arbitrary nested Rayon jobs need cooperative `block_on` classification, but
 // must not place work in the per-thread LIFO slot because no drain frame may
 // remain to consume it after the Rayon job returns.
-#[cfg(napi_runtime_os_threads)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::async_runtime) struct SchedulerDriverRole {
   pub(super) executor_id: u64,
   pub(super) can_run_blocking: bool,
 }
 
-#[cfg(napi_runtime_os_threads)]
 thread_local! {
   pub(in crate::async_runtime) static IN_SCHEDULER_DRIVER:
     std::cell::Cell<Option<SchedulerDriverRole>> =
@@ -58,19 +55,16 @@ thread_local! {
 // pre-park flush in `cooperative_block_on`, and `LifoSlotFlushGuard` for
 // unwinds. A runnable left here while the thread returns to rayon would be a
 // silently lost task and a `queued_runnables` leak.
-#[cfg(napi_runtime_os_threads)]
 thread_local! {
   pub(in crate::async_runtime) static LIFO_SLOT: std::cell::Cell<Option<(u64, Runnable)>> =
     const { std::cell::Cell::new(None) };
 }
 
-#[cfg(napi_runtime_os_threads)]
 pub(in crate::async_runtime) struct OnPoolWorkerGuard {
   previous_worker: Option<u64>,
   previous_driver: Option<SchedulerDriverRole>,
 }
 
-#[cfg(napi_runtime_os_threads)]
 impl OnPoolWorkerGuard {
   // Save the previous marker and install `id`, so nested/re-entrant drains
   // (possibly from different executors on the same thread) restore the exact
@@ -92,7 +86,6 @@ impl OnPoolWorkerGuard {
   }
 }
 
-#[cfg(napi_runtime_os_threads)]
 impl Drop for OnPoolWorkerGuard {
   fn drop(&mut self) {
     IN_SCHEDULER_DRIVER.with(|flag| flag.set(self.previous_driver));
@@ -100,13 +93,11 @@ impl Drop for OnPoolWorkerGuard {
   }
 }
 
-#[cfg(napi_runtime_os_threads)]
 pub(in crate::async_runtime) struct WorkerLifecycle {
   remaining: Mutex<usize>,
   handles: Mutex<Option<Vec<std::thread::JoinHandle<()>>>>,
 }
 
-#[cfg(napi_runtime_os_threads)]
 impl WorkerLifecycle {
   pub(super) fn new(worker_threads: usize) -> Arc<Self> {
     Arc::new(Self {

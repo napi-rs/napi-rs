@@ -2,7 +2,6 @@ use super::*;
 
 /// Registry of parked (or committed-to-parking) cooperative drivers, used by
 /// queue-wakes to wake exactly one of them.
-#[cfg(napi_runtime_os_threads)]
 #[derive(Default)]
 pub(in crate::async_runtime) struct ParkedDrivers {
   pub(in crate::async_runtime) parked: Mutex<Vec<ParkedDriver>>,
@@ -11,14 +10,12 @@ pub(in crate::async_runtime) struct ParkedDrivers {
   pub(in crate::async_runtime) count: AtomicUsize,
 }
 
-#[cfg(napi_runtime_os_threads)]
 pub(in crate::async_runtime) struct ParkedDriver {
   parker: Arc<DriverParker>,
   can_run_blocking: bool,
   dependency: Option<Arc<TaskDependency>>,
 }
 
-#[cfg(napi_runtime_os_threads)]
 impl ParkedDrivers {
   /// Register `parker` as parked-or-parking. MUST precede the caller's final
   /// work re-check -- see the lost-wakeup argument at [`Self::wake_one`].

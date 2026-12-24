@@ -1,6 +1,5 @@
 use super::*;
 
-#[cfg(napi_runtime_os_threads)]
 enum OwnedBlockingOutcome {
   Ineligible,
   OwnerBusy(BlockingOwnerToken),
@@ -10,7 +9,6 @@ enum OwnedBlockingOutcome {
   },
 }
 
-#[cfg(napi_runtime_os_threads)]
 impl MultiThreadExecutor {
   fn wake_one_owner_dependency(&self, owner: BlockingOwnerToken) -> bool {
     // See the implementation notes in this crate's README.
@@ -523,14 +521,12 @@ impl MultiThreadExecutor {
 /// owner handoff, or filled its thread-local LIFO slot. Retire each obligation
 /// independently so one cleanup failure cannot suppress the others or
 /// double-panic the process.
-#[cfg(napi_runtime_os_threads)]
 struct CooperativeDriverExitGuard<'a> {
   executor: &'a Arc<MultiThreadExecutor>,
   parker: &'a Arc<DriverParker>,
   can_run_blocking: bool,
 }
 
-#[cfg(napi_runtime_os_threads)]
 impl Drop for CooperativeDriverExitGuard<'_> {
   fn drop(&mut self) {
     let _ = catch_unwind_contained(|| self.executor.parked_drivers.deregister(self.parker));
