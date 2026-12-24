@@ -7,13 +7,11 @@ impl NapiFn {
   pub(super) fn gen_arg_conversions(&self) -> BindgenResult<ArgConversions> {
     let mut arg_conversions = vec![];
     let mut this_conversions = vec![];
-    let mut receiver_unwrap = quote! {};
     let mut receiver_dependent_conversions = vec![];
     let mut args = vec![];
     let mut async_check_args = vec![];
     let mut refs = vec![];
     let mut mut_ref_spans = vec![];
-    let mut receiver_conversion = quote! {};
 
     let mut skipped_arg_count = 0;
     for (rust_arg_index, arg) in self.args.iter().enumerate() {
@@ -184,102 +182,15 @@ impl NapiFn {
     debug_assert_eq!(args.len(), async_check_args.len());
 
     // fetch this
-    if let Some(parent) = &self.parent {
-      match self.fn_self {
-        // `receiver_unwrap` always calls `register_native_borrow_with_value`. In a
-        // `new_async` scope (root_values = true) that roots `cb.this()` or returns `Err`, so
-        // `this` needs no second root.
-        Some(FnSelf::Ref) => {
-          receiver_unwrap = quote! {
-            let this_ptr = cb.unwrap_raw::<#parent>()?;
-            napi::bindgen_prelude::register_native_borrow_with_value(
-              env,
-              cb.this(),
-              this_ptr,
-              false,
-            )?;
-          };
-          receiver_conversion = if self.is_async {
-            // `execute_tokio_future_with_finalize_callback` requires a `'static` future,
-            // so `this` must outlive this stack frame (the JS object stays rooted in
-            // `_napi_native_borrow_scope` until the finalize callback runs). Use a raw
-            // deref instead of `Box::leak(Box::from_raw(..))` to avoid asserting unique
-            // ownership on shared `&self`, and pair it with a compile-time assertion that
-            // proves the method accepts an arbitrary non-`'static` receiver lifetime.
-            let non_static_check =
-              self.gen_async_non_static_receiver_check(parent, false, &async_check_args);
-            quote! {
-              #non_static_check
-              let this: &#parent = &*this_ptr;
-            }
-          } else {
-            // Reborrow through a helper anchored to `&__napi_receiver_anchor` (declared
-            // before argument conversions) so `this` gets the callback frame's local
-            // lifetime instead of an unbounded `'static`-unifiable lifetime, outlives
-            // arguments with `Drop` impls tied to `&'a self`, and stays valid across
-            // return-value conversion after the borrow scope is deferred.
-            quote! {
-              let this: &#parent = {
-                #[inline(always)]
-                #[allow(unused_unsafe)]
-                unsafe fn __napi_reborrow_ref<'__napi_this, T>(
-                  _anchor: &'__napi_this (),
-                  ptr: *mut T,
-                ) -> &'__napi_this T {
-                  unsafe { &*ptr }
-                }
-                __napi_reborrow_ref(&__napi_receiver_anchor, this_ptr)
-              };
-            }
-          };
-        }
-        Some(FnSelf::MutRef) => {
-          receiver_unwrap = quote! {
-            let this_ptr = cb.unwrap_raw::<#parent>()?;
-            napi::bindgen_prelude::register_native_borrow_with_value(
-              env,
-              cb.this(),
-              this_ptr,
-              true,
-            )?;
-          };
-          receiver_conversion = if self.is_async {
-            // `execute_tokio_future_with_finalize_callback` requires a `'static` future,
-            // so `this` must outlive this stack frame (the JS object stays rooted in
-            // `_napi_native_borrow_scope` until the finalize callback runs). Use a raw
-            // deref instead of `Box::leak(Box::from_raw(..))`, and pair it with a
-            // compile-time assertion that proves the method accepts an arbitrary
-            // non-`'static` receiver lifetime.
-            let non_static_check =
-              self.gen_async_non_static_receiver_check(parent, true, &async_check_args);
-            quote! {
-              #non_static_check
-              let this: &mut #parent = &mut *this_ptr;
-            }
-          } else {
-            // Reborrow through a helper anchored to `&__napi_receiver_anchor` (declared
-            // before argument conversions) so `this` gets the callback frame's local
-            // lifetime instead of an unbounded `'static`-unifiable lifetime, outlives
-            // arguments with `Drop` impls tied to `&'a mut self`, and stays valid across
-            // return-value conversion after the borrow scope is deferred.
-            quote! {
-              let this: &mut #parent = {
-                #[inline(always)]
-                #[allow(unused_unsafe)]
-                unsafe fn __napi_reborrow_mut<'__napi_this, T>(
-                  _anchor: &'__napi_this (),
-                  ptr: *mut T,
-                ) -> &'__napi_this mut T {
-                  unsafe { &mut *ptr }
-                }
-                __napi_reborrow_mut(&__napi_receiver_anchor, this_ptr)
-              };
-            }
-          };
-        }
-        _ => {}
-      };
-    }
+    let (receiver_unwrap, receiver_conversion) = match (&self.parent, &self.fn_self) {
+      (Some(parent), Some(FnSelf::Ref)) => {
+        self.gen_receiver_tokens(parent, false, &async_check_args)
+      }
+      (Some(parent), Some(FnSelf::MutRef)) => {
+        self.gen_receiver_tokens(parent, true, &async_check_args)
+      }
+      _ => Default::default(),
+    };
 
     Ok(ArgConversions {
       arg_conversions,

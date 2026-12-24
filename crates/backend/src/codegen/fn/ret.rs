@@ -5,12 +5,18 @@ use super::args::hidden_ty_lifetime;
 use crate::{BindgenResult, FnKind, NapiFn};
 
 impl NapiFn {
+  pub(super) fn returns_self_ref(&self) -> bool {
+    self.ret.as_ref().is_some_and(|ty| {
+      let ty_string = ty.into_token_stream().to_string();
+      ty_string == "& Self" || ty_string == "&mut Self"
+    })
+  }
+
   pub(super) fn gen_fn_return(&self, ret: &Ident) -> BindgenResult<TokenStream> {
     let js_name = &self.js_name;
 
     if let Some(ty) = &self.ret {
-      let ty_string = ty.into_token_stream().to_string();
-      let is_return_self = ty_string == "& Self" || ty_string == "&mut Self";
+      let is_return_self = self.returns_self_ref();
       if self.kind == FnKind::Constructor {
         let parent = self
           .parent

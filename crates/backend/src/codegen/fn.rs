@@ -106,6 +106,25 @@ impl TryToTokens for NapiFn {
       quote! {}
     };
 
+    let gen_sync_native_call = || {
+      let native_call = quote! {
+        let #receiver_ret_name = {
+          #receiver(#(#arg_names),*)
+        };
+        #defer_native_borrow_scope
+        #ret
+      };
+      if self.within_async_runtime {
+        quote! {
+          napi::bindgen_prelude::within_runtime_if_available(move || {
+            #native_call
+          })
+        }
+      } else {
+        native_call
+      }
+    };
+
     if self.module_exports {
       (quote! {
         #(#attrs)*
@@ -173,25 +192,7 @@ impl TryToTokens for NapiFn {
         }
       };
 
-      let native_call = if self.within_async_runtime {
-        quote! {
-          napi::bindgen_prelude::within_runtime_if_available(move || {
-            let #receiver_ret_name = {
-              #receiver(#(#arg_names),*)
-            };
-            #defer_native_borrow_scope
-            #ret
-          })
-        }
-      } else {
-        quote! {
-          let #receiver_ret_name = {
-            #receiver(#(#arg_names),*)
-          };
-          #defer_native_borrow_scope
-          #ret
-        }
-      };
+      let native_call = gen_sync_native_call();
 
       let function_call_inner = quote! {
         #accessor_args
@@ -219,19 +220,7 @@ impl TryToTokens for NapiFn {
         #native_call
       };
 
-      let function_call = if self.catch_unwind {
-        quote! {
-          {
-            std::panic::catch_unwind(|| { #function_call_inner })
-              .map_err(napi::bindgen_prelude::panic_to_error)
-              .and_then(|r| r)
-          }
-        }
-      } else {
-        quote! {
-          #function_call_inner
-        }
-      };
+      let function_call = self.wrap_catch_unwind(function_call_inner);
 
       (quote! {
         #(#attrs)*
@@ -265,25 +254,7 @@ impl TryToTokens for NapiFn {
       quote! {}
     };
     let native_call = if !self.is_async {
-      if self.within_async_runtime {
-        quote! {
-          napi::bindgen_prelude::within_runtime_if_available(move || {
-            let #receiver_ret_name = {
-              #receiver(#(#arg_names),*)
-            };
-            #defer_native_borrow_scope
-            #ret
-          })
-        }
-      } else {
-        quote! {
-          let #receiver_ret_name = {
-            #receiver(#(#arg_names),*)
-          };
-          #defer_native_borrow_scope
-          #ret
-        }
-      }
+      gen_sync_native_call()
     } else {
       let call = if self.is_ret_result {
         quote! { #receiver(#(#arg_names),*).await }
@@ -367,19 +338,7 @@ impl TryToTokens for NapiFn {
       function_call_inner
     };
 
-    let function_call = if self.catch_unwind {
-      quote! {
-        {
-          std::panic::catch_unwind(|| { #function_call })
-            .map_err(napi::bindgen_prelude::panic_to_error)
-            .and_then(|r| r)
-        }
-      }
-    } else {
-      quote! {
-        #function_call
-      }
-    };
+    let function_call = self.wrap_catch_unwind(function_call);
 
     (quote! {
       #(#attrs)*
@@ -404,5 +363,22 @@ impl TryToTokens for NapiFn {
     .to_tokens(tokens);
 
     Ok(())
+  }
+}
+
+impl NapiFn {
+  /// Turns a panic of `body`, which evaluates to a `napi::Result`, into an error when
+  /// `catch_unwind` is set.
+  fn wrap_catch_unwind(&self, body: TokenStream) -> TokenStream {
+    if !self.catch_unwind {
+      return body;
+    }
+    quote! {
+      {
+        std::panic::catch_unwind(|| { #body })
+          .map_err(napi::bindgen_prelude::panic_to_error)
+          .and_then(|r| r)
+      }
+    }
   }
 }
