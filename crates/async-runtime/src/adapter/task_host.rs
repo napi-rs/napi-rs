@@ -166,7 +166,7 @@ impl Drop for NativeCurrentThreadTaskHostPayload {
   }
 }
 
-// See the implementation notes in this crate's README.
+// The driver described under "Flavors" in this crate's README.
 struct NativeCurrentThreadTaskHost {
   inner: std::sync::Arc<NativeCurrentThreadTaskHostInner>,
 }

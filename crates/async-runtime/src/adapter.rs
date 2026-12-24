@@ -24,11 +24,11 @@ use crate::env_config::resolve_drain_linger;
 
 struct SharedAsyncRuntime;
 
-// SAFETY: See the implementation notes in this crate's README. Shutdown closes
-// admission, waits for the scheduler generation to quiesce, joins native
-// workers, and releases active resources. Independently, napi-rs permanently
-// retains the native image after a module that registered this backend exports
-// successfully, so externally cloned wakers cannot call into unmapped code.
+// SAFETY: Shutdown closes admission, waits for the scheduler generation to
+// quiesce, joins native workers, and releases active resources (see "Lifecycle"
+// in this crate's README). Independently, napi-rs permanently retains the native
+// image after a module that registered this backend exports successfully, so
+// externally cloned wakers cannot call into unmapped code.
 unsafe impl AsyncRuntime for SharedAsyncRuntime {
   fn spawn(
     &self,
@@ -55,7 +55,7 @@ unsafe impl AsyncRuntime for SharedAsyncRuntime {
     work: Box<dyn FnOnce() + Send + 'static>,
   ) -> std::result::Result<(), AsyncRuntimeRejection<Box<dyn FnOnce() + Send + 'static>>> {
     // Route blocking work submitted through this SPI to the same bounded lane
-    // as the scheduler's spawn_blocking facade. See the implementation notes in this crate's README.
+    // as the scheduler's spawn_blocking facade.
     match try_spawn_blocking(work) {
       Ok(handle) => {
         handle.detach();
