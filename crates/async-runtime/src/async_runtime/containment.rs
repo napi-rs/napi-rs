@@ -129,6 +129,19 @@ struct PanicContainedWaker {
   generation: Option<u64>,
 }
 
+impl PanicContainedWaker {
+  fn new(waker: Waker) -> Self {
+    Self {
+      waker: ManuallyDrop::new(waker),
+      generation: active_runtime_generation(),
+    }
+  }
+
+  fn as_waker(&self) -> &Waker {
+    &self.waker
+  }
+}
+
 impl std::task::Wake for PanicContainedWaker {
   fn wake(self: Arc<Self>) {
     let _generation = RuntimeGenerationGuard::enter_optional(self.generation);
@@ -152,42 +165,11 @@ impl Drop for PanicContainedWaker {
 }
 
 pub(super) fn panic_contained_waker(waker: Waker) -> Waker {
-  Waker::from(Arc::new(PanicContainedWaker {
-    waker: ManuallyDrop::new(waker),
-    generation: active_runtime_generation(),
-  }))
-}
-
-struct PanicContainedWakerSource {
-  waker: ManuallyDrop<Waker>,
-  generation: Option<u64>,
-}
-
-impl PanicContainedWakerSource {
-  fn new(waker: Waker) -> Self {
-    Self {
-      waker: ManuallyDrop::new(waker),
-      generation: active_runtime_generation(),
-    }
-  }
-
-  fn as_waker(&self) -> &Waker {
-    &self.waker
-  }
-}
-
-impl Drop for PanicContainedWakerSource {
-  fn drop(&mut self) {
-    let _generation = RuntimeGenerationGuard::enter_optional(self.generation);
-    let _ = catch_unwind_contained(|| {
-      // SAFETY: this is the sole destruction path for the source waker.
-      unsafe { ManuallyDrop::drop(&mut self.waker) };
-    });
-  }
+  Waker::from(Arc::new(PanicContainedWaker::new(waker)))
 }
 
 pub(super) struct PanicContainedWakerCache {
-  source: PanicContainedWakerSource,
+  source: PanicContainedWaker,
   contained: Waker,
 }
 
@@ -195,7 +177,7 @@ impl PanicContainedWakerCache {
   pub(super) fn new(waker: &Waker) -> Self {
     let generation = active_runtime_generation();
     let _generation = RuntimeGenerationGuard::enter_optional(generation);
-    let source = PanicContainedWakerSource::new(waker.clone());
+    let source = PanicContainedWaker::new(waker.clone());
     let contained = panic_contained_waker(source.as_waker().clone());
     Self { source, contained }
   }
@@ -227,11 +209,7 @@ pub(super) fn wake_waker_contained(waker: Waker) {
 pub(super) fn catch_unwind_join_error<T>(function: impl FnOnce() -> T) -> Result<T, JoinError> {
   match catch_unwind(AssertUnwindSafe(function)) {
     Ok(value) => Ok(value),
-    Err(payload) => {
-      let error = JoinError::from_panic(&*payload);
-      discard_panic_payload(payload);
-      Err(error)
-    }
+    Err(payload) => Err(panic_payload_to_join_error(payload)),
   }
 }
 
