@@ -317,42 +317,38 @@ impl Env {
     check_status!(unsafe { sys::napi_throw(self.0, ToNapiValue::to_napi_value(self.0, value)?,) })
   }
 
-  /// This API throws a JavaScript Error with the text provided.
-  pub fn throw_error(&self, msg: &str, code: Option<&str>) -> Result<()> {
+  fn throw_with(
+    &self,
+    msg: &str,
+    code: Option<&str>,
+    throw: impl FnOnce(*const c_char, *const c_char) -> sys::napi_status,
+  ) -> Result<()> {
     let code = code.and_then(|s| CString::new(s).ok());
     let msg = CString::new(msg)?;
-    check_status!(unsafe {
-      sys::napi_throw_error(
-        self.0,
-        code.as_ref().map(|s| s.as_ptr()).unwrap_or(ptr::null_mut()),
-        msg.as_ptr(),
-      )
+    check_status!(throw(
+      code.as_ref().map(|s| s.as_ptr()).unwrap_or(ptr::null_mut()),
+      msg.as_ptr(),
+    ))
+  }
+
+  /// This API throws a JavaScript Error with the text provided.
+  pub fn throw_error(&self, msg: &str, code: Option<&str>) -> Result<()> {
+    self.throw_with(msg, code, |code, msg| unsafe {
+      sys::napi_throw_error(self.0, code, msg)
     })
   }
 
   /// This API throws a JavaScript RangeError with the text provided.
   pub fn throw_range_error(&self, msg: &str, code: Option<&str>) -> Result<()> {
-    let code = code.and_then(|s| CString::new(s).ok());
-    let msg = CString::new(msg)?;
-    check_status!(unsafe {
-      sys::napi_throw_range_error(
-        self.0,
-        code.as_ref().map(|s| s.as_ptr()).unwrap_or(ptr::null_mut()),
-        msg.as_ptr(),
-      )
+    self.throw_with(msg, code, |code, msg| unsafe {
+      sys::napi_throw_range_error(self.0, code, msg)
     })
   }
 
   /// This API throws a JavaScript TypeError with the text provided.
   pub fn throw_type_error(&self, msg: &str, code: Option<&str>) -> Result<()> {
-    let code = code.and_then(|s| CString::new(s).ok());
-    let msg = CString::new(msg)?;
-    check_status!(unsafe {
-      sys::napi_throw_type_error(
-        self.0,
-        code.as_ref().map(|s| s.as_ptr()).unwrap_or(ptr::null_mut()),
-        msg.as_ptr(),
-      )
+    self.throw_with(msg, code, |code, msg| unsafe {
+      sys::napi_throw_type_error(self.0, code, msg)
     })
   }
 

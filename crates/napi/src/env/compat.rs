@@ -16,7 +16,7 @@ use crate::bindgen_runtime::u128_with_sign_to_napi_value;
 ))]
 use crate::bindgen_runtime::ToNapiValue;
 use crate::{
-  bindgen_runtime::FromNapiValue, check_status, js_values::*, sys, Error, Result, Status, ValueType,
+  bindgen_runtime::FromNapiValue, check_status, js_values::*, sys, Error, Result, Status,
 };
 #[cfg(feature = "napi4")]
 use crate::{
@@ -122,11 +122,7 @@ impl Env {
     })?;
 
     Ok(JsBufferValue::new(
-      JsBuffer(Value {
-        env: self.0,
-        value: raw_value,
-        value_type: ValueType::Object,
-      }),
+      unsafe { JsBuffer::from_raw_unchecked(self.0, raw_value) },
       mem::ManuallyDrop::new(if length == 0 {
         Vec::new()
       } else {
@@ -178,11 +174,7 @@ impl Env {
       }
     })?;
     Ok(JsBufferValue::new(
-      JsBuffer(Value {
-        env: self.0,
-        value: raw_value,
-        value_type: ValueType::Object,
-      }),
+      unsafe { JsBuffer::from_raw_unchecked(self.0, raw_value) },
       mem::ManuallyDrop::new(data),
     ))
   }
@@ -248,11 +240,7 @@ impl Env {
       }
     };
     Ok(JsBufferValue::new(
-      JsBuffer(Value {
-        env: self.0,
-        value: raw_value,
-        value_type: ValueType::Object,
-      }),
+      unsafe { JsBuffer::from_raw_unchecked(self.0, raw_value) },
       mem::ManuallyDrop::new(unsafe { Vec::from_raw_parts(data, length, length) }),
     ))
   }
@@ -281,11 +269,7 @@ impl Env {
     // that is still all zeros. See `buffer_data_ptr`.
     let copy_data = unsafe { crate::bindgen_runtime::buffer_data_ptr(self.0, raw_value)? };
     Ok(JsBufferValue::new(
-      JsBuffer(Value {
-        env: self.0,
-        value: raw_value,
-        value_type: ValueType::Object,
-      }),
+      unsafe { JsBuffer::from_raw_unchecked(self.0, raw_value) },
       mem::ManuallyDrop::new(if length == 0 {
         Vec::new()
       } else {
@@ -357,11 +341,7 @@ impl Env {
 
     mem::forget(data);
     Ok(JsArrayBufferValue::new(
-      JsArrayBuffer(Value {
-        env: self.0,
-        value: raw_value,
-        value_type: ValueType::Object,
-      }),
+      unsafe { JsArrayBuffer::from_raw_unchecked(self.0, raw_value) },
       data_ptr.cast(),
       length,
     ))
@@ -441,11 +421,7 @@ impl Env {
       }
     };
     Ok(JsArrayBufferValue::new(
-      JsArrayBuffer(Value {
-        env: self.0,
-        value: raw_value,
-        value_type: ValueType::Object,
-      }),
+      unsafe { JsArrayBuffer::from_raw_unchecked(self.0, raw_value) },
       data_ptr,
       length,
     ))
@@ -516,11 +492,7 @@ impl Env {
   where
     T: FromNapiValue,
   {
-    let mut js_value = ptr::null_mut();
-    check_status!(unsafe {
-      sys::napi_get_reference_value(self.0, reference.raw_ref, &mut js_value)
-    })?;
-    unsafe { T::from_napi_value(self.0, js_value) }
+    self.get_reference_value(reference)
   }
 
   #[deprecated(since = "3.0.0", note = "Please use `External::new` instead")]
