@@ -1,78 +1,5 @@
 use super::*;
 
-static CURRENT_THREAD_WAKER_STACK_FAILURE_TASK_DRIVERS: LazyLock<CurrentThreadTaskDriverRegistry> =
-  LazyLock::new(CurrentThreadTaskDriverRegistry::default);
-static CURRENT_THREAD_HEALTHY_AFTER_WAKER_STACK_FAILURE_TASK_DRIVERS: LazyLock<
-  CurrentThreadTaskDriverRegistry,
-> = LazyLock::new(CurrentThreadTaskDriverRegistry::default);
-static CURRENT_THREAD_SUBMISSION_FAILURE_TASK_DRIVERS: LazyLock<CurrentThreadTaskDriverRegistry> =
-  LazyLock::new(CurrentThreadTaskDriverRegistry::default);
-static CURRENT_THREAD_RETIREMENT_TURN_TASK_DRIVERS: LazyLock<CurrentThreadTaskDriverRegistry> =
-  LazyLock::new(CurrentThreadTaskDriverRegistry::default);
-static CURRENT_THREAD_NESTED_RETIREMENT_TASK_DRIVERS: LazyLock<CurrentThreadTaskDriverRegistry> =
-  LazyLock::new(CurrentThreadTaskDriverRegistry::default);
-static CURRENT_THREAD_SUSTAINED_PRODUCER_TASK_DRIVERS: LazyLock<CurrentThreadTaskDriverRegistry> =
-  LazyLock::new(CurrentThreadTaskDriverRegistry::default);
-static CURRENT_THREAD_RETIREMENT_RETRY_TASK_DRIVERS: LazyLock<CurrentThreadTaskDriverRegistry> =
-  LazyLock::new(CurrentThreadTaskDriverRegistry::default);
-static CURRENT_THREAD_FINAL_RETIREMENT_OFFER_TASK_DRIVERS: LazyLock<
-  CurrentThreadTaskDriverRegistry,
-> = LazyLock::new(CurrentThreadTaskDriverRegistry::default);
-static CURRENT_THREAD_INLINE_FINAL_OFFER_TASK_DRIVERS: LazyLock<CurrentThreadTaskDriverRegistry> =
-  LazyLock::new(CurrentThreadTaskDriverRegistry::default);
-
-fn dispatch_waker_stack_failure_current_thread_tasks(
-  dispatch: u64,
-) -> CurrentThreadHostDispatchResult {
-  CURRENT_THREAD_WAKER_STACK_FAILURE_TASK_DRIVERS.dispatch(dispatch)
-}
-
-fn dispatch_healthy_after_waker_stack_failure_current_thread_tasks(
-  dispatch: u64,
-) -> CurrentThreadHostDispatchResult {
-  CURRENT_THREAD_HEALTHY_AFTER_WAKER_STACK_FAILURE_TASK_DRIVERS.dispatch(dispatch)
-}
-
-fn dispatch_submission_failure_current_thread_tasks(
-  dispatch: u64,
-) -> CurrentThreadHostDispatchResult {
-  CURRENT_THREAD_SUBMISSION_FAILURE_TASK_DRIVERS.dispatch(dispatch)
-}
-
-fn dispatch_retirement_turn_current_thread_tasks(dispatch: u64) -> CurrentThreadHostDispatchResult {
-  CURRENT_THREAD_RETIREMENT_TURN_TASK_DRIVERS.dispatch(dispatch)
-}
-
-fn dispatch_nested_retirement_current_thread_tasks(
-  dispatch: u64,
-) -> CurrentThreadHostDispatchResult {
-  CURRENT_THREAD_NESTED_RETIREMENT_TASK_DRIVERS.dispatch(dispatch)
-}
-
-fn dispatch_sustained_producer_current_thread_tasks(
-  dispatch: u64,
-) -> CurrentThreadHostDispatchResult {
-  CURRENT_THREAD_SUSTAINED_PRODUCER_TASK_DRIVERS.dispatch(dispatch)
-}
-
-fn dispatch_retirement_retry_current_thread_tasks(
-  dispatch: u64,
-) -> CurrentThreadHostDispatchResult {
-  CURRENT_THREAD_RETIREMENT_RETRY_TASK_DRIVERS.dispatch(dispatch)
-}
-
-fn dispatch_final_retirement_offer_current_thread_tasks(
-  dispatch: u64,
-) -> CurrentThreadHostDispatchResult {
-  CURRENT_THREAD_FINAL_RETIREMENT_OFFER_TASK_DRIVERS.dispatch(dispatch)
-}
-
-fn dispatch_inline_final_offer_current_thread_tasks(
-  dispatch: u64,
-) -> CurrentThreadHostDispatchResult {
-  CURRENT_THREAD_INLINE_FINAL_OFFER_TASK_DRIVERS.dispatch(dispatch)
-}
-
 /// Accepts every delivery; once `fail` is set it also fails the accepted
 /// delivery before `dispatch` returns, from a helper thread it joins, the
 /// way a host whose env is tearing down reports a threadsafe-function call
@@ -291,25 +218,26 @@ impl CurrentThreadTaskDriver for SustainedProducerCurrentThreadTaskDriver {
 fn current_thread_synchronous_dispatch_failure_does_not_sweep_on_the_waker_stack() {
   use std::{sync::mpsc, time::Duration};
 
+  static TASK_DRIVERS: LazyLock<CurrentThreadTaskDriverRegistry> =
+    LazyLock::new(CurrentThreadTaskDriverRegistry::default);
+
   let (done_tx, done_rx) = mpsc::channel();
   std::thread::spawn(move || {
     {
-      let state = CURRENT_THREAD_WAKER_STACK_FAILURE_TASK_DRIVERS
-        .state
-        .lock_unpoisoned();
+      let state = TASK_DRIVERS.state.lock_unpoisoned();
       assert!(state.entries.is_empty());
       assert!(state.dispatches.is_empty());
     }
     let driver = Arc::new(SynchronouslyFailingCurrentThreadTaskDriver::new(
-      &CURRENT_THREAD_WAKER_STACK_FAILURE_TASK_DRIVERS,
+      &TASK_DRIVERS,
     ));
-    let registration = CURRENT_THREAD_WAKER_STACK_FAILURE_TASK_DRIVERS
-      .register(Arc::clone(&driver) as Arc<dyn CurrentThreadTaskDriver>);
+    let registration =
+      TASK_DRIVERS.register(Arc::clone(&driver) as Arc<dyn CurrentThreadTaskDriver>);
     let metrics = Arc::new(RuntimeMetrics::default());
     let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch_registry(
       Arc::clone(&metrics),
-      dispatch_waker_stack_failure_current_thread_tasks,
-      &CURRENT_THREAD_WAKER_STACK_FAILURE_TASK_DRIVERS,
+      |dispatch| TASK_DRIVERS.dispatch(dispatch),
+      &TASK_DRIVERS,
     ));
 
     // Task B awaits a clone of a Shared and parks after its first poll.
@@ -328,17 +256,16 @@ fn current_thread_synchronous_dispatch_failure_does_not_sweep_on_the_waker_stack
     // Service the accepted delivery the way `drive_current_thread_tasks`
     // and `acknowledge_current_thread_task_delivery` do.
     let delivery = driver.deliveries()[0];
-    let dispatch = CURRENT_THREAD_WAKER_STACK_FAILURE_TASK_DRIVERS
+    let dispatch = TASK_DRIVERS
       .claim_delivery(delivery.capability())
       .expect("the accepted delivery must be claimable");
     let mut host_turn = executor
       .try_admit_host_turn(dispatch)
       .expect("the claimed delivery must be admitted");
-    CURRENT_THREAD_WAKER_STACK_FAILURE_TASK_DRIVERS.mark_serviced(dispatch);
+    TASK_DRIVERS.mark_serviced(dispatch);
     host_turn.drive();
     drop(host_turn);
-    let completion =
-      CURRENT_THREAD_WAKER_STACK_FAILURE_TASK_DRIVERS.finish_delivery(delivery, false);
+    let completion = TASK_DRIVERS.finish_delivery(delivery, false);
     assert!(completion.failed_dispatches.is_empty());
     assert!(!completion.redispatch);
     assert_eq!(
@@ -394,10 +321,8 @@ fn current_thread_synchronous_dispatch_failure_does_not_sweep_on_the_waker_stack
     );
     drop(shared);
 
-    CURRENT_THREAD_WAKER_STACK_FAILURE_TASK_DRIVERS.unregister(registration);
-    let state = CURRENT_THREAD_WAKER_STACK_FAILURE_TASK_DRIVERS
-      .state
-      .lock_unpoisoned();
+    TASK_DRIVERS.unregister(registration);
+    let state = TASK_DRIVERS.state.lock_unpoisoned();
     assert!(state.entries.is_empty());
     assert!(state.dispatches.is_empty());
     done_tx.send(()).unwrap();
@@ -438,10 +363,13 @@ fn poll_ready_within<F: Future + Unpin>(
 fn current_thread_submission_after_waker_stack_failure_is_delivered_to_a_healthy_host() {
   use std::{sync::mpsc, time::Duration};
 
+  static TASK_DRIVERS: LazyLock<CurrentThreadTaskDriverRegistry> =
+    LazyLock::new(CurrentThreadTaskDriverRegistry::default);
+
   const WAIT: Duration = Duration::from_secs(5);
   let (done_tx, done_rx) = mpsc::channel();
   std::thread::spawn(move || {
-    let registry = &*CURRENT_THREAD_HEALTHY_AFTER_WAKER_STACK_FAILURE_TASK_DRIVERS;
+    let registry = &*TASK_DRIVERS;
     {
       let state = registry.state.lock_unpoisoned();
       assert!(state.entries.is_empty());
@@ -452,7 +380,7 @@ fn current_thread_submission_after_waker_stack_failure_is_delivered_to_a_healthy
     let metrics = Arc::new(RuntimeMetrics::default());
     let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch_registry(
       Arc::clone(&metrics),
-      dispatch_healthy_after_waker_stack_failure_current_thread_tasks,
+      |dispatch| TASK_DRIVERS.dispatch(dispatch),
       registry,
     ));
 
@@ -573,10 +501,13 @@ fn current_thread_submission_after_waker_stack_failure_is_delivered_to_a_healthy
 fn current_thread_waker_stack_failure_publishes_its_own_retirement_turn() {
   use std::{sync::mpsc, time::Duration};
 
+  static TASK_DRIVERS: LazyLock<CurrentThreadTaskDriverRegistry> =
+    LazyLock::new(CurrentThreadTaskDriverRegistry::default);
+
   const WAIT: Duration = Duration::from_secs(5);
   let (done_tx, done_rx) = mpsc::channel();
   std::thread::spawn(move || {
-    let registry = &*CURRENT_THREAD_RETIREMENT_TURN_TASK_DRIVERS;
+    let registry = &*TASK_DRIVERS;
     {
       let state = registry.state.lock_unpoisoned();
       assert!(state.entries.is_empty());
@@ -587,7 +518,7 @@ fn current_thread_waker_stack_failure_publishes_its_own_retirement_turn() {
     let metrics = Arc::new(RuntimeMetrics::default());
     let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch_registry(
       Arc::clone(&metrics),
-      dispatch_retirement_turn_current_thread_tasks,
+      |dispatch| TASK_DRIVERS.dispatch(dispatch),
       registry,
     ));
 
@@ -720,10 +651,13 @@ fn current_thread_waker_stack_failure_publishes_its_own_retirement_turn() {
 fn current_thread_nested_retirement_failure_keeps_its_continuation() {
   use std::{sync::mpsc, time::Duration};
 
+  static TASK_DRIVERS: LazyLock<CurrentThreadTaskDriverRegistry> =
+    LazyLock::new(CurrentThreadTaskDriverRegistry::default);
+
   const WAIT: Duration = Duration::from_secs(5);
   let (done_tx, done_rx) = mpsc::channel();
   std::thread::spawn(move || {
-    let registry = &*CURRENT_THREAD_NESTED_RETIREMENT_TASK_DRIVERS;
+    let registry = &*TASK_DRIVERS;
     {
       let state = registry.state.lock_unpoisoned();
       assert!(state.entries.is_empty());
@@ -734,7 +668,7 @@ fn current_thread_nested_retirement_failure_keeps_its_continuation() {
     let metrics = Arc::new(RuntimeMetrics::default());
     let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch_registry(
       Arc::clone(&metrics),
-      dispatch_nested_retirement_current_thread_tasks,
+      |dispatch| TASK_DRIVERS.dispatch(dispatch),
       registry,
     ));
 
@@ -913,6 +847,9 @@ fn current_thread_nested_retirement_failure_keeps_its_continuation() {
 fn current_thread_rejected_work_retirement_is_bounded_under_a_sustained_producer() {
   use std::{sync::mpsc, time::Duration};
 
+  static TASK_DRIVERS: LazyLock<CurrentThreadTaskDriverRegistry> =
+    LazyLock::new(CurrentThreadTaskDriverRegistry::default);
+
   const WAIT: Duration = Duration::from_secs(5);
   /// Far more submissions than the turns may ever spend, so what stops them
   /// is the executor's budget and not the producer running dry.
@@ -924,7 +861,7 @@ fn current_thread_rejected_work_retirement_is_bounded_under_a_sustained_producer
 
   let (done_tx, done_rx) = mpsc::channel();
   std::thread::spawn(move || {
-    let registry = &*CURRENT_THREAD_SUSTAINED_PRODUCER_TASK_DRIVERS;
+    let registry = &*TASK_DRIVERS;
     {
       let state = registry.state.lock_unpoisoned();
       assert!(state.entries.is_empty());
@@ -935,7 +872,7 @@ fn current_thread_rejected_work_retirement_is_bounded_under_a_sustained_producer
     let metrics = Arc::new(RuntimeMetrics::default());
     let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch_registry(
       Arc::clone(&metrics),
-      dispatch_sustained_producer_current_thread_tasks,
+      |dispatch| TASK_DRIVERS.dispatch(dispatch),
       registry,
     ));
     let backend =
@@ -1127,6 +1064,9 @@ fn current_thread_rejected_work_retirement_is_bounded_under_a_sustained_producer
 fn current_thread_final_retirement_offer_outlives_a_producer_that_spends_the_budget() {
   use std::{sync::mpsc, time::Duration};
 
+  static TASK_DRIVERS: LazyLock<CurrentThreadTaskDriverRegistry> =
+    LazyLock::new(CurrentThreadTaskDriverRegistry::default);
+
   const WAIT: Duration = Duration::from_secs(5);
   /// Every delivery the budget can pay for, and not one more: the producer's
   /// last runnable is queued inside the last of them and it then goes
@@ -1143,7 +1083,7 @@ fn current_thread_final_retirement_offer_outlives_a_producer_that_spends_the_bud
       }
     }
 
-    let registry = &*CURRENT_THREAD_FINAL_RETIREMENT_OFFER_TASK_DRIVERS;
+    let registry = &*TASK_DRIVERS;
     {
       let state = registry.state.lock_unpoisoned();
       assert!(state.entries.is_empty());
@@ -1154,7 +1094,7 @@ fn current_thread_final_retirement_offer_outlives_a_producer_that_spends_the_bud
     let metrics = Arc::new(RuntimeMetrics::default());
     let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch_registry(
       Arc::clone(&metrics),
-      dispatch_final_retirement_offer_current_thread_tasks,
+      |dispatch| TASK_DRIVERS.dispatch(dispatch),
       registry,
     ));
     let backend =
@@ -1327,6 +1267,9 @@ fn current_thread_final_retirement_offer_outlives_a_producer_that_spends_the_bud
 fn current_thread_rejected_work_retirement_offers_again_when_the_host_refuses() {
   use std::{sync::mpsc, time::Duration};
 
+  static TASK_DRIVERS: LazyLock<CurrentThreadTaskDriverRegistry> =
+    LazyLock::new(CurrentThreadTaskDriverRegistry::default);
+
   const WAIT: Duration = Duration::from_secs(5);
   let (done_tx, done_rx) = mpsc::channel();
   std::thread::spawn(move || {
@@ -1337,7 +1280,7 @@ fn current_thread_rejected_work_retirement_offers_again_when_the_host_refuses() 
       }
     }
 
-    let registry = &*CURRENT_THREAD_RETIREMENT_RETRY_TASK_DRIVERS;
+    let registry = &*TASK_DRIVERS;
     {
       let state = registry.state.lock_unpoisoned();
       assert!(state.entries.is_empty());
@@ -1348,7 +1291,7 @@ fn current_thread_rejected_work_retirement_offers_again_when_the_host_refuses() 
     let metrics = Arc::new(RuntimeMetrics::default());
     let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch_registry(
       Arc::clone(&metrics),
-      dispatch_retirement_retry_current_thread_tasks,
+      |dispatch| TASK_DRIVERS.dispatch(dispatch),
       registry,
     ));
     let backend =
@@ -1476,6 +1419,9 @@ fn current_thread_rejected_work_retirement_offers_again_when_the_host_refuses() 
 fn current_thread_final_retirement_offer_serviced_inside_dispatch_leaves_a_continuation() {
   use std::{sync::mpsc, time::Duration};
 
+  static TASK_DRIVERS: LazyLock<CurrentThreadTaskDriverRegistry> =
+    LazyLock::new(CurrentThreadTaskDriverRegistry::default);
+
   const WAIT: Duration = Duration::from_secs(5);
   /// The wake's publication, its one replacement, and every budgeted turn.
   const REFUSED_DELIVERIES: usize = 2 + CurrentThreadExecutor::REJECTED_WORK_RETIREMENT_ATTEMPTS;
@@ -1489,7 +1435,7 @@ fn current_thread_final_retirement_offer_serviced_inside_dispatch_leaves_a_conti
       }
     }
 
-    let registry = &*CURRENT_THREAD_INLINE_FINAL_OFFER_TASK_DRIVERS;
+    let registry = &*TASK_DRIVERS;
     {
       let state = registry.state.lock_unpoisoned();
       assert!(state.entries.is_empty());
@@ -1500,7 +1446,7 @@ fn current_thread_final_retirement_offer_serviced_inside_dispatch_leaves_a_conti
     let metrics = Arc::new(RuntimeMetrics::default());
     let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch_registry(
       Arc::clone(&metrics),
-      dispatch_inline_final_offer_current_thread_tasks,
+      |dispatch| TASK_DRIVERS.dispatch(dispatch),
       registry,
     ));
     let backend =
@@ -1642,7 +1588,10 @@ fn current_thread_final_retirement_offer_serviced_inside_dispatch_leaves_a_conti
 fn current_thread_submission_dispatch_failure_cancels_on_the_submitter_stack() {
   use std::time::Duration;
 
-  let registry = &*CURRENT_THREAD_SUBMISSION_FAILURE_TASK_DRIVERS;
+  static TASK_DRIVERS: LazyLock<CurrentThreadTaskDriverRegistry> =
+    LazyLock::new(CurrentThreadTaskDriverRegistry::default);
+
+  let registry = &*TASK_DRIVERS;
   {
     let state = registry.state.lock_unpoisoned();
     assert!(state.entries.is_empty());
@@ -1653,7 +1602,7 @@ fn current_thread_submission_dispatch_failure_cancels_on_the_submitter_stack() {
   let metrics = Arc::new(RuntimeMetrics::default());
   let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch_registry(
     Arc::clone(&metrics),
-    dispatch_submission_failure_current_thread_tasks,
+    |dispatch| TASK_DRIVERS.dispatch(dispatch),
     registry,
   ));
   let backend =

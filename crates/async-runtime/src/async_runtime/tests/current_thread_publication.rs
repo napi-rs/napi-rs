@@ -1,213 +1,11 @@
 use super::*;
 
-static CURRENT_THREAD_ARMED_PANIC_PUBLICATION_DISPATCHES: LazyLock<Mutex<Vec<u64>>> =
-  LazyLock::new(Mutex::default);
-static CURRENT_THREAD_ARMED_PANIC_PUBLICATION_ONCE: AtomicBool = AtomicBool::new(false);
+/// Fails every delivery it accepts before `dispatch` returns.
+struct FailDuringPublication(&'static CurrentThreadTaskDriverRegistry);
 
-static CURRENT_THREAD_INITIAL_PUBLICATION_RACE_DISPATCHES: LazyLock<Mutex<Vec<u64>>> =
-  LazyLock::new(Mutex::default);
-
-static CURRENT_THREAD_LATE_REGISTRATION_TASK_DRIVERS: LazyLock<CurrentThreadTaskDriverRegistry> =
-  LazyLock::new(CurrentThreadTaskDriverRegistry::default);
-static CURRENT_THREAD_AUTHORITATIVE_PANIC_DISPATCHES: LazyLock<Mutex<Vec<u64>>> =
-  LazyLock::new(Mutex::default);
-static CURRENT_THREAD_AUTHORITATIVE_PANIC_DISPATCH_CALLS: AtomicUsize = AtomicUsize::new(0);
-static CURRENT_THREAD_AUTHORITATIVE_PANIC_TASK_DRIVERS: LazyLock<CurrentThreadTaskDriverRegistry> =
-  LazyLock::new(CurrentThreadTaskDriverRegistry::default);
-static CURRENT_THREAD_FIRST_HOSTILE_PANIC_DROPS: AtomicUsize = AtomicUsize::new(0);
-static CURRENT_THREAD_LATER_HOSTILE_PANIC_DROPS: AtomicUsize = AtomicUsize::new(0);
-static CURRENT_THREAD_NESTED_UNWIND_DISPATCHES: LazyLock<Mutex<Vec<u64>>> =
-  LazyLock::new(Mutex::default);
-static CURRENT_THREAD_NESTED_UNWIND_TASK_DRIVERS: LazyLock<CurrentThreadTaskDriverRegistry> =
-  LazyLock::new(CurrentThreadTaskDriverRegistry::default);
-static CURRENT_THREAD_PANICKING_PUBLICATION_DISPATCHES: LazyLock<Mutex<Vec<u64>>> =
-  LazyLock::new(Mutex::default);
-static CURRENT_THREAD_PANICKING_PUBLICATION_ONCE: AtomicBool = AtomicBool::new(false);
-static CURRENT_THREAD_REPUBLISH_REARM_DISPATCHES: LazyLock<Mutex<Vec<u64>>> =
-  LazyLock::new(Mutex::default);
-static CURRENT_THREAD_REPLACEMENT_FAILED_REPUBLISH_DISPATCHES: LazyLock<Mutex<Vec<u64>>> =
-  LazyLock::new(Mutex::default);
-static CURRENT_THREAD_REPLACEMENT_FAILED_REPUBLISH_TASK_DRIVERS: LazyLock<
-  CurrentThreadTaskDriverRegistry,
-> = LazyLock::new(CurrentThreadTaskDriverRegistry::default);
-static CURRENT_THREAD_REPLACEMENT_PUBLICATION_RACE_DISPATCHES: LazyLock<Mutex<Vec<u64>>> =
-  LazyLock::new(Mutex::default);
-static CURRENT_THREAD_SHUTDOWN_REPUBLISH_HOST_DISPATCHES: AtomicUsize = AtomicUsize::new(0);
-static CURRENT_THREAD_STALE_FAILURE_TASK_DRIVERS: LazyLock<CurrentThreadTaskDriverRegistry> =
-  LazyLock::new(CurrentThreadTaskDriverRegistry::default);
-
-fn dispatch_late_registration_current_thread_tasks(
-  dispatch: u64,
-) -> CurrentThreadHostDispatchResult {
-  CURRENT_THREAD_LATE_REGISTRATION_TASK_DRIVERS.dispatch(dispatch)
-}
-
-fn dispatch_nested_unwind_current_thread_tasks(dispatch: u64) -> CurrentThreadHostDispatchResult {
-  CURRENT_THREAD_NESTED_UNWIND_DISPATCHES
-    .lock()
-    .unwrap()
-    .push(dispatch);
-  CURRENT_THREAD_NESTED_UNWIND_TASK_DRIVERS.dispatch(dispatch)
-}
-
-fn dispatch_authoritative_panic_current_thread_tasks(
-  dispatch: u64,
-) -> CurrentThreadHostDispatchResult {
-  CURRENT_THREAD_AUTHORITATIVE_PANIC_DISPATCHES
-    .lock()
-    .unwrap()
-    .push(dispatch);
-  match CURRENT_THREAD_AUTHORITATIVE_PANIC_DISPATCH_CALLS.fetch_add(1, Ordering::SeqCst) {
-    0 => std::panic::panic_any(FirstHostileCurrentThreadPanic),
-    2 => std::panic::panic_any(LaterHostileCurrentThreadPanic),
-    _ => CURRENT_THREAD_AUTHORITATIVE_PANIC_TASK_DRIVERS.dispatch(dispatch),
-  }
-}
-
-fn dispatch_stale_failure_current_thread_tasks(dispatch: u64) -> CurrentThreadHostDispatchResult {
-  CURRENT_THREAD_STALE_FAILURE_TASK_DRIVERS.dispatch(dispatch)
-}
-
-fn panic_once_current_thread_host_dispatch(dispatch: u64) -> CurrentThreadHostDispatchResult {
-  CURRENT_THREAD_PANICKING_PUBLICATION_DISPATCHES
-    .lock()
-    .unwrap()
-    .push(dispatch);
-  assert!(
-    !CURRENT_THREAD_PANICKING_PUBLICATION_ONCE.swap(false, Ordering::SeqCst),
-    "injected CurrentThread host dispatch panic"
-  );
-  CurrentThreadHostDispatchResult::Accepted
-}
-
-fn panic_once_current_thread_armed_republish_host_dispatch(
-  dispatch: u64,
-) -> CurrentThreadHostDispatchResult {
-  CURRENT_THREAD_ARMED_PANIC_PUBLICATION_DISPATCHES
-    .lock()
-    .unwrap()
-    .push(dispatch);
-  assert!(
-    !CURRENT_THREAD_ARMED_PANIC_PUBLICATION_ONCE.swap(false, Ordering::SeqCst),
-    "injected armed CurrentThread host dispatch panic"
-  );
-  CurrentThreadHostDispatchResult::Accepted
-}
-
-fn record_current_thread_republish_rearm_dispatch(
-  dispatch: u64,
-) -> CurrentThreadHostDispatchResult {
-  CURRENT_THREAD_REPUBLISH_REARM_DISPATCHES
-    .lock()
-    .unwrap()
-    .push(dispatch);
-  CurrentThreadHostDispatchResult::Accepted
-}
-
-fn reject_initial_current_thread_publication_once(
-  dispatch: u64,
-) -> CurrentThreadHostDispatchResult {
-  let mut dispatches = CURRENT_THREAD_INITIAL_PUBLICATION_RACE_DISPATCHES
-    .lock()
-    .unwrap();
-  dispatches.push(dispatch);
-  if dispatches.len() == 1 {
-    CurrentThreadHostDispatchResult::Unavailable
-  } else {
-    CurrentThreadHostDispatchResult::Accepted
-  }
-}
-
-fn reject_current_thread_replacement_publication_once(
-  dispatch: u64,
-) -> CurrentThreadHostDispatchResult {
-  let mut dispatches = CURRENT_THREAD_REPLACEMENT_PUBLICATION_RACE_DISPATCHES
-    .lock()
-    .unwrap();
-  dispatches.push(dispatch);
-  if dispatches.len() == 2 {
-    CurrentThreadHostDispatchResult::Unavailable
-  } else {
-    CurrentThreadHostDispatchResult::Accepted
-  }
-}
-
-fn fail_current_thread_replacement_publication_once(
-  dispatch: u64,
-) -> CurrentThreadHostDispatchResult {
-  CURRENT_THREAD_REPLACEMENT_FAILED_REPUBLISH_DISPATCHES
-    .lock()
-    .unwrap()
-    .push(dispatch);
-  CURRENT_THREAD_REPLACEMENT_FAILED_REPUBLISH_TASK_DRIVERS.dispatch(dispatch)
-}
-
-fn count_current_thread_shutdown_republish_host_dispatch(
-  _dispatch: u64,
-) -> CurrentThreadHostDispatchResult {
-  CURRENT_THREAD_SHUTDOWN_REPUBLISH_HOST_DISPATCHES.fetch_add(1, Ordering::SeqCst);
-  CurrentThreadHostDispatchResult::Accepted
-}
-
-struct FailDuringAuthoritativePanicPublication;
-struct FailDuringLateRegistrationPublication;
-struct FailDuringNestedUnwindPublication;
-struct FailDuringReplacementRepublishPublication;
-struct FirstHostileCurrentThreadPanic;
-struct LaterHostileCurrentThreadPanic;
-
-impl Drop for FirstHostileCurrentThreadPanic {
-  fn drop(&mut self) {
-    CURRENT_THREAD_FIRST_HOSTILE_PANIC_DROPS.fetch_add(1, Ordering::SeqCst);
-    panic!("the first retained CurrentThread panic payload was dropped");
-  }
-}
-
-impl Drop for LaterHostileCurrentThreadPanic {
-  fn drop(&mut self) {
-    CURRENT_THREAD_LATER_HOSTILE_PANIC_DROPS.fetch_add(1, Ordering::SeqCst);
-    panic!("a later CurrentThread panic payload escaped containment");
-  }
-}
-
-impl CurrentThreadTaskDriver for FailDuringAuthoritativePanicPublication {
+impl CurrentThreadTaskDriver for FailDuringPublication {
   fn dispatch(&self, delivery: CurrentThreadTaskDelivery) -> bool {
-    let completion =
-      CURRENT_THREAD_AUTHORITATIVE_PANIC_TASK_DRIVERS.finish_delivery(delivery, true);
-    assert!(
-      completion.failed_dispatches.is_empty(),
-      "the failed delivery must remain provisional until its publication retires"
-    );
-    true
-  }
-}
-
-impl CurrentThreadTaskDriver for FailDuringLateRegistrationPublication {
-  fn dispatch(&self, delivery: CurrentThreadTaskDelivery) -> bool {
-    let completion = CURRENT_THREAD_LATE_REGISTRATION_TASK_DRIVERS.finish_delivery(delivery, true);
-    assert!(
-      completion.failed_dispatches.is_empty(),
-      "the failed delivery must remain provisional until its publication retires"
-    );
-    true
-  }
-}
-
-impl CurrentThreadTaskDriver for FailDuringNestedUnwindPublication {
-  fn dispatch(&self, delivery: CurrentThreadTaskDelivery) -> bool {
-    let completion = CURRENT_THREAD_NESTED_UNWIND_TASK_DRIVERS.finish_delivery(delivery, true);
-    assert!(
-      completion.failed_dispatches.is_empty(),
-      "the failed delivery must remain provisional until its publication retires"
-    );
-    true
-  }
-}
-
-impl CurrentThreadTaskDriver for FailDuringReplacementRepublishPublication {
-  fn dispatch(&self, delivery: CurrentThreadTaskDelivery) -> bool {
-    let completion =
-      CURRENT_THREAD_REPLACEMENT_FAILED_REPUBLISH_TASK_DRIVERS.finish_delivery(delivery, true);
+    let completion = self.0.finish_delivery(delivery, true);
     assert!(
       completion.failed_dispatches.is_empty(),
       "the failed delivery must remain provisional until its publication retires"
@@ -419,15 +217,22 @@ fn current_thread_shutdown_waits_for_initial_dispatch_publication() {
 #[cfg(panic = "unwind")]
 #[test]
 fn current_thread_dispatch_publication_unwind_releases_owner_and_can_republish() {
-  CURRENT_THREAD_PANICKING_PUBLICATION_DISPATCHES
-    .lock()
-    .unwrap()
-    .clear();
-  CURRENT_THREAD_PANICKING_PUBLICATION_ONCE.store(true, Ordering::SeqCst);
+  static DISPATCHES: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+  static PANIC_ONCE: AtomicBool = AtomicBool::new(true);
+
+  fn dispatch_to_host(dispatch: u64) -> CurrentThreadHostDispatchResult {
+    DISPATCHES.lock().unwrap().push(dispatch);
+    assert!(
+      !PANIC_ONCE.swap(false, Ordering::SeqCst),
+      "injected CurrentThread host dispatch panic"
+    );
+    CurrentThreadHostDispatchResult::Accepted
+  }
+
   let metrics = Arc::new(RuntimeMetrics::default());
   let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch(
     Arc::clone(&metrics),
-    panic_once_current_thread_host_dispatch,
+    dispatch_to_host,
   ));
   let scheduler = Arc::clone(&executor);
   let (runnable, task) = async_task::spawn(async { 17usize }, move |runnable| {
@@ -450,9 +255,7 @@ fn current_thread_dispatch_publication_unwind_releases_owner_and_can_republish()
 
   assert_ne!(dispatch, 0);
   assert_eq!(
-    *CURRENT_THREAD_PANICKING_PUBLICATION_DISPATCHES
-      .lock()
-      .unwrap(),
+    *DISPATCHES.lock().unwrap(),
     vec![dispatch, dispatch],
     "a later host registration must retry the same pending capability"
   );
@@ -471,15 +274,22 @@ fn current_thread_dispatch_publication_unwind_releases_owner_and_can_republish()
 fn current_thread_publication_unwind_services_armed_republish_before_resuming_panic() {
   use std::sync::mpsc;
 
-  CURRENT_THREAD_ARMED_PANIC_PUBLICATION_DISPATCHES
-    .lock()
-    .unwrap()
-    .clear();
-  CURRENT_THREAD_ARMED_PANIC_PUBLICATION_ONCE.store(true, Ordering::SeqCst);
+  static DISPATCHES: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+  static PANIC_ONCE: AtomicBool = AtomicBool::new(true);
+
+  fn dispatch_to_host(dispatch: u64) -> CurrentThreadHostDispatchResult {
+    DISPATCHES.lock().unwrap().push(dispatch);
+    assert!(
+      !PANIC_ONCE.swap(false, Ordering::SeqCst),
+      "injected armed CurrentThread host dispatch panic"
+    );
+    CurrentThreadHostDispatchResult::Accepted
+  }
+
   let metrics = Arc::new(RuntimeMetrics::default());
   let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch(
     Arc::clone(&metrics),
-    panic_once_current_thread_armed_republish_host_dispatch,
+    dispatch_to_host,
   ));
   let scheduler = Arc::clone(&executor);
   let (runnable, task) = async_task::spawn(async { 23usize }, move |runnable| {
@@ -523,9 +333,7 @@ fn current_thread_publication_unwind_services_armed_republish_before_resuming_pa
   assert_ne!(dispatch, 0);
   assert_eq!(publication_state, (1, 1, dispatch, true));
   assert_eq!(
-    *CURRENT_THREAD_ARMED_PANIC_PUBLICATION_DISPATCHES
-      .lock()
-      .unwrap(),
+    *DISPATCHES.lock().unwrap(),
     vec![dispatch, dispatch],
     "the armed request must retry automatically before the original panic resumes"
   );
@@ -547,27 +355,51 @@ fn current_thread_publication_unwind_services_armed_republish_before_resuming_pa
 fn current_thread_first_panic_survives_failed_republish_and_nested_recovery_panic() {
   use std::sync::mpsc;
 
-  CURRENT_THREAD_AUTHORITATIVE_PANIC_DISPATCHES
-    .lock()
-    .unwrap()
-    .clear();
-  CURRENT_THREAD_AUTHORITATIVE_PANIC_DISPATCH_CALLS.store(0, Ordering::SeqCst);
-  CURRENT_THREAD_FIRST_HOSTILE_PANIC_DROPS.store(0, Ordering::SeqCst);
-  CURRENT_THREAD_LATER_HOSTILE_PANIC_DROPS.store(0, Ordering::SeqCst);
+  static DISPATCHES: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+  static DISPATCH_CALLS: AtomicUsize = AtomicUsize::new(0);
+  static TASK_DRIVERS: LazyLock<CurrentThreadTaskDriverRegistry> =
+    LazyLock::new(CurrentThreadTaskDriverRegistry::default);
+  static FIRST_PANIC_DROPS: AtomicUsize = AtomicUsize::new(0);
+  static LATER_PANIC_DROPS: AtomicUsize = AtomicUsize::new(0);
+
+  struct FirstHostileCurrentThreadPanic;
+
+  impl Drop for FirstHostileCurrentThreadPanic {
+    fn drop(&mut self) {
+      FIRST_PANIC_DROPS.fetch_add(1, Ordering::SeqCst);
+      panic!("the first retained CurrentThread panic payload was dropped");
+    }
+  }
+
+  struct LaterHostileCurrentThreadPanic;
+
+  impl Drop for LaterHostileCurrentThreadPanic {
+    fn drop(&mut self) {
+      LATER_PANIC_DROPS.fetch_add(1, Ordering::SeqCst);
+      panic!("a later CurrentThread panic payload escaped containment");
+    }
+  }
+
+  fn dispatch_to_host(dispatch: u64) -> CurrentThreadHostDispatchResult {
+    DISPATCHES.lock().unwrap().push(dispatch);
+    match DISPATCH_CALLS.fetch_add(1, Ordering::SeqCst) {
+      0 => std::panic::panic_any(FirstHostileCurrentThreadPanic),
+      2 => std::panic::panic_any(LaterHostileCurrentThreadPanic),
+      _ => TASK_DRIVERS.dispatch(dispatch),
+    }
+  }
+
   {
-    let state = CURRENT_THREAD_AUTHORITATIVE_PANIC_TASK_DRIVERS
-      .state
-      .lock_unpoisoned();
+    let state = TASK_DRIVERS.state.lock_unpoisoned();
     assert!(state.entries.is_empty());
     assert!(state.dispatches.is_empty());
   }
-  let failed_registration = CURRENT_THREAD_AUTHORITATIVE_PANIC_TASK_DRIVERS
-    .register(Arc::new(FailDuringAuthoritativePanicPublication));
+  let failed_registration = TASK_DRIVERS.register(Arc::new(FailDuringPublication(&TASK_DRIVERS)));
   let metrics = Arc::new(RuntimeMetrics::default());
   let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch_registry(
     Arc::clone(&metrics),
-    dispatch_authoritative_panic_current_thread_tasks,
-    &CURRENT_THREAD_AUTHORITATIVE_PANIC_TASK_DRIVERS,
+    dispatch_to_host,
+    &TASK_DRIVERS,
   ));
   let scheduler = Arc::clone(&executor);
   let (runnable, task) = async_task::spawn(async { 41usize }, move |runnable| {
@@ -603,25 +435,19 @@ fn current_thread_first_panic_survives_failed_republish_and_nested_recovery_pani
     "the first panic must remain authoritative over nested recovery"
   );
   assert_eq!(
-    CURRENT_THREAD_LATER_HOSTILE_PANIC_DROPS.load(Ordering::SeqCst),
+    LATER_PANIC_DROPS.load(Ordering::SeqCst),
     1,
     "the later hostile payload must be discarded under containment"
   );
   assert_eq!(
-    CURRENT_THREAD_FIRST_HOSTILE_PANIC_DROPS.load(Ordering::SeqCst),
+    FIRST_PANIC_DROPS.load(Ordering::SeqCst),
     0,
     "the authoritative payload must remain owned by the resumed unwind"
   );
   discard_panic_payload(payload);
-  assert_eq!(
-    CURRENT_THREAD_FIRST_HOSTILE_PANIC_DROPS.load(Ordering::SeqCst),
-    1
-  );
+  assert_eq!(FIRST_PANIC_DROPS.load(Ordering::SeqCst), 1);
 
-  let dispatches = CURRENT_THREAD_AUTHORITATIVE_PANIC_DISPATCHES
-    .lock()
-    .unwrap()
-    .clone();
+  let dispatches = DISPATCHES.lock().unwrap().clone();
   assert_eq!(dispatches.len(), 3);
   let replacement_dispatch = dispatches[2];
   assert_eq!(dispatches[0], failed_dispatch);
@@ -636,9 +462,7 @@ fn current_thread_first_panic_survives_failed_republish_and_nested_recovery_pani
     replacement_dispatch
   );
   {
-    let state = CURRENT_THREAD_AUTHORITATIVE_PANIC_TASK_DRIVERS
-      .state
-      .lock_unpoisoned();
+    let state = TASK_DRIVERS.state.lock_unpoisoned();
     assert!(
       !state.dispatches.contains_key(&failed_dispatch),
       "nested recovery unwind must retire the exact failed epoch"
@@ -646,16 +470,14 @@ fn current_thread_first_panic_survives_failed_republish_and_nested_recovery_pani
     assert!(!state.dispatches.contains_key(&replacement_dispatch));
   }
 
-  CURRENT_THREAD_AUTHORITATIVE_PANIC_TASK_DRIVERS.unregister(failed_registration);
+  TASK_DRIVERS.unregister(failed_registration);
   let healthy = Arc::new(ManualCurrentThreadTaskDriver::default());
-  let healthy_registration = CURRENT_THREAD_AUTHORITATIVE_PANIC_TASK_DRIVERS
-    .register(Arc::clone(&healthy) as Arc<dyn CurrentThreadTaskDriver>);
+  let healthy_registration =
+    TASK_DRIVERS.register(Arc::clone(&healthy) as Arc<dyn CurrentThreadTaskDriver>);
   executor.request_drain_if_queued();
 
   assert_eq!(
-    *CURRENT_THREAD_AUTHORITATIVE_PANIC_DISPATCHES
-      .lock()
-      .unwrap(),
+    *DISPATCHES.lock().unwrap(),
     vec![
       failed_dispatch,
       failed_dispatch,
@@ -666,16 +488,16 @@ fn current_thread_first_panic_survives_failed_republish_and_nested_recovery_pani
   );
   let delivery = healthy.deliveries()[0];
   assert_eq!(
-    CURRENT_THREAD_AUTHORITATIVE_PANIC_TASK_DRIVERS.claim_delivery(delivery.capability()),
+    TASK_DRIVERS.claim_delivery(delivery.capability()),
     Some(replacement_dispatch)
   );
   let mut host_turn = executor
     .try_admit_host_turn(replacement_dispatch)
     .expect("the retried replacement delivery must be admitted");
-  CURRENT_THREAD_AUTHORITATIVE_PANIC_TASK_DRIVERS.mark_serviced(replacement_dispatch);
+  TASK_DRIVERS.mark_serviced(replacement_dispatch);
   host_turn.drive();
   assert!(
-    CURRENT_THREAD_AUTHORITATIVE_PANIC_TASK_DRIVERS
+    TASK_DRIVERS
       .finish_delivery(delivery, false)
       .failed_dispatches
       .is_empty()
@@ -683,10 +505,8 @@ fn current_thread_first_panic_survives_failed_republish_and_nested_recovery_pani
   assert_eq!(futures::executor::block_on(task.fallible()), Some(41));
   assert_eq!(metrics.queued_runnables.load(Ordering::Relaxed), 0);
 
-  CURRENT_THREAD_AUTHORITATIVE_PANIC_TASK_DRIVERS.unregister(healthy_registration);
-  let state = CURRENT_THREAD_AUTHORITATIVE_PANIC_TASK_DRIVERS
-    .state
-    .lock_unpoisoned();
+  TASK_DRIVERS.unregister(healthy_registration);
+  let state = TASK_DRIVERS.state.lock_unpoisoned();
   assert!(state.entries.is_empty());
   assert!(state.dispatches.is_empty());
 }
@@ -696,11 +516,15 @@ fn current_thread_first_panic_survives_failed_republish_and_nested_recovery_pani
 fn current_thread_shutdown_suppresses_queued_republish() {
   use std::sync::mpsc;
 
-  CURRENT_THREAD_SHUTDOWN_REPUBLISH_HOST_DISPATCHES.store(0, Ordering::SeqCst);
+  static HOST_DISPATCHES: AtomicUsize = AtomicUsize::new(0);
+
   let metrics = Arc::new(RuntimeMetrics::default());
   let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch(
     Arc::clone(&metrics),
-    count_current_thread_shutdown_republish_host_dispatch,
+    |_dispatch| {
+      HOST_DISPATCHES.fetch_add(1, Ordering::SeqCst);
+      CurrentThreadHostDispatchResult::Accepted
+    },
   ));
   let scheduler = Arc::clone(&executor);
   let (runnable, task) = async_task::spawn(std::future::pending::<()>(), move |runnable| {
@@ -741,10 +565,7 @@ fn current_thread_shutdown_suppresses_queued_republish() {
 
   assert_ne!(dispatch, 0);
   assert_eq!(publication_state, (1, 1, dispatch, true));
-  assert_eq!(
-    CURRENT_THREAD_SHUTDOWN_REPUBLISH_HOST_DISPATCHES.load(Ordering::SeqCst),
-    1
-  );
+  assert_eq!(HOST_DISPATCHES.load(Ordering::SeqCst), 1);
   {
     let scheduler = executor.scheduler_idle_lock.lock_unpoisoned();
     assert_eq!(scheduler.active_dispatch_calls, 0);
@@ -761,14 +582,15 @@ fn current_thread_shutdown_suppresses_queued_republish() {
 fn current_thread_republish_bit_rearms_across_successive_broadcasts() {
   use std::sync::mpsc;
 
-  CURRENT_THREAD_REPUBLISH_REARM_DISPATCHES
-    .lock()
-    .unwrap()
-    .clear();
+  static DISPATCHES: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
   let metrics = Arc::new(RuntimeMetrics::default());
   let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch(
     Arc::clone(&metrics),
-    record_current_thread_republish_rearm_dispatch,
+    |dispatch| {
+      DISPATCHES.lock().unwrap().push(dispatch);
+      CurrentThreadHostDispatchResult::Accepted
+    },
   ));
   let scheduler = Arc::clone(&executor);
   let (runnable, task) = async_task::spawn(async { 19usize }, move |runnable| {
@@ -834,7 +656,7 @@ fn current_thread_republish_bit_rearms_across_successive_broadcasts() {
   assert_eq!(first_publication_state, (1, 1, dispatch, true));
   assert_eq!(second_publication_state, (1, 1, dispatch, true));
   assert_eq!(
-    *CURRENT_THREAD_REPUBLISH_REARM_DISPATCHES.lock().unwrap(),
+    *DISPATCHES.lock().unwrap(),
     vec![dispatch, dispatch, dispatch],
     "each newly armed republish bit must add one broadcast while duplicate requests coalesce"
   );
@@ -853,14 +675,22 @@ fn current_thread_republish_bit_rearms_across_successive_broadcasts() {
 fn current_thread_initial_unavailable_cannot_retire_later_accepted_publication() {
   use std::sync::mpsc;
 
-  CURRENT_THREAD_INITIAL_PUBLICATION_RACE_DISPATCHES
-    .lock()
-    .unwrap()
-    .clear();
+  static DISPATCHES: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+  fn dispatch_to_host(dispatch: u64) -> CurrentThreadHostDispatchResult {
+    let mut dispatches = DISPATCHES.lock().unwrap();
+    dispatches.push(dispatch);
+    if dispatches.len() == 1 {
+      CurrentThreadHostDispatchResult::Unavailable
+    } else {
+      CurrentThreadHostDispatchResult::Accepted
+    }
+  }
+
   let metrics = Arc::new(RuntimeMetrics::default());
   let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch(
     Arc::clone(&metrics),
-    reject_initial_current_thread_publication_once,
+    dispatch_to_host,
   ));
   let scheduler = Arc::clone(&executor);
   let (runnable, task) = async_task::spawn(async { 11usize }, move |runnable| {
@@ -885,18 +715,12 @@ fn current_thread_initial_unavailable_cannot_retire_later_accepted_publication()
 
   let dispatch = executor.dispatch_pending.load(Ordering::Acquire);
   executor.request_drain_if_queued();
-  let attempts_while_unavailable_is_paused = CURRENT_THREAD_INITIAL_PUBLICATION_RACE_DISPATCHES
-    .lock()
-    .unwrap()
-    .len();
+  let attempts_while_unavailable_is_paused = DISPATCHES.lock().unwrap().len();
 
   release_tx.send(()).unwrap();
   publication.join().unwrap();
 
-  let dispatches = CURRENT_THREAD_INITIAL_PUBLICATION_RACE_DISPATCHES
-    .lock()
-    .unwrap()
-    .clone();
+  let dispatches = DISPATCHES.lock().unwrap().clone();
   assert_ne!(dispatch, 0);
   assert_eq!(
     attempts_while_unavailable_is_paused, 1,
@@ -918,14 +742,22 @@ fn current_thread_initial_unavailable_cannot_retire_later_accepted_publication()
 fn current_thread_replacement_unavailable_cannot_cancel_later_accepted_publication() {
   use std::sync::mpsc;
 
-  CURRENT_THREAD_REPLACEMENT_PUBLICATION_RACE_DISPATCHES
-    .lock()
-    .unwrap()
-    .clear();
+  static DISPATCHES: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+  fn dispatch_to_host(dispatch: u64) -> CurrentThreadHostDispatchResult {
+    let mut dispatches = DISPATCHES.lock().unwrap();
+    dispatches.push(dispatch);
+    if dispatches.len() == 2 {
+      CurrentThreadHostDispatchResult::Unavailable
+    } else {
+      CurrentThreadHostDispatchResult::Accepted
+    }
+  }
+
   let metrics = Arc::new(RuntimeMetrics::default());
   let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch(
     Arc::clone(&metrics),
-    reject_current_thread_replacement_publication_once,
+    dispatch_to_host,
   ));
   let scheduler = Arc::clone(&executor);
   let (runnable, task) = async_task::spawn(async { 13usize }, move |runnable| {
@@ -953,18 +785,12 @@ fn current_thread_replacement_unavailable_cannot_cancel_later_accepted_publicati
 
   let replacement_dispatch = executor.dispatch_pending.load(Ordering::Acquire);
   executor.request_drain_if_queued();
-  let attempts_while_unavailable_is_paused = CURRENT_THREAD_REPLACEMENT_PUBLICATION_RACE_DISPATCHES
-    .lock()
-    .unwrap()
-    .len();
+  let attempts_while_unavailable_is_paused = DISPATCHES.lock().unwrap().len();
 
   release_tx.send(()).unwrap();
   cancellation.join().unwrap();
 
-  let dispatches = CURRENT_THREAD_REPLACEMENT_PUBLICATION_RACE_DISPATCHES
-    .lock()
-    .unwrap()
-    .clone();
+  let dispatches = DISPATCHES.lock().unwrap().clone();
   assert_ne!(replacement_dispatch, 0);
   assert_ne!(replacement_dispatch, failed_dispatch);
   assert_eq!(
@@ -997,25 +823,28 @@ fn current_thread_replacement_unavailable_cannot_cancel_later_accepted_publicati
 fn current_thread_replacement_failed_retries_armed_republish_before_cancellation() {
   use std::sync::mpsc;
 
-  CURRENT_THREAD_REPLACEMENT_FAILED_REPUBLISH_DISPATCHES
-    .lock()
-    .unwrap()
-    .clear();
+  static DISPATCHES: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+  static TASK_DRIVERS: LazyLock<CurrentThreadTaskDriverRegistry> =
+    LazyLock::new(CurrentThreadTaskDriverRegistry::default);
+
+  fn dispatch_to_host(dispatch: u64) -> CurrentThreadHostDispatchResult {
+    DISPATCHES.lock().unwrap().push(dispatch);
+    TASK_DRIVERS.dispatch(dispatch)
+  }
+
   {
-    let state = CURRENT_THREAD_REPLACEMENT_FAILED_REPUBLISH_TASK_DRIVERS
-      .state
-      .lock_unpoisoned();
+    let state = TASK_DRIVERS.state.lock_unpoisoned();
     assert!(state.entries.is_empty());
     assert!(state.dispatches.is_empty());
   }
   let initial = Arc::new(ManualCurrentThreadTaskDriver::default());
-  let initial_registration = CURRENT_THREAD_REPLACEMENT_FAILED_REPUBLISH_TASK_DRIVERS
-    .register(Arc::clone(&initial) as Arc<dyn CurrentThreadTaskDriver>);
+  let initial_registration =
+    TASK_DRIVERS.register(Arc::clone(&initial) as Arc<dyn CurrentThreadTaskDriver>);
   let metrics = Arc::new(RuntimeMetrics::default());
   let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch_registry(
     Arc::clone(&metrics),
-    fail_current_thread_replacement_publication_once,
-    &CURRENT_THREAD_REPLACEMENT_FAILED_REPUBLISH_TASK_DRIVERS,
+    dispatch_to_host,
+    &TASK_DRIVERS,
   ));
   let scheduler = Arc::clone(&executor);
   let (runnable, task) = async_task::spawn(async { 29usize }, move |runnable| {
@@ -1025,16 +854,14 @@ fn current_thread_replacement_failed_retries_armed_republish_before_cancellation
   let failed_dispatch = executor.dispatch_pending.load(Ordering::Acquire);
   assert_ne!(failed_dispatch, 0);
   let initial_delivery = initial.deliveries()[0];
-  let failed_completion = CURRENT_THREAD_REPLACEMENT_FAILED_REPUBLISH_TASK_DRIVERS
-    .finish_delivery(initial_delivery, true);
+  let failed_completion = TASK_DRIVERS.finish_delivery(initial_delivery, true);
   let [failed_dispatch_failure] = failed_completion.failed_dispatches.as_slice() else {
     panic!("the initial accepted delivery must report one exact failure");
   };
   assert_eq!(failed_dispatch_failure.dispatch, failed_dispatch);
   let failed_dispatch_failure = *failed_dispatch_failure;
-  CURRENT_THREAD_REPLACEMENT_FAILED_REPUBLISH_TASK_DRIVERS.unregister(initial_registration);
-  let failed_registration = CURRENT_THREAD_REPLACEMENT_FAILED_REPUBLISH_TASK_DRIVERS
-    .register(Arc::new(FailDuringReplacementRepublishPublication));
+  TASK_DRIVERS.unregister(initial_registration);
+  let failed_registration = TASK_DRIVERS.register(Arc::new(FailDuringPublication(&TASK_DRIVERS)));
 
   let (returned_tx, returned_rx) = mpsc::channel();
   let (release_tx, release_rx) = mpsc::channel();
@@ -1054,8 +881,8 @@ fn current_thread_replacement_failed_retries_armed_republish_before_cancellation
 
   let replacement_dispatch = executor.dispatch_pending.load(Ordering::Acquire);
   let healthy = Arc::new(ManualCurrentThreadTaskDriver::default());
-  let healthy_registration = CURRENT_THREAD_REPLACEMENT_FAILED_REPUBLISH_TASK_DRIVERS
-    .register(Arc::clone(&healthy) as Arc<dyn CurrentThreadTaskDriver>);
+  let healthy_registration =
+    TASK_DRIVERS.register(Arc::clone(&healthy) as Arc<dyn CurrentThreadTaskDriver>);
   executor.request_drain_if_queued();
   let publication_state = {
     let scheduler = executor.scheduler_idle_lock.lock_unpoisoned();
@@ -1073,9 +900,7 @@ fn current_thread_replacement_failed_retries_armed_republish_before_cancellation
   assert_ne!(replacement_dispatch, failed_dispatch);
   assert_eq!(publication_state, (1, 1, replacement_dispatch, true));
   assert_eq!(
-    *CURRENT_THREAD_REPLACEMENT_FAILED_REPUBLISH_DISPATCHES
-      .lock()
-      .unwrap(),
+    *DISPATCHES.lock().unwrap(),
     vec![failed_dispatch, replacement_dispatch, replacement_dispatch],
     "the newly armed host request must receive the exact replacement before cancellation"
   );
@@ -1092,16 +917,16 @@ fn current_thread_replacement_failed_retries_armed_republish_before_cancellation
   let delivery = healthy.deliveries()[0];
   assert_eq!(delivery.dispatch, replacement_dispatch);
   assert_eq!(
-    CURRENT_THREAD_REPLACEMENT_FAILED_REPUBLISH_TASK_DRIVERS.claim_delivery(delivery.capability()),
+    TASK_DRIVERS.claim_delivery(delivery.capability()),
     Some(replacement_dispatch)
   );
   let mut host_turn = executor
     .try_admit_host_turn(replacement_dispatch)
     .expect("the rearmed replacement delivery must be admitted");
-  CURRENT_THREAD_REPLACEMENT_FAILED_REPUBLISH_TASK_DRIVERS.mark_serviced(replacement_dispatch);
+  TASK_DRIVERS.mark_serviced(replacement_dispatch);
   host_turn.drive();
   assert!(
-    CURRENT_THREAD_REPLACEMENT_FAILED_REPUBLISH_TASK_DRIVERS
+    TASK_DRIVERS
       .finish_delivery(delivery, false)
       .failed_dispatches
       .is_empty()
@@ -1110,11 +935,9 @@ fn current_thread_replacement_failed_retries_armed_republish_before_cancellation
   assert_eq!(executor.recovery_dispatch.load(Ordering::Acquire), 0);
   assert_eq!(metrics.queued_runnables.load(Ordering::Relaxed), 0);
 
-  CURRENT_THREAD_REPLACEMENT_FAILED_REPUBLISH_TASK_DRIVERS.unregister(failed_registration);
-  CURRENT_THREAD_REPLACEMENT_FAILED_REPUBLISH_TASK_DRIVERS.unregister(healthy_registration);
-  let state = CURRENT_THREAD_REPLACEMENT_FAILED_REPUBLISH_TASK_DRIVERS
-    .state
-    .lock_unpoisoned();
+  TASK_DRIVERS.unregister(failed_registration);
+  TASK_DRIVERS.unregister(healthy_registration);
+  let state = TASK_DRIVERS.state.lock_unpoisoned();
   assert!(state.entries.is_empty());
   assert!(state.dispatches.is_empty());
 }
@@ -1124,21 +947,22 @@ fn current_thread_replacement_failed_retries_armed_republish_before_cancellation
 fn current_thread_delayed_failure_cannot_cancel_successfully_rearmed_epoch() {
   use std::sync::mpsc;
 
+  static TASK_DRIVERS: LazyLock<CurrentThreadTaskDriverRegistry> =
+    LazyLock::new(CurrentThreadTaskDriverRegistry::default);
+
   {
-    let state = CURRENT_THREAD_STALE_FAILURE_TASK_DRIVERS
-      .state
-      .lock_unpoisoned();
+    let state = TASK_DRIVERS.state.lock_unpoisoned();
     assert!(state.entries.is_empty());
     assert!(state.dispatches.is_empty());
   }
   let initial = Arc::new(ManualCurrentThreadTaskDriver::default());
-  let initial_registration = CURRENT_THREAD_STALE_FAILURE_TASK_DRIVERS
-    .register(Arc::clone(&initial) as Arc<dyn CurrentThreadTaskDriver>);
+  let initial_registration =
+    TASK_DRIVERS.register(Arc::clone(&initial) as Arc<dyn CurrentThreadTaskDriver>);
   let metrics = Arc::new(RuntimeMetrics::default());
   let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch_registry(
     Arc::clone(&metrics),
-    dispatch_stale_failure_current_thread_tasks,
-    &CURRENT_THREAD_STALE_FAILURE_TASK_DRIVERS,
+    |dispatch| TASK_DRIVERS.dispatch(dispatch),
+    &TASK_DRIVERS,
   ));
   let scheduler = Arc::clone(&executor);
   let (runnable, task) = async_task::spawn(async { 43usize }, move |runnable| {
@@ -1148,8 +972,7 @@ fn current_thread_delayed_failure_cannot_cancel_successfully_rearmed_epoch() {
 
   let dispatch = executor.dispatch_pending.load(Ordering::Acquire);
   let initial_delivery = initial.deliveries()[0];
-  let delayed_completion =
-    CURRENT_THREAD_STALE_FAILURE_TASK_DRIVERS.finish_delivery(initial_delivery, true);
+  let delayed_completion = TASK_DRIVERS.finish_delivery(initial_delivery, true);
   let [delayed_failure] = delayed_completion.failed_dispatches.as_slice() else {
     panic!("the initial accepted delivery must report one exact failure");
   };
@@ -1176,8 +999,8 @@ fn current_thread_delayed_failure_cannot_cancel_successfully_rearmed_epoch() {
     .expect("the old failed epoch must pause before executor recovery");
 
   let healthy = Arc::new(ManualCurrentThreadTaskDriver::default());
-  let healthy_registration = CURRENT_THREAD_STALE_FAILURE_TASK_DRIVERS
-    .register(Arc::clone(&healthy) as Arc<dyn CurrentThreadTaskDriver>);
+  let healthy_registration =
+    TASK_DRIVERS.register(Arc::clone(&healthy) as Arc<dyn CurrentThreadTaskDriver>);
   executor.request_drain_if_queued();
   release_tx.send(()).unwrap();
   publication.join().unwrap();
@@ -1185,9 +1008,7 @@ fn current_thread_delayed_failure_cannot_cancel_successfully_rearmed_epoch() {
   let healthy_delivery = healthy.deliveries()[0];
   let delayed_initial_delivery = initial.deliveries()[1];
   {
-    let state = CURRENT_THREAD_STALE_FAILURE_TASK_DRIVERS
-      .state
-      .lock_unpoisoned();
+    let state = TASK_DRIVERS.state.lock_unpoisoned();
     let dispatch_state = state
       .dispatches
       .get(&dispatch)
@@ -1204,7 +1025,7 @@ fn current_thread_delayed_failure_cannot_cancel_successfully_rearmed_epoch() {
     "the delayed old-epoch failure must not consume the rearmed executor capability"
   );
   assert_eq!(
-    CURRENT_THREAD_STALE_FAILURE_TASK_DRIVERS
+    TASK_DRIVERS
       .state
       .lock_unpoisoned()
       .dispatches
@@ -1215,22 +1036,22 @@ fn current_thread_delayed_failure_cannot_cancel_successfully_rearmed_epoch() {
   );
 
   assert_eq!(
-    CURRENT_THREAD_STALE_FAILURE_TASK_DRIVERS.claim_delivery(healthy_delivery.capability()),
+    TASK_DRIVERS.claim_delivery(healthy_delivery.capability()),
     Some(dispatch)
   );
   let mut host_turn = executor
     .try_admit_host_turn(dispatch)
     .expect("the current-epoch delivery must be admitted");
-  CURRENT_THREAD_STALE_FAILURE_TASK_DRIVERS.mark_serviced(dispatch);
+  TASK_DRIVERS.mark_serviced(dispatch);
   host_turn.drive();
   assert!(
-    CURRENT_THREAD_STALE_FAILURE_TASK_DRIVERS
+    TASK_DRIVERS
       .finish_delivery(healthy_delivery, false)
       .failed_dispatches
       .is_empty()
   );
   assert!(
-    CURRENT_THREAD_STALE_FAILURE_TASK_DRIVERS
+    TASK_DRIVERS
       .finish_delivery(delayed_initial_delivery, false)
       .failed_dispatches
       .is_empty()
@@ -1238,11 +1059,9 @@ fn current_thread_delayed_failure_cannot_cancel_successfully_rearmed_epoch() {
   assert_eq!(futures::executor::block_on(task.fallible()), Some(43));
   assert_eq!(metrics.queued_runnables.load(Ordering::Relaxed), 0);
 
-  CURRENT_THREAD_STALE_FAILURE_TASK_DRIVERS.unregister(initial_registration);
-  CURRENT_THREAD_STALE_FAILURE_TASK_DRIVERS.unregister(healthy_registration);
-  let state = CURRENT_THREAD_STALE_FAILURE_TASK_DRIVERS
-    .state
-    .lock_unpoisoned();
+  TASK_DRIVERS.unregister(initial_registration);
+  TASK_DRIVERS.unregister(healthy_registration);
+  let state = TASK_DRIVERS.state.lock_unpoisoned();
   assert!(state.entries.is_empty());
   assert!(state.dispatches.is_empty());
 }
@@ -1252,21 +1071,21 @@ fn current_thread_delayed_failure_cannot_cancel_successfully_rearmed_epoch() {
 fn current_thread_failed_replacement_closes_ownerless_registration_gap() {
   use std::sync::mpsc;
 
+  static TASK_DRIVERS: LazyLock<CurrentThreadTaskDriverRegistry> =
+    LazyLock::new(CurrentThreadTaskDriverRegistry::default);
+
   {
-    let state = CURRENT_THREAD_LATE_REGISTRATION_TASK_DRIVERS
-      .state
-      .lock_unpoisoned();
+    let state = TASK_DRIVERS.state.lock_unpoisoned();
     assert!(state.entries.is_empty());
     assert!(state.dispatches.is_empty());
   }
-  let failed_registration = CURRENT_THREAD_LATE_REGISTRATION_TASK_DRIVERS
-    .register(Arc::new(FailDuringLateRegistrationPublication));
+  let failed_registration = TASK_DRIVERS.register(Arc::new(FailDuringPublication(&TASK_DRIVERS)));
 
   let metrics = Arc::new(RuntimeMetrics::default());
   let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch_registry(
     Arc::clone(&metrics),
-    dispatch_late_registration_current_thread_tasks,
-    &CURRENT_THREAD_LATE_REGISTRATION_TASK_DRIVERS,
+    |dispatch| TASK_DRIVERS.dispatch(dispatch),
+    &TASK_DRIVERS,
   ));
   let scheduler = Arc::clone(&executor);
   let (runnable, task) = async_task::spawn(std::future::pending::<()>(), move |runnable| {
@@ -1307,8 +1126,8 @@ fn current_thread_failed_replacement_closes_ownerless_registration_gap() {
   // Match the binding sequence: publish the host registration first, then
   // request service for work that may have accumulated before registration.
   let healthy = Arc::new(ManualCurrentThreadTaskDriver::default());
-  let healthy_registration = CURRENT_THREAD_LATE_REGISTRATION_TASK_DRIVERS
-    .register(Arc::clone(&healthy) as Arc<dyn CurrentThreadTaskDriver>);
+  let healthy_registration =
+    TASK_DRIVERS.register(Arc::clone(&healthy) as Arc<dyn CurrentThreadTaskDriver>);
   let requesting_executor = Arc::clone(&executor);
   let request = std::thread::spawn(move || {
     CURRENT_THREAD_DISPATCH_PUBLICATION_BLOCKED_TEST_HOOK.with(|slot| {
@@ -1336,7 +1155,7 @@ fn current_thread_failed_replacement_closes_ownerless_registration_gap() {
     assert!(scheduler.dispatch_publications.is_empty());
   }
 
-  CURRENT_THREAD_LATE_REGISTRATION_TASK_DRIVERS.unregister(failed_registration);
+  TASK_DRIVERS.unregister(failed_registration);
 
   let scheduler = Arc::clone(&executor);
   let (later_runnable, later_task) = async_task::spawn(async { 31usize }, move |runnable| {
@@ -1346,16 +1165,16 @@ fn current_thread_failed_replacement_closes_ownerless_registration_gap() {
   let later_dispatch = executor.dispatch_pending.load(Ordering::Acquire);
   let later_delivery = healthy.deliveries()[0];
   assert_eq!(
-    CURRENT_THREAD_LATE_REGISTRATION_TASK_DRIVERS.claim_delivery(later_delivery.capability()),
+    TASK_DRIVERS.claim_delivery(later_delivery.capability()),
     Some(later_dispatch)
   );
   let mut host_turn = executor
     .try_admit_host_turn(later_dispatch)
     .expect("the later exact delivery must be admitted");
-  CURRENT_THREAD_LATE_REGISTRATION_TASK_DRIVERS.mark_serviced(later_dispatch);
+  TASK_DRIVERS.mark_serviced(later_dispatch);
   host_turn.drive();
   assert!(
-    CURRENT_THREAD_LATE_REGISTRATION_TASK_DRIVERS
+    TASK_DRIVERS
       .finish_delivery(later_delivery, false)
       .failed_dispatches
       .is_empty()
@@ -1363,10 +1182,8 @@ fn current_thread_failed_replacement_closes_ownerless_registration_gap() {
   assert_eq!(futures::executor::block_on(later_task.fallible()), Some(31));
   assert_eq!(metrics.queued_runnables.load(Ordering::Relaxed), 0);
 
-  CURRENT_THREAD_LATE_REGISTRATION_TASK_DRIVERS.unregister(healthy_registration);
-  let state = CURRENT_THREAD_LATE_REGISTRATION_TASK_DRIVERS
-    .state
-    .lock_unpoisoned();
+  TASK_DRIVERS.unregister(healthy_registration);
+  let state = TASK_DRIVERS.state.lock_unpoisoned();
   assert!(state.entries.is_empty());
   assert!(state.dispatches.is_empty());
 }
@@ -1374,28 +1191,28 @@ fn current_thread_failed_replacement_closes_ownerless_registration_gap() {
 #[cfg(all(napi_runtime_os_threads, panic = "unwind"))]
 #[test]
 fn current_thread_nested_replacement_unwind_finalizes_old_dispatch_and_retries_same_replacement() {
-  CURRENT_THREAD_NESTED_UNWIND_DISPATCHES
-    .lock()
-    .unwrap()
-    .clear();
+  static DISPATCHES: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+  static TASK_DRIVERS: LazyLock<CurrentThreadTaskDriverRegistry> =
+    LazyLock::new(CurrentThreadTaskDriverRegistry::default);
+
+  fn dispatch_to_host(dispatch: u64) -> CurrentThreadHostDispatchResult {
+    DISPATCHES.lock().unwrap().push(dispatch);
+    TASK_DRIVERS.dispatch(dispatch)
+  }
+
   {
-    let state = CURRENT_THREAD_NESTED_UNWIND_TASK_DRIVERS
-      .state
-      .lock_unpoisoned();
+    let state = TASK_DRIVERS.state.lock_unpoisoned();
     assert!(state.entries.is_empty());
     assert!(state.dispatches.is_empty());
   }
-  CURRENT_THREAD_NESTED_UNWIND_TASK_DRIVERS
-    .next_delivery
-    .store(0, Ordering::Relaxed);
-  let failed_registration =
-    CURRENT_THREAD_NESTED_UNWIND_TASK_DRIVERS.register(Arc::new(FailDuringNestedUnwindPublication));
+  TASK_DRIVERS.next_delivery.store(0, Ordering::Relaxed);
+  let failed_registration = TASK_DRIVERS.register(Arc::new(FailDuringPublication(&TASK_DRIVERS)));
 
   let metrics = Arc::new(RuntimeMetrics::default());
   let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch_registry(
     Arc::clone(&metrics),
-    dispatch_nested_unwind_current_thread_tasks,
-    &CURRENT_THREAD_NESTED_UNWIND_TASK_DRIVERS,
+    dispatch_to_host,
+    &TASK_DRIVERS,
   ));
   let scheduler = Arc::clone(&executor);
   let (runnable, task) = async_task::spawn(async { 37usize }, move |runnable| {
@@ -1404,7 +1221,7 @@ fn current_thread_nested_replacement_unwind_finalizes_old_dispatch_and_retries_s
 
   CURRENT_THREAD_FAILED_PUBLICATION_RETIRED_TEST_HOOK.with(|slot| {
     *slot.borrow_mut() = Some(Box::new(|| {
-      CURRENT_THREAD_NESTED_UNWIND_TASK_DRIVERS
+      TASK_DRIVERS
         .next_delivery
         .store(u64::MAX, Ordering::Relaxed);
     }));
@@ -1415,10 +1232,7 @@ fn current_thread_nested_replacement_unwind_finalizes_old_dispatch_and_retries_s
     "replacement delivery-id exhaustion must unwind through the outer failed publication"
   );
 
-  let dispatches = CURRENT_THREAD_NESTED_UNWIND_DISPATCHES
-    .lock()
-    .unwrap()
-    .clone();
+  let dispatches = DISPATCHES.lock().unwrap().clone();
   assert_eq!(dispatches.len(), 2);
   let failed_dispatch = dispatches[0];
   let replacement_dispatch = dispatches[1];
@@ -1437,9 +1251,7 @@ fn current_thread_nested_replacement_unwind_finalizes_old_dispatch_and_retries_s
     assert!(scheduler.dispatch_publications.is_empty());
   }
   {
-    let state = CURRENT_THREAD_NESTED_UNWIND_TASK_DRIVERS
-      .state
-      .lock_unpoisoned();
+    let state = TASK_DRIVERS.state.lock_unpoisoned();
     assert!(
       !state.dispatches.contains_key(&failed_dispatch),
       "outer unwind cleanup must retire the exact old cancelling dispatch"
@@ -1450,34 +1262,32 @@ fn current_thread_nested_replacement_unwind_finalizes_old_dispatch_and_retries_s
     );
   }
 
-  CURRENT_THREAD_NESTED_UNWIND_TASK_DRIVERS
-    .next_delivery
-    .store(1, Ordering::Relaxed);
-  CURRENT_THREAD_NESTED_UNWIND_TASK_DRIVERS.unregister(failed_registration);
+  TASK_DRIVERS.next_delivery.store(1, Ordering::Relaxed);
+  TASK_DRIVERS.unregister(failed_registration);
   let healthy = Arc::new(ManualCurrentThreadTaskDriver::default());
-  let healthy_registration = CURRENT_THREAD_NESTED_UNWIND_TASK_DRIVERS
-    .register(Arc::clone(&healthy) as Arc<dyn CurrentThreadTaskDriver>);
+  let healthy_registration =
+    TASK_DRIVERS.register(Arc::clone(&healthy) as Arc<dyn CurrentThreadTaskDriver>);
 
   executor.request_drain_if_queued();
 
   assert_eq!(
-    *CURRENT_THREAD_NESTED_UNWIND_DISPATCHES.lock().unwrap(),
+    *DISPATCHES.lock().unwrap(),
     vec![failed_dispatch, replacement_dispatch, replacement_dispatch],
     "retry must reuse the replacement reserved before the nested unwind"
   );
   let delivery = healthy.deliveries()[0];
   assert_eq!(delivery.dispatch, replacement_dispatch);
   assert_eq!(
-    CURRENT_THREAD_NESTED_UNWIND_TASK_DRIVERS.claim_delivery(delivery.capability()),
+    TASK_DRIVERS.claim_delivery(delivery.capability()),
     Some(replacement_dispatch)
   );
   let mut host_turn = executor
     .try_admit_host_turn(replacement_dispatch)
     .expect("the retried replacement delivery must be admitted");
-  CURRENT_THREAD_NESTED_UNWIND_TASK_DRIVERS.mark_serviced(replacement_dispatch);
+  TASK_DRIVERS.mark_serviced(replacement_dispatch);
   host_turn.drive();
   assert!(
-    CURRENT_THREAD_NESTED_UNWIND_TASK_DRIVERS
+    TASK_DRIVERS
       .finish_delivery(delivery, false)
       .failed_dispatches
       .is_empty()
@@ -1485,10 +1295,8 @@ fn current_thread_nested_replacement_unwind_finalizes_old_dispatch_and_retries_s
   assert_eq!(futures::executor::block_on(task.fallible()), Some(37));
   assert_eq!(metrics.queued_runnables.load(Ordering::Relaxed), 0);
 
-  CURRENT_THREAD_NESTED_UNWIND_TASK_DRIVERS.unregister(healthy_registration);
-  let state = CURRENT_THREAD_NESTED_UNWIND_TASK_DRIVERS
-    .state
-    .lock_unpoisoned();
+  TASK_DRIVERS.unregister(healthy_registration);
+  let state = TASK_DRIVERS.state.lock_unpoisoned();
   assert!(state.entries.is_empty());
   assert!(state.dispatches.is_empty());
 }

@@ -1,41 +1,5 @@
 use super::*;
 
-thread_local! {
-  static CURRENT_THREAD_ONE_SHOT_HOST_DISPATCHES: std::cell::Cell<usize> =
-    const { std::cell::Cell::new(0) };
-}
-
-static CURRENT_THREAD_INTERLEAVED_RECOVERY_HOST_DISPATCHES: AtomicUsize = AtomicUsize::new(0);
-
-fn accept_only_first_current_thread_host_dispatch(
-  _dispatch: u64,
-) -> CurrentThreadHostDispatchResult {
-  if CURRENT_THREAD_ONE_SHOT_HOST_DISPATCHES.with(|dispatches| {
-    let previous = dispatches.get();
-    dispatches.set(previous + 1);
-    previous == 0
-  }) {
-    CurrentThreadHostDispatchResult::Accepted
-  } else {
-    CurrentThreadHostDispatchResult::Unavailable
-  }
-}
-
-fn reset_current_thread_one_shot_host_dispatches() {
-  CURRENT_THREAD_ONE_SHOT_HOST_DISPATCHES.with(|dispatches| dispatches.set(0));
-}
-
-fn current_thread_one_shot_host_dispatches() -> usize {
-  CURRENT_THREAD_ONE_SHOT_HOST_DISPATCHES.with(std::cell::Cell::get)
-}
-
-fn count_current_thread_interleaved_recovery_host_dispatch(
-  _dispatch: u64,
-) -> CurrentThreadHostDispatchResult {
-  CURRENT_THREAD_INTERLEAVED_RECOVERY_HOST_DISPATCHES.fetch_add(1, Ordering::SeqCst);
-  CurrentThreadHostDispatchResult::Accepted
-}
-
 #[test]
 fn current_thread_cancelled_host_dispatch_recovers_without_a_later_wake() {
   reset_current_thread_recovery_host_dispatches();
@@ -325,11 +289,15 @@ fn current_thread_shutdown_does_not_drop_in_flight_rejected_runnable_inline() {
 fn current_thread_recovery_reservation_blocks_new_host_publication() {
   use std::sync::mpsc;
 
-  CURRENT_THREAD_INTERLEAVED_RECOVERY_HOST_DISPATCHES.store(0, Ordering::SeqCst);
+  static HOST_DISPATCHES: AtomicUsize = AtomicUsize::new(0);
+
   let metrics = Arc::new(RuntimeMetrics::default());
   let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch(
     Arc::clone(&metrics),
-    count_current_thread_interleaved_recovery_host_dispatch,
+    |_dispatch| {
+      HOST_DISPATCHES.fetch_add(1, Ordering::SeqCst);
+      CurrentThreadHostDispatchResult::Accepted
+    },
   ));
   let backend =
     RuntimeBackend::from_executor(RuntimeExecutor::CurrentThread(Arc::clone(&executor)));
@@ -345,10 +313,7 @@ fn current_thread_recovery_reservation_blocks_new_host_publication() {
     registration,
   );
   let failed_dispatch = current_thread_dispatch(&executor);
-  assert_eq!(
-    CURRENT_THREAD_INTERLEAVED_RECOVERY_HOST_DISPATCHES.load(Ordering::SeqCst),
-    1
-  );
+  assert_eq!(HOST_DISPATCHES.load(Ordering::SeqCst), 1);
 
   let (recovery_cleared_tx, recovery_cleared_rx) = mpsc::channel();
   let (release_recovery_tx, release_recovery_rx) = mpsc::channel();
@@ -407,7 +372,7 @@ fn current_thread_recovery_reservation_blocks_new_host_publication() {
     replacement_dispatch
   );
   assert_eq!(
-    CURRENT_THREAD_INTERLEAVED_RECOVERY_HOST_DISPATCHES.load(Ordering::SeqCst),
+    HOST_DISPATCHES.load(Ordering::SeqCst),
     3,
     "the original publication and two host attempts for its one replacement must run"
   );
@@ -415,7 +380,7 @@ fn current_thread_recovery_reservation_blocks_new_host_publication() {
   executor.cancel_host_dispatch_for_test(replacement_dispatch);
 
   assert_eq!(
-    CURRENT_THREAD_INTERLEAVED_RECOVERY_HOST_DISPATCHES.load(Ordering::SeqCst),
+    HOST_DISPATCHES.load(Ordering::SeqCst),
     3,
     "failure of the tagged replacement must cancel work without a second replacement"
   );
@@ -437,10 +402,7 @@ fn current_thread_recovery_reservation_blocks_new_host_publication() {
     async { 2usize },
     later_registration,
   );
-  assert_eq!(
-    CURRENT_THREAD_INTERLEAVED_RECOVERY_HOST_DISPATCHES.load(Ordering::SeqCst),
-    4
-  );
+  assert_eq!(HOST_DISPATCHES.load(Ordering::SeqCst), 4);
   executor.drive_host_turn();
   assert_eq!(futures::executor::block_on(later_task).unwrap(), 2);
 }
@@ -558,11 +520,15 @@ fn current_thread_terminal_dispatch_failure_keeps_blocking_capture_registered_un
 
 #[test]
 fn current_thread_unavailable_recovery_dispatch_cancels_original_work() {
-  reset_current_thread_one_shot_host_dispatches();
+  static HOST_DISPATCHES: AtomicUsize = AtomicUsize::new(0);
+
   let metrics = Arc::new(RuntimeMetrics::default());
   let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch(
     Arc::clone(&metrics),
-    accept_only_first_current_thread_host_dispatch,
+    |_dispatch| match HOST_DISPATCHES.fetch_add(1, Ordering::SeqCst) {
+      0 => CurrentThreadHostDispatchResult::Accepted,
+      _ => CurrentThreadHostDispatchResult::Unavailable,
+    },
   ));
 
   let scheduler = Arc::clone(&executor);
@@ -575,7 +541,7 @@ fn current_thread_unavailable_recovery_dispatch_cancels_original_work() {
   executor.cancel_host_dispatch_for_test(failed_dispatch);
 
   assert_eq!(
-    current_thread_one_shot_host_dispatches(),
+    HOST_DISPATCHES.load(Ordering::SeqCst),
     2,
     "the original and its one bounded replacement must be attempted"
   );

@@ -1,38 +1,5 @@
 use super::*;
 
-static CURRENT_THREAD_ADMISSION_HOST_DISPATCHES: AtomicUsize = AtomicUsize::new(0);
-
-static CURRENT_THREAD_BLOCKING_BUDGET_HOST_DISPATCHES: AtomicUsize = AtomicUsize::new(0);
-static CURRENT_THREAD_BUDGET_HOST_DISPATCHES: AtomicUsize = AtomicUsize::new(0);
-
-static CURRENT_THREAD_STOPPED_HOST_DISPATCHES: AtomicUsize = AtomicUsize::new(0);
-
-fn reject_current_thread_host_dispatch(_dispatch: u64) -> CurrentThreadHostDispatchResult {
-  CurrentThreadHostDispatchResult::Unavailable
-}
-
-fn count_current_thread_budget_host_dispatch(_dispatch: u64) -> CurrentThreadHostDispatchResult {
-  CURRENT_THREAD_BUDGET_HOST_DISPATCHES.fetch_add(1, Ordering::SeqCst);
-  CurrentThreadHostDispatchResult::Accepted
-}
-
-fn count_current_thread_blocking_budget_host_dispatch(
-  _dispatch: u64,
-) -> CurrentThreadHostDispatchResult {
-  CURRENT_THREAD_BLOCKING_BUDGET_HOST_DISPATCHES.fetch_add(1, Ordering::SeqCst);
-  CurrentThreadHostDispatchResult::Accepted
-}
-
-fn count_current_thread_admission_host_dispatch(_dispatch: u64) -> CurrentThreadHostDispatchResult {
-  CURRENT_THREAD_ADMISSION_HOST_DISPATCHES.fetch_add(1, Ordering::SeqCst);
-  CurrentThreadHostDispatchResult::Accepted
-}
-
-fn count_current_thread_stopped_host_dispatch(_dispatch: u64) -> CurrentThreadHostDispatchResult {
-  CURRENT_THREAD_STOPPED_HOST_DISPATCHES.fetch_add(1, Ordering::SeqCst);
-  CurrentThreadHostDispatchResult::Accepted
-}
-
 #[test]
 fn current_thread_executor_drives_spawned_tasks() {
   let metrics = Arc::new(RuntimeMetrics::default());
@@ -280,11 +247,15 @@ fn current_thread_stopped_dispatch_claim_is_rejected_under_scheduler_lock() {
 fn current_thread_stopped_dispatch_publication_is_rejected_under_scheduler_lock() {
   use std::sync::mpsc;
 
-  CURRENT_THREAD_STOPPED_HOST_DISPATCHES.store(0, Ordering::SeqCst);
+  static HOST_DISPATCHES: AtomicUsize = AtomicUsize::new(0);
+
   let metrics = Arc::new(RuntimeMetrics::default());
   let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch(
     Arc::clone(&metrics),
-    count_current_thread_stopped_host_dispatch,
+    |_dispatch| {
+      HOST_DISPATCHES.fetch_add(1, Ordering::SeqCst);
+      CurrentThreadHostDispatchResult::Accepted
+    },
   ));
   let scheduler = executor.scheduler_idle_lock.lock_unpoisoned();
   let (publication_blocked_tx, publication_blocked_rx) = mpsc::channel();
@@ -312,7 +283,7 @@ fn current_thread_stopped_dispatch_publication_is_rejected_under_scheduler_lock(
   executor.wait_until_scheduler_idle();
 
   assert_eq!(
-    CURRENT_THREAD_STOPPED_HOST_DISPATCHES.load(Ordering::SeqCst),
+    HOST_DISPATCHES.load(Ordering::SeqCst),
     0,
     "a publication that reaches the scheduler-idle barrier after stop must not call the host"
   );
@@ -518,7 +489,7 @@ fn current_thread_submission_wakes_older_driver_when_newer_is_blocked_in_poll() 
 
   let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch(
     Arc::new(RuntimeMetrics::default()),
-    reject_current_thread_host_dispatch,
+    |_dispatch| CurrentThreadHostDispatchResult::Unavailable,
   ));
   let (value_tx, value_rx) = oneshot::channel();
   let (older_done_tx, older_done_rx) = mpsc::channel();
@@ -740,11 +711,15 @@ fn current_thread_new_host_joins_an_existing_recovery_dispatch() {
 fn current_thread_host_admission_serializes_dispatch_publication() {
   use std::sync::mpsc;
 
-  CURRENT_THREAD_ADMISSION_HOST_DISPATCHES.store(0, Ordering::SeqCst);
+  static HOST_DISPATCHES: AtomicUsize = AtomicUsize::new(0);
+
   let metrics = Arc::new(RuntimeMetrics::default());
   let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch(
     Arc::clone(&metrics),
-    count_current_thread_admission_host_dispatch,
+    |_dispatch| {
+      HOST_DISPATCHES.fetch_add(1, Ordering::SeqCst);
+      CurrentThreadHostDispatchResult::Accepted
+    },
   ));
   let first_scheduler = Arc::clone(&executor);
   let (first_runnable, first_task) =
@@ -752,10 +727,7 @@ fn current_thread_host_admission_serializes_dispatch_publication() {
   first_task.detach();
   executor.schedule(first_runnable);
   let dispatch = current_thread_dispatch(&executor);
-  assert_eq!(
-    CURRENT_THREAD_ADMISSION_HOST_DISPATCHES.load(Ordering::SeqCst),
-    1
-  );
+  assert_eq!(HOST_DISPATCHES.load(Ordering::SeqCst), 1);
 
   let (claimed_tx, claimed_rx) = mpsc::channel();
   let (release_tx, release_rx) = mpsc::channel();
@@ -802,7 +774,7 @@ fn current_thread_host_admission_serializes_dispatch_publication() {
     "dispatch publication must wait until host admission publishes its draining role"
   );
   assert_eq!(
-    CURRENT_THREAD_ADMISSION_HOST_DISPATCHES.load(Ordering::SeqCst),
+    HOST_DISPATCHES.load(Ordering::SeqCst),
     1,
     "the admission gap must not publish a duplicate host dispatch"
   );
@@ -820,6 +792,8 @@ fn current_thread_host_admission_serializes_dispatch_publication() {
 
 #[test]
 fn current_thread_host_turn_yields_after_runnable_budget() {
+  static HOST_DISPATCHES: AtomicUsize = AtomicUsize::new(0);
+
   struct SelfWakingFuture {
     remaining: usize,
   }
@@ -837,11 +811,13 @@ fn current_thread_host_turn_yields_after_runnable_budget() {
     }
   }
 
-  CURRENT_THREAD_BUDGET_HOST_DISPATCHES.store(0, Ordering::SeqCst);
   let metrics = Arc::new(RuntimeMetrics::default());
   let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch(
     Arc::clone(&metrics),
-    count_current_thread_budget_host_dispatch,
+    |_dispatch| {
+      HOST_DISPATCHES.fetch_add(1, Ordering::SeqCst);
+      CurrentThreadHostDispatchResult::Accepted
+    },
   ));
   let scheduler = Arc::clone(&executor);
   let (runnable, task) = async_task::spawn(
@@ -859,7 +835,7 @@ fn current_thread_host_turn_yields_after_runnable_budget() {
     CurrentThreadExecutor::HOST_TURN_RUNNABLE_BUDGET as u64
   );
   assert_eq!(
-    CURRENT_THREAD_BUDGET_HOST_DISPATCHES.load(Ordering::SeqCst),
+    HOST_DISPATCHES.load(Ordering::SeqCst),
     2,
     "remaining hot work must continue through a fresh host turn"
   );
@@ -872,13 +848,17 @@ fn current_thread_host_turn_yields_after_runnable_budget() {
 #[cfg(napi_runtime_os_threads)]
 #[test]
 fn current_thread_host_turn_yields_after_inline_blocking_releases_queued_fifo() {
+  static HOST_DISPATCHES: AtomicUsize = AtomicUsize::new(0);
+
   const QUEUED_BLOCKING_JOBS: usize = CurrentThreadExecutor::HOST_TURN_RUNNABLE_BUDGET + 1;
 
-  CURRENT_THREAD_BLOCKING_BUDGET_HOST_DISPATCHES.store(0, Ordering::SeqCst);
   let metrics = Arc::new(RuntimeMetrics::default());
   let executor = Arc::new(CurrentThreadExecutor::with_task_dispatch(
     Arc::clone(&metrics),
-    count_current_thread_blocking_budget_host_dispatch,
+    |_dispatch| {
+      HOST_DISPATCHES.fetch_add(1, Ordering::SeqCst);
+      CurrentThreadHostDispatchResult::Accepted
+    },
   ));
   let work = GenerationWork::new();
   let observed = Arc::new(Mutex::new(Vec::new()));
@@ -940,7 +920,7 @@ fn current_thread_host_turn_yields_after_inline_blocking_releases_queued_fifo() 
   );
   assert_eq!(first_turn, (0..first_turn.len()).collect::<Vec<_>>());
   assert_eq!(
-    CURRENT_THREAD_BLOCKING_BUDGET_HOST_DISPATCHES.load(Ordering::SeqCst),
+    HOST_DISPATCHES.load(Ordering::SeqCst),
     2,
     "remaining blocking work must continue through a fresh host turn"
   );
