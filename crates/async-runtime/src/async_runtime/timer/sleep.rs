@@ -135,13 +135,11 @@ impl Future for Sleep {
           return Poll::Ready(());
         }
         if host.pending.is_none() {
-          // FIRST poll: the registry entry appears at the same moment the
-          // host timer is armed below -- and only then. An unpolled Sleep has
-          // no host callback behind it, so counting it at creation would
+          // FIRST poll: the registry entry appears at the same moment the host
+          // timer is armed below, not at creation. An unpolled Sleep has no
+          // host callback behind it and can wake nobody, so counting it would
           // wrongly veto the threaded deadline verdict (`has_live_wait`) and
-          // mislabel the threadless certain diagnostic as timer-backed. The
-          // certain panic itself no longer consults pending timers for its
-          // verdict.
+          // mislabel the threadless certain diagnostic as timer-backed.
           host.drivers.register_pending(host.id, &host.repoll);
           host.pending = Some(HostTimerPendingGuard {
             registry: Arc::clone(&host.registry),
@@ -274,12 +272,8 @@ pub(in crate::async_runtime) fn make_sleep(
          `napi_async_runtime::register_timer_driver` (the napi adapter registers \
          a setTimeout-based driver per importing env through `registerTimerHost` at import)."
       );
-      // The registry entry is created at FIRST POLL (when `driver.register`
-      // arms the host timer), not here: an unpolled Sleep cannot wake anyone
-      // -- nothing was handed to the host loop -- so counting it at creation
-      // would wrongly veto the threaded deadline verdict and mislabel the
-      // threadless certain diagnostic as timer-backed. First-poll accounting
-      // has no false-panic side.
+      // The registry entry is created at FIRST POLL, together with the host
+      // timer; `Sleep::poll` explains why.
       Sleep {
         deadline,
         inner: SleepInner::Host(HostSleep {

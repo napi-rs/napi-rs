@@ -24,9 +24,8 @@ pub(in crate::async_runtime) struct TimerHeapInner {
   /// one later unbounded cleanup pass.
   pub(in crate::async_runtime) queue: TimerDeadlineQueue,
   pub(in crate::async_runtime) entries: FxHashMap<TimerId, HeapTimerEntry>,
-  /// The parker of the dedicated timekeeper while it is waiting on a timer.
-  /// `register_timer` unparks it when the earliest deadline moves up, so the
-  /// timekeeper re-arms (task requirement: re-arm-to-earlier re-wakes).
+  /// The timekeeper's parker while a timer is pending, for tests to inspect.
+  /// Wakes go through `TimerHeap::parker`.
   pub(in crate::async_runtime) timekeeper_parker: Option<Arc<DriverParker>>,
   /// Set by `shutdown_timers`: every pending entry has been drain-fired and
   /// later registrations must fire immediately (a `Sleep` polled after

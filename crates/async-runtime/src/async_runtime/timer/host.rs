@@ -70,9 +70,9 @@ impl HostTimerRepoll {
 /// Pending HOST-driver timers armed on one CurrentThread executor, keyed by
 /// timer id with the armed deadline as the value. Maintained by the [`Sleep`]
 /// futures themselves (insert at FIRST POLL, exactly when `driver.register`
-/// arms the host timer -- an unpolled Sleep holds no wake-token; remove on
-/// completion/drop via [`HostTimerPendingGuard`]) and read by the CT deadlock
-/// detection -- see the interaction notes at the top of this section.
+/// arms the host timer; remove on completion/drop via
+/// [`HostTimerPendingGuard`]) and read by the CT deadlock detection -- see the
+/// interactions in the module docs of `timer`.
 #[derive(Default)]
 pub(in crate::async_runtime) struct HostTimerRegistry {
   state: Mutex<HostTimerRegistryState>,
