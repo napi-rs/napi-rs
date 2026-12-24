@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict'
-import { EventEmitter, once } from 'node:events'
 import { readFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
@@ -8,6 +7,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { Worker } from 'node:worker_threads'
 
 import wabtFactory from 'wabt'
+
+import { createEventLog } from './fixtures/helpers.mjs'
 
 // CI points this at the installed tarball so tests exercise the published file
 // list and bundles with real peers, outside the monorepo's resolutions.
@@ -76,18 +77,7 @@ for (const format of ['cjs', 'esm', 'node-esm']) {
             maximum: 4,
             shared: workerMode,
           })
-          const events = []
-          const emitter = new EventEmitter()
-          const record = (...event) => {
-            events.push(event)
-            emitter.emit(String(event[0]), event)
-          }
-          const waitFor = (kind) => {
-            const event = events.find(([type]) => type === kind)
-            return event
-              ? Promise.resolve(event)
-              : once(emitter, String(kind)).then(([value]) => value)
-          }
+          const { events, record, waitFor } = createEventLog()
           const workers = []
           const exits = []
           let napiModule
@@ -226,14 +216,7 @@ for (const format of ['cjs', 'esm', 'node-esm']) {
         for (const async of [false, true]) {
           const context = createTestContext(runtime, t)
           const memory = new WebAssembly.Memory({ initial: 1, maximum: 4 })
-          const events = []
-          const emitter = new EventEmitter()
-          const waitFor = (kind) => {
-            const event = events.find(([type]) => type === kind)
-            return event
-              ? Promise.resolve(event)
-              : once(emitter, String(kind)).then(([value]) => value)
-          }
+          const { record, waitFor } = createEventLog()
           const options = {
             context,
             asyncWorkPoolSize: -1,
@@ -242,10 +225,7 @@ for (const format of ['cjs', 'esm', 'node-esm']) {
               imports.env.memory = memory
               imports.test = {
                 workerMode: () => 0,
-                event: (...event) => {
-                  events.push(event)
-                  emitter.emit(String(event[0]), event)
-                },
+                event: record,
               }
             },
           }
