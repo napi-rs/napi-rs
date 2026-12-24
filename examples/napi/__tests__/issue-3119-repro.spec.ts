@@ -1,15 +1,11 @@
 import test from 'ava'
 
 import { CounterRepro, shutdownRuntime } from '../index.cjs'
+import { noTokioAsync } from './test-env.js'
 
 test.after(() => {
   shutdownRuntime()
 })
-
-// wasm32-unknown-emscripten: a built-in Tokio `async fn` rejects without the
-// hosted event loop.
-const noTokioAsync =
-  Boolean(process.env.EMSCRIPTEN_TEST) && !process.env.EMSCRIPTEN_HOSTED_TOKIO
 
 // Exact reproduction of issue #3119
 // This test should fail/crash with the current implementation

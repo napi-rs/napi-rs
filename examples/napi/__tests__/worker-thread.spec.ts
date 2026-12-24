@@ -6,6 +6,7 @@ import { setTimeout } from 'node:timers/promises'
 import test from 'ava'
 
 import { Animal, Kind, DEFAULT_COST, shutdownRuntime } from '../index.cjs'
+import { isEmscripten, noTokioAsync } from './test-env.js'
 
 const __dirname = join(fileURLToPath(import.meta.url), '..')
 
@@ -31,10 +32,6 @@ const concurrency =
 // Node-API addon (the oxc-node loader) torn down with each worker hits a Node.js
 // use-after-free in the N-API finalizer immediate (`Unref()` deletes the env,
 // then `DrainFinalizerQueue()` reads it), which segfaults on musl.
-// wasm32-unknown-emscripten has no threads, and a built-in Tokio `async fn`
-// rejects there without the hosted event loop.
-const isEmscripten = Boolean(process.env.EMSCRIPTEN_TEST)
-const noTokioAsync = isEmscripten && !process.env.EMSCRIPTEN_HOSTED_TOKIO
 
 test.after(() => {
   if (process.platform !== 'win32') {

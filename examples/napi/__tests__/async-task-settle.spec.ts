@@ -32,15 +32,11 @@ import {
   loadedAddon,
   runInWorker,
 } from './multi-env-helpers.js'
+import { noTokioAsync } from './test-env.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
-
-// wasm32-unknown-emscripten: a built-in Tokio `async fn` rejects without the
-// hosted event loop.
-const noTokioAsync =
-  Boolean(process.env.EMSCRIPTEN_TEST) && !process.env.EMSCRIPTEN_HOSTED_TOKIO
 
 // A promise that never settles must fail the test, not hang it until the ava timeout.
 function settledWithin<T>(promise: Promise<T>, ms = 5000) {

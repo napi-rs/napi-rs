@@ -12,10 +12,8 @@ import {
   SymbolNamedClass,
   SymbolNamedFields,
 } from '../index.cjs'
+import { isEmscripten } from './test-env.js'
 
-// wasm32-unknown-emscripten: an eval worker require()s index.cjs, which cannot
-// load the ESM-only Emscripten loader.
-const isEmscripten = Boolean(process.env.EMSCRIPTEN_TEST)
 const valueKey = Symbol.for('_value')
 const field = Symbol.for('napi.test.field')
 const method = Symbol.for('_method')
@@ -117,6 +115,8 @@ test('symbols are absent from string lookup and enumeration but remain reflectab
   t.false(descriptor.configurable)
 })
 
+// wasm32-unknown-emscripten: an eval worker require()s index.cjs, which cannot
+// load the ESM-only Emscripten loader.
 test('symbol registrations work in concurrent workers and after worker teardown', async (t) => {
   if (isEmscripten) {
     t.pass()

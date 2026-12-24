@@ -1,13 +1,10 @@
 import ava from 'ava'
 
 import { DelayedCounter, shutdownRuntime } from '../index.cjs'
+import { noTokioAsync } from './test-env.js'
 
-// wasm32-unknown-emscripten: a built-in Tokio `async fn` rejects without the
-// hosted event loop.
 const test =
-  process.platform === 'darwin' &&
-  process.arch === 'arm64' &&
-  !(process.env.EMSCRIPTEN_TEST && !process.env.EMSCRIPTEN_HOSTED_TOKIO)
+  process.platform === 'darwin' && process.arch === 'arm64' && !noTokioAsync
     ? ava
     : ava.skip
 

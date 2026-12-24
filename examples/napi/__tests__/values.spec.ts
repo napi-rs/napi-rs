@@ -393,14 +393,11 @@ import {
 // import other stuff in `#[napi(module_exports)]`
 import nativeAddon from '../index.cjs'
 
+import { isEmscripten, noTokioAsync } from './test-env.js'
 import { test } from './test.framework.js'
 
 const __dirname = join(fileURLToPath(import.meta.url), '..')
 
-// wasm32-unknown-emscripten has no threads, and a built-in Tokio `async fn`
-// rejects there without the hosted event loop.
-const isEmscripten = Boolean(process.env.EMSCRIPTEN_TEST)
-const noTokioAsync = isEmscripten && !process.env.EMSCRIPTEN_HOSTED_TOKIO
 // The Emscripten lanes set WASI_TEST too, but they unwind panics and reach
 // the host file system.
 const isWasi = Boolean(process.env.WASI_TEST) && !isEmscripten

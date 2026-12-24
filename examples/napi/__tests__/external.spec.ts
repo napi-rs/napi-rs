@@ -32,12 +32,8 @@ import {
   tsfnReturnExternal,
 } from '../index.cjs'
 
+import { noTokioAsync } from './test-env.js'
 import { test } from './test.framework.js'
-
-// wasm32-unknown-emscripten: a built-in Tokio `async fn` rejects without the
-// hosted event loop.
-const noTokioAsync =
-  Boolean(process.env.EMSCRIPTEN_TEST) && !process.env.EMSCRIPTEN_HOSTED_TOKIO
 
 const BORROW_CONFLICT_MSG =
   /The same native value cannot be borrowed mutably while another borrow is active/

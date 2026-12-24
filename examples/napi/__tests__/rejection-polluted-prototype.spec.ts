@@ -4,6 +4,8 @@ import { fileURLToPath } from 'node:url'
 
 import test from 'ava'
 
+import { noTokioAsync } from './test-env.js'
+
 const __dirname = dirname(fileURLToPath(import.meta.url))
 
 // With `deferred_trace`, napi-rs puts the message and the code of a rejection on a trace error.
@@ -25,11 +27,6 @@ function run(kind: string) {
   delete report?.target
   return { result, output, report }
 }
-
-// wasm32-unknown-emscripten: a built-in Tokio `async fn` rejects without the
-// hosted event loop.
-const noTokioAsync =
-  Boolean(process.env.EMSCRIPTEN_TEST) && !process.env.EMSCRIPTEN_HOSTED_TOKIO
 
 const OWN_ERROR = {
   settled: 'rejected',

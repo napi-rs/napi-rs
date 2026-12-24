@@ -30,15 +30,11 @@ import {
   validateOptional,
   shutdownRuntime,
 } from '../index.cjs'
+import { noTokioAsync } from './test-env.js'
 
 test.after(() => {
   shutdownRuntime()
 })
-
-// wasm32-unknown-emscripten: a built-in Tokio `async fn` rejects without the
-// hosted event loop.
-const noTokioAsync =
-  Boolean(process.env.EMSCRIPTEN_TEST) && !process.env.EMSCRIPTEN_HOSTED_TOKIO
 
 test('should validate array', (t) => {
   t.is(validateArray([1, 2, 3]), 3)
