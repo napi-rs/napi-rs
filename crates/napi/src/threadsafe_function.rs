@@ -115,26 +115,19 @@ impl Drop for ThreadsafeFunctionHandle {
         let raw = self.get_raw();
         // if ThreadsafeFunction::create failed, the raw will be null and we don't need to release it
         if !raw.is_null() {
-          let release_status = unsafe {
+          // Never asserted on: Node closes the threadsafe function during environment
+          // teardown and reports `napi_closing` to a handle that drops afterwards. This
+          // destructor can be reached from a Node callback or from a thread being torn
+          // down, where a panic would unwind across an FFI boundary and abort the process.
+          //
+          // Native code that can still reach the threadsafe function may then outlive the
+          // environment, which is safe: `ThreadsafeFunctionHandle::new` pinned the image.
+          let _ = unsafe {
             sys::napi_release_threadsafe_function(
               self.get_raw(),
               sys::ThreadsafeFunctionReleaseMode::release,
             )
           };
-          if release_status != sys::Status::napi_ok {
-            // This runs in a destructor, which can be reached from a Node
-            // callback or from a thread being torn down, so panicking here
-            // would unwind across an FFI boundary and abort the process. That
-            // is exactly what a worker exit used to do: Node closes the
-            // threadsafe function during environment teardown and reports
-            // `napi_closing` to whichever handle drops afterwards.
-            //
-            // The release did not happen, so native code that can still reach
-            // this threadsafe function may outlive the environment. The addon
-            // image is already pinned — `ThreadsafeFunctionHandle::new` pins at
-            // construction for every handle, including this one — so nothing
-            // more is needed here; the failure is simply not asserted on.
-          }
         }
       }
     })

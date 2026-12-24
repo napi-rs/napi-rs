@@ -57,7 +57,7 @@ impl<'env> CallContext<'env> {
     }
   }
 
-  pub fn try_get<ArgType: FromNapiValue + TypeName + FromNapiValue>(
+  pub fn try_get<ArgType: FromNapiValue + TypeName>(
     &self,
     index: usize,
   ) -> Result<Either<ArgType, ()>> {
