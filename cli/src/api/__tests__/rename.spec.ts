@@ -1,6 +1,5 @@
 import { existsSync } from 'node:fs'
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import ava, { type TestFn } from 'ava'
@@ -8,26 +7,18 @@ import { load as yamlLoad } from 'js-yaml'
 
 import { renameProject } from '../rename.js'
 
+import { createTempDir } from './_helpers.js'
+
 const test = ava as TestFn<{
   tmpDir: string
 }>
 
-test.beforeEach((t) => {
-  const timestamp = Date.now()
-  const random = Math.random().toString(36).substring(7)
-  t.context = {
-    tmpDir: join(
-      tmpdir(),
-      'napi-rs-test',
-      `rename-project-${timestamp}-${random}`,
-    ),
-  }
+test.beforeEach(async (t) => {
+  t.context = { tmpDir: await createTempDir('rename-project') }
 })
 
 test.afterEach.always(async (t) => {
-  if (existsSync(t.context.tmpDir)) {
-    await rm(t.context.tmpDir, { recursive: true, force: true })
-  }
+  await rm(t.context.tmpDir, { recursive: true, force: true })
 })
 
 async function createFixtureProject(

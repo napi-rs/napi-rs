@@ -15,6 +15,7 @@ import {
 import { getSystemDefaultTarget } from '../../utils/index.js'
 
 import { test } from './_build-context.js'
+import { overrideEnv } from './_helpers.js'
 
 test('validateCrossCompileFlags rejects combining two cross-compilation mechanisms', (t) => {
   t.throws(
@@ -97,18 +98,15 @@ test('validateCrossCompileFlags rejects windows-gnu targets with `--cross-compil
   // The target can also come from `CARGO_BUILD_TARGET`; the check is fully
   // synchronous, so the environment is mutated and restored without any
   // interleaving point another concurrently running test could observe.
-  const originalCargoBuildTarget = process.env.CARGO_BUILD_TARGET
+  const restoreEnv = overrideEnv({
+    CARGO_BUILD_TARGET: 'x86_64-pc-windows-gnu',
+  })
   try {
-    process.env.CARGO_BUILD_TARGET = 'x86_64-pc-windows-gnu'
     t.throws(() => validateCrossCompileFlags({ crossCompile: true }, 'linux'), {
       message: windowsGnuError,
     })
   } finally {
-    if (originalCargoBuildTarget === undefined) {
-      delete process.env.CARGO_BUILD_TARGET
-    } else {
-      process.env.CARGO_BUILD_TARGET = originalCargoBuildTarget
-    }
+    restoreEnv()
   }
 })
 

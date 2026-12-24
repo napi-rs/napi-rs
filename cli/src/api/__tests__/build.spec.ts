@@ -31,6 +31,7 @@ import { getSystemDefaultTarget, parseTriple } from '../../utils/index.js'
 import { createBuildCommand } from '../../index.js'
 
 import { test } from './_build-context.js'
+import { overrideEnv } from './_helpers.js'
 import { buildSyntheticWasiWasm } from './_synthetic-wasm.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
@@ -464,10 +465,10 @@ const isNapiCrossUnsupportedHost =
     const emptyPathDir = join(projectDir, 'empty-path')
     await mkdir(emptyPathDir, { recursive: true })
 
-    const originalPath = process.env.PATH
-    const originalCargoBuildTarget = process.env.CARGO_BUILD_TARGET
-    process.env.PATH = emptyPathDir
-    delete process.env.CARGO_BUILD_TARGET
+    const restoreEnv = overrideEnv({
+      PATH: emptyPathDir,
+      CARGO_BUILD_TARGET: undefined,
+    })
     // The cross-flag validation runs synchronously at the top of
     // `buildProject`, so the promise below is already settled (rejected)
     // when the environment is restored right after — no other concurrently
@@ -476,16 +477,7 @@ const isNapiCrossUnsupportedHost =
     try {
       buildPromise = buildProject({ cwd: projectDir, useNapiCross: true })
     } finally {
-      if (originalPath === undefined) {
-        delete process.env.PATH
-      } else {
-        process.env.PATH = originalPath
-      }
-      if (originalCargoBuildTarget === undefined) {
-        delete process.env.CARGO_BUILD_TARGET
-      } else {
-        process.env.CARGO_BUILD_TARGET = originalCargoBuildTarget
-      }
+      restoreEnv()
     }
 
     const error = await t.throwsAsync(() => buildPromise)
@@ -602,12 +594,7 @@ exit 0
   const originalCargo = process.env.CARGO
   const originalPath = process.env.PATH
   const restoreEnv = () => {
-    if (originalCargo === undefined) {
-      delete process.env.CARGO
-    } else {
-      process.env.CARGO = originalCargo
-    }
-    process.env.PATH = originalPath!
+    overrideEnv({ CARGO: originalCargo, PATH: originalPath })
   }
 
   return {
@@ -649,11 +636,7 @@ exit 0
       }
       process.env.CARGO = cargoPath
       process.env.PATH = `${binDir}:${originalPath}`
-      const savedEnvs: [string, string | undefined][] = []
-      for (const [key, value] of Object.entries(env ?? {})) {
-        savedEnvs.push([key, process.env[key]])
-        process.env[key] = value
-      }
+      const restoreRunEnv = overrideEnv(env ?? {})
       try {
         return await buildProject({
           cwd: projectDir,
@@ -670,15 +653,25 @@ exit 0
           outputDir: 'dist',
         })
       } finally {
-        for (const [key, value] of savedEnvs) {
-          if (value === undefined) {
-            delete process.env[key]
-          } else {
-            process.env[key] = value
-          }
-        }
+        restoreRunEnv()
       }
     },
+  }
+}
+
+/**
+ * Put `@emnapi/core` and `@emnapi/runtime` into the project's node_modules, at
+ * the installed emnapi version so that `setWasiEnv` accepts them.
+ */
+async function installEmnapiStubs(projectDir: string) {
+  const { version } = createRequire(import.meta.url)('emnapi/package.json')
+  for (const name of ['@emnapi/core', '@emnapi/runtime']) {
+    const packageDir = join(projectDir, 'node_modules', name)
+    await mkdir(packageDir, { recursive: true })
+    await writeFile(
+      join(packageDir, 'package.json'),
+      JSON.stringify({ name, version }),
+    )
   }
 }
 
@@ -783,20 +776,17 @@ posixOnly(
       'fake artifact',
     )
 
-    const originalCargoBuildTarget = process.env.CARGO_BUILD_TARGET
+    const restoreEnv = overrideEnv({
+      CARGO_BUILD_TARGET: `${baseTriple}.2.27`,
+    })
     let outputs
     try {
-      process.env.CARGO_BUILD_TARGET = `${baseTriple}.2.27`
       await t.notThrowsAsync(async () => {
         // No `target` option: the target comes from CARGO_BUILD_TARGET.
         outputs = await (await shim.run({ crossCompile: true })).task
       })
     } finally {
-      if (originalCargoBuildTarget === undefined) {
-        delete process.env.CARGO_BUILD_TARGET
-      } else {
-        process.env.CARGO_BUILD_TARGET = originalCargoBuildTarget
-      }
+      restoreEnv()
       shim.restoreEnv()
     }
 
@@ -969,18 +959,7 @@ posixOnly(
       'wasi-stack-artifact',
     )
 
-    // Match the installed emnapi version so `setWasiEnv` passes its
-    // version consistency check against the temp project's node_modules.
-    const cliRequire = createRequire(import.meta.url)
-    const emnapiVersion: string = cliRequire('emnapi/package.json').version
-    for (const pkg of ['@emnapi/core', '@emnapi/runtime']) {
-      const pkgDir = join(projectDir, 'node_modules', pkg)
-      await mkdir(pkgDir, { recursive: true })
-      await writeFile(
-        join(pkgDir, 'package.json'),
-        JSON.stringify({ name: pkg, version: emnapiVersion }),
-      )
-    }
+    await installEmnapiStubs(projectDir)
 
     await writeFile(
       join(projectDir, 'package.json'),
@@ -1002,10 +981,8 @@ posixOnly(
     await mkdir(artifactDir, { recursive: true })
     const artifactPath = join(artifactDir, 'wasi_stack_artifact.wasm')
 
-    const originalStackSize = process.env.NAPI_WASI_STACK_SIZE
+    const restoreEnv = overrideEnv({ NAPI_WASI_STACK_SIZE: undefined })
     try {
-      delete process.env.NAPI_WASI_STACK_SIZE
-
       // 1. Config `napi.wasm.stackSizeBytes` sets `NAPI_WASI_STACK_SIZE`
       await writeFile(
         artifactPath,
@@ -1059,11 +1036,7 @@ posixOnly(
       t.is(buildCalls.length, 3)
       t.regex(buildCalls[2].env, /^NAPI_WASI_STACK_SIZE=16777216$/m)
     } finally {
-      if (originalStackSize === undefined) {
-        delete process.env.NAPI_WASI_STACK_SIZE
-      } else {
-        process.env.NAPI_WASI_STACK_SIZE = originalStackSize
-      }
+      restoreEnv()
       shim.restoreEnv()
     }
   },
@@ -1085,16 +1058,7 @@ posixOnly(
       'wasi-debug-verify',
     )
 
-    const cliRequire = createRequire(import.meta.url)
-    const emnapiVersion: string = cliRequire('emnapi/package.json').version
-    for (const pkg of ['@emnapi/core', '@emnapi/runtime']) {
-      const pkgDir = join(projectDir, 'node_modules', pkg)
-      await mkdir(pkgDir, { recursive: true })
-      await writeFile(
-        join(pkgDir, 'package.json'),
-        JSON.stringify({ name: pkg, version: emnapiVersion }),
-      )
-    }
+    await installEmnapiStubs(projectDir)
 
     await writeFile(
       join(projectDir, 'package.json'),
@@ -1112,11 +1076,8 @@ posixOnly(
     const artifactDir = join(targetDir, target, 'release')
     await mkdir(artifactDir, { recursive: true })
     const srcWasmPath = join(artifactDir, 'wasi_debug_verify.wasm')
-    const originalStackSize = process.env.NAPI_WASI_STACK_SIZE
-
+    const restoreEnv = overrideEnv({ NAPI_WASI_STACK_SIZE: undefined })
     try {
-      delete process.env.NAPI_WASI_STACK_SIZE
-
       // A valid reactor emits both .wasm and .debug.wasm and passes verification
       await writeFile(
         srcWasmPath,
@@ -1175,11 +1136,7 @@ posixOnly(
         /exports _start/,
       )
     } finally {
-      if (originalStackSize === undefined) {
-        delete process.env.NAPI_WASI_STACK_SIZE
-      } else {
-        process.env.NAPI_WASI_STACK_SIZE = originalStackSize
-      }
+      restoreEnv()
       shim.restoreEnv()
     }
   },
@@ -1223,16 +1180,7 @@ napi-derive = { path = "napi-derive-stub" }
 `,
     )
 
-    const cliRequire = createRequire(import.meta.url)
-    const emnapiVersion: string = cliRequire('emnapi/package.json').version
-    for (const pkg of ['@emnapi/core', '@emnapi/runtime']) {
-      const pkgDir = join(projectDir, 'node_modules', pkg)
-      await mkdir(pkgDir, { recursive: true })
-      await writeFile(
-        join(pkgDir, 'package.json'),
-        JSON.stringify({ name: pkg, version: emnapiVersion }),
-      )
-    }
+    await installEmnapiStubs(projectDir)
 
     await writeFile(
       join(projectDir, 'package.json'),
@@ -1299,13 +1247,12 @@ napi-derive = { path = "napi-derive-stub" }
       ],
     ])
 
-    const originalTypeDefFolder = process.env.NAPI_TYPE_DEF_TMP_FOLDER
-    const originalEnvSentinel = process.env.NAPI_BINARY_ONLY_ENV_SENTINEL
-    const originalStackSize = process.env.NAPI_WASI_STACK_SIZE
-
+    const restoreEnv = overrideEnv({
+      NAPI_WASI_STACK_SIZE: undefined,
+      NAPI_TYPE_DEF_TMP_FOLDER: undefined,
+      NAPI_BINARY_ONLY_ENV_SENTINEL: undefined,
+    })
     try {
-      delete process.env.NAPI_WASI_STACK_SIZE
-
       // 0. Baseline non-binaryOnly build proves `enableTypeDef` is active for
       //    this fixture and passes `NAPI_TYPE_DEF_TMP_FOLDER` to Cargo.
       await (
@@ -1436,21 +1383,7 @@ napi-derive = { path = "napi-derive-stub" }
       )
       t.notRegex(afterFallbackCalls[3].env, /^NAPI_TYPE_DEF_TMP_FOLDER=/m)
     } finally {
-      if (originalStackSize === undefined) {
-        delete process.env.NAPI_WASI_STACK_SIZE
-      } else {
-        process.env.NAPI_WASI_STACK_SIZE = originalStackSize
-      }
-      if (originalTypeDefFolder === undefined) {
-        delete process.env.NAPI_TYPE_DEF_TMP_FOLDER
-      } else {
-        process.env.NAPI_TYPE_DEF_TMP_FOLDER = originalTypeDefFolder
-      }
-      if (originalEnvSentinel === undefined) {
-        delete process.env.NAPI_BINARY_ONLY_ENV_SENTINEL
-      } else {
-        process.env.NAPI_BINARY_ONLY_ENV_SENTINEL = originalEnvSentinel
-      }
+      restoreEnv()
       shim.restoreEnv()
     }
   },
@@ -1519,16 +1452,7 @@ exit 0
     )
     await writeFile(cargoPath, patchedCargoScript)
 
-    const cliRequire = createRequire(import.meta.url)
-    const emnapiVersion: string = cliRequire('emnapi/package.json').version
-    for (const pkg of ['@emnapi/core', '@emnapi/runtime']) {
-      const pkgDir = join(projectDir, 'node_modules', pkg)
-      await mkdir(pkgDir, { recursive: true })
-      await writeFile(
-        join(pkgDir, 'package.json'),
-        JSON.stringify({ name: pkg, version: emnapiVersion }),
-      )
-    }
+    await installEmnapiStubs(projectDir)
 
     await writeFile(
       join(projectDir, 'package.json'),

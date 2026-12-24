@@ -1,7 +1,6 @@
 import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { readFile, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
@@ -11,27 +10,18 @@ import { load as yamlLoad } from 'js-yaml'
 
 import { GENERATED_WASI_BINDING, newProject } from '../new.js'
 
+import { createTempDir } from './_helpers.js'
+
 const test = ava as TestFn<{
   tmpDir: string
 }>
 
 test.beforeEach(async (t) => {
-  // Create a unique temp directory for tests
-  const timestamp = Date.now()
-  const random = Math.random().toString(36).substring(7)
-  const tmpDir = join(
-    tmpdir(),
-    'napi-rs-test',
-    `new-project-${timestamp}-${random}`,
-  )
-  t.context = { tmpDir }
+  t.context = { tmpDir: await createTempDir('new-project') }
 })
 
 test.afterEach.always(async (t) => {
-  // Clean up any created directories
-  if (existsSync(t.context.tmpDir)) {
-    await rm(t.context.tmpDir, { recursive: true, force: true })
-  }
+  await rm(t.context.tmpDir, { recursive: true, force: true })
 })
 
 test('create a new project with default options', async (t) => {
