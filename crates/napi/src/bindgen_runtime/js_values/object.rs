@@ -142,7 +142,7 @@ impl Object<'_> {
     unsafe { self.set_inner(field.as_ref(), V::to_napi_value(self.0.env, val)?) }
   }
 
-  unsafe fn set_inner(&mut self, field: &str, napi_val: sys::napi_value) -> Result<()> {
+  pub(super) unsafe fn set_inner(&mut self, field: &str, napi_val: sys::napi_value) -> Result<()> {
     let mut property_key = std::ptr::null_mut();
     check_status!(
       unsafe {
