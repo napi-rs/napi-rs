@@ -198,6 +198,19 @@ fn join_within(what: &str, handle: std::thread::JoinHandle<()>, timeout: Duratio
   handle.join().unwrap();
 }
 
+/// Calls `method` on a thread of its own. The result arrives on the receiver, so
+/// the test can bound its wait or show that the call has to wait.
+#[cfg(napi_runtime_os_threads)]
+fn call_on_thread<T: Send + 'static>(
+  controller: &Arc<RuntimeController>,
+  method: fn(&RuntimeController) -> T,
+) -> (std::sync::mpsc::Receiver<T>, std::thread::JoinHandle<()>) {
+  let (result_tx, result_rx) = std::sync::mpsc::channel();
+  let controller = Arc::clone(controller);
+  let caller = std::thread::spawn(move || result_tx.send(method(&controller)).unwrap());
+  (result_rx, caller)
+}
+
 /// Runs a test body on a thread of its own, so that a lost wake fails the test
 /// after `limit` and does not hang the suite. A panic in `body` goes through.
 #[cfg(napi_runtime_os_threads)]

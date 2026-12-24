@@ -60,11 +60,7 @@ fn current_thread_shutdown_waits_for_continuation_dispatch_publication() {
     .recv_timeout(Duration::from_secs(2))
     .expect("the bounded host turn must begin publishing its continuation");
 
-  let (shutdown_tx, shutdown_rx) = mpsc::channel();
-  let shutdown_controller = Arc::clone(&controller);
-  let shutdown = std::thread::spawn(move || {
-    shutdown_tx.send(shutdown_controller.shutdown()).unwrap();
-  });
+  let (shutdown_rx, shutdown) = call_on_thread(&controller, RuntimeController::shutdown);
   wait_until("CurrentThread shutdown to leave Running", || {
     let state = controller.state.lock_unpoisoned();
     !matches!(
@@ -148,11 +144,7 @@ fn current_thread_shutdown_waits_for_initial_dispatch_publication() {
     .recv_timeout(Duration::from_secs(2))
     .expect("the initial host dispatch publication must reach the injected pause");
 
-  let (shutdown_tx, shutdown_rx) = mpsc::channel();
-  let shutdown_controller = Arc::clone(&controller);
-  let shutdown = std::thread::spawn(move || {
-    shutdown_tx.send(shutdown_controller.shutdown()).unwrap();
-  });
+  let (shutdown_rx, shutdown) = call_on_thread(&controller, RuntimeController::shutdown);
   wait_until("CurrentThread shutdown to leave Running", || {
     let state = controller.state.lock_unpoisoned();
     !matches!(

@@ -797,14 +797,8 @@ fn begin_shutdown_within(
   what: &str,
   timeout: Duration,
 ) -> Result<bool, RuntimeConfigError> {
-  use std::sync::mpsc;
-
-  let (tx, rx) = mpsc::channel();
-  let begin_controller = Arc::clone(controller);
-  let beginner = std::thread::spawn(move || {
-    tx.send(begin_controller.begin_shutdown()).unwrap();
-  });
-  let answer = rx
+  let (answer_rx, beginner) = call_on_thread(controller, RuntimeController::begin_shutdown);
+  let answer = answer_rx
     .recv_timeout(timeout)
     .unwrap_or_else(|_| panic!("phase 1 must not wait: {what}"));
   join_within(what, beginner, Duration::from_secs(2));
@@ -821,8 +815,6 @@ fn begin_shutdown_does_not_wait_for_rejected_destruction_on_a_stopped_runtime() 
   // by returning, so waiting here is the deadlock the split API exists to
   // avoid. The wait belongs to phase 2, and the window must report itself
   // as pending work so the host keeps turning its loop.
-  use std::sync::mpsc;
-
   let controller = Arc::new(current_thread_controller("two-phase-zero-backend-stopped"));
   drop(controller.backend());
   controller
@@ -868,11 +860,7 @@ fn begin_shutdown_does_not_wait_for_rejected_destruction_on_a_stopped_runtime() 
     "the second phase 1 must repeat the same verdict"
   );
 
-  let (finish_tx, finish_rx) = mpsc::channel();
-  let finish_controller = Arc::clone(&controller);
-  let finisher = std::thread::spawn(move || {
-    finish_tx.send(finish_controller.finish_shutdown()).unwrap();
-  });
+  let (finish_rx, finisher) = call_on_thread(&controller, RuntimeController::finish_shutdown);
   assert!(
     finish_rx.recv_timeout(Duration::from_millis(200)).is_err(),
     "phase 2 owns the wait phase 1 refused"
@@ -897,8 +885,6 @@ fn begin_shutdown_does_not_wait_for_rejected_destruction_on_an_initial_runtime()
   // submission still running, and phase 1 must publish and return there
   // too. The target it parks is `StoppedBeforeFirstUse`, and phase 2 is
   // what publishes it.
-  use std::sync::mpsc;
-
   let controller = Arc::new(current_thread_controller("two-phase-zero-backend-initial"));
   let (submitter, release_drop_tx) = park_a_rejected_destructor(&controller, true);
 
@@ -930,11 +916,7 @@ fn begin_shutdown_does_not_wait_for_rejected_destruction_on_an_initial_runtime()
     "the announced stop must keep first-generation admission closed"
   );
 
-  let (finish_tx, finish_rx) = mpsc::channel();
-  let finish_controller = Arc::clone(&controller);
-  let finisher = std::thread::spawn(move || {
-    finish_tx.send(finish_controller.finish_shutdown()).unwrap();
-  });
+  let (finish_rx, finisher) = call_on_thread(&controller, RuntimeController::finish_shutdown);
   assert!(
     finish_rx.recv_timeout(Duration::from_millis(200)).is_err(),
     "phase 2 owns the wait phase 1 refused"
@@ -968,8 +950,6 @@ fn start_waits_out_a_zero_backend_phase_one() {
   // restart admitted before phase 2 would publish a fresh backend on top of
   // it. The existing coverage only drives the single-call `shutdown`; this
   // pins the invariant on the split API.
-  use std::sync::mpsc;
-
   let controller = Arc::new(current_thread_controller("two-phase-zero-backend-start"));
   let old_generation = controller.backend().generation();
   controller
@@ -986,21 +966,13 @@ fn start_waits_out_a_zero_backend_phase_one() {
     .expect("phase 1 on a stopped runtime must be accepted")
   );
 
-  let (start_tx, start_rx) = mpsc::channel();
-  let start_controller = Arc::clone(&controller);
-  let starter = std::thread::spawn(move || {
-    start_tx.send(start_controller.start()).unwrap();
-  });
+  let (start_rx, starter) = call_on_thread(&controller, RuntimeController::start);
   assert!(
     start_rx.recv_timeout(Duration::from_millis(200)).is_err(),
     "a restart must wait for the announced zero-backend stop to be published"
   );
 
-  let (finish_tx, finish_rx) = mpsc::channel();
-  let finish_controller = Arc::clone(&controller);
-  let finisher = std::thread::spawn(move || {
-    finish_tx.send(finish_controller.finish_shutdown()).unwrap();
-  });
+  let (finish_rx, finisher) = call_on_thread(&controller, RuntimeController::finish_shutdown);
   assert!(
     finish_rx.recv_timeout(Duration::from_millis(200)).is_err(),
     "phase 2 must still be waiting on the destructor"
@@ -1041,8 +1013,6 @@ fn zero_backend_phase_one_settles_through_the_poll_before_finish() {
   // the `finish` entered after that must not block -- a loader that polled
   // to zero and then found phase 2 parked would wedge the disposal on the
   // JavaScript thread, which is the whole failure the split API avoids.
-  use std::sync::mpsc;
-
   let controller = Arc::new(current_thread_controller("two-phase-zero-backend-poll"));
   drop(controller.backend());
   controller
@@ -1078,11 +1048,7 @@ fn zero_backend_phase_one_settles_through_the_poll_before_finish() {
     std::thread::sleep(Duration::from_millis(1));
   }
 
-  let (finish_tx, finish_rx) = mpsc::channel();
-  let finish_controller = Arc::clone(&controller);
-  let finisher = std::thread::spawn(move || {
-    finish_tx.send(finish_controller.finish_shutdown()).unwrap();
-  });
+  let (finish_rx, finisher) = call_on_thread(&controller, RuntimeController::finish_shutdown);
   finish_rx
     .recv_timeout(Duration::from_millis(200))
     .expect("phase 2 entered after the poll cleared must not block")
@@ -1108,8 +1074,6 @@ fn assert_poll_reports_pending_while_held(
   what: &str,
   hold: impl FnOnce(&RuntimeController, &RuntimeBackend),
 ) {
-  use std::sync::mpsc;
-
   let controller = Arc::new(controller);
   let backend = controller.backend();
   assert!(
@@ -1124,13 +1088,7 @@ fn assert_poll_reports_pending_while_held(
   );
 
   hold(&controller, &backend);
-  let (pending_tx, pending_rx) = mpsc::channel();
-  let poll_controller = Arc::clone(&controller);
-  let poller = std::thread::spawn(move || {
-    pending_tx
-      .send(poll_controller.runtime_work_pending())
-      .unwrap();
-  });
+  let (pending_rx, poller) = call_on_thread(&controller, RuntimeController::runtime_work_pending);
   let pending = pending_rx
     .recv_timeout(Duration::from_secs(5))
     .unwrap_or_else(|_| panic!("the work-pending poll must not wait for {what}"));

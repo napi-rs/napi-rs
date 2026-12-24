@@ -438,13 +438,7 @@ fn current_thread_blocking_admission_rechecks_stop_under_lock() {
     .recv_timeout(Duration::from_secs(2))
     .expect("the blocking submitter must pause while holding the admission lock");
 
-  let (shutdown_result_tx, shutdown_result_rx) = mpsc::channel();
-  let shutdown_controller = Arc::clone(&controller);
-  let shutdown = std::thread::spawn(move || {
-    shutdown_result_tx
-      .send(shutdown_controller.shutdown())
-      .unwrap();
-  });
+  let (shutdown_result_rx, shutdown) = call_on_thread(&controller, RuntimeController::shutdown);
   wait_until("CurrentThread shutdown to publish generation stop", || {
     executor.stop.is_stopping()
   });
@@ -869,11 +863,7 @@ fn current_thread_shutdown_cancels_waiting_blocking_work() {
     backend.work.state.lock_unpoisoned().active == 2
   });
 
-  let (shutdown_tx, shutdown_rx) = mpsc::channel();
-  let shutdown_controller = Arc::clone(&controller);
-  let shutdown = std::thread::spawn(move || {
-    shutdown_tx.send(shutdown_controller.shutdown()).unwrap();
-  });
+  let (shutdown_rx, shutdown) = call_on_thread(&controller, RuntimeController::shutdown);
   waiting_dropped_rx
     .recv_timeout(Duration::from_secs(1))
     .expect("shutdown must destroy blocking work waiting for the CurrentThread lane");

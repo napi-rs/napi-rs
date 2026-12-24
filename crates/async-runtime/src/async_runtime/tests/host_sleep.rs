@@ -1036,11 +1036,7 @@ fn current_thread_shutdown_drain_fires_active_host_timer_block_on() {
   });
   polled_rx.recv_timeout(Duration::from_secs(2)).unwrap();
 
-  let (shutdown_tx, shutdown_rx) = mpsc::channel();
-  let shutdown_controller = Arc::clone(&controller);
-  let shutdown = std::thread::spawn(move || {
-    shutdown_tx.send(shutdown_controller.shutdown()).unwrap();
-  });
+  let (shutdown_rx, shutdown) = call_on_thread(&controller, RuntimeController::shutdown);
   shutdown_rx
     .recv_timeout(Duration::from_secs(2))
     .expect("shutdown must drain-fire host timers and wake CurrentThread block_on")

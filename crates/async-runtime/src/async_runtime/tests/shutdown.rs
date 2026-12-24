@@ -253,11 +253,7 @@ fn accepted_current_thread_submission_destruction_blocks_shutdown_and_restart() 
     .recv_timeout(Duration::from_secs(2))
     .expect("the submitting thread must register generation work before shutdown");
 
-  let (shutdown_tx, shutdown_rx) = mpsc::channel();
-  let shutdown_controller = Arc::clone(&controller);
-  let shutdown = std::thread::spawn(move || {
-    shutdown_tx.send(shutdown_controller.shutdown()).unwrap();
-  });
+  let (shutdown_rx, shutdown) = call_on_thread(&controller, RuntimeController::shutdown);
   wait_until("CurrentThread shutdown to close the runnable queue", || {
     executor.queue.lock_unpoisoned().closed
   });
@@ -272,11 +268,7 @@ fn accepted_current_thread_submission_destruction_blocks_shutdown_and_restart() 
     "accepted generation work must remain registered through user future destruction"
   );
 
-  let (start_tx, start_rx) = mpsc::channel();
-  let start_controller = Arc::clone(&controller);
-  let starter = std::thread::spawn(move || {
-    start_tx.send(start_controller.start()).unwrap();
-  });
+  let (start_rx, starter) = call_on_thread(&controller, RuntimeController::start);
   let early_shutdown = shutdown_rx.recv_timeout(Duration::from_millis(200)).ok();
   let early_start = start_rx.recv_timeout(Duration::from_millis(200)).ok();
   let shutdown_overlapped = early_shutdown.is_some();
@@ -376,11 +368,7 @@ fn accepted_multi_thread_blocking_destruction_blocks_shutdown_and_restart() {
     .recv_timeout(Duration::from_secs(2))
     .expect("the submitting thread must register generation work before shutdown");
 
-  let (shutdown_tx, shutdown_rx) = mpsc::channel();
-  let shutdown_controller = Arc::clone(&controller);
-  let shutdown = std::thread::spawn(move || {
-    shutdown_tx.send(shutdown_controller.shutdown()).unwrap();
-  });
+  let (shutdown_rx, shutdown) = call_on_thread(&controller, RuntimeController::shutdown);
   wait_until("MultiThread shutdown to close the blocking queue", || {
     executor
       .upgrade()
@@ -400,11 +388,7 @@ fn accepted_multi_thread_blocking_destruction_blocks_shutdown_and_restart() {
     "accepted generation work must remain registered through blocking closure destruction"
   );
 
-  let (start_tx, start_rx) = mpsc::channel();
-  let start_controller = Arc::clone(&controller);
-  let starter = std::thread::spawn(move || {
-    start_tx.send(start_controller.start()).unwrap();
-  });
+  let (start_rx, starter) = call_on_thread(&controller, RuntimeController::start);
   let early_shutdown = shutdown_rx.recv_timeout(Duration::from_millis(200)).ok();
   let early_start = start_rx.recv_timeout(Duration::from_millis(200)).ok();
   let shutdown_overlapped = early_shutdown.is_some();
@@ -646,11 +630,7 @@ fn current_thread_shutdown_outranks_perpetual_self_wake() {
     .recv_timeout(Duration::from_secs(2))
     .expect("the self-waking future must be polled before shutdown");
 
-  let (shutdown_tx, shutdown_rx) = mpsc::channel();
-  let shutdown_controller = Arc::clone(&controller);
-  let shutdown = std::thread::spawn(move || {
-    shutdown_tx.send(shutdown_controller.shutdown()).unwrap();
-  });
+  let (shutdown_rx, shutdown) = call_on_thread(&controller, RuntimeController::shutdown);
   shutdown_rx
     .recv_timeout(Duration::from_secs(2))
     .expect("shutdown must outrank a stored self-wake permit")
@@ -878,11 +858,7 @@ fn current_thread_shutdown_publishes_stop_before_queued_destructor_cleanup() {
     .recv_timeout(Duration::from_secs(2))
     .expect("the active block_on poll must enter before shutdown");
 
-  let (shutdown_tx, shutdown_rx) = mpsc::channel();
-  let shutdown_controller = Arc::clone(&controller);
-  let shutdown = std::thread::spawn(move || {
-    shutdown_tx.send(shutdown_controller.shutdown()).unwrap();
-  });
+  let (shutdown_rx, shutdown) = call_on_thread(&controller, RuntimeController::shutdown);
   drop_entered_rx
     .recv_timeout(Duration::from_secs(2))
     .expect("shutdown must begin destroying queued work");
@@ -925,11 +901,7 @@ fn shutdown_cancels_nested_block_on_within_deadline() {
     .unwrap_or_else(|_| panic!("runtime must accept the nested block_on task"));
   entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
 
-  let (shutdown_tx, shutdown_rx) = mpsc::channel();
-  let shutdown_controller = Arc::clone(&controller);
-  let shutdown = std::thread::spawn(move || {
-    shutdown_tx.send(shutdown_controller.shutdown()).unwrap();
-  });
+  let (shutdown_rx, shutdown) = call_on_thread(&controller, RuntimeController::shutdown);
   shutdown_rx
     .recv_timeout(Duration::from_secs(2))
     .expect("shutdown must wake and cancel an active nested block_on")
@@ -999,11 +971,7 @@ fn stopped_public_block_on_drops_future_before_generation_retirement() {
     .recv_timeout(Duration::from_secs(2))
     .expect("the public block_on future must be polled before shutdown");
 
-  let (shutdown_tx, shutdown_rx) = mpsc::channel();
-  let shutdown_controller = Arc::clone(&controller);
-  let shutdown = std::thread::spawn(move || {
-    shutdown_tx.send(shutdown_controller.shutdown()).unwrap();
-  });
+  let (shutdown_rx, shutdown) = call_on_thread(&controller, RuntimeController::shutdown);
 
   assert_eq!(
     dropped_rx
@@ -1199,11 +1167,7 @@ fn current_thread_shutdown_waits_for_host_driven_detached_output_drop() {
     "detached output destruction must retain the generation that produced it"
   );
 
-  let (shutdown_tx, shutdown_rx) = mpsc::channel();
-  let shutdown_controller = Arc::clone(&controller);
-  let shutdown = std::thread::spawn(move || {
-    shutdown_tx.send(shutdown_controller.shutdown()).unwrap();
-  });
+  let (shutdown_rx, shutdown) = call_on_thread(&controller, RuntimeController::shutdown);
   wait_until(
     "CurrentThread shutdown to enter the old generation's stopping state",
     || {
@@ -1305,11 +1269,7 @@ fn queued_destructor_reentrant_shutdown_is_generation_rejected() {
     })
     .unwrap_or_else(|_| panic!("runtime must accept queued blocking work"));
 
-  let (shutdown_tx, shutdown_rx) = mpsc::channel();
-  let shutdown_controller = Arc::clone(&controller);
-  let shutdown = std::thread::spawn(move || {
-    shutdown_tx.send(shutdown_controller.shutdown()).unwrap();
-  });
+  let (shutdown_rx, shutdown) = call_on_thread(&controller, RuntimeController::shutdown);
   let error = reentrant_rx
     .recv_timeout(Duration::from_secs(2))
     .expect("queued destruction must not self-deadlock")
@@ -1357,11 +1317,7 @@ fn rejected_destructor_holds_stopping_generation_until_drop_finishes() {
     .recv_timeout(Duration::from_secs(2))
     .unwrap();
 
-  let (shutdown_tx, shutdown_rx) = mpsc::channel();
-  let shutdown_controller = Arc::clone(&controller);
-  let shutdown = std::thread::spawn(move || {
-    shutdown_tx.send(shutdown_controller.shutdown()).unwrap();
-  });
+  let (shutdown_rx, shutdown) = call_on_thread(&controller, RuntimeController::shutdown);
   wait_until("the runtime entered Stopping", || {
     matches!(
       controller.state.lock_unpoisoned().lifecycle,
@@ -1401,11 +1357,7 @@ fn rejected_destructor_holds_stopping_generation_until_drop_finishes() {
     "shutdown crossed into Stopped before rejected destruction finished"
   );
 
-  let (start_tx, start_rx) = mpsc::channel();
-  let start_controller = Arc::clone(&controller);
-  let starter = std::thread::spawn(move || {
-    start_tx.send(start_controller.start()).unwrap();
-  });
+  let (start_rx, starter) = call_on_thread(&controller, RuntimeController::start);
   assert!(
     start_rx.recv_timeout(Duration::from_millis(200)).is_err(),
     "restart crossed into a new generation before rejected destruction finished"
@@ -1478,11 +1430,7 @@ fn shutdown_contains_hostile_caught_panic_payload() {
     })
     .unwrap_or_else(|_| panic!("runtime must accept queued blocking work"));
 
-  let (shutdown_tx, shutdown_rx) = mpsc::channel();
-  let shutdown_controller = Arc::clone(&controller);
-  let shutdown = std::thread::spawn(move || {
-    shutdown_tx.send(shutdown_controller.shutdown()).unwrap();
-  });
+  let (shutdown_rx, shutdown) = call_on_thread(&controller, RuntimeController::shutdown);
   drop_rx.recv_timeout(Duration::from_secs(2)).unwrap();
   release_tx.send(()).unwrap();
   shutdown_rx

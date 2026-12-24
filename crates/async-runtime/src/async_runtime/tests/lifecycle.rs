@@ -241,11 +241,7 @@ fn failed_initial_submission_destruction_blocks_retry_and_shutdown() {
   drop(retry);
   assert!(!retry_ran.load(Ordering::SeqCst));
 
-  let (shutdown_tx, shutdown_rx) = mpsc::channel();
-  let shutdown_controller = Arc::clone(&controller);
-  let shutdown = std::thread::spawn(move || {
-    shutdown_tx.send(shutdown_controller.shutdown()).unwrap();
-  });
+  let (shutdown_rx, shutdown) = call_on_thread(&controller, RuntimeController::shutdown);
   wait_until("initial shutdown to close runtime admission", || {
     matches!(
       controller.state.lock_unpoisoned().lifecycle,
@@ -263,11 +259,7 @@ fn failed_initial_submission_destruction_blocks_retry_and_shutdown() {
     "shutdown must keep first-generation admission closed while it waits"
   );
 
-  let (start_tx, start_rx) = mpsc::channel();
-  let start_controller = Arc::clone(&controller);
-  let starter = std::thread::spawn(move || {
-    start_tx.send(start_controller.start()).unwrap();
-  });
+  let (start_rx, starter) = call_on_thread(&controller, RuntimeController::start);
   assert!(
     start_rx.recv_timeout(Duration::from_millis(200)).is_err(),
     "start must wait for the zero-backend shutdown transition to finish"
@@ -345,11 +337,7 @@ fn stopped_shutdown_blocks_restart_until_rejected_destruction_retires() {
     .recv_timeout(Duration::from_secs(2))
     .unwrap();
 
-  let (shutdown_tx, shutdown_rx) = mpsc::channel();
-  let shutdown_controller = Arc::clone(&controller);
-  let shutdown = std::thread::spawn(move || {
-    shutdown_tx.send(shutdown_controller.shutdown()).unwrap();
-  });
+  let (shutdown_rx, shutdown) = call_on_thread(&controller, RuntimeController::shutdown);
   wait_until(
     "stopped shutdown to enter its zero-backend transition",
     || {
@@ -360,11 +348,7 @@ fn stopped_shutdown_blocks_restart_until_rejected_destruction_retires() {
     },
   );
 
-  let (start_tx, start_rx) = mpsc::channel();
-  let start_controller = Arc::clone(&controller);
-  let starter = std::thread::spawn(move || {
-    start_tx.send(start_controller.start()).unwrap();
-  });
+  let (start_rx, starter) = call_on_thread(&controller, RuntimeController::start);
   assert!(
     shutdown_rx
       .recv_timeout(Duration::from_millis(200))
@@ -609,11 +593,7 @@ fn failed_initial_block_on_destruction_blocks_retry_and_shutdown() {
   };
   assert!(retry_error.to_string().contains("rejected submission"));
 
-  let (shutdown_tx, shutdown_rx) = mpsc::channel();
-  let shutdown_controller = Arc::clone(&controller);
-  let shutdown = std::thread::spawn(move || {
-    shutdown_tx.send(shutdown_controller.shutdown()).unwrap();
-  });
+  let (shutdown_rx, shutdown) = call_on_thread(&controller, RuntimeController::shutdown);
   assert!(
     shutdown_rx
       .recv_timeout(Duration::from_millis(200))
@@ -1095,11 +1075,7 @@ fn retained_blocking_output_cannot_wait_on_replacement_shutdown() {
     .recv_timeout(Duration::from_secs(2))
     .unwrap();
 
-  let (shutdown_tx, shutdown_rx) = mpsc::channel();
-  let shutdown_controller = Arc::clone(&controller);
-  let shutdown = std::thread::spawn(move || {
-    shutdown_tx.send(shutdown_controller.shutdown()).unwrap();
-  });
+  let (shutdown_rx, shutdown) = call_on_thread(&controller, RuntimeController::shutdown);
   wait_until("the replacement generation to enter Stopping", || {
     matches!(
       controller.state.lock_unpoisoned().lifecycle,
@@ -1157,11 +1133,7 @@ fn admitted_current_thread_host_turn_holds_shutdown_until_it_retires() {
     .recv_timeout(Duration::from_secs(2))
     .expect("the host turn must claim its scheduler role before execution");
 
-  let (shutdown_tx, shutdown_rx) = mpsc::channel();
-  let shutdown_controller = Arc::clone(&controller);
-  let shutdown = std::thread::spawn(move || {
-    shutdown_tx.send(shutdown_controller.shutdown()).unwrap();
-  });
+  let (shutdown_rx, shutdown) = call_on_thread(&controller, RuntimeController::shutdown);
   wait_until(
     "shutdown to close the admitted CurrentThread generation",
     || {
