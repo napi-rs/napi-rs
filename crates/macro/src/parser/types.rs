@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use napi_derive_backend::{BindgenResult, Diagnostic};
 use proc_macro2::Ident;
 use quote::ToTokens;
-use syn::GenericArgument;
+use syn::{punctuated::Punctuated, GenericArgument, Token};
 
 pub(super) fn get_ty(mut ty: &mut syn::Type) -> &mut syn::Type {
   while let syn::Type::Group(g) = ty {
@@ -148,35 +148,12 @@ pub(super) fn extract_fn_closure_generics(
         syn::WherePredicate::Type(syn::PredicateType {
           bounded_ty, bounds, ..
         }) => {
-          for bound in bounds {
-            match bound {
-              syn::TypeParamBound::Trait(t) => {
-                for segment in t.path.segments.iter() {
-                  match segment.ident.to_string().as_str() {
-                    "Fn" | "FnOnce" | "FnMut" => {
-                      map.insert(
-                        bounded_ty.to_token_stream().to_string(),
-                        segment.arguments.clone(),
-                      );
-                    }
-                    _ => {}
-                  };
-                }
-              }
-              syn::TypeParamBound::Lifetime(lifetime) => {
-                if lifetime.ident != "static" {
-                  errors.push(err_span!(
-                    bound,
-                    "only 'static is supported in lifetime bound for fn arguments"
-                  ));
-                }
-              }
-              _ => errors.push(err_span! {
-                bound,
-                "unsupported bound in napi"
-              }),
-            }
-          }
+          collect_fn_bounds(
+            bounded_ty.to_token_stream().to_string(),
+            bounds,
+            &mut map,
+            &mut errors,
+          );
         }
         _ => errors.push(err_span! {
           prediction,
@@ -189,32 +166,7 @@ pub(super) fn extract_fn_closure_generics(
   for param in generics.params.iter() {
     match param {
       syn::GenericParam::Type(syn::TypeParam { ident, bounds, .. }) => {
-        for bound in bounds {
-          match bound {
-            syn::TypeParamBound::Trait(t) => {
-              for segment in t.path.segments.iter() {
-                match segment.ident.to_string().as_str() {
-                  "Fn" | "FnOnce" | "FnMut" => {
-                    map.insert(ident.to_string(), segment.arguments.clone());
-                  }
-                  _ => {}
-                };
-              }
-            }
-            syn::TypeParamBound::Lifetime(lifetime) => {
-              if lifetime.ident != "static" {
-                errors.push(err_span!(
-                  bound,
-                  "only 'static is supported in lifetime bound for fn arguments"
-                ));
-              }
-            }
-            _ => errors.push(err_span! {
-              bound,
-              "unsupported bound in napi"
-            }),
-          }
-        }
+        collect_fn_bounds(ident.to_string(), bounds, &mut map, &mut errors);
       }
       syn::GenericParam::Lifetime(_) => {}
       _ => {
@@ -224,4 +176,39 @@ pub(super) fn extract_fn_closure_generics(
   }
 
   Diagnostic::from_vec(errors).and(Ok(map))
+}
+
+/// Records under `key` the arguments of the `Fn*` traits in `bounds`.
+fn collect_fn_bounds(
+  key: String,
+  bounds: &Punctuated<syn::TypeParamBound, Token![+]>,
+  map: &mut HashMap<String, syn::PathArguments>,
+  errors: &mut Vec<Diagnostic>,
+) {
+  for bound in bounds {
+    match bound {
+      syn::TypeParamBound::Trait(t) => {
+        for segment in t.path.segments.iter() {
+          match segment.ident.to_string().as_str() {
+            "Fn" | "FnOnce" | "FnMut" => {
+              map.insert(key.clone(), segment.arguments.clone());
+            }
+            _ => {}
+          };
+        }
+      }
+      syn::TypeParamBound::Lifetime(lifetime) => {
+        if lifetime.ident != "static" {
+          errors.push(err_span!(
+            bound,
+            "only 'static is supported in lifetime bound for fn arguments"
+          ));
+        }
+      }
+      _ => errors.push(err_span! {
+        bound,
+        "unsupported bound in napi"
+      }),
+    }
+  }
 }

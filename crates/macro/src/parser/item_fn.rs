@@ -208,166 +208,13 @@ pub(super) fn napi_fn_from_decl(
 
   Diagnostic::from_vec(errors).and_then(|_| {
     let js_name = if let Some(prop_name) = opts.getter() {
-      opts.js_name().map_or_else(
-        || {
-          if let Some(ident) = prop_name {
-            ident.to_string()
-          } else {
-            to_case(ident.to_string().trim_start_matches("get_"), Case::Camel)
-          }
-        },
-        |(js_name, _)| js_name.to_owned(),
-      )
+      accessor_js_name(opts, prop_name, &ident, "get_")
     } else if let Some(prop_name) = opts.setter() {
-      opts.js_name().map_or_else(
-        || {
-          if let Some(ident) = prop_name {
-            ident.to_string()
-          } else {
-            to_case(ident.to_string().trim_start_matches("set_"), Case::Camel)
-          }
-        },
-        |(js_name, _)| js_name.to_owned(),
-      )
+      accessor_js_name(opts, prop_name, &ident, "set_")
     } else if opts.constructor().is_some() {
       "constructor".to_owned()
     } else if opts.module_exports().is_some() {
-      if opts.js_name().is_some() {
-        bail_span!(sig.ident, "module_exports fn can't have js_name");
-      }
-      if opts.getter().is_some() || opts.setter().is_some() {
-        bail_span!(sig.ident, "module_exports fn can't have getter or setter");
-      }
-      if opts.factory().is_some() || opts.constructor().is_some() {
-        bail_span!(
-          sig.ident,
-          "module_exports fn can't have factory or constructor"
-        );
-      }
-      if opts.strict().is_some() {
-        bail_span!(sig.ident, "module_exports fn can't have strict");
-      }
-      if opts.return_if_invalid().is_some() {
-        bail_span!(sig.ident, "module_exports fn can't have return_if_invalid");
-      }
-
-      if parent.is_some() {
-        bail_span!(sig.ident, "module_exports fn can't inside impl block");
-      }
-
-      if !generics.params.is_empty() {
-        bail_span!(sig.ident, "module_exports fn can't have generic parameters");
-      }
-
-      if opts.no_export().is_some() {
-        bail_span!(
-          sig.ident,
-          "#[napi(no_export)] can not be used with module_exports attribute"
-        );
-      }
-
-      for arg in args.iter() {
-        match &arg.kind {
-          NapiFnArgKind::Callback(_) => {
-            bail_span!(sig.ident, "module_exports fn can't have callback arguments");
-          }
-          NapiFnArgKind::PatType(pat) => {
-            if arg.ts_arg_type.is_some() {
-              bail_span!(sig.ident, "module_exports fn can't have ts_arg_type");
-            }
-            if let syn::Type::Path(syn::TypePath {
-              path: syn::Path { segments, .. },
-              ..
-            }) = &*pat.ty
-            {
-              if let Some(segment) = segments.last() {
-                if segment.ident != "Env" && segment.ident != "Object" {
-                  bail_span!(
-                    sig.ident,
-                    "module_exports fn can only accept Env or Object as argument"
-                  );
-                }
-                continue;
-              }
-            }
-            if let syn::Type::Reference(syn::TypeReference { elem, .. }) = &*pat.ty {
-              if let syn::Type::Path(syn::TypePath {
-                path: syn::Path { segments, .. },
-                ..
-              }) = &**elem
-              {
-                if let Some(segment) = segments.last() {
-                  if segment.ident != "Env" && segment.ident != "Object" {
-                    bail_span!(
-                      sig.ident,
-                      "module_exports fn can only accept Env or Object as argument"
-                    );
-                  }
-                  continue;
-                }
-              }
-            }
-          }
-        }
-        bail_span!(
-          sig.ident,
-          "module_exports fn can only accept Env or Object as argument"
-        );
-      }
-
-      if let syn::ReturnType::Type(_, ty) = &sig.output {
-        if let syn::Type::Path(syn::TypePath {
-          path: syn::Path { segments, .. },
-          ..
-        }) = &**ty
-        {
-          if let Some(segment) = segments.last() {
-            if segment.ident != "Result" && segment.ident != "()" {
-              bail_span!(
-                sig.ident,
-                "module_exports fn can only return Result<()> or (), got {}",
-                segment.ident
-              );
-            }
-            if segment.ident == "Result" {
-              if let syn::PathArguments::AngleBracketed(syn::AngleBracketedGenericArguments {
-                args,
-                ..
-              }) = &segment.arguments
-              {
-                if args.len() != 1 {
-                  bail_span!(
-                    segment.ident,
-                    "module_exports fn can only return Result<()> or ()"
-                  );
-                }
-                if let syn::GenericArgument::Type(syn::Type::Tuple(syn::TypeTuple {
-                  elems, ..
-                })) = &args[0]
-                {
-                  if !elems.empty_or_trailing() {
-                    bail_span!(
-                      segment.ident,
-                      "module_exports fn can only return Result<()> or ()"
-                    );
-                  }
-                } else {
-                  bail_span!(
-                    segment.ident,
-                    "module_exports fn can only return Result<()> or ()"
-                  );
-                }
-              } else {
-                bail_span!(
-                  segment.ident,
-                  "module_exports fn can only return Result<()> or ()"
-                );
-              }
-            }
-          }
-        }
-      }
-
+      validate_module_exports_fn(sig, opts, parent, &args)?;
       to_case(ident.to_string(), Case::Camel)
     } else {
       opts.js_name().map_or_else(
@@ -468,6 +315,114 @@ pub(super) fn napi_fn_from_decl(
       no_export: opts.no_export().is_some(),
     })
   })
+}
+
+fn accessor_js_name(
+  opts: &BindgenAttrs,
+  prop_name: &Option<Ident>,
+  fn_name: &Ident,
+  prefix: &str,
+) -> String {
+  match (opts.js_name(), prop_name) {
+    (Some((js_name, _)), _) => js_name.to_owned(),
+    (None, Some(prop_name)) => prop_name.to_string(),
+    (None, None) => to_case(fn_name.to_string().trim_start_matches(prefix), Case::Camel),
+  }
+}
+
+fn validate_module_exports_fn(
+  sig: &Signature,
+  opts: &BindgenAttrs,
+  parent: Option<&Ident>,
+  args: &[NapiFnArg],
+) -> BindgenResult<()> {
+  if opts.js_name().is_some() {
+    bail_span!(sig.ident, "module_exports fn can't have js_name");
+  }
+  if opts.getter().is_some() || opts.setter().is_some() {
+    bail_span!(sig.ident, "module_exports fn can't have getter or setter");
+  }
+  if opts.factory().is_some() || opts.constructor().is_some() {
+    bail_span!(
+      sig.ident,
+      "module_exports fn can't have factory or constructor"
+    );
+  }
+  if opts.strict().is_some() {
+    bail_span!(sig.ident, "module_exports fn can't have strict");
+  }
+  if opts.return_if_invalid().is_some() {
+    bail_span!(sig.ident, "module_exports fn can't have return_if_invalid");
+  }
+
+  if parent.is_some() {
+    bail_span!(sig.ident, "module_exports fn can't inside impl block");
+  }
+
+  if !sig.generics.params.is_empty() {
+    bail_span!(sig.ident, "module_exports fn can't have generic parameters");
+  }
+
+  if opts.no_export().is_some() {
+    bail_span!(
+      sig.ident,
+      "#[napi(no_export)] can not be used with module_exports attribute"
+    );
+  }
+
+  for arg in args {
+    let pat = match &arg.kind {
+      NapiFnArgKind::Callback(_) => {
+        bail_span!(sig.ident, "module_exports fn can't have callback arguments")
+      }
+      NapiFnArgKind::PatType(pat) => pat,
+    };
+    if arg.ts_arg_type.is_some() {
+      bail_span!(sig.ident, "module_exports fn can't have ts_arg_type");
+    }
+    let ty = match &*pat.ty {
+      syn::Type::Reference(reference) => &*reference.elem,
+      ty => ty,
+    };
+    let is_env_or_object = matches!(ty, syn::Type::Path(syn::TypePath { path, .. })
+      if path.segments.last().is_some_and(|s| s.ident == "Env" || s.ident == "Object"));
+    if !is_env_or_object {
+      bail_span!(
+        sig.ident,
+        "module_exports fn can only accept Env or Object as argument"
+      );
+    }
+  }
+
+  if let syn::ReturnType::Type(_, ty) = &sig.output {
+    if let syn::Type::Path(syn::TypePath { path, .. }) = &**ty {
+      if let Some(segment) = path.segments.last() {
+        if segment.ident != "Result" {
+          bail_span!(
+            sig.ident,
+            "module_exports fn can only return Result<()> or (), got {}",
+            segment.ident
+          );
+        }
+        let returns_unit = matches!(
+          &segment.arguments,
+          syn::PathArguments::AngleBracketed(arguments)
+            if arguments.args.len() == 1
+              && matches!(
+                &arguments.args[0],
+                syn::GenericArgument::Type(syn::Type::Tuple(tuple)) if tuple.elems.empty_or_trailing()
+              )
+        );
+        if !returns_unit {
+          bail_span!(
+            segment.ident,
+            "module_exports fn can only return Result<()> or ()"
+          );
+        }
+      }
+    }
+  }
+  Ok(())
 }
 
 fn fn_kind(opts: &BindgenAttrs) -> FnKind {

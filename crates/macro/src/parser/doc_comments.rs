@@ -96,10 +96,6 @@ fn unescape_unicode(chars: &mut Chars) -> Option<(char, char)> {
         if i == 0 {
           return None;
         }
-
-        if i == 0 {
-          return None;
-        }
         let decoded = char::from_u32(value)?;
         return Some((decoded, c));
       }

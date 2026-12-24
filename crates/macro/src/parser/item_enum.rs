@@ -52,21 +52,10 @@ impl ConvertToAST for syn::ItemEnum {
       .any(|v| !matches!(v.fields, syn::Fields::Unit))
     {
       let discriminant = opts.discriminant().map_or("type", |(s, _)| s);
-      let discriminant_case = opts.discriminant_case().map(|c|
-        Ok::<Case, Diagnostic>(match c.0 {
-          "lowercase" => Case::Flat,
-          "UPPERCASE" => Case::UpperFlat,
-          "PascalCase" => Case::Pascal,
-          "camelCase" => Case::Camel,
-          "snake_case" => Case::Snake,
-          "UPPER_SNAKE" => Case::UpperSnake,
-          "kebab-case" => Case::Kebab,
-          "UPPER-KEBAB-CASE" => Case::UpperKebab,
-          _ => {
-            bail_span!(self, "Unknown discriminant case. Possible values are \"lowercase\", \"UPPERCASE\", \"PascalCase\", \"camelCase\", \"snake_case\", \"UPPER_SNAKE\", \"kebab-case\", or \"UPPER-KEBAB-CASE\"")
-          }
-        })
-      ).transpose()?;
+      let discriminant_case = opts
+        .discriminant_case()
+        .map(|(case, _)| parse_case(self, "discriminant", case))
+        .transpose()?;
 
       let mut errors = vec![];
       let mut variants = vec![];
@@ -117,19 +106,9 @@ impl ConvertToAST for syn::ItemEnum {
 
     let variants = match opts.string_enum() {
       Some(case) => {
-        let case = case.map(|c| Ok::<Case, Diagnostic>(match c.0.as_str() {
-          "lowercase" => Case::Flat,
-          "UPPERCASE" => Case::UpperFlat,
-          "PascalCase" => Case::Pascal,
-          "camelCase" => Case::Camel,
-          "snake_case" => Case::Snake,
-          "UPPER_SNAKE" => Case::UpperSnake,
-          "kebab-case" => Case::Kebab,
-          "UPPER-KEBAB-CASE" => Case::UpperKebab,
-          _ => {
-            bail_span!(self, "Unknown string enum case. Possible values are \"lowercase\", \"UPPERCASE\", \"PascalCase\", \"camelCase\", \"snake_case\", \"UPPER_SNAKE\", \"kebab-case\", or \"UPPER-KEBAB-CASE\"")
-          }
-        })).transpose()?;
+        let case = case
+          .map(|(case, _)| parse_case(self, "string enum", case))
+          .transpose()?;
 
         self
           .variants
@@ -236,6 +215,22 @@ impl ConvertToAST for syn::ItemEnum {
       }),
     })
   }
+}
+
+fn parse_case(item: &syn::ItemEnum, attr: &str, case: &str) -> BindgenResult<Case<'static>> {
+  Ok(match case {
+    "lowercase" => Case::Flat,
+    "UPPERCASE" => Case::UpperFlat,
+    "PascalCase" => Case::Pascal,
+    "camelCase" => Case::Camel,
+    "snake_case" => Case::Snake,
+    "UPPER_SNAKE" => Case::UpperSnake,
+    "kebab-case" => Case::Kebab,
+    "UPPER-KEBAB-CASE" => Case::UpperKebab,
+    _ => {
+      bail_span!(item, "Unknown {} case. Possible values are \"lowercase\", \"UPPERCASE\", \"PascalCase\", \"camelCase\", \"snake_case\", \"UPPER_SNAKE\", \"kebab-case\", or \"UPPER-KEBAB-CASE\"", attr)
+    }
+  })
 }
 
 fn get_expr(mut expr: &syn::Expr) -> &syn::Expr {
