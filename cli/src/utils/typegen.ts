@@ -40,8 +40,9 @@ export { rewriteTypeImportReferences } from './typegen/type-imports.js'
  *
  * @param intermediateTypeFile - Path to the JSONL type-def file produced
  *   by napi-derive (one entry per `#[napi]` item).
- * @param constEnum - See {@link prettyPrint}.
- * @param runtimeStringEnum - See {@link prettyPrint}. Defaults to `false`.
+ * @param constEnum - Emit numeric and string enums as `const enum`.
+ * @param runtimeStringEnum - When `constEnum` is false, emit string enums as
+ *   runtime enums instead of type-only unions.
  */
 export async function processTypeDef(
   intermediateTypeFile: string,

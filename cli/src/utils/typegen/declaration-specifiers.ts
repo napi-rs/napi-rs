@@ -47,48 +47,39 @@ export function collectRelativeDeclarationSpecifiers(source: string): string[] {
 
 /**
  * The first construct in `source` a CommonJS declaration file cannot carry,
- * or `undefined` when copying `source` into a `.d.cts` is honest.
+ * or `undefined` when `source` can be copied into a `.d.cts` as it is.
  *
  * A `.d.cts` is read under `require` module-resolution mode, so a declaration
- * that means one thing in an ESM file can mean another — or be a syntax error
- * — once it lands there. The generated typedef needs none of those forms: its
- * imports name packages or `node:` builtins, and everything it exports is a
- * named `export declare`. A `--dts-header` can carry any declaration a module
- * package can write, though, and silently copying one that resolves
- * differently produces a `.d.cts` describing a module the loader is not.
- * Those sources keep refusing, with the offending construct named, so the
- * header can be fixed or `--dts` pointed at a `.d.cts` source instead.
+ * can mean something else there than in an ESM file, or be a syntax error. The
+ * generated typedef needs none of those forms, but a `--dts-header` can carry
+ * any declaration a module package can write, and copying one that resolves
+ * differently would describe a module the loader is not. Such a source is
+ * refused with the construct named, so the header can be fixed or `--dts`
+ * pointed at a `.d.cts` source.
  *
  * What refuses, and why:
  *
- * - `export default`, in any of its spellings — `export default x`,
- *   `export default class`/`function`/`interface`/`enum`/`namespace`,
- *   `export { x as default }`, `export * as default`. In a `.d.cts` `default`
- *   is `module.exports.default` — a property the generated loader never
- *   assigns — not the whole-callable shape a default export is in ESM. Inside
- *   a `declare module` block `export default` describes that module's own
- *   shape and carries over honestly, so only top-level defaults refuse.
- * - A relative specifier that can land on a mode-dependent declaration:
- *   `.js`-family spellings (`.js`, `.jsx`, `.ts`, `.tsx`) or extensionless
- *   ones, which resolve `.d.cts`-first under `require` mode and
- *   `.d.mts`-first under `import` mode — possibly a different file, and
- *   certainly a different interpretation of the file they find. Explicit
- *   module-format extensions (`.mjs`, `.mts`, `.cjs`, `.cts`) and non-script
- *   targets (`.json`, `.wasm`, `.node`, assets) resolve identically either
- *   way. Bare specifiers (`buffer`, `node:stream/web`, package names) are
- *   allowed — a dual-condition package's `types` entry can still diverge
- *   (`import` vs `require` condition), but refusing them would defeat the
- *   derivation: the generated typedef's own imports are all bare.
+ * - `export default` in any of its spellings, `export { x as default }` and
+ *   `export * as default` included. In a `.d.cts` `default` is
+ *   `module.exports.default`, a property the generated loader never assigns.
+ *   Only top-level defaults refuse: inside a `declare module` block a default
+ *   describes that module's own shape.
+ * - A relative specifier with no extension or with `.js`, `.jsx`, `.ts` or
+ *   `.tsx`. It resolves `.d.cts`-first under `require` mode and `.d.mts`-first
+ *   under `import` mode. Module-format extensions (`.mjs`, `.mts`, `.cjs`,
+ *   `.cts`) and non-script targets (`.json`, `.wasm`, `.node`, assets) resolve
+ *   the same either way. Bare specifiers are allowed although a dual package's
+ *   `types` can differ between the two conditions: the generated typedef's own
+ *   imports are all bare.
  * - `with { … }` attributes on a runtime `import`/`export … from` statement:
- *   TS2856 in a `.cts` file. Type-only statements may keep theirs, and a
- *   `resolution-mode` attribute pins the specifier to one mode — either way
- *   the same mode `.d.cts` or the source's own — so it is honest again.
+ *   TS2856 in a `.cts` file. A type-only statement may keep them, and a
+ *   `resolution-mode` among them pins the specifier to one mode, so that
+ *   specifier may be relative.
  *
- * Everything else — `export declare`, interfaces, enums, namespaces,
- * `export =`, `declare global`, `/// <reference path>` — reads the same on
- * both sides. One deliberate gap: `import('…')` types inside JSDoc comments
- * are not scanned — they need a separate JSDoc parse for a source class the
- * generator never emits.
+ * Everything else, `export =`, `declare global` and `/// <reference path>`
+ * included, reads the same on both sides. One deliberate gap: `import('…')`
+ * types inside JSDoc comments are not scanned, because they need a separate
+ * JSDoc parse and the generator never emits them.
  */
 export function commonJsDeclarationBarrier(source: string): string | undefined {
   const typeScript = loadTypeScript()
