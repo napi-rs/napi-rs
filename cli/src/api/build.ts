@@ -74,7 +74,6 @@ export {
 } from './build/type-def-cache.js'
 export {
   selectWasiBrowserTarget,
-  createWasiBrowserEntry,
   createWasiDeferredBindingTypeDef,
   collectStaleWasiBuildOutputNames,
 } from './build/wasi-outputs.js'

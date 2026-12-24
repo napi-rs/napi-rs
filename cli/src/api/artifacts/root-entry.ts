@@ -10,7 +10,7 @@ import {
   wasiLoaderSuffix,
   wasiTargetHasThreads,
 } from '../../utils/index.js'
-import { createWasiBrowserEntry } from '../build.js'
+import { createWasiBrowserEntry } from '../build/wasi-outputs.js'
 
 import { artifactName } from './scan.js'
 import {
@@ -42,7 +42,7 @@ export async function addWasiBrowserEntry(
         createWasiBrowserEntry(
           packageName,
           target.platformArchABI,
-          metadata.exports,
+          metadata.exports.length === 0,
         ),
       ),
     )

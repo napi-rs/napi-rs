@@ -33,6 +33,7 @@ import {
   SUPPORTED_NAPI_VERSIONS,
   restrictWasiNodeEngine,
 } from '../utils/version.js'
+import { createWasiBrowserEntry } from './build/wasi-outputs.js'
 import { renameProject } from './rename.js'
 import { createCjsBinding } from './templates/index.js'
 
@@ -66,18 +67,6 @@ export const GENERATED_WASI_BINDING =
   /(?:\.(?:wasi|wasip\d+)(?:-browser|-deferred)?\.(?:cjs|js|d\.[cm]?ts)|wasi-worker(?:-browser)?\.mjs)/
 const TYPE_DEF_FILE = /\.d\.[cm]?ts$/
 const GLOB_PATTERN = /[*?[\]{}]/
-
-function createWasiBrowserEntry(
-  packageName: string,
-  platformArchABI: string,
-  enableTypeDef: boolean,
-) {
-  const packageSpecifier = `${packageName}-${platformArchABI}`
-  return (
-    `export * from '${packageSpecifier}'\n` +
-    (enableTypeDef ? '' : `export { default } from '${packageSpecifier}'\n`)
-  )
-}
 
 function stripTypeConditions(
   value: unknown,
@@ -310,7 +299,7 @@ async function filterTargetsInPackageJson(
       createWasiBrowserEntry(
         packageJson.name,
         browserTarget.platformArchABI,
-        enableTypeDef,
+        !enableTypeDef,
       ),
     )
     if (!enableTypeDef) {

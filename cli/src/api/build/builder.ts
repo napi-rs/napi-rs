@@ -1594,7 +1594,7 @@ export class Builder {
             createWasiBrowserEntry(
               this.config.packageName,
               browserFlavor.platformArchABI,
-              browserMetadata.exports,
+              browserMetadata.exports.length === 0,
             ),
           )
           outputs.push({ kind: 'js', path: browserEntryPath })

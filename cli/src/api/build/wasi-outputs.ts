@@ -69,14 +69,12 @@ export function selectWasiBrowserTarget(
 export function createWasiBrowserEntry(
   packageName: string,
   platformArchABI: string,
-  idents: string[],
+  reexportDefault: boolean,
 ) {
   const packageSpecifier = `${packageName}-${platformArchABI}`
   return (
     `export * from '${packageSpecifier}'\n` +
-    (idents.length === 0
-      ? `export { default } from '${packageSpecifier}'\n`
-      : '')
+    (reexportDefault ? `export { default } from '${packageSpecifier}'\n` : '')
   )
 }
 
