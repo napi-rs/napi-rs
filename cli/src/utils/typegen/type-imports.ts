@@ -1,9 +1,7 @@
 import type {
   EntityName,
   Identifier,
-  NodeArray,
   SourceFile,
-  Statement,
   SymbolFlags,
 } from 'typescript'
 
@@ -345,43 +343,6 @@ function typeImportReferenceMeaning(
   }
 }
 
-export function appendTypeImports(
-  source: string,
-  typeImports: TypeImport[],
-): string {
-  const typeScript = loadTypeScript()
-  const parsed = parseDeclarationSource(source)
-  const missingImports = typeImports.filter(
-    (typeImport) => !hasNamedImport(parsed.statements, typeImport),
-  )
-  if (missingImports.length === 0) {
-    return source
-  }
-
-  const importsByModule = new Map<string, string[]>()
-  for (const { module, name } of missingImports) {
-    const names = importsByModule.get(module) ?? []
-    names.push(name)
-    importsByModule.set(module, names)
-  }
-  const newline = source.includes('\r\n') ? '\r\n' : '\n'
-  const importSource = [...importsByModule]
-    .sort(([left], [right]) => left.localeCompare(right))
-    .map(
-      ([module, names]) =>
-        `import type { ${[...new Set(names)].sort().join(', ')} } from ${JSON.stringify(module)}`,
-    )
-    .join(newline)
-  const importDeclarations = parsed.statements.filter(
-    typeScript.isImportDeclaration,
-  )
-  const insertionOffset = importDeclarations.length
-    ? endOfLine(source, importDeclarations.at(-1)!.end)
-    : leadingDeclarationPreambleEnd(source, parsed)
-
-  return insertDeclarationSource(source, insertionOffset, importSource, newline)
-}
-
 function appendAliasedImport(
   source: string,
   module: string,
@@ -402,23 +363,5 @@ function appendAliasedImport(
     insertionOffset,
     `import { ${importedName} as ${localName} } from ${JSON.stringify(module)}`,
     newline,
-  )
-}
-
-function hasNamedImport(
-  statements: NodeArray<Statement>,
-  typeImport: TypeImport,
-): boolean {
-  const typeScript = loadTypeScript()
-  return statements.some(
-    (statement) =>
-      typeScript.isImportDeclaration(statement) &&
-      typeScript.isStringLiteral(statement.moduleSpecifier) &&
-      statement.moduleSpecifier.text === typeImport.module &&
-      statement.importClause?.namedBindings !== undefined &&
-      typeScript.isNamedImports(statement.importClause.namedBindings) &&
-      statement.importClause.namedBindings.elements.some(
-        (specifier) => specifier.name.text === typeImport.name,
-      ),
   )
 }

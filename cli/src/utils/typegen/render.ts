@@ -54,8 +54,8 @@ function prettyPrint(
   constEnum: boolean,
   runtimeStringEnum: boolean,
   ident: number,
-  ambient = false,
-  asyncGeneratorHelperName?: string,
+  ambient: boolean,
+  asyncGeneratorHelperName: string,
 ): string {
   let s = line.js_doc ?? ''
   switch (line.kind) {
@@ -112,9 +112,6 @@ function prettyPrint(
           `extends globalThis.Omit<globalThis.IteratorObject<${T}, ${resultType}, ${TNext}>, 'next' | 'return' | 'throw'> {}`
       }
       if (line.asyncIterator) {
-        if (!asyncGeneratorHelperName) {
-          throw new Error('Async generator helper name was not initialized')
-        }
         const [T, TResult, TNext] = line.asyncIterator
         classDef += `\n[globalThis.Symbol.asyncIterator](): globalThis.${asyncGeneratorHelperName}<${line.name}, ${T}, ${TResult}, ${TNext}>`
       }

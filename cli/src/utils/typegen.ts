@@ -31,10 +31,7 @@ export {
   createWasmModuleTypeDef,
   DEFAULT_TYPE_DEF_HEADER,
 } from './typegen/render.js'
-export {
-  appendTypeImports,
-  rewriteTypeImportReferences,
-} from './typegen/type-imports.js'
+export { rewriteTypeImportReferences } from './typegen/type-imports.js'
 
 /**
  * Read the napi-derive-emitted intermediate type-def file and render its
