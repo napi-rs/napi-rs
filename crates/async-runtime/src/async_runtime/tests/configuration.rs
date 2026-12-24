@@ -5,64 +5,46 @@ use super::*;
 // global `RUNTIME` singleton, so they stay deterministic and order-independent.
 
 #[test]
-fn validate_rejects_zero_worker_threads() {
-  let error = multi_thread_options("rd8", 0, 1)
-    .validate()
-    .expect_err("worker_threads == 0 must be rejected");
-  assert_eq!(
-    error.to_string(),
-    "worker_threads must be greater than zero"
-  );
-}
-
-#[test]
-fn validate_rejects_zero_max_blocking_tasks() {
-  let error = multi_thread_options("rd8", 2, 0)
-    .validate()
-    .expect_err("max_blocking_tasks == 0 must be rejected");
-  assert_eq!(
-    error.to_string(),
-    "max_blocking_tasks must be greater than zero"
-  );
-}
-
-#[test]
-fn validate_current_thread_coerces_worker_threads_to_one() {
-  // CurrentThread forces `worker_threads` to 1; `max_blocking_tasks` is then
-  // clamped to `.min(worker_threads)` == 1.
-  let validated = RuntimeOptions {
-    worker_threads: 8,
-    max_blocking_tasks: 8,
-    ..current_thread_options("rd8")
+fn validate_rejects_zero_counts() {
+  for (worker_threads, max_blocking_tasks, expected) in [
+    (0, 1, "worker_threads must be greater than zero"),
+    (2, 0, "max_blocking_tasks must be greater than zero"),
+  ] {
+    let error = multi_thread_options("rd8", worker_threads, max_blocking_tasks)
+      .validate()
+      .expect_err(expected);
+    assert_eq!(error.to_string(), expected);
   }
-  .validate()
-  .expect("CurrentThread options must validate");
-  assert_eq!(validated.flavor, RuntimeFlavor::CurrentThread);
-  assert_eq!(validated.worker_threads, 1);
-  assert_eq!(validated.max_blocking_tasks, 1);
 }
 
-// `validate()` rejects `MultiThread` on builds that cannot create OS threads
-// (after applying the clamp), so this success assertion is valid only where
-// `napi_runtime_os_threads` holds: native and `wasm32-wasip1-threads`.
-#[cfg(napi_runtime_os_threads)]
 #[test]
-fn validate_reserves_one_worker_from_blocking_admission() {
-  let validated = multi_thread_options("rd8", 2, 8)
-    .validate()
-    .expect("MultiThread options must validate");
-  assert_eq!(validated.worker_threads, 2);
-  assert_eq!(validated.max_blocking_tasks, 1);
-}
-
-#[cfg(napi_runtime_os_threads)]
-#[test]
-fn validate_promotes_multi_thread_one_to_truthful_two_worker_minimum() {
-  let validated = multi_thread_options("rd8-minimum", 1, 8)
-    .validate()
-    .expect("MultiThread options must validate");
-  assert_eq!(validated.worker_threads, 2);
-  assert_eq!(validated.max_blocking_tasks, 1);
+fn validate_normalizes_worker_and_blocking_counts() {
+  let rows = [
+    // CurrentThread forces one worker, and the blocking cap follows it.
+    (
+      RuntimeOptions {
+        worker_threads: 8,
+        max_blocking_tasks: 8,
+        ..current_thread_options("rd8")
+      },
+      (1, 1),
+    ),
+    // Only builds with OS threads accept MultiThread. It keeps one worker out
+    // of the blocking cap and has at least two workers.
+    #[cfg(napi_runtime_os_threads)]
+    (multi_thread_options("rd8", 2, 8), (2, 1)),
+    #[cfg(napi_runtime_os_threads)]
+    (multi_thread_options("rd8-minimum", 1, 8), (2, 1)),
+  ];
+  for (options, expected) in rows {
+    let validated = options.clone().validate().expect("options must validate");
+    assert_eq!(validated.flavor, options.flavor);
+    assert_eq!(
+      (validated.worker_threads, validated.max_blocking_tasks),
+      expected,
+      "{options:?}"
+    );
+  }
 }
 
 #[cfg(napi_runtime_os_threads)]
@@ -340,44 +322,6 @@ fn invalid_concurrent_partial_configuration_cannot_overwrite_a_valid_peer() {
   assert_eq!(options.thread_name_prefix, "partial-config-rollback");
 }
 
-#[test]
-fn configure_after_backend_started_is_rejected() {
-  // A local controller, not the global `RUNTIME`. Use a CurrentThread backend
-  // so starting it is cheap and spawns no OS threads.
-  let controller = RuntimeController::new();
-  controller
-    .configure(current_thread_options("rd8"))
-    .expect("first configure before the backend exists must succeed");
-
-  // Materialize the backend; further configuration must now be refused.
-  let _backend = controller.backend();
-
-  let error = controller
-    .configure(RuntimeOptions::default())
-    .expect_err("configure after the backend started must be rejected");
-  assert_eq!(
-    error.to_string(),
-    "the async runtime configuration is frozen; configure it before the first async call"
-  );
-}
-
-#[test]
-fn partial_configuration_after_backend_started_is_rejected() {
-  let controller = current_thread_controller("partial-config-frozen");
-  let _backend = controller.backend();
-
-  let error = controller
-    .configure_partial(RuntimeOptionsPatch {
-      worker_threads: Some(2),
-      ..RuntimeOptionsPatch::default()
-    })
-    .expect_err("partial configuration after the backend started must be rejected");
-  assert_eq!(
-    error.to_string(),
-    "the async runtime configuration is frozen; configure it before the first async call"
-  );
-}
-
 fn pool_options(worker_threads: usize) -> RuntimeOptions {
   multi_thread_options("pool-workers", worker_threads, worker_threads)
 }
@@ -460,21 +404,29 @@ fn pool_workers_mirror_every_successful_configure() {
 }
 
 #[test]
-fn pool_workers_survive_a_frozen_configure() {
+fn frozen_configuration_is_rejected_and_keeps_pool_workers() {
+  // CurrentThread, so starting the backend spawns no OS threads.
   let controller = current_thread_controller("pool-workers-frozen");
   assert_eq!(controller.pool_workers(), 0);
   let _backend = controller.backend();
 
-  controller
-    .configure(pool_options(3))
-    .expect_err("configure after the backend started must be rejected");
-  controller
-    .configure_partial(RuntimeOptionsPatch {
+  for result in [
+    // `configure` validates first, so its options must be valid on the target.
+    controller.configure(RuntimeOptions::default()),
+    #[cfg(napi_runtime_os_threads)]
+    controller.configure(pool_options(3)),
+    controller.configure_partial(RuntimeOptionsPatch {
       flavor: Some(RuntimeFlavor::MultiThread),
       worker_threads: Some(3),
       ..RuntimeOptionsPatch::default()
-    })
-    .expect_err("partial configuration after the backend started must be rejected");
+    }),
+  ] {
+    let error = result.expect_err("configuration after the backend started must be rejected");
+    assert_eq!(
+      error.to_string(),
+      "the async runtime configuration is frozen; configure it before the first async call"
+    );
+  }
   assert_eq!(controller.pool_workers(), 0);
   assert_eq!(controller.options().flavor, RuntimeFlavor::CurrentThread);
 }
