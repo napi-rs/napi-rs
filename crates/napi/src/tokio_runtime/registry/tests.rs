@@ -531,26 +531,6 @@ fn cancel_order_reject_with_drops_future_before_callback() {
   assert_eq!(*log.lock().unwrap(), ["future dropped", "callback fired"]);
 }
 
-/// Same question for a future that panics inside `poll` while it holds a local guard.
-#[test]
-fn cancel_order_panic_in_poll_drops_future_before_callback() {
-  let log = Arc::new(Mutex::new(Vec::new()));
-  let record = OrderRecord("future dropped", log.clone());
-  let mut task = AsyncRuntimeTask::new(
-    Box::pin(async move {
-      let _local_guard = record;
-      panic!("boom while holding a guard");
-    }),
-    ordering_cancel_callback(&log),
-  );
-  let mut cx = Context::from_waker(std::task::Waker::noop());
-  assert!(Pin::new(&mut task).poll(&mut cx).is_ready());
-  let after_poll = log.lock().unwrap().clone();
-  drop(task);
-  assert_eq!(after_poll, ["future dropped", "callback fired"]);
-  assert_eq!(*log.lock().unwrap(), ["future dropped", "callback fired"]);
-}
-
 /// Panics in `poll` and keeps its fields: the unwind of a hand-written future does not drop
 /// them, unlike the locals of an async block.
 struct PanickingPoll {

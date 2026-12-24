@@ -288,6 +288,8 @@ fn callback_barrier_hides_outer_conversion_scope() {
 
 #[test]
 fn deferred_scope_lease_outlives_guard_reclaim() {
+  // `register_native_borrow` records no JavaScript value, so the claim below roots nothing:
+  // rooting needs a live env and is covered by the examples suite.
   let mut value = 1u32;
   let mut scope = unsafe { NativeBorrowScope::new() };
   register_native_borrow(&mut value, false).unwrap();
@@ -560,25 +562,6 @@ fn uninvoked_scope_release_abandons_instead_of_calling_napi() {
   // roots go to the custom-GC delegate when the env is reachable and leak when it is
   // confirmed gone — never a direct unref through a possibly-dead env.
   drop(NativeBorrowScopeRelease::new(scope));
-  assert!(acquire_native_borrow(&mut value, true).is_ok());
-}
-
-#[test]
-fn deferred_scope_with_values_claim_upgrades_and_release_clears_guards() {
-  // `register_native_borrow` records no JavaScript value, so claiming this scope is a
-  // no-op upgrade — the napi-rooting side of `ensure_rooted` needs a live env and is
-  // covered by the examples suite instead.
-  let mut value = 1u32;
-  let mut scope = unsafe { NativeBorrowScope::new() };
-  register_native_borrow(&mut value, false).unwrap();
-  scope.finish();
-
-  let guard = defer_native_borrow_scope(scope, ptr::null_mut());
-  let lease = claim_deferred_native_borrow_lease()
-    .unwrap()
-    .expect("deferred scope must lease");
-  drop(guard);
-  drop(lease);
   assert!(acquire_native_borrow(&mut value, true).is_ok());
 }
 
