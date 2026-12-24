@@ -537,6 +537,8 @@ fn owner_handoff_skips_newer_untagged_dependency() {
   // Register the unrelated dependency last so an unfiltered LIFO retry
   // would consume the exact owner handoff.
   registry.register_with_role(&untagged, true, Some(Arc::clone(&untagged_dependency)));
+  let independent = Arc::new(DriverParker::default());
+  registry.register_with_role(&independent, true, None);
 
   assert!(registry.wake_one_owner_dependency(owner));
   assert!(
@@ -547,6 +549,11 @@ fn owner_handoff_skips_newer_untagged_dependency() {
     !untagged.consume_permit(),
     "an untagged dependency must not consume an exact owner handoff"
   );
+  assert!(
+    !independent.consume_permit(),
+    "a driver without a dependency must not consume an exact owner handoff"
+  );
+  registry.deregister(&independent);
   registry.deregister(&untagged);
 }
 
