@@ -111,11 +111,10 @@ export async function lstatIfExists(path: string, options?: { bigint: true }) {
 }
 
 /**
- * Exact 64-bit dev/ino identity equality between two bigint stat observations.
- * Every ownership or continuity decision in the reconciliation and transaction
- * subsystems must compare identity through this helper (or on the decimal
- * strings derived from a bigint stat), never on the lossy Number
- * `Stats.dev`/`Stats.ino` fields: Windows NTFS file IDs and volume serials
+ * Exact identity equality between two bigint stat observations. Every
+ * ownership or continuity decision about locks and transactions must use this
+ * helper, or compare decimal strings derived from a bigint stat, never the
+ * Number `Stats.dev`/`Stats.ino`: Windows NTFS file IDs and volume serials
  * exceed Number.MAX_SAFE_INTEGER, so two distinct filesystem objects can
  * collapse onto the same JS double and defeat the check.
  */

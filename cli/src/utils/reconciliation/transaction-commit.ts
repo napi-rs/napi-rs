@@ -232,8 +232,6 @@ async function commitPinnedFileSystemTransaction(
   for (const path of affected) {
     assertFileSystemTransactionPathIsNotReserved(transactionRoot, path)
   }
-  // Capture 64-bit identity so the source preflight below can detect an inode
-  // replacement even when dev/ino exceed Number.MAX_SAFE_INTEGER on Windows.
   const affectedStats = new Map<string, BigIntStats | undefined>()
   for (const path of affected) {
     const stats = await lstatIfExists(path, { bigint: true })

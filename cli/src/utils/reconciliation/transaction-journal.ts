@@ -137,13 +137,11 @@ async function readBoundedRegularFile(
   }
 }
 
-// Filesystem identity components (dev/ino) are persisted as decimal strings so
-// 64-bit values above Number.MAX_SAFE_INTEGER survive the journal round-trip
-// exactly. Older journals recorded them as JSON numbers; those are still
-// accepted as long as they are exact (safe, non-negative integers) and are
-// canonicalised to the same decimal-string form. Imprecise numbers (values a
-// double cannot represent, e.g. large Windows inodes) are rejected instead of
-// being allowed to false-match a different inode.
+// dev/ino are persisted as decimal strings, so 64-bit values survive the
+// journal round-trip exactly. Older journals recorded them as JSON numbers:
+// those are accepted while they are exact (safe, non-negative integers) and
+// converted to the same string form. An imprecise number, such as a large
+// Windows inode, is rejected because it could match a different inode.
 function normalizeFileSystemTransactionIdentityComponent(
   value: unknown,
 ): string | undefined {

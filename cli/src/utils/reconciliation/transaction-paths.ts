@@ -26,9 +26,7 @@ const fileSystemTransactionRetiredMarker = '.retired.'
 
 export interface TransactionParentIdentity {
   canonicalParent: string
-  // 64-bit filesystem identifiers are captured from a bigint stat() and stored
-  // as decimal strings so values above Number.MAX_SAFE_INTEGER (common for
-  // Windows NTFS file references and volume serials) round-trip losslessly.
+  // Decimal strings of the 64-bit identity, see statIdentitiesMatch.
   dev: string
   identityPath: string
   ino: string

@@ -18,9 +18,7 @@ export const reconciliationMetadataExtension = '.swp'
 
 export interface ReconciliationLockIdentity {
   anchorPath: string
-  // 64-bit filesystem identifiers are captured from bigint stats so anchors
-  // whose dev/ino exceed Number.MAX_SAFE_INTEGER (Windows NTFS file IDs and
-  // volume serials) never collide with a distinct filesystem object.
+  // 64-bit identity, see statIdentitiesMatch.
   dev: bigint
   ino: bigint
   key: string

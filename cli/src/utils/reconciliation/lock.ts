@@ -95,13 +95,12 @@ export async function acquireReconciliationLock(
 
   let executionIdentity = identityResolution.identity
   if (!identityResolution.complete) {
-    // Degraded (lock-free) wait: on hosts that cannot provide a complete
+    // Degraded (lock-free) wait. A host that cannot provide a complete
     // execution identity (FreeBSD, containers without /etc/machine-id,
-    // policy-blocked Windows tools), skipping the owner write preserves
-    // pre-reconciliation (3.7.4) behavior for uncontended builds; an owner we
-    // cannot write verifiably could never be reclaimed. An existing lock is
-    // still respected fail-closed: never bypassed, and an error only if it
-    // outlives the acquisition deadline.
+    // policy-blocked Windows tools) writes no owner, because one it cannot
+    // write verifiably could never be reclaimed, and builds without a lock.
+    // An existing lock is still respected fail-closed: never bypassed, and an
+    // error only if it outlives the acquisition deadline.
     while (true) {
       acquisitionDeadline.signal?.throwIfAborted()
       await waitForReconciliationReclaim(identity, acquisitionDeadline)

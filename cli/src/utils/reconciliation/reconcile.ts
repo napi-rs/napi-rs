@@ -121,9 +121,9 @@ export async function withFileSystemReconciliation<T>(
     if (!lockAcquisitionDegraded) {
       // Recovery assumes cross-process exclusivity: without a verifiable lock
       // it could roll back a live transaction, so degraded (lock-free) hosts
-      // keep pre-3.8.0 behavior and skip it. A genuinely crashed journal then
-      // fails the next transaction publish loudly and is recovered by the
-      // next run whose identity probes succeed.
+      // skip it. A genuinely crashed journal then fails the next transaction
+      // publish loudly and is recovered by the next run whose identity probes
+      // succeed.
       await recoverFileSystemTransaction(identities[0].anchorPath)
     }
     options?.signal?.throwIfAborted()

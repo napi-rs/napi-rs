@@ -123,12 +123,9 @@ export function createProcessIncarnationGetter(
   failureRetryCooldown: number,
   now: () => number = () => performance.now(),
 ) {
-  // The current process incarnation is fixed for the process lifetime; only
-  // the probe reading it can fail. A success is cached forever and an
-  // in-flight probe is shared. A failure is reused for the cooldown window
-  // so a burst of sequential lock acquisitions on a probe-failing host (e.g.
-  // powershell hitting its kill timeout under load) spawns one probe instead
-  // of one per acquisition.
+  // The current process incarnation is fixed for the process lifetime, so a
+  // success is cached forever and an in-flight probe is shared. Only the probe
+  // can fail; a failure is reused for the cooldown window.
   let incarnation: string | undefined
   let activeProbe: Promise<string | null> | undefined
   let retryAt = 0

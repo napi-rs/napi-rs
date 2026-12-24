@@ -62,9 +62,6 @@ export async function openFileSystemTransactionIdentity(
     )
   }
   try {
-    // 64-bit dev/ino from a bigint stat of the open handle: the recorded
-    // identity and every continuity comparison below are exact even when the
-    // identifiers exceed Number.MAX_SAFE_INTEGER.
     const stats = await handle.stat({ bigint: true })
     if (!stats.isFile() || !statIdentitiesMatch(pathStats, stats)) {
       throw new Error(

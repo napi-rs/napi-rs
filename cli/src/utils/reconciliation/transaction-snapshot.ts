@@ -23,11 +23,8 @@ import {
 /**
  * True when the file currently at a failed snapshot's destination pathname is
  * the exact inode this transaction created with `open(..., 'wx')`, so the
- * cleanup guard may safely unlink it. Identity is compared on the exact decimal
- * strings captured from a bigint stat, never the lossy Number dev/ino fields:
- * on Windows two distinct NTFS inodes past 2 ** 53 collapse onto a single JS
- * double, so a Number match would let the guard delete a successor file that
- * replaced our pathname and that the transaction never owned.
+ * cleanup guard may safely unlink it. Compares the decimal strings of a bigint
+ * stat, see statIdentitiesMatch.
  */
 export function snapshotLeftoverIsTransactionOwned(
   currentStats: BigIntStats | undefined,
@@ -41,22 +38,16 @@ export function snapshotLeftoverIsTransactionOwned(
 }
 
 /**
- * Decides how the failed-snapshot cleanup `finally` must treat the leftover at a
- * transaction-owned destination pathname, from the two identity observations
- * captured on the exclusively created ('wx') handle:
+ * How the failed-snapshot cleanup must treat the leftover at the destination
+ * pathname:
  *
- * - `'unlink'` — the first fstat never succeeded (`destinationStats` undefined),
- *   so no inode identity exists at all; the pathname is transaction-owned and
- *   unpredictable, so best-effort unlink it.
- * - `'preserve'` — the fstat succeeded but no identity was captured (the created
- *   entry was not a regular file), so the leftover's ownership cannot be
- *   proven. Never destroy an entry we cannot prove we created; leave it for the
- *   sibling scavenger. Without this fail-closed case the cleanup would
- *   unconditionally unlink a possibly non-owned successor.
- * - `'verify-identity'` — both observations exist, so the caller retires the
- *   pathname by rename, revalidates the retired entry against the recorded
- *   identity, and deletes only a revalidated match
- *   (see retireFailedSnapshotLeftover).
+ * - `'unlink'`: the fstat failed, so there is no identity to check. The
+ *   pathname is transaction-owned and unpredictable: unlink it best-effort.
+ * - `'preserve'`: the created entry was not a regular file, so no identity was
+ *   captured and ownership cannot be proven. Never destroy such an entry; leave
+ *   it for the sibling scavenger.
+ * - `'verify-identity'`: the identity is known, see
+ *   retireFailedSnapshotLeftover.
  */
 export function failedSnapshotLeftoverCleanupAction(
   destinationStats: BigIntStats | undefined,
@@ -73,25 +64,20 @@ export function failedSnapshotLeftoverCleanupAction(
 
 /**
  * Removes the leftover at a failed snapshot's destination pathname only when it
- * is still the exact inode this transaction created, without the
- * check-then-unlink pathname race: a successor swapped in between an lstat and
- * an unlink of the same pathname would be deleted even though the transaction
- * never owned it. Instead the leftover is first retired to a unique sibling
- * name with an atomic rename, the retired entry is revalidated against the
- * recorded 64-bit identity, and only a revalidated match is deleted. A
- * mismatched (non-owned) entry is hard-linked back to the destination pathname
- * — or, when the pathname was already reoccupied by an even newer successor,
- * preserved at the retired name (mirroring
+ * is still the exact inode this transaction created. Checking the pathname and
+ * then unlinking it would delete a successor swapped in between the two calls,
+ * so the leftover is first renamed to a unique sibling name, and deleted only
+ * when the renamed entry has the recorded identity. Any other entry is
+ * hard-linked back to the destination or, when an even newer successor already
+ * occupies that, preserved at the retired name (mirroring
  * restoreUnexpectedFileSystemTransactionRetirement).
  *
- * Returns what happened to the leftover: `'removed'` (owned inode deleted),
- * `'missing'` (nothing at the pathname), `'kept'` (a non-owned successor was
- * left at — or restored to — the destination), or `'preserved'` (a non-owned
- * successor could not be restored and remains at the returned retired path).
+ * Returns `'removed'` (owned inode deleted), `'missing'` (nothing at the
+ * pathname), `'kept'` (a non-owned successor is at the destination), or
+ * `'preserved'` (a non-owned successor remains at the returned retired path).
  *
- * `onBeforeRetire` is a deterministic test seam invoked after the ownership
- * pre-check and before the retirement rename — the window the retire pattern
- * exists to close.
+ * `onBeforeRetire` is a test seam that runs after the ownership pre-check and
+ * before the retirement rename, the window that renaming first closes.
  */
 export async function retireFailedSnapshotLeftover(
   destination: string,
@@ -165,12 +151,8 @@ interface FileSystemTransactionSourceDrift {
 
 /**
  * Compare the source as it was before the copy against the pinned descriptor
- * and the path after it, and name every field that moved.
- *
- * One message used to stand for eight independent conditions, which made a
- * failure from a platform the author cannot reach (a FreeBSD CI VM, say)
- * impossible to diagnose: a truncated read, a chmod, a timestamp re-stamp and a
- * replaced path all read identically.
+ * and the path after it, and name every field that moved, so the message alone
+ * is enough to diagnose a failure on a platform the author cannot reach.
  */
 function describeFileSystemTransactionSourceDrift(
   before: BigIntStats,
@@ -238,11 +220,7 @@ export async function snapshotFileSystemTransactionInput(
   ) => Promise<void>,
   onAfterCopy?: (attempt: number) => Promise<void>,
 ): Promise<FileSystemTransactionJournalFileState> {
-  // All stats in this flow are bigint so every path-vs-handle continuity check
-  // below compares exact 64-bit identity, never the lossy Number dev/ino: a
-  // Number-colliding external replacement (two distinct inodes past 2 ** 53
-  // sharing one double) must be detected as a conflict rather than silently
-  // adopted and snapshotted as if it were the expected file.
+  // All stats in this flow are bigint, see statIdentitiesMatch.
   const initialPathStats = await lstatIfExists(source, { bigint: true })
   if (!initialPathStats?.isFile()) {
     throw new Error(
@@ -279,10 +257,7 @@ export async function snapshotFileSystemTransactionInput(
     }
     // `open` pins whatever inode is at the path *now*; a successor swapped into
     // the pre-open window must be raised as a conflict instead of being
-    // snapshotted and recorded as the original. `sourceStats` is the pinned
-    // descriptor's exact 64-bit identity, so this gate cannot be defeated by a
-    // Number-colliding successor (two distinct inodes past 2 ** 53 share one JS
-    // double).
+    // snapshotted and recorded as the original.
     if (expectedStats && !statIdentitiesMatch(expectedStats, sourceStats)) {
       throw fileSystemTransactionConflictError(
         source,
@@ -312,10 +287,9 @@ export async function snapshotFileSystemTransactionInput(
           `Filesystem transaction snapshot is not a regular file: ${destination}`,
         )
       }
-      // The exact 64-bit identity of the transaction-owned inode, captured from
-      // the open handle. The open descriptor pins the inode, so this is the
-      // authoritative identity both for the recorded journal entry and for the
-      // failed-snapshot cleanup guard that must not unlink a colliding successor.
+      // The open descriptor pins the transaction-owned inode, so this identity
+      // is authoritative for the recorded journal entry and for the
+      // failed-snapshot cleanup.
       destinationIdentity = {
         dev: String(destinationStats.dev),
         ino: String(destinationStats.ino),
@@ -336,38 +310,23 @@ export async function snapshotFileSystemTransactionInput(
         await recordDestinationIdentity(destinationIdentity)
       }
       const buffer = Buffer.allocUnsafe(64 * 1024)
-      // A snapshot's job is to record a *consistent* copy, so the source is
-      // re-verified after the copy against the stats taken before it. Drift
-      // splits in two:
+      // A snapshot must record a *consistent* copy, so the source is compared
+      // after each copy with the stats taken before it. Hard drift (dev, ino,
+      // size, bytes read, path identity) means that the copy is not a faithful
+      // image of the opened file, or that the path no longer names it: fail.
+      // Soft drift (mode, mtimeNs, ctimeNs) is a metadata re-stamp, which a
+      // kernel, a permission normalization or a stray `utimes` routinely does
+      // to a file this process has just written: copy again.
       //
-      //   hard — dev, ino, size, bytes-read, path identity. The copy is not a
-      //     faithful image of the file that was opened, or the path no longer
-      //     names it. Never tolerated.
-      //   soft — mode, mtimeNs, ctimeNs on an otherwise identical inode. This
-      //     is a metadata re-stamp: a kernel, a permission normalization or a
-      //     stray `utimes` moves these without touching a byte, and it is a
-      //     routine thing to happen to a file this process itself just wrote
-      //     into its own staging directory. Failing a release build over it is
-      //     wrong — the recorded sha256 plus dev/ino/size already guarantee the
-      //     content — so redo the snapshot instead.
+      // A retry must also reproduce the hash of the attempt before it. An
+      // in-place rewrite of the same length within one tick of the filesystem
+      // clock moves none of these fields, so a copy that mixes two versions
+      // would look settled, and nothing downstream reads the source again to
+      // notice. A hash that keeps moving is named as `contentHash` drift.
       //
-      // Metadata alone cannot decide that, though, so a retry also has to
-      // reproduce the bytes. Each attempt rebases the baseline on what it just
-      // observed, and a timestamp only moves as far as its filesystem can
-      // express: where the clock is coarse, or where several writes land in one
-      // tick, a writer that rewrites the file in place at the same length moves
-      // no field this function compares. Metadata would read as settled while
-      // the copy mixed two versions of the file, and the hash of that mixture
-      // would be recorded as the authoritative one — nothing downstream ever
-      // reads the source again to notice. So an attempt that follows drift is
-      // accepted only when it hashes to exactly what the attempt before it
-      // hashed to: two passes in a row agreeing on the content is the evidence
-      // the source is settled. A hash that keeps moving is named as
-      // `contentHash` drift and spends the attempt bound like any other.
-      //
-      // The source descriptor is deliberately *not* re-opened between attempts
-      // — it pins the inode validated on the way in, so a retry can never adopt
-      // a successor swapped into the path.
+      // The source descriptor is deliberately *not* re-opened between attempts:
+      // it pins the inode validated on the way in, so a retry can never adopt a
+      // successor swapped into the path.
       let baselineStats = sourceStats
       let sourceHash = ''
       let previousHash: string | undefined
@@ -496,21 +455,10 @@ export async function snapshotFileSystemTransactionInput(
           cleanup === 'verify-identity' &&
           destinationIdentity !== undefined
         ) {
-          // Delete the leftover only when it is still the exact inode this
-          // transaction created. The retire-by-rename pattern (unique-name
-          // rename, then revalidation of the retired inode, then unlink of the
-          // process-private retired name) closes the between-syscall pathname
-          // window an identity-check-then-unlink would leave open, and the
-          // identity match is on decimal-string dev/ino (see
-          // snapshotLeftoverIsTransactionOwned), never lossy Number fields, so
-          // a Number-colliding successor past 2 ** 53 is restored or
-          // preserved, not destroyed.
           await retireFailedSnapshotLeftover(destination, destinationIdentity)
         }
-        // cleanup === 'preserve': the first fstat succeeded but the bigint
-        // identity fstat failed, so ownership cannot be proven — leave the
-        // leftover for the sibling scavenger rather than delete a possibly
-        // non-owned file.
+        // cleanup === 'preserve': the created entry was not a regular file. It
+        // is left for the sibling scavenger.
       }
     }
   } finally {

@@ -112,8 +112,6 @@ export async function readReconciliationMetadata(path: string, label: string) {
   }
 
   try {
-    // Capture 64-bit dev/ino so every downstream ownership comparison on this
-    // metadata is exact even past Number.MAX_SAFE_INTEGER.
     const stats = await handle.stat({ bigint: true })
     if (!stats.isFile()) {
       throw reconciliationPathCollisionError(
