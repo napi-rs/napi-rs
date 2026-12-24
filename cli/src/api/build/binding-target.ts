@@ -98,8 +98,7 @@ const isGeneratedBindingTargetType = (type: string) =>
 /**
  * Whether a build's declaration file should declare `__napiBindingTarget`.
  *
- * The export exists only on a generated loader, so the declaration has to
- * follow the loaders a build actually writes. This mirrors both writers:
+ * The export exists only on a generated loader, so this mirrors both writers:
  *
  * - {@link writeJsBinding} writes the root loader for `--platform` without
  *   `--no-js-binding` (`rootLoaderCandidate`), and then only when the build has
@@ -107,17 +106,13 @@ const isGeneratedBindingTargetType = (type: string) =>
  * - `Builder.writeEmscriptenBinding` writes the loaders of an Emscripten build,
  *   and `Builder.writeWasiBinding` writes a flavor's loader set when that
  *   flavor is the build target, or when an earlier build of it left metadata on
- *   disk (`emitsWasmLoader`). A merely configured flavor is skipped, and a build
- *   that skips every flavor emits no loader to carry the export.
+ *   disk (`emitsWasmLoader`). A merely configured flavor is skipped.
  *
- * The export list is only known once typegen has run, and typegen writes the
- * declaration file itself, so the decision comes back as a predicate over that
- * list instead of a flag taken up front.
+ * The result is a predicate over the export list, because the list is known only
+ * inside typegen, which also writes the declaration file.
  *
- * It gates the *reservation* of the name too — `Builder.generateTypeDef` calls
- * {@link assertBindingTargetIdentFree} only when this answers `true`. Declaring
- * the name and forbidding an addon from exporting it are the same question, and
- * a build that emits no loader asks neither.
+ * `Builder.generateTypeDef` reserves the name exactly when this answers `true`:
+ * an addon may export it itself as long as no loader does.
  */
 export function bindingTargetDeclarationPredicate(input: {
   rootLoaderCandidate: boolean
@@ -133,65 +128,37 @@ export function bindingTargetDeclarationPredicate(input: {
  * Make a declaration file declare the `__napiBindingTarget` its loader exports.
  *
  * `platformArchABI` names the WASI flavor the file types, and the declaration
- * is then that flavor's exact literal; without it the file is the root entry's
- * and keeps the full union, which only the root entry can reach.
+ * is then that flavor's exact literal. Without it the file is the root entry's
+ * and gets the full union, which only the root entry can reach.
  *
- * Two kinds of file arrive here. A WASI declaration derived fresh from the root
- * `index.d.ts` inherits that union and has to be narrowed. A declaration kept
- * from an earlier build — a build that does not target WASI regenerates every
- * declared flavor's loader from the metadata that flavor's own build left
- * behind, and reuses its declaration file verbatim — may predate the export
- * entirely, or carry a union an earlier version of this branch wrote.
+ * The file may export the name already: a WASI declaration derived from the
+ * root `index.d.ts` inherits the union, one kept from an earlier build may name
+ * another set of flavors, and a project's `--dts-header` may declare the export
+ * to work around loaders that predate it. Ownership decides, in this order:
  *
- * Either may also carry a declaration nobody here wrote, because a project's
- * own `--dts-header` may declare the export to work around loaders that predate
- * it. So ownership, not mere presence, decides what happens.
+ * - The header owns the declaration: it stays, and nothing is added, because a
+ *   second declaration is a TS2451 redeclaration. `renderedHeader` is matched
+ *   by the text of its declaration against the first declaration in the file,
+ *   not as a prefix of the file: {@link prepareWasiBindingTypeDef} rewrites
+ *   relative import specifiers and drops `node:stream/web` imports, but never
+ *   reorders statements. In a file kept from an earlier build, a declaration
+ *   that reads differently is not this header's.
+ * - A declaration that is alone in its statement, with a type built only out of
+ *   the literals this CLI writes ({@link isGeneratedBindingTargetType}), is
+ *   ours. It is replaced in place, comment and all, so that it says what the
+ *   loader beside the file reports now.
+ * - Any other export of the name is someone else's: it stays, and nothing is
+ *   added. That is a declaration in a statement that declares more names, a
+ *   `function`, `class`, `enum` or instantiated `namespace`, an export clause
+ *   (`export { target as __napiBindingTarget }`, `export * as … from '…'`) or an
+ *   `export import`. An export added beside one of them is a TypeScript error
+ *   (TS2300, TS2323, TS2440 or TS2567 by form). An export in type space only
+ *   claims nothing, because the declaration merges with it; see
+ *   {@link scanExportedName}.
  *
- * Three cases, decided in this order:
- *
- * - The declaration the rendered `.d.ts` header owns. `renderedHeader` is that
- *   header as this build rendered it; if it declares the export, the project's
- *   own declaration wins: nothing is appended, and it is never rewritten.
- *   Declaring it a second time would be a TS2451 redeclaration.
- *
- *   The header is matched by the text of its declaration against the first
- *   declaration in the file, not by a prefix of the file. A WASI declaration is
- *   derived through {@link prepareWasiBindingTypeDef}, which rewrites relative
- *   import specifiers and, for the threadless flavor, drops `node:stream/web`
- *   imports — a header carrying either stops being a literal prefix of the file
- *   derived from it, while the declaration statement itself comes through
- *   untouched and stays the first one, because those rewrites never reorder
- *   statements. On the preserved path the header in hand is this build's, not
- *   the one the kept file was written with, and a kept declaration that reads
- *   differently is correctly not the header's.
- * - A declaration the header does not own, alone in its statement, whose type
- *   is built only out of the literals this CLI writes
- *   ({@link isGeneratedBindingTargetType}), is one of ours. Stale — an older
- *   union, or the other flavor's literal — it is replaced in place, comment
- *   and all, so a file kept from an earlier build ends up saying what the
- *   loader written beside it now reports.
- * - Any other export of the name is someone else's and is preserved, with
- *   nothing appended beside it. A looser match would rewrite a declaration a
- *   `--dts-header` contributed. That covers a statement declaring more names
- *   than this one — the block a refresh replaces spans them too, and this CLI
- *   writes the declaration alone — and it covers every other way a header can
- *   claim the name: as a `function`, `class`, `enum` or instantiated
- *   `namespace`, through an `export { target as __napiBindingTarget }` or
- *   `export * as __napiBindingTarget from '…'` clause, or through
- *   `export import __napiBindingTarget = …`. None of those leaves a
- *   declaration here to rewrite, and an export added beside any of them is a
- *   TypeScript error (TS2300, TS2323, TS2440 or TS2567 by form).
- *
- *   A header that exports the name in type space only — a `type`, an
- *   `interface`, a namespace that declares no value — claims nothing: the
- *   declaration merges with it, and withholding it would cost a consumer the
- *   value the loader really exports — see {@link scanExportedName}.
- *
- * A declaration file that exports by assignment (`export = binding`, what a
- * build without `napi-derive`'s `type-def` feature emits) cannot carry a named
- * export declaration, so it is left alone; its exports are untyped anyway.
- * That, too, is read off the parse — a block comment documenting the CommonJS
- * form is not an export assignment.
+ * A file that exports by assignment (`export = binding`, what a build without
+ * `napi-derive`'s `type-def` feature emits) is left alone. A named export cannot
+ * sit beside the assignment (TS2309), and its exports are untyped anyway.
  */
 export function ensureBindingTargetDeclaration(
   typeDef: string,
@@ -230,23 +197,17 @@ export function ensureBindingTargetDeclaration(
       continue
     }
     if (
-      // A statement that declares more than this one name belongs to whoever
-      // wrote it whatever its type says: the block a refresh replaces covers
-      // those names too, and this CLI has never written one, so a declaration
-      // with siblings is not a declaration of ours to refresh.
+      // A refresh replaces the whole statement, so it would drop the other
+      // names. This CLI always writes the declaration alone.
       found.declaratorCount > 1 ||
       found.type === undefined ||
       !isGeneratedBindingTargetType(found.type)
     ) {
       continue
     }
-    // Replacing the block instead of appending: a file that carries a union,
-    // or the other flavor's literal, has to be narrowed to the flavor it
-    // types rather than gaining a second, conflicting declaration. The span
-    // covers the doc comment above the statement, so the comment is swapped
-    // with it rather than stranded — and the statement's own `;`, which has to
-    // come back, or a statement that followed on the same line runs into the
-    // replacement (TS1005).
+    // The span covers the doc comment above the statement and the statement's
+    // own `;`. The `;` has to come back, or a statement that follows on the same
+    // line runs into the replacement (TS1005).
     const terminator =
       typeDef.slice(found.end - 1, found.end) === ';' ? ';' : ''
     return (

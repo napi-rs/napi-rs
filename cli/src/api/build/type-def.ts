@@ -142,32 +142,19 @@ export async function generateTypeDef(
     }
   }
 
-  // The header exactly as the project wrote it, captured before the appends
-  // below grow it, so `ensureBindingTargetDeclaration` can tell a declaration
-  // the header owns from one this build wrote into a file derived from this
-  // one.
+  // The header as the project wrote it, captured before the appends below:
+  // `ensureBindingTargetDeclaration` recognises the header's own declaration by
+  // it.
   const renderedHeader = header
   const headerBindingTarget = bindingTargetExports(renderedHeader)
-  // That header may declare `__napiBindingTarget` itself, as a workaround for
-  // loaders that predate the export. Declaring it again below would be a TS2451
-  // redeclaration, so the header's own wins — the rule
-  // `ensureBindingTargetDeclaration` already applies to a preserved WASI
-  // declaration.
-  //
-  // A header that exports by assignment (`export = binding`, the form a build
-  // without `napi-derive`'s `type-def` feature emits) leaves no room either: an
-  // export assignment cannot sit beside any named export, so appending one is
-  // TS2309 rather than a declaration anybody can use. Its exports are untyped
-  // anyway. `ensureBindingTargetDeclaration` already leaves such a file alone,
-  // and the WASI declaration derived from this one goes through it — reading
-  // the same answer here keeps both ends of that derivation agreeing.
+  // A header that declares the name, or exports by assignment, leaves no room
+  // for the declaration. `ensureBindingTargetDeclaration` explains why, and
+  // applies the same rule to the WASI declaration derived from this file.
   const headerDeclaresBindingTarget =
     headerBindingTarget.ownsName || headerBindingTarget.exportsByAssignment
 
   // A crate can register every export from a `#[napi(module_exports)]` hook
-  // and emit no `.type` file, and the loader written for it still exports
-  // `__napiBindingTarget`. Declare it, so the declaration file describes the
-  // loader that was written rather than staying empty.
+  // and emit no `.type` file. Its loader still exports `__napiBindingTarget`.
   const bindingTargetOnlyTypeDef = () => {
     if (!declaresBindingTarget([])) {
       return {

@@ -1398,11 +1398,6 @@ export class Builder {
       return []
     }
 
-    // Declare the loader export only for builds that actually emit a loader:
-    // the native root loader (`--platform` without `--no-js-binding`) or a WASI
-    // flavor loader set this build writes. Whether the root loader is written
-    // also depends on the exports typegen is about to produce, so the decision
-    // travels as a predicate — see `bindingTargetDeclarationPredicate`.
     const declareBindingTarget = bindingTargetDeclarationPredicate({
       rootLoaderCandidate:
         Boolean(this.options.platform) && !this.options.noJsBinding,
@@ -1423,11 +1418,8 @@ export class Builder {
       cwd: this.options.cwd,
       declareBindingTarget,
     })
-    // The name is reserved exactly when a loader reports it and this file
-    // declares it — one condition, so ask the one predicate. A build that emits
-    // no loader (no `--platform`, or `--no-js`, with no WASI loader set
-    // regenerated) declares nothing, and must keep accepting an addon export of
-    // this name the way every release before the export did.
+    // Reserve the name only when this file declares it: a build that emits no
+    // loader must keep accepting an addon that exports it.
     if (declareBindingTarget(exports)) {
       assertBindingTargetIdentFree(exports)
     }
@@ -1450,12 +1442,10 @@ export class Builder {
         throw new Error(`Failed to write type def file ${dest}`, { cause: e })
       }
 
-      // The file is written unconditionally above, so track it whenever this
-      // build filled it. Runtime exports are one reason it has content; the
-      // `__napiBindingTarget` declaration is another, and a crate that registers
-      // everything from a `#[napi(module_exports)]` hook has only the second.
-      // `--pipe` (`cli/src/commands/build.ts`) and the `NapiCli.build` return
-      // value see registered outputs only.
+      // `--pipe` and the `NapiCli.build` return value see registered outputs
+      // only. Check the content, not the exports: a crate that registers
+      // everything from a `#[napi(module_exports)]` hook has none, but its file
+      // still declares `__napiBindingTarget`.
       if (dts.length > 0) {
         this.outputs.push({ kind: 'dts', path: dest })
       }
@@ -1513,9 +1503,8 @@ export class Builder {
   }
 
   private async writeJsBinding(idents: string[]) {
-    // No reserved-name check here: it belongs to the decision that emits the
-    // declaration, which lives in `generateTypeDef` above. `writeJsBinding`
-    // runs for every cdylib build, including the ones that write no loader.
+    // This runs for every cdylib build, also when no loader is written, so the
+    // reserved-name check is in `generateTypeDef`.
     const wasiFlavors = this.declaredWasiFlavors()
     return writeJsBinding({
       platform: this.options.platform,
@@ -1660,17 +1649,12 @@ export class Builder {
       dir,
       `${this.config.binaryName}.${loaderSuffix}.d.cts`,
     )
-    // A flavor's own export list, not the root type-def's: this is reached only
-    // once `writeWasiBinding` has metadata for the flavor, i.e. only when this
-    // loader set really is written. The root-side check lives in
-    // `Builder.generateTypeDef`, gated on the same predicate as the
-    // declaration — do not re-add an unconditional one here or there.
+    // This checks the flavor's own export list, `Builder.generateTypeDef` checks
+    // the root one.
     assertBindingTargetIdentFree(idents)
-    // No stamp here. `createWasiBinding` emits the only one, inside the
-    // initialization `try` that rolls the environment back — both the guard and
-    // the assignment can throw, and neither may escape past that boundary. The
-    // assignment there is what `cjs-module-lexer` reads, so this tail stays
-    // purely declarative.
+    // `createWasiBinding` emits the only `__napiBindingTarget` stamp, inside the
+    // initialization `try` that rolls the environment back: both the guard and
+    // the assignment can throw. `cjs-module-lexer` reads the name from there.
     const exportsCode = [
       `module.exports = __napiModule.exports`,
       ...idents.map(
@@ -1753,12 +1737,8 @@ export = binding
           ? selectedSourceTypeDef
           : removeNodeStreamWebTypeImports(selectedSourceTypeDef)
     }
-    // This flavor's loaders report a compile-time-fixed identity, so this file
-    // declares that one literal: the root entry's union exists only for
-    // `NAPI_RS_NATIVE_LIBRARY_PATH`, which no flavor loader reads. On the fresh
-    // path that narrows the union inherited from the root `index.d.ts`; on the
-    // preserved path it refreshes a file kept from an earlier build, which may
-    // predate the `__napiBindingTarget` export the loader written above carries.
+    // Narrows the union inherited from the root `index.d.ts` to this flavor, or
+    // refreshes a file kept from an earlier build, which may predate the export.
     bindingTypeDef = ensureBindingTargetDeclaration(
       bindingTypeDef,
       wasiTarget.platformArchABI,
