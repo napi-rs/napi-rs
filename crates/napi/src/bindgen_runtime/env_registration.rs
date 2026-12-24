@@ -405,6 +405,48 @@ mod teardown_cancel_deadline_tests {
   }
 }
 
+/// Reads `env`'s newest live record. `None` when there is none, or the thread-local is gone
+/// or busy.
+#[inline]
+fn read_record<R>(
+  env: sys::napi_env,
+  read: impl FnOnce(&EnvRegistration) -> Option<R>,
+) -> Option<R> {
+  ENV_REGISTRATIONS
+    .try_with(|registrations| {
+      let registrations = registrations.try_borrow().ok()?;
+      read(
+        registrations
+          .iter()
+          .rev()
+          .find(|registration| registration.env == env)?,
+      )
+    })
+    .ok()
+    .flatten()
+}
+
+/// Runs `update` on the newest record that `matches`, and returns what it returns. `false`
+/// when there is none, or the thread-local is gone or busy.
+#[inline]
+fn update_record(
+  matches: impl Fn(&EnvRegistration) -> bool,
+  update: impl FnOnce(&mut EnvRegistration) -> bool,
+) -> bool {
+  ENV_REGISTRATIONS
+    .try_with(|registrations| {
+      let Ok(mut registrations) = registrations.try_borrow_mut() else {
+        return false;
+      };
+      registrations
+        .iter_mut()
+        .rev()
+        .find(|registration| matches(registration))
+        .is_some_and(update)
+    })
+    .unwrap_or(false)
+}
+
 /// Appends `registration` as the newest record. `false` when the thread-local is
 /// gone or busy.
 #[cfg(all(
@@ -563,24 +605,16 @@ pub(crate) fn set_reflect_intrinsics(id: RegistrationId, reference: sys::napi_re
   if cfg!(all(not(feature = "napi3"), target_family = "wasm")) {
     return false;
   }
-  ENV_REGISTRATIONS
-    .try_with(|registrations| {
-      let Ok(mut registrations) = registrations.try_borrow_mut() else {
-        return false;
-      };
-      match registrations
-        .iter_mut()
-        .rev()
-        .find(|registration| registration.id == id)
-      {
-        Some(registration) if registration.reflect_intrinsics.is_none() => {
-          registration.reflect_intrinsics = Some(reference);
-          true
-        }
-        _ => false,
+  update_record(
+    |registration| registration.id == id,
+    |registration| {
+      let vacant = registration.reflect_intrinsics.is_none();
+      if vacant {
+        registration.reflect_intrinsics = Some(reference);
       }
-    })
-    .unwrap_or(false)
+      vacant
+    },
+  )
 }
 
 /// Stores the shared `then` of `AsyncTask` thenables in `env`'s newest live record.
@@ -593,24 +627,16 @@ pub(crate) fn set_promise_then(env: sys::napi_env, reference: sys::napi_ref) -> 
   if cfg!(all(not(feature = "napi3"), target_family = "wasm")) {
     return false;
   }
-  ENV_REGISTRATIONS
-    .try_with(|registrations| {
-      let Ok(mut registrations) = registrations.try_borrow_mut() else {
-        return false;
-      };
-      match registrations
-        .iter_mut()
-        .rev()
-        .find(|registration| registration.env == env)
-      {
-        Some(registration) if registration.promise_then.is_none() => {
-          registration.promise_then = Some(reference);
-          true
-        }
-        _ => false,
+  update_record(
+    |registration| registration.env == env,
+    |registration| {
+      let vacant = registration.promise_then.is_none();
+      if vacant {
+        registration.promise_then = Some(reference);
       }
-    })
-    .unwrap_or(false)
+      vacant
+    },
+  )
 }
 
 /// Stores the compiled promise wrapper (or that it is unavailable) in `env`'s newest live
@@ -622,24 +648,16 @@ pub(crate) fn set_promise_wrapper(env: sys::napi_env, wrapper: PromiseWrapper) -
   if cfg!(all(not(feature = "napi3"), target_family = "wasm")) {
     return false;
   }
-  ENV_REGISTRATIONS
-    .try_with(|registrations| {
-      let Ok(mut registrations) = registrations.try_borrow_mut() else {
-        return false;
-      };
-      match registrations
-        .iter_mut()
-        .rev()
-        .find(|registration| registration.env == env)
-      {
-        Some(registration) if registration.promise_wrapper == PromiseWrapper::Unset => {
-          registration.promise_wrapper = wrapper;
-          true
-        }
-        _ => false,
+  update_record(
+    |registration| registration.env == env,
+    |registration| {
+      let vacant = registration.promise_wrapper == PromiseWrapper::Unset;
+      if vacant {
+        registration.promise_wrapper = wrapper;
       }
-    })
-    .unwrap_or(false)
+      vacant
+    },
+  )
 }
 
 /// The id, the settle mode and the cached functions of `env`'s `AsyncTask` promises, from its
@@ -647,47 +665,31 @@ pub(crate) fn set_promise_wrapper(env: sys::napi_env, wrapper: PromiseWrapper) -
 pub(crate) fn promise_settle(
   env: sys::napi_env,
 ) -> Option<(RegistrationId, PromiseSettle, PromiseCache)> {
-  ENV_REGISTRATIONS
-    .try_with(|registrations| {
-      let registrations = registrations.try_borrow().ok()?;
-      let registration = registrations
-        .iter()
-        .rev()
-        .find(|registration| registration.env == env)?;
-      Some((
-        registration.id,
-        registration.promise_settle,
-        PromiseCache {
-          then: registration.promise_then,
-          wrapper: registration.promise_wrapper,
-        },
-      ))
-    })
-    .ok()
-    .flatten()
+  read_record(env, |registration| {
+    Some((
+      registration.id,
+      registration.promise_settle,
+      PromiseCache {
+        then: registration.promise_then,
+        wrapper: registration.promise_wrapper,
+      },
+    ))
+  })
 }
 
 /// Moves the settle mode of the record with `id` from `from` to `to`. `false` when the
 /// record is gone, busy, or not in `from`.
 fn move_promise_settle(id: RegistrationId, from: PromiseSettle, to: PromiseSettle) -> bool {
-  ENV_REGISTRATIONS
-    .try_with(|registrations| {
-      let Ok(mut registrations) = registrations.try_borrow_mut() else {
-        return false;
-      };
-      match registrations
-        .iter_mut()
-        .rev()
-        .find(|registration| registration.id == id)
-      {
-        Some(registration) if registration.promise_settle == from => {
-          registration.promise_settle = to;
-          true
-        }
-        _ => false,
+  update_record(
+    |registration| registration.id == id,
+    |registration| {
+      let moves = registration.promise_settle == from;
+      if moves {
+        registration.promise_settle = to;
       }
-    })
-    .unwrap_or(false)
+      moves
+    },
+  )
 }
 
 /// Claims the settle decision of the record with `id`: `Undecided` becomes `Deciding`.
@@ -792,7 +794,7 @@ pub(crate) fn set_custom_gc(
 /// and an env that never registered with `napi-rs` on this thread (`Unregistered`).
 #[cfg(not(feature = "noop"))]
 pub(crate) fn env_state(env: sys::napi_env) -> EnvState {
-  let live = match ENV_REGISTRATIONS.try_with(|registrations| {
+  match ENV_REGISTRATIONS.try_with(|registrations| {
     let Ok(registrations) = registrations.try_borrow() else {
       return None;
     };
@@ -805,11 +807,10 @@ pub(crate) fn env_state(env: sys::napi_env) -> EnvState {
     )
   }) {
     Ok(Some(Some(id))) => return EnvState::Live(id),
-    Ok(Some(None)) => false,
+    Ok(Some(None)) => {}
     // TLS is tearing down or re-entrantly borrowed: never assume live/unregistered.
     Ok(None) | Err(_) => return EnvState::TornDown,
-  };
-  debug_assert!(!live);
+  }
   match TORN_DOWN_ENVS.try_with(|torn_down| {
     let Ok(torn_down) = torn_down.try_borrow() else {
       return true;
@@ -846,18 +847,7 @@ pub(crate) fn is_registration_alive(id: RegistrationId, env: sys::napi_env) -> b
 /// or no handle.
 #[cfg(all(feature = "napi4", not(feature = "noop")))]
 pub(crate) fn custom_gc(env: sys::napi_env) -> Option<Arc<CustomGcHandle>> {
-  ENV_REGISTRATIONS
-    .try_with(|registrations| {
-      let registrations = registrations.try_borrow().ok()?;
-      registrations
-        .iter()
-        .rev()
-        .find(|registration| registration.env == env)?
-        .custom_gc
-        .clone()
-    })
-    .ok()
-    .flatten()
+  read_record(env, |registration| registration.custom_gc.clone())
 }
 
 /// Whether a live record on this thread holds exactly `handle`, that is, whether
@@ -885,17 +875,7 @@ pub(crate) fn holds_custom_gc(handle: &Arc<CustomGcHandle>) -> bool {
 /// `None` when `env` has no live record (never registered, already torn down,
 /// or a build that cannot observe teardown) or no cache.
 pub(crate) fn reflect_intrinsics(env: sys::napi_env) -> Option<sys::napi_ref> {
-  ENV_REGISTRATIONS
-    .try_with(|registrations| {
-      let registrations = registrations.try_borrow().ok()?;
-      registrations
-        .iter()
-        .rev()
-        .find(|registration| registration.env == env)?
-        .reflect_intrinsics
-    })
-    .ok()
-    .flatten()
+  read_record(env, |registration| registration.reflect_intrinsics)
 }
 
 /// The constructor reference of class `js_name` in `env`, from `env`'s newest
@@ -907,19 +887,9 @@ pub(crate) fn class_constructor_in_env(
   env: sys::napi_env,
   js_name: &'static str,
 ) -> Option<sys::napi_ref> {
-  ENV_REGISTRATIONS
-    .try_with(|registrations| {
-      let registrations = registrations.try_borrow().ok()?;
-      registrations
-        .iter()
-        .rev()
-        .find(|registration| registration.env == env)?
-        .classes
-        .get(js_name)
-        .copied()
-    })
-    .ok()
-    .flatten()
+  read_record(env, |registration| {
+    registration.classes.get(js_name).copied()
+  })
 }
 
 /// The constructor reference of class `js_name` from the newest live record on
