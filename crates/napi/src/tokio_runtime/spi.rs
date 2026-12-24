@@ -282,10 +282,20 @@ pub unsafe trait AsyncRuntime: Send + Sync + 'static {
 /// drop panics, the second payload is leaked (`mem::forget`) rather than allowed to unwind out
 /// of the lifecycle and dispatch paths that promised containment.
 pub(super) fn drop_contained<T>(value: T) {
-  if let Err(second_payload) = catch_unwind(AssertUnwindSafe(move || drop(value))) {
-    // Leak rather than unwind again: an unwind here would escape into extern "C" frames or
-    // dodge a mandated abort.
-    std::mem::forget(second_payload);
+  crate::bindgen_runtime::catch_unwind_safely(move || drop(value));
+}
+
+/// Runs a step of a backend's teardown, and aborts the process if it unwinds: quiescence is only
+/// guaranteed when the step *returns*, and Node may unload the addon image right after.
+pub(super) fn run_or_abort<T>(step: impl FnOnce() -> T) -> T {
+  match catch_unwind(AssertUnwindSafe(step)) {
+    Ok(value) => value,
+    Err(payload) => {
+      // Nothing may drop before the mandated abort: a panicking payload `Drop` would unwind
+      // first and could dodge it under a caller's `catch_unwind`. Leak the payload.
+      std::mem::forget(payload);
+      std::process::abort();
+    }
   }
 }
 
@@ -294,19 +304,6 @@ pub(super) fn drop_contained<T>(value: T) {
 /// [`AsyncRuntime::shutdown`] runs first. If shutdown or the destructor panics the process
 /// aborts, because a half-torn-down backend cannot be proven quiescent.
 pub(super) fn retire_rejected_async_runtime(runtime: Box<dyn AsyncRuntime>) {
-  match catch_unwind(AssertUnwindSafe(|| runtime.shutdown())) {
-    Ok(shutdown_result) => drop_contained(shutdown_result),
-    Err(payload) => {
-      // Nothing may drop before the mandated abort: a panicking payload `Drop` would unwind
-      // first and could dodge it under a caller's `catch_unwind`. Leak both the payload and
-      // the half-torn-down backend.
-      std::mem::forget(payload);
-      std::mem::forget(runtime);
-      std::process::abort();
-    }
-  }
-  if let Err(payload) = catch_unwind(AssertUnwindSafe(move || drop(runtime))) {
-    std::mem::forget(payload);
-    std::process::abort();
-  }
+  drop_contained(run_or_abort(|| runtime.shutdown()));
+  run_or_abort(move || drop(runtime));
 }

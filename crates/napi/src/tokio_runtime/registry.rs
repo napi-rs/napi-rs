@@ -7,7 +7,7 @@ use std::{
 use super::built_in_tokio::refill_drained_tokio_runtime;
 #[cfg(any(not(feature = "tokio_rt"), not(target_family = "wasm")))]
 use super::spi::AsyncRuntimeGuard;
-use super::spi::{drop_contained, retire_rejected_async_runtime, AsyncRuntime};
+use super::spi::{drop_contained, retire_rejected_async_runtime, run_or_abort, AsyncRuntime};
 #[cfg(target_family = "wasm")]
 use super::wasm_disposal::wasm_env_disposing;
 #[cfg(doc)]
@@ -228,20 +228,7 @@ impl AsyncRuntimeRegistry {
     }
     if let Some(backend) = self.commit_selection(false) {
       self.ensure_started(backend);
-      let _guard = match catch_unwind(AssertUnwindSafe(|| backend.enter())) {
-        // Hold the guard in a `ContainedGuard` so its own `Drop` (after `f`) is contained too.
-        Ok(Ok(guard)) => Some(ContainedGuard(Some(guard))),
-        // Dispose the returned error through `drop_contained` rather than letting `result.ok()`
-        // drop it uncontained (a JS-reference-owning `Error` can panic on drop).
-        Ok(Err(error)) => {
-          drop_contained(error);
-          None
-        }
-        Err(payload) => {
-          drop_contained(payload);
-          None
-        }
-      };
+      let _guard = enter_contained(backend);
       return f();
     }
     f()
@@ -320,20 +307,9 @@ impl AsyncRuntimeRegistry {
       return false;
     };
     let _lifecycle = self.lock_lifecycle();
-    match catch_unwind(AssertUnwindSafe(|| backend.shutdown())) {
-      // A `shutdown` that returned has delivered quiescence even when it reports an error;
-      // dispose of that error with `Drop`-panic containment so nothing unwinds past here.
-      Ok(shutdown_result) => drop_contained(shutdown_result),
-      Err(payload) => {
-        // Same rationale as the `start` rollback: quiescence is only guaranteed when
-        // `shutdown` returns, and this runs at last-env teardown right before Node may unload
-        // the image. Nothing may drop before the abort — a panicking payload `Drop` would
-        // unwind first and could dodge the mandated abort under a caller's `catch_unwind` —
-        // so the payload is leaked instead.
-        std::mem::forget(payload);
-        std::process::abort();
-      }
-    }
+    // A `shutdown` that returned has delivered quiescence even when it reports an error;
+    // dispose of that error with `Drop`-panic containment so nothing unwinds past here.
+    drop_contained(run_or_abort(|| backend.shutdown()));
     self.lock_state().phase = LifecyclePhase::Idle;
     true
   }
@@ -369,21 +345,14 @@ impl AsyncRuntimeRegistry {
   pub(super) fn begin_deactivate(&self) -> Option<bool> {
     let backend = self.backend.get()?;
     let _lifecycle = self.lock_lifecycle();
-    match catch_unwind(AssertUnwindSafe(|| backend.begin_shutdown())) {
-      Ok(Ok(pending)) => Some(pending),
+    match run_or_abort(|| backend.begin_shutdown()) {
+      Ok(pending) => Some(pending),
       // Phase 1 owes no quiescence — phase 2 does — so a reported error is not fatal here: it
       // is disposed of with `Drop`-panic containment and the poll answers for the backend
       // instead. Phase 2 still runs, and still has to deliver the guarantee.
-      Ok(Err(error)) => {
+      Err(error) => {
         drop_contained(error);
         Some(backend.shutdown_work_pending())
-      }
-      // Same rationale as [`Self::deactivate`]: an unwinding lifecycle hook leaves the backend
-      // unprovably live while Node may unload the addon image, and nothing may drop before the
-      // mandated abort, so the payload is leaked instead.
-      Err(payload) => {
-        std::mem::forget(payload);
-        std::process::abort();
       }
     }
   }
@@ -408,15 +377,9 @@ impl AsyncRuntimeRegistry {
       return false;
     };
     let _lifecycle = self.lock_lifecycle();
-    match catch_unwind(AssertUnwindSafe(|| backend.finish_shutdown())) {
-      // Like [`Self::deactivate`]: a hook that returned has delivered quiescence even when it
-      // reports an error; dispose of that error with `Drop`-panic containment.
-      Ok(finish_result) => drop_contained(finish_result),
-      Err(payload) => {
-        std::mem::forget(payload);
-        std::process::abort();
-      }
-    }
+    // Like [`Self::deactivate`]: a hook that returned has delivered quiescence even when it
+    // reports an error; dispose of that error with `Drop`-panic containment.
+    drop_contained(run_or_abort(|| backend.finish_shutdown()));
     self.lock_state().phase = LifecyclePhase::Idle;
     true
   }
@@ -440,6 +403,26 @@ impl Drop for ContainedGuard<'_> {
   }
 }
 
+/// Calls a backend's `enter`. `None` when it fails or panics.
+#[cfg(any(not(feature = "tokio_rt"), not(target_family = "wasm")))]
+#[inline]
+fn enter_contained(backend: &dyn AsyncRuntime) -> Option<ContainedGuard<'_>> {
+  match catch_unwind(AssertUnwindSafe(|| backend.enter())) {
+    // Hold the guard in a `ContainedGuard` so its own `Drop` is contained too.
+    Ok(Ok(guard)) => Some(ContainedGuard(Some(guard))),
+    // Dispose the returned error through `drop_contained` rather than letting `result.ok()`
+    // drop it uncontained (a JS-reference-owning `Error` can panic on drop).
+    Ok(Err(error)) => {
+      drop_contained(error);
+      None
+    }
+    Err(payload) => {
+      drop_contained(payload);
+      None
+    }
+  }
+}
+
 /// Run a backend's `start` hook; a failed or panicking start is rolled back through `shutdown`.
 /// If the rollback `shutdown` itself unwinds, the process aborts (like
 /// [`retire_rejected_async_runtime`]): the safety contract only guarantees quiescence when
@@ -459,15 +442,7 @@ fn start_backend_with_rollback(backend: &dyn AsyncRuntime) -> bool {
     Ok(Err(start_error)) => drop_contained(start_error),
     Err(payload) => drop_contained(payload),
   }
-  match catch_unwind(AssertUnwindSafe(|| backend.shutdown())) {
-    Ok(shutdown_result) => drop_contained(shutdown_result),
-    Err(payload) => {
-      // Nothing may drop before the mandated abort (see [`AsyncRuntimeRegistry::deactivate`]):
-      // leak the payload instead.
-      std::mem::forget(payload);
-      std::process::abort();
-    }
-  }
+  drop_contained(run_or_abort(|| backend.shutdown()));
   false
 }
 
@@ -541,19 +516,7 @@ pub fn within_runtime_if_available<F: FnOnce() -> T, T>(f: F) -> T {
 /// [`TaskSlot::cancel_claimed`]: super::task_slot::TaskSlot::cancel_claimed
 #[cfg(not(target_family = "wasm"))]
 pub(super) fn enter_backend_for_teardown() -> Option<ContainedGuard<'static>> {
-  let backend = ASYNC_RUNTIME_REGISTRY.backend.get()?;
-  match catch_unwind(AssertUnwindSafe(|| backend.enter())) {
-    Ok(Ok(guard)) => Some(ContainedGuard(Some(guard))),
-    // Disposed with `Drop`-panic containment, like every value a backend hook hands back.
-    Ok(Err(error)) => {
-      drop_contained(error);
-      None
-    }
-    Err(payload) => {
-      drop_contained(payload);
-      None
-    }
-  }
+  enter_contained(ASYNC_RUNTIME_REGISTRY.backend.get()?.as_ref())
 }
 
 #[cfg(test)]
