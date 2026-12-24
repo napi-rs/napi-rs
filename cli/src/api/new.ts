@@ -383,6 +383,21 @@ async function updateGeneratedWasiAttributes(
   await fs.writeFile(filePath, `${lines.join('\n')}\n`)
 }
 
+/** A copy of the dependency as a table, and its string features. */
+function normalizeCargoDependency(dependency: any): {
+  config: Record<string, any>
+  features: string[]
+} {
+  const config =
+    typeof dependency === 'string' ? { version: dependency } : { ...dependency }
+  const features = Array.isArray(config.features)
+    ? config.features.filter(
+        (feature: unknown): feature is string => typeof feature === 'string',
+      )
+    : []
+  return { config, features }
+}
+
 async function updateCargoTomlTypeDef(
   filePath: string,
   enableTypeDef: boolean,
@@ -399,25 +414,17 @@ async function updateCargoTomlTypeDef(
     return
   }
 
-  const napiDeriveDependency = dependencies['napi-derive']
-  const dependencyConfig =
-    typeof napiDeriveDependency === 'string'
-      ? { version: napiDeriveDependency }
-      : { ...napiDeriveDependency }
+  const { config, features } = normalizeCargoDependency(
+    dependencies['napi-derive'],
+  )
 
-  const existingFeatures: string[] = Array.isArray(dependencyConfig.features)
-    ? dependencyConfig.features.filter(
-        (feature: unknown): feature is string => typeof feature === 'string',
-      )
-    : []
-
-  dependencyConfig['default-features'] = false
-  dependencyConfig.features = [
+  config['default-features'] = false
+  config.features = [
     'strict',
-    ...existingFeatures.filter((feature) => feature !== 'strict'),
+    ...features.filter((feature) => feature !== 'strict'),
   ].filter((feature) => feature !== 'type-def')
 
-  dependencies['napi-derive'] = dependencyConfig
+  dependencies['napi-derive'] = config
 
   await fs.writeFile(filePath, serializeToml(cargoToml))
 }
@@ -434,36 +441,24 @@ export async function updateCargoTomlNodeApiVersion(
     return
   }
 
-  const napiDependency = dependencies.napi
-  const dependencyConfig =
-    typeof napiDependency === 'string'
-      ? { version: napiDependency }
-      : { ...napiDependency }
-  const usedDefaultFeatures = dependencyConfig['default-features'] !== false
-  const existingFeatures: string[] = Array.isArray(dependencyConfig.features)
-    ? dependencyConfig.features.filter(
-        (feature: unknown): feature is string => typeof feature === 'string',
-      )
-    : []
+  const { config, features } = normalizeCargoDependency(dependencies.napi)
+  const usedDefaultFeatures = config['default-features'] !== false
 
-  dependencyConfig.features = [
+  config.features = [
     `napi${minNodeApiVersion}`,
-    ...existingFeatures.filter((feature) => !/^napi\d+$/.test(feature)),
+    ...features.filter((feature) => !/^napi\d+$/.test(feature)),
   ]
 
   // napi's default features include napi4. Disable them for lower requested
   // levels, while retaining the default dynamic Node-API symbol loading mode.
   if (minNodeApiVersion < 4) {
-    dependencyConfig['default-features'] = false
-    if (
-      usedDefaultFeatures &&
-      !dependencyConfig.features.includes('dyn-symbols')
-    ) {
-      dependencyConfig.features.push('dyn-symbols')
+    config['default-features'] = false
+    if (usedDefaultFeatures && !config.features.includes('dyn-symbols')) {
+      config.features.push('dyn-symbols')
     }
   }
 
-  dependencies.napi = dependencyConfig
+  dependencies.napi = config
 
   await fs.writeFile(filePath, serializeToml(cargoToml))
 }
@@ -869,9 +864,7 @@ async function ensurePath(path: string, dryRun = false) {
   if (!dryRun) {
     try {
       debug(`Try to create target directory: ${path}`)
-      if (!dryRun) {
-        await mkdirAsync(path, { recursive: true })
-      }
+      await mkdirAsync(path, { recursive: true })
     } catch (e) {
       throw new Error(`Failed to create target directory: ${path}`, {
         cause: e,
@@ -883,5 +876,3 @@ async function ensurePath(path: string, dryRun = false) {
 function getBinaryName(name: string): string {
   return name.split('/').pop()!
 }
-
-export type { NewOptions }

@@ -316,15 +316,7 @@ async function materializePublicationContextDirectory(
       }
       continue
     }
-    if (protectedDescendant) {
-      await materializePublicationContextDirectory(
-        source,
-        destination,
-        protectedDirectories,
-        mappings,
-        selection,
-      )
-    } else if (entry.isDirectory()) {
+    if (protectedDescendant || entry.isDirectory()) {
       await materializePublicationContextDirectory(
         source,
         destination,
