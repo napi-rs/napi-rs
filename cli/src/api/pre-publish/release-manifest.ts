@@ -37,11 +37,7 @@ export function validateExpectedReleasePackageManifest(
     layout?.loader ?? `${binaryName}.${target.platformArchABI}.node`
   const expectedFiles = layout?.packageFiles ?? [expectedMain]
 
-  if (packageJson.main !== expectedMain) {
-    throw new Error(
-      `Release package ${packageJson.name} has stale main entry ${String(packageJson.main)}; expected ${expectedMain}`,
-    )
-  }
+  assertManifestEntry(packageJson, 'main', expectedMain)
 
   if (layout) {
     validateWasiReleasePackageManifest(
@@ -49,27 +45,10 @@ export function validateExpectedReleasePackageManifest(
       requireDirectBufferDependency,
       packagedRuntimeImports,
     )
-    const expectedTypes = layout.loaderTypeDef
-    const expectedBrowser = layout.browser
-    if (packageJson.types !== expectedTypes) {
-      throw new Error(
-        `Release package ${packageJson.name} has stale types entry ${String(packageJson.types)}; expected ${expectedTypes}`,
-      )
-    }
-    if (packageJson.browser !== expectedBrowser) {
-      throw new Error(
-        `Release package ${packageJson.name} has stale browser entry ${String(packageJson.browser)}; expected ${expectedBrowser}`,
-      )
-    }
+    assertManifestEntry(packageJson, 'types', layout.loaderTypeDef)
+    assertManifestEntry(packageJson, 'browser', layout.browser)
     if (layout.exports) {
-      const exportsMap = asRecord(packageJson.exports)
-      for (const [subpath, expectedExport] of Object.entries(layout.exports)) {
-        if (!isDeepStrictEqual(exportsMap?.[subpath], expectedExport)) {
-          throw new Error(
-            `Release package ${packageJson.name} has a stale or invalid ${subpath} export`,
-          )
-        }
-      }
+      assertManifestExports(packageJson, layout.exports)
     } else if (packageJson.exports !== undefined) {
       throw new Error(
         `Release package ${packageJson.name} must omit exports for its threaded WASI legacy entries`,
@@ -77,14 +56,7 @@ export function validateExpectedReleasePackageManifest(
     }
   }
 
-  const missingExpectedFiles = expectedFiles.filter(
-    (file) => !packageFiles.includes(file),
-  )
-  if (missingExpectedFiles.length > 0) {
-    throw new Error(
-      `Release package ${packageJson.name} does not publish required files: ${missingExpectedFiles.join(', ')}`,
-    )
-  }
+  assertPublishesFiles(packageJson, packageFiles, expectedFiles)
 }
 
 /**
@@ -105,25 +77,10 @@ export function validateEmscriptenReleasePackageManifest(
     target.platformArchABI,
     supportsBrowser,
   )
-  const expectedMain = layout.loader
-  const expectedTypes = layout.loaderTypeDef
-  const expectedBrowser = layout.browser
 
-  if (packageJson.main !== expectedMain) {
-    throw new Error(
-      `Release package ${packageJson.name} has stale main entry ${String(packageJson.main)}; expected ${expectedMain}`,
-    )
-  }
-  if (packageJson.types !== expectedTypes) {
-    throw new Error(
-      `Release package ${packageJson.name} has stale types entry ${String(packageJson.types)}; expected ${expectedTypes}`,
-    )
-  }
-  if (packageJson.browser !== expectedBrowser) {
-    throw new Error(
-      `Release package ${packageJson.name} has stale browser entry ${String(packageJson.browser)}; expected ${String(expectedBrowser)}`,
-    )
-  }
+  assertManifestEntry(packageJson, 'main', layout.loader)
+  assertManifestEntry(packageJson, 'types', layout.loaderTypeDef)
+  assertManifestEntry(packageJson, 'browser', layout.browser)
   if (packageJson.type !== 'module') {
     throw new Error(
       `Release package ${packageJson.name} must declare type module for its Emscripten JavaScript loaders`,
@@ -140,27 +97,15 @@ export function validateEmscriptenReleasePackageManifest(
     )
   }
 
-  const exportsMap = asRecord(packageJson.exports)
-  for (const [subpath, expectedExport] of Object.entries(layout.exports)) {
-    if (!isDeepStrictEqual(exportsMap?.[subpath], expectedExport)) {
-      throw new Error(
-        `Release package ${packageJson.name} has a stale or invalid ${subpath} export`,
-      )
-    }
-  }
+  assertManifestExports(packageJson, layout.exports)
 
   const dependencies = asRecord(packageJson.dependencies) ?? {}
-  const emnapiVersion = require('emnapi/package.json').version
-  const runtimeVersion = requireStringDependency(
+  requireExactDependency(
     packageJson.name,
     dependencies,
     '@emnapi/runtime',
+    require('emnapi/package.json').version,
   )
-  if (runtimeVersion !== emnapiVersion) {
-    throw new Error(
-      `Release package ${packageJson.name} must declare @emnapi/runtime ${emnapiVersion}; found ${runtimeVersion}`,
-    )
-  }
   for (const dependency of [
     '@napi-rs/wasm-runtime',
     '@emnapi/core',
@@ -172,33 +117,13 @@ export function validateEmscriptenReleasePackageManifest(
       )
     }
   }
-  if (packagedRuntimeImports.has('@napi-rs/async-runtime')) {
-    const asyncRuntimeVersion = requireStringDependency(
-      packageJson.name,
-      dependencies,
-      '@napi-rs/async-runtime',
-    )
-    try {
-      new Range(asyncRuntimeVersion)
-    } catch {
-      throw new Error(
-        `Release package ${packageJson.name} has invalid @napi-rs/async-runtime dependency ${asyncRuntimeVersion}`,
-      )
-    }
-  } else if (dependencies['@napi-rs/async-runtime'] !== undefined) {
-    throw new Error(
-      `Release package ${packageJson.name} must omit @napi-rs/async-runtime when its loaders do not import it`,
-    )
-  }
-
-  const missingExpectedFiles = layout.packageFiles.filter(
-    (file) => !packageFiles.includes(file),
+  validateAsyncRuntimeDependency(
+    packageJson.name,
+    dependencies,
+    packagedRuntimeImports,
   )
-  if (missingExpectedFiles.length > 0) {
-    throw new Error(
-      `Release package ${packageJson.name} does not publish required files: ${missingExpectedFiles.join(', ')}`,
-    )
-  }
+
+  assertPublishesFiles(packageJson, packageFiles, layout.packageFiles)
 }
 
 function validateWasiReleasePackageManifest(
@@ -243,71 +168,127 @@ function validateWasiReleasePackageManifest(
     )
   }
 
-  const wasmRuntimeVersion = requireStringDependency(
+  requireRangeDependency(
     packageJson.name,
     dependencies,
     '@napi-rs/wasm-runtime',
   )
-  try {
-    new Range(wasmRuntimeVersion)
-  } catch {
-    throw new Error(
-      `Release package ${packageJson.name} has invalid @napi-rs/wasm-runtime dependency ${wasmRuntimeVersion}`,
-    )
-  }
 
   const emnapiVersion = require('emnapi/package.json').version
   for (const dependency of ['@emnapi/core', '@emnapi/runtime']) {
-    const dependencyVersion = requireStringDependency(
+    requireExactDependency(
       packageJson.name,
       dependencies,
       dependency,
+      emnapiVersion,
     )
-    if (dependencyVersion !== emnapiVersion) {
-      throw new Error(
-        `Release package ${packageJson.name} must declare ${dependency} ${emnapiVersion}; found ${dependencyVersion}`,
-      )
-    }
   }
 
   if (requireDirectBufferDependency) {
-    const bufferVersion = requireStringDependency(
+    requireExactDependency(
       packageJson.name,
       dependencies,
       'buffer',
+      WASI_BUFFER_DEPENDENCY,
     )
-    if (bufferVersion !== WASI_BUFFER_DEPENDENCY) {
-      throw new Error(
-        `Release package ${packageJson.name} must declare buffer ${WASI_BUFFER_DEPENDENCY}; found ${bufferVersion}`,
-      )
-    }
   } else if (dependencies.buffer !== undefined) {
     throw new Error(
       `Release package ${packageJson.name} must omit buffer when its loaders do not import it`,
     )
   }
 
-  // `create-npm-dirs` resolves the version from the registry rather than
-  // pinning it here, so only the range's shape can be checked. The require /
-  // forbid pair is what matters: an undeclared import breaks the published
-  // package at load, and a declared dependency no loader imports is dead
-  // weight on every consumer of this flavor.
-  if (packagedRuntimeImports.has('@napi-rs/async-runtime')) {
-    const asyncRuntimeVersion = requireStringDependency(
-      packageJson.name,
-      dependencies,
-      '@napi-rs/async-runtime',
+  validateAsyncRuntimeDependency(
+    packageJson.name,
+    dependencies,
+    packagedRuntimeImports,
+  )
+}
+
+function assertManifestEntry(
+  packageJson: ReleasePackageManifest,
+  field: 'browser' | 'main' | 'types',
+  expected: string | undefined,
+) {
+  if (packageJson[field] !== expected) {
+    throw new Error(
+      `Release package ${packageJson.name} has stale ${field} entry ${String(packageJson[field])}; expected ${expected}`,
     )
-    try {
-      new Range(asyncRuntimeVersion)
-    } catch {
+  }
+}
+
+function assertManifestExports(
+  packageJson: ReleasePackageManifest,
+  expectedExports: Record<string, unknown>,
+) {
+  const exportsMap = asRecord(packageJson.exports)
+  for (const [subpath, expectedExport] of Object.entries(expectedExports)) {
+    if (!isDeepStrictEqual(exportsMap?.[subpath], expectedExport)) {
       throw new Error(
-        `Release package ${packageJson.name} has invalid @napi-rs/async-runtime dependency ${asyncRuntimeVersion}`,
+        `Release package ${packageJson.name} has a stale or invalid ${subpath} export`,
       )
     }
+  }
+}
+
+function assertPublishesFiles(
+  packageJson: ReleasePackageManifest,
+  packageFiles: string[],
+  expectedFiles: string[],
+) {
+  const missingFiles = expectedFiles.filter(
+    (file) => !packageFiles.includes(file),
+  )
+  if (missingFiles.length > 0) {
+    throw new Error(
+      `Release package ${packageJson.name} does not publish required files: ${missingFiles.join(', ')}`,
+    )
+  }
+}
+
+// `create-npm-dirs` resolves the version from the registry rather than
+// pinning it here, so only the range's shape can be checked. The require /
+// forbid pair is what matters: an undeclared import breaks the published
+// package at load, and a declared dependency no loader imports is dead
+// weight on every consumer of this flavor.
+function validateAsyncRuntimeDependency(
+  packageName: string | undefined,
+  dependencies: Record<string, unknown>,
+  packagedRuntimeImports: Set<string>,
+) {
+  if (packagedRuntimeImports.has('@napi-rs/async-runtime')) {
+    requireRangeDependency(packageName, dependencies, '@napi-rs/async-runtime')
   } else if (dependencies['@napi-rs/async-runtime'] !== undefined) {
     throw new Error(
-      `Release package ${packageJson.name} must omit @napi-rs/async-runtime when its loaders do not import it`,
+      `Release package ${packageName} must omit @napi-rs/async-runtime when its loaders do not import it`,
+    )
+  }
+}
+
+function requireExactDependency(
+  packageName: string | undefined,
+  dependencies: Record<string, unknown>,
+  dependency: string,
+  expected: string,
+) {
+  const version = requireStringDependency(packageName, dependencies, dependency)
+  if (version !== expected) {
+    throw new Error(
+      `Release package ${packageName} must declare ${dependency} ${expected}; found ${version}`,
+    )
+  }
+}
+
+function requireRangeDependency(
+  packageName: string | undefined,
+  dependencies: Record<string, unknown>,
+  dependency: string,
+) {
+  const range = requireStringDependency(packageName, dependencies, dependency)
+  try {
+    new Range(range)
+  } catch {
+    throw new Error(
+      `Release package ${packageName} has invalid ${dependency} dependency ${range}`,
     )
   }
 }
