@@ -20,9 +20,9 @@ import {
 } from './eager-lifecycle/teardown-steps.js'
 import { emnapiContextDestroyWrapper } from './emnapi-context.js'
 import {
-  EAGER_MACROTASK_SCHEDULER,
-  EAGER_TIMER_SCHEDULER,
-  EAGER_WASM_RUNTIME_POLL_PACING,
+  createMacrotaskScheduler,
+  createTimerScheduler,
+  createWasmRuntimePollPacing,
 } from './scheduling.js'
 import { WASI_DISPOSE_SYMBOL } from './symbols.js'
 
@@ -172,9 +172,9 @@ export const createEmnapiContextLifecycle = (
     CLEANUP_ERROR_HELPERS,
     emnapiContextDestroyWrapper,
     WASM_ENV_CLEANUP_BARRIER,
-    EAGER_MACROTASK_SCHEDULER,
-    EAGER_TIMER_SCHEDULER,
-    EAGER_WASM_RUNTIME_POLL_PACING,
+    createMacrotaskScheduler('eager'),
+    createTimerScheduler('eager'),
+    createWasmRuntimePollPacing('eager'),
     createWasmEnvCleanupWithTurns(threadCrashLatch),
     WASM_ENV_SETTLEMENT_DRAIN,
     createEmnapiContextDestroy(asyncRuntime),

@@ -17,9 +17,9 @@ import {
   supportsContextAutoDestroyOptionHelper,
 } from './emnapi-context.js'
 import {
-  DEFERRED_MACROTASK_SCHEDULER,
-  DEFERRED_TIMER_SCHEDULER,
-  DEFERRED_WASM_RUNTIME_POLL_PACING,
+  createMacrotaskScheduler,
+  createTimerScheduler,
+  createWasmRuntimePollPacing,
 } from './scheduling.js'
 
 export const createWasiDeferredBrowserBinding = (
@@ -75,10 +75,10 @@ ${BINDING_TARGET_STAMP_HELPER}
     emnapiContextDestroyWrapper,
     supportsContextAutoDestroyOptionHelper,
     DEFERRED_CONTEXT_HELPERS,
-    DEFERRED_MACROTASK_SCHEDULER,
+    createMacrotaskScheduler('deferred'),
     DEFERRED_SETTLEMENT_DRAIN,
-    DEFERRED_TIMER_SCHEDULER,
-    DEFERRED_WASM_RUNTIME_POLL_PACING,
+    createTimerScheduler('deferred'),
+    createWasmRuntimePollPacing('deferred'),
     DEFERRED_RUNTIME_WORK_POLL,
     DEFERRED_ASYNC_WORK_DRAIN,
     createManagedContexts(asyncRuntime),

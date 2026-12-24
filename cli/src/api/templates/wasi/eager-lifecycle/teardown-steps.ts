@@ -1,4 +1,5 @@
 import { createDisposalCrashCheck } from '../crash-latch.js'
+import { WASI_ASYNC_WORK_POLL_INTERVAL } from '../scheduling.js'
 
 /**
  * Host teardown must run while the environment can still accept N-API calls,
@@ -113,10 +114,7 @@ export const createAsyncWorkDrain = (threadCrashLatch: boolean) => {
     createDisposalCrashCheck(threadCrashLatch)
 
   return `
-// How often to re-read \`napi_wasm_async_work_pending\` while waiting. The wait
-// ends when the addon reports zero, so this only decides how promptly disposal
-// notices — not how long it waits.
-const __WASI_ASYNC_WORK_POLL_INTERVAL_MS = 1
+${WASI_ASYNC_WORK_POLL_INTERVAL}\
 
 /**
  * Settles this addon's outstanding \`napi_async_work\` before the teardown that

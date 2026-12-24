@@ -1,15 +1,11 @@
+import {
+  WASI_ASYNC_WORK_POLL_INTERVAL,
+  WASM_ENV_CLEANUP_DRAIN_TURNS,
+} from '../scheduling.js'
+
 /** Needs `__scheduleMacrotask`. */
 export const DEFERRED_SETTLEMENT_DRAIN = `
-// Turns to wait for while the addon still reports queued settlements. Reaching
-// zero is the only success. A counter still nonzero at this bound rejects the
-// disposal as retryable (\`ERR_NAPI_WASI_CLEANUP_PENDING\`) rather than
-// destroying the context over a still-queued settlement — the wait stays
-// bounded either way.
-const __WASM_ENV_CLEANUP_DRAIN_TURNS = 128
-// Without \`napi_wasm_env_cleanup_pending\` the queue is not observable. Fall
-// back to the number of turns @emnapi/core needs to coalesce and dispatch a
-// call made on this thread (two), plus a margin.
-const __WASM_ENV_CLEANUP_BLIND_DRAIN_TURNS = 4
+${WASM_ENV_CLEANUP_DRAIN_TURNS}\
 
 /**
  * \`napi_prepare_wasm_env_cleanup\` only *queues* the promise settlements of the
@@ -130,10 +126,7 @@ async function __pollWasmRuntimeWork(__workPending) {
 
 /** Needs `__scheduleTimer`. */
 export const DEFERRED_ASYNC_WORK_DRAIN = `
-// How often to re-read \`napi_wasm_async_work_pending\` while waiting. The wait
-// ends when the addon reports zero, so this only decides how promptly disposal
-// notices — not how long it waits.
-const __WASI_ASYNC_WORK_POLL_INTERVAL_MS = 1
+${WASI_ASYNC_WORK_POLL_INTERVAL}\
 
 /**
  * Settles this instance's outstanding \`napi_async_work\` before the teardown
