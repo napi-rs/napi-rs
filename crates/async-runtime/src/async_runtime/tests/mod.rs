@@ -382,6 +382,20 @@ impl Drop for PanickingCancelDropTimerDriver {
   }
 }
 
+#[track_caller]
+fn assert_registry_empty(registry: &CurrentThreadTaskDriverRegistry) {
+  let state = registry.state.lock_unpoisoned();
+  assert!(state.entries.is_empty());
+  assert!(state.dispatches.is_empty());
+}
+
+#[track_caller]
+fn assert_stopped(controller: &RuntimeController) {
+  let state = controller.state.lock_unpoisoned();
+  assert!(matches!(&state.lifecycle, RuntimeLifecycle::Stopped));
+  assert!(state.draining.is_none());
+}
+
 /// Makes `hook` report on `reached` and then wait for `release`. Hooks are
 /// thread-local: call this on the thread that runs into the hook.
 fn pause_at(

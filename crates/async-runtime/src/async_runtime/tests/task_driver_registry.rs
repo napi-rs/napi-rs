@@ -1089,8 +1089,6 @@ fn current_thread_task_driver_dispatch_contains_each_delivery_driver_drop() {
     assert_eq!(first_drops.load(Ordering::SeqCst), 1);
     assert_eq!(second_drops.load(Ordering::SeqCst), 1);
     registry.finish_cancellation(failure);
-    let state = registry.state.lock_unpoisoned();
-    assert!(state.entries.is_empty());
-    assert!(state.dispatches.is_empty());
+    assert_registry_empty(&registry);
   }
 }

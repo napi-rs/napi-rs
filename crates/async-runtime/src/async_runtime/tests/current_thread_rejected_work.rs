@@ -223,11 +223,7 @@ fn current_thread_synchronous_dispatch_failure_does_not_sweep_on_the_waker_stack
 
   let (done_tx, done_rx) = mpsc::channel();
   std::thread::spawn(move || {
-    {
-      let state = TASK_DRIVERS.state.lock_unpoisoned();
-      assert!(state.entries.is_empty());
-      assert!(state.dispatches.is_empty());
-    }
+    assert_registry_empty(&TASK_DRIVERS);
     let driver = Arc::new(SynchronouslyFailingCurrentThreadTaskDriver::new(
       &TASK_DRIVERS,
     ));
@@ -313,9 +309,7 @@ fn current_thread_synchronous_dispatch_failure_does_not_sweep_on_the_waker_stack
     drop(shared);
 
     TASK_DRIVERS.unregister(registration);
-    let state = TASK_DRIVERS.state.lock_unpoisoned();
-    assert!(state.entries.is_empty());
-    assert!(state.dispatches.is_empty());
+    assert_registry_empty(&TASK_DRIVERS);
     done_tx.send(()).unwrap();
   });
   done_rx
@@ -361,11 +355,7 @@ fn current_thread_submission_after_waker_stack_failure_is_delivered_to_a_healthy
   let (done_tx, done_rx) = mpsc::channel();
   std::thread::spawn(move || {
     let registry = &*TASK_DRIVERS;
-    {
-      let state = registry.state.lock_unpoisoned();
-      assert!(state.entries.is_empty());
-      assert!(state.dispatches.is_empty());
-    }
+    assert_registry_empty(registry);
     let driver = Arc::new(SynchronouslyFailingCurrentThreadTaskDriver::new(registry));
     let registration = registry.register(Arc::clone(&driver) as Arc<dyn CurrentThreadTaskDriver>);
     let (executor, metrics) =
@@ -446,9 +436,7 @@ fn current_thread_submission_after_waker_stack_failure_is_delivered_to_a_healthy
     drop(shared);
 
     registry.unregister(registration);
-    let state = registry.state.lock_unpoisoned();
-    assert!(state.entries.is_empty());
-    assert!(state.dispatches.is_empty());
+    assert_registry_empty(registry);
     done_tx.send(()).unwrap();
   });
   done_rx
@@ -486,11 +474,7 @@ fn current_thread_waker_stack_failure_publishes_its_own_retirement_turn() {
   let (done_tx, done_rx) = mpsc::channel();
   std::thread::spawn(move || {
     let registry = &*TASK_DRIVERS;
-    {
-      let state = registry.state.lock_unpoisoned();
-      assert!(state.entries.is_empty());
-      assert!(state.dispatches.is_empty());
-    }
+    assert_registry_empty(registry);
     let driver = Arc::new(BoundedFailureCurrentThreadTaskDriver::new(registry));
     let registration = registry.register(Arc::clone(&driver) as Arc<dyn CurrentThreadTaskDriver>);
     let (executor, metrics) =
@@ -576,9 +560,7 @@ fn current_thread_waker_stack_failure_publishes_its_own_retirement_turn() {
     drop(shared);
 
     registry.unregister(registration);
-    let state = registry.state.lock_unpoisoned();
-    assert!(state.entries.is_empty());
-    assert!(state.dispatches.is_empty());
+    assert_registry_empty(registry);
     done_tx.send(()).unwrap();
   });
   done_rx.recv_timeout(WAIT).expect(
@@ -627,11 +609,7 @@ fn current_thread_nested_retirement_failure_keeps_its_continuation() {
   let (done_tx, done_rx) = mpsc::channel();
   std::thread::spawn(move || {
     let registry = &*TASK_DRIVERS;
-    {
-      let state = registry.state.lock_unpoisoned();
-      assert!(state.entries.is_empty());
-      assert!(state.dispatches.is_empty());
-    }
+    assert_registry_empty(registry);
     let driver = Arc::new(BoundedFailureCurrentThreadTaskDriver::new(registry));
     let registration = registry.register(Arc::clone(&driver) as Arc<dyn CurrentThreadTaskDriver>);
     let (executor, metrics) =
@@ -755,9 +733,7 @@ fn current_thread_nested_retirement_failure_keeps_its_continuation() {
     drop(shared);
 
     registry.unregister(registration);
-    let state = registry.state.lock_unpoisoned();
-    assert!(state.entries.is_empty());
-    assert!(state.dispatches.is_empty());
+    assert_registry_empty(registry);
     done_tx.send(()).unwrap();
   });
   done_rx.recv_timeout(WAIT).expect(
@@ -819,11 +795,7 @@ fn current_thread_rejected_work_retirement_is_bounded_under_a_sustained_producer
   let (done_tx, done_rx) = mpsc::channel();
   std::thread::spawn(move || {
     let registry = &*TASK_DRIVERS;
-    {
-      let state = registry.state.lock_unpoisoned();
-      assert!(state.entries.is_empty());
-      assert!(state.dispatches.is_empty());
-    }
+    assert_registry_empty(registry);
     let driver = Arc::new(SustainedProducerCurrentThreadTaskDriver::new(registry));
     let registration = registry.register(Arc::clone(&driver) as Arc<dyn CurrentThreadTaskDriver>);
     let (executor, metrics) =
@@ -966,9 +938,7 @@ fn current_thread_rejected_work_retirement_is_bounded_under_a_sustained_producer
     drop(shared);
 
     registry.unregister(registration);
-    let state = registry.state.lock_unpoisoned();
-    assert!(state.entries.is_empty());
-    assert!(state.dispatches.is_empty());
+    assert_registry_empty(registry);
     done_tx.send(()).unwrap();
   });
   done_rx.recv_timeout(WAIT).expect(
@@ -1034,11 +1004,7 @@ fn current_thread_final_retirement_offer_outlives_a_producer_that_spends_the_bud
     }
 
     let registry = &*TASK_DRIVERS;
-    {
-      let state = registry.state.lock_unpoisoned();
-      assert!(state.entries.is_empty());
-      assert!(state.dispatches.is_empty());
-    }
+    assert_registry_empty(registry);
     let driver = Arc::new(SustainedProducerCurrentThreadTaskDriver::new(registry));
     let registration = registry.register(Arc::clone(&driver) as Arc<dyn CurrentThreadTaskDriver>);
     let (executor, metrics) =
@@ -1179,9 +1145,7 @@ fn current_thread_final_retirement_offer_outlives_a_producer_that_spends_the_bud
     drop(shared);
 
     registry.unregister(registration);
-    let state = registry.state.lock_unpoisoned();
-    assert!(state.entries.is_empty());
-    assert!(state.dispatches.is_empty());
+    assert_registry_empty(registry);
     done_tx.send(()).unwrap();
   });
   done_rx.recv_timeout(WAIT).expect(
@@ -1224,11 +1188,7 @@ fn current_thread_rejected_work_retirement_offers_again_when_the_host_refuses() 
     }
 
     let registry = &*TASK_DRIVERS;
-    {
-      let state = registry.state.lock_unpoisoned();
-      assert!(state.entries.is_empty());
-      assert!(state.dispatches.is_empty());
-    }
+    assert_registry_empty(registry);
     let driver = Arc::new(BoundedFailureCurrentThreadTaskDriver::new(registry));
     let registration = registry.register(Arc::clone(&driver) as Arc<dyn CurrentThreadTaskDriver>);
     let (executor, metrics) =
@@ -1313,9 +1273,7 @@ fn current_thread_rejected_work_retirement_offers_again_when_the_host_refuses() 
     drop(shared);
 
     registry.unregister(registration);
-    let state = registry.state.lock_unpoisoned();
-    assert!(state.entries.is_empty());
-    assert!(state.dispatches.is_empty());
+    assert_registry_empty(registry);
     done_tx.send(()).unwrap();
   });
   done_rx
@@ -1375,11 +1333,7 @@ fn current_thread_final_retirement_offer_serviced_inside_dispatch_leaves_a_conti
     }
 
     let registry = &*TASK_DRIVERS;
-    {
-      let state = registry.state.lock_unpoisoned();
-      assert!(state.entries.is_empty());
-      assert!(state.dispatches.is_empty());
-    }
+    assert_registry_empty(registry);
     let driver = Arc::new(BoundedFailureCurrentThreadTaskDriver::new(registry));
     let registration = registry.register(Arc::clone(&driver) as Arc<dyn CurrentThreadTaskDriver>);
     let (executor, metrics) =
@@ -1495,9 +1449,7 @@ fn current_thread_final_retirement_offer_serviced_inside_dispatch_leaves_a_conti
     drop(shared);
 
     registry.unregister(registration);
-    let state = registry.state.lock_unpoisoned();
-    assert!(state.entries.is_empty());
-    assert!(state.dispatches.is_empty());
+    assert_registry_empty(registry);
     done_tx.send(()).unwrap();
   });
   done_rx.recv_timeout(WAIT).expect(
@@ -1527,11 +1479,7 @@ fn current_thread_submission_dispatch_failure_cancels_on_the_submitter_stack() {
     LazyLock::new(CurrentThreadTaskDriverRegistry::default);
 
   let registry = &*TASK_DRIVERS;
-  {
-    let state = registry.state.lock_unpoisoned();
-    assert!(state.entries.is_empty());
-    assert!(state.dispatches.is_empty());
-  }
+  assert_registry_empty(registry);
   let driver = Arc::new(SynchronouslyFailingCurrentThreadTaskDriver::new(registry));
   let registration = registry.register(Arc::clone(&driver) as Arc<dyn CurrentThreadTaskDriver>);
   let (executor, metrics) =
@@ -1581,7 +1529,5 @@ fn current_thread_submission_dispatch_failure_cancels_on_the_submitter_stack() {
   );
 
   registry.unregister(registration);
-  let state = registry.state.lock_unpoisoned();
-  assert!(state.entries.is_empty());
-  assert!(state.dispatches.is_empty());
+  assert_registry_empty(registry);
 }

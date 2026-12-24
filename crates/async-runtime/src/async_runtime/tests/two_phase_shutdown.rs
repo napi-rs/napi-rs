@@ -159,9 +159,7 @@ fn concurrent_shutdown_during_two_phase_still_reports_success() {
     .expect("a concurrent single-call shutdown must still succeed");
 
   assert_eq!(futures::executor::block_on(handle).unwrap(), 3usize);
-  let state = controller.state.lock_unpoisoned();
-  assert!(matches!(&state.lifecycle, RuntimeLifecycle::Stopped));
-  assert!(state.draining.is_none());
+  assert_stopped(&controller);
 }
 
 #[cfg(napi_runtime_os_threads)]
@@ -387,11 +385,7 @@ fn begin_shutdown_twice_does_not_block() {
   controller
     .finish_shutdown()
     .expect("one phase 2 completes the single outstanding phase 1");
-  {
-    let state = controller.state.lock_unpoisoned();
-    assert!(matches!(&state.lifecycle, RuntimeLifecycle::Stopped));
-    assert!(state.draining.is_none());
-  }
+  assert_stopped(&controller);
 
   controller
     .finish_shutdown()
@@ -628,9 +622,7 @@ fn shutdown_racing_a_start_still_reports_ok() {
   controller
     .shutdown()
     .expect("the restarted generation must still shut down");
-  let state = controller.state.lock_unpoisoned();
-  assert!(matches!(&state.lifecycle, RuntimeLifecycle::Stopped));
-  assert!(state.draining.is_none());
+  assert_stopped(&controller);
 }
 
 // The runtime FLAVOR under test is CurrentThread -- that is where the race
@@ -726,11 +718,7 @@ fn a_restart_after_a_settled_phase_one_still_joins_its_workers() {
     0,
     "phase 2 must join the restarted generation's workers"
   );
-  {
-    let state = controller.state.lock_unpoisoned();
-    assert!(matches!(&state.lifecycle, RuntimeLifecycle::Stopped));
-    assert!(state.draining.is_none());
-  }
+  assert_stopped(&controller);
   let Err((error, _work)) = controller.try_spawn_blocking(|| 0usize) else {
     panic!("a submission after the second shutdown must be rejected");
   };
@@ -898,11 +886,7 @@ fn begin_shutdown_does_not_wait_for_rejected_destruction_on_a_stopped_runtime() 
     .expect("phase 2 must complete the announced stop");
   join_within("the phase 2 thread", finisher, Duration::from_secs(2));
 
-  {
-    let state = controller.state.lock_unpoisoned();
-    assert!(matches!(&state.lifecycle, RuntimeLifecycle::Stopped));
-    assert!(state.draining.is_none());
-  }
+  assert_stopped(&controller);
 }
 
 #[cfg(napi_runtime_os_threads)]
@@ -1105,11 +1089,7 @@ fn zero_backend_phase_one_settles_through_the_poll_before_finish() {
     .expect("phase 2 must complete the announced stop");
   join_within("the phase 2 thread", finisher, Duration::from_secs(2));
 
-  {
-    let state = controller.state.lock_unpoisoned();
-    assert!(matches!(&state.lifecycle, RuntimeLifecycle::Stopped));
-    assert!(state.draining.is_none());
-  }
+  assert_stopped(&controller);
 }
 
 /// Poll `runtime_work_pending` between the phases of an idle generation's

@@ -371,11 +371,7 @@ fn current_thread_first_panic_survives_failed_republish_and_nested_recovery_pani
     }
   }
 
-  {
-    let state = TASK_DRIVERS.state.lock_unpoisoned();
-    assert!(state.entries.is_empty());
-    assert!(state.dispatches.is_empty());
-  }
+  assert_registry_empty(&TASK_DRIVERS);
   let failed_registration = TASK_DRIVERS.register(Arc::new(FailDuringPublication(&TASK_DRIVERS)));
   let (executor, metrics) = current_thread_executor_on(&TASK_DRIVERS, dispatch_to_host);
   let (runnable, task) = task_on(&executor, async { 41usize });
@@ -479,9 +475,7 @@ fn current_thread_first_panic_survives_failed_republish_and_nested_recovery_pani
   assert_eq!(metrics.queued_runnables.load(Ordering::Relaxed), 0);
 
   TASK_DRIVERS.unregister(healthy_registration);
-  let state = TASK_DRIVERS.state.lock_unpoisoned();
-  assert!(state.entries.is_empty());
-  assert!(state.dispatches.is_empty());
+  assert_registry_empty(&TASK_DRIVERS);
 }
 
 #[cfg(napi_runtime_os_threads)]
@@ -771,11 +765,7 @@ fn current_thread_replacement_failed_retries_armed_republish_before_cancellation
     TASK_DRIVERS.dispatch(dispatch)
   }
 
-  {
-    let state = TASK_DRIVERS.state.lock_unpoisoned();
-    assert!(state.entries.is_empty());
-    assert!(state.dispatches.is_empty());
-  }
+  assert_registry_empty(&TASK_DRIVERS);
   let initial = Arc::new(ManualCurrentThreadTaskDriver::default());
   let initial_registration =
     TASK_DRIVERS.register(Arc::clone(&initial) as Arc<dyn CurrentThreadTaskDriver>);
@@ -866,9 +856,7 @@ fn current_thread_replacement_failed_retries_armed_republish_before_cancellation
 
   TASK_DRIVERS.unregister(failed_registration);
   TASK_DRIVERS.unregister(healthy_registration);
-  let state = TASK_DRIVERS.state.lock_unpoisoned();
-  assert!(state.entries.is_empty());
-  assert!(state.dispatches.is_empty());
+  assert_registry_empty(&TASK_DRIVERS);
 }
 
 #[cfg(napi_runtime_os_threads)]
@@ -879,11 +867,7 @@ fn current_thread_delayed_failure_cannot_cancel_successfully_rearmed_epoch() {
   static TASK_DRIVERS: LazyLock<CurrentThreadTaskDriverRegistry> =
     LazyLock::new(CurrentThreadTaskDriverRegistry::default);
 
-  {
-    let state = TASK_DRIVERS.state.lock_unpoisoned();
-    assert!(state.entries.is_empty());
-    assert!(state.dispatches.is_empty());
-  }
+  assert_registry_empty(&TASK_DRIVERS);
   let initial = Arc::new(ManualCurrentThreadTaskDriver::default());
   let initial_registration =
     TASK_DRIVERS.register(Arc::clone(&initial) as Arc<dyn CurrentThreadTaskDriver>);
@@ -981,9 +965,7 @@ fn current_thread_delayed_failure_cannot_cancel_successfully_rearmed_epoch() {
 
   TASK_DRIVERS.unregister(initial_registration);
   TASK_DRIVERS.unregister(healthy_registration);
-  let state = TASK_DRIVERS.state.lock_unpoisoned();
-  assert!(state.entries.is_empty());
-  assert!(state.dispatches.is_empty());
+  assert_registry_empty(&TASK_DRIVERS);
 }
 
 #[cfg(napi_runtime_os_threads)]
@@ -994,11 +976,7 @@ fn current_thread_failed_replacement_closes_ownerless_registration_gap() {
   static TASK_DRIVERS: LazyLock<CurrentThreadTaskDriverRegistry> =
     LazyLock::new(CurrentThreadTaskDriverRegistry::default);
 
-  {
-    let state = TASK_DRIVERS.state.lock_unpoisoned();
-    assert!(state.entries.is_empty());
-    assert!(state.dispatches.is_empty());
-  }
+  assert_registry_empty(&TASK_DRIVERS);
   let failed_registration = TASK_DRIVERS.register(Arc::new(FailDuringPublication(&TASK_DRIVERS)));
 
   let (executor, metrics) =
@@ -1088,9 +1066,7 @@ fn current_thread_failed_replacement_closes_ownerless_registration_gap() {
   assert_eq!(metrics.queued_runnables.load(Ordering::Relaxed), 0);
 
   TASK_DRIVERS.unregister(healthy_registration);
-  let state = TASK_DRIVERS.state.lock_unpoisoned();
-  assert!(state.entries.is_empty());
-  assert!(state.dispatches.is_empty());
+  assert_registry_empty(&TASK_DRIVERS);
 }
 
 #[cfg(all(napi_runtime_os_threads, panic = "unwind"))]
@@ -1105,11 +1081,7 @@ fn current_thread_nested_replacement_unwind_finalizes_old_dispatch_and_retries_s
     TASK_DRIVERS.dispatch(dispatch)
   }
 
-  {
-    let state = TASK_DRIVERS.state.lock_unpoisoned();
-    assert!(state.entries.is_empty());
-    assert!(state.dispatches.is_empty());
-  }
+  assert_registry_empty(&TASK_DRIVERS);
   TASK_DRIVERS.next_delivery.store(0, Ordering::Relaxed);
   let failed_registration = TASK_DRIVERS.register(Arc::new(FailDuringPublication(&TASK_DRIVERS)));
 
@@ -1191,7 +1163,5 @@ fn current_thread_nested_replacement_unwind_finalizes_old_dispatch_and_retries_s
   assert_eq!(metrics.queued_runnables.load(Ordering::Relaxed), 0);
 
   TASK_DRIVERS.unregister(healthy_registration);
-  let state = TASK_DRIVERS.state.lock_unpoisoned();
-  assert!(state.entries.is_empty());
-  assert!(state.dispatches.is_empty());
+  assert_registry_empty(&TASK_DRIVERS);
 }
