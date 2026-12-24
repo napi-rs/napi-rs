@@ -75,7 +75,8 @@ failed cleanup phase can be retried by calling the same function again. Do not
 call addon exports after disposal completes.
 
 See [WASI targets and loaders](./docs/wasi.md) for threaded, threadless,
-browser, and workerd packaging behavior.
+browser, and workerd packaging behavior, and
+[Emscripten](./docs/emscripten.md) for `wasm32-unknown-emscripten`.
 
 ### Debug mode
 

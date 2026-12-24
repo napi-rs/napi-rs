@@ -896,6 +896,12 @@ export interface A {
   foo: number
 }
 
+/**
+ * Registers a Rust `AbortSignal::on_abort` callback that calls `callback`, so JavaScript can
+ * convert the same signal again while its abort callbacks run.
+ */
+export declare function abortSignalCallOnAbort(signal: AbortSignal, callback: () => void): void
+
 /** Registers a Rust `AbortSignal::on_abort` callback that counts its calls. */
 export declare function abortSignalCountOnAbort(signal: AbortSignal): void
 
@@ -1312,6 +1318,14 @@ export declare function callFunction(cb: () => number): number
 export declare function callFunctionWithArg(cb: (arg0: number, arg1: number) => number, arg0: number, arg1: number): number
 
 export declare function callFunctionWithArgAndCtx(ctx: Animal, cb: (arg: string) => void, name: string): void
+
+/**
+ * Calls `callback` inside `EmscriptenEventLoop::enter` on a new loop, so the
+ * `async fn`s it calls run on that loop. `async_runtime` enters the current
+ * loop's context first, and the inner `enter` must still win. Needs the hosted
+ * Tokio event loop on wasm32-unknown-emscripten.
+ */
+export declare function callInNewEventLoop<T>(callback: () => T): T
 
 export declare function callLongThreadsafeFunction(tsfn: ((err: Error | null, arg: number) => unknown)): void
 
@@ -1858,6 +1872,13 @@ export declare function errorMessageContainsNullByte(msg: string): void
 export declare function escapeExternalFromObject(obj: object): number
 
 export declare function esmResolve(next: () => Promise<undefined>): Promise<undefined>
+
+/**
+ * Sleeps, then returns the id of the Tokio runtime that runs this `async fn`.
+ * After the sleep, a task started with `napi::spawn` must run on the same
+ * loop. Needs the hosted Tokio event loop on wasm32-unknown-emscripten.
+ */
+export declare function eventLoopIdAfterSleep(ms: number): Promise<string>
 
 export declare function extendsJavascriptError(errorClass: any): void
 
@@ -2627,6 +2648,13 @@ export declare function shorterScope(arr: unknown[]): Array<number>
 export declare function shutdownAsyncRuntimeNow(): void
 
 export declare function shutdownRuntime(): void
+
+/**
+ * Shuts the hosted Tokio runtime down from inside its own task, then starts
+ * work on the next ambient loop while that tick is still running. Needs the
+ * hosted Tokio event loop on wasm32-unknown-emscripten.
+ */
+export declare function shutdownRuntimeInTask(): Promise<void>
 
 /**
  * Spawns a task whose `compute` runs until `task.release()` and then resolves with `value`.

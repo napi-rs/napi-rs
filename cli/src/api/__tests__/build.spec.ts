@@ -31,14 +31,19 @@ import {
   bindingTargetDeclarationPredicate,
   buildProject,
   checkAsyncRuntimeHostContract,
+  createArtifactDestinationName,
   EMNAPI_WASI_SDK_34_LINK_DIR,
   ensureBindingTargetDeclaration,
   generateTypeDef,
+  hasCargoTargetSelection,
   inspectWasiBinaryMemory,
+  isWasmDebugSection,
   napiCrossToolchainEnvs,
   resolveNapiCrossHostTriple,
   prepareWasiBindingTypeDef,
+  removeWasmCustomSection,
   resolveBuildFormat,
+  resolveEmscriptenMemoryBytes,
   resolveWasmMemory,
   resolveWasmStackSize,
   selectEmnapiLinkDir,
@@ -47,7 +52,11 @@ import {
   verifyWasiReactor,
   writeJsBinding,
 } from '../build.js'
-import { getSystemDefaultTarget, scanExportedName } from '../../utils/index.js'
+import {
+  getSystemDefaultTarget,
+  parseTriple,
+  scanExportedName,
+} from '../../utils/index.js'
 import { createBuildCommand } from '../../index.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
@@ -2673,7 +2682,7 @@ test('the binding target declaration follows the loaders a build emits', (t) => 
       name: 'no --platform, a WASI flavor configured but never built',
       rootLoaderCandidate: false,
       hasWasiFallback: true,
-      emitsWasiLoader: false,
+      emitsWasmLoader: false,
       exports: ['sum'],
       expected: false,
     },
@@ -2681,7 +2690,7 @@ test('the binding target declaration follows the loaders a build emits', (t) => 
       name: 'no --platform, no WASI flavor',
       rootLoaderCandidate: false,
       hasWasiFallback: false,
-      emitsWasiLoader: false,
+      emitsWasmLoader: false,
       exports: ['sum'],
       expected: false,
     },
@@ -2689,7 +2698,7 @@ test('the binding target declaration follows the loaders a build emits', (t) => 
       name: '--platform with a WASI flavor configured',
       rootLoaderCandidate: true,
       hasWasiFallback: true,
-      emitsWasiLoader: false,
+      emitsWasmLoader: false,
       exports: ['sum'],
       expected: true,
     },
@@ -2697,7 +2706,7 @@ test('the binding target declaration follows the loaders a build emits', (t) => 
       name: '--platform --no-js-binding',
       rootLoaderCandidate: false,
       hasWasiFallback: true,
-      emitsWasiLoader: false,
+      emitsWasmLoader: false,
       exports: ['sum'],
       expected: false,
     },
@@ -2705,7 +2714,7 @@ test('the binding target declaration follows the loaders a build emits', (t) => 
       name: '--platform with type defs but zero runtime exports',
       rootLoaderCandidate: true,
       hasWasiFallback: false,
-      emitsWasiLoader: false,
+      emitsWasmLoader: false,
       exports: [],
       expected: false,
     },
@@ -2713,7 +2722,7 @@ test('the binding target declaration follows the loaders a build emits', (t) => 
       name: 'no --platform, zero runtime exports',
       rootLoaderCandidate: false,
       hasWasiFallback: true,
-      emitsWasiLoader: false,
+      emitsWasmLoader: false,
       exports: [],
       expected: false,
     },
@@ -2721,7 +2730,7 @@ test('the binding target declaration follows the loaders a build emits', (t) => 
       name: 'a native build over WASI loaders an earlier build left behind',
       rootLoaderCandidate: true,
       hasWasiFallback: true,
-      emitsWasiLoader: true,
+      emitsWasmLoader: true,
       exports: ['sum'],
       expected: true,
     },
@@ -2729,7 +2738,7 @@ test('the binding target declaration follows the loaders a build emits', (t) => 
       name: '--target wasm32-wasip1 without --platform',
       rootLoaderCandidate: false,
       hasWasiFallback: true,
-      emitsWasiLoader: true,
+      emitsWasmLoader: true,
       exports: [],
       expected: true,
     },
@@ -2737,7 +2746,7 @@ test('the binding target declaration follows the loaders a build emits', (t) => 
       name: 'a plain native-only package',
       rootLoaderCandidate: true,
       hasWasiFallback: false,
-      emitsWasiLoader: false,
+      emitsWasmLoader: false,
       exports: ['sum'],
       expected: true,
     },
@@ -2760,7 +2769,7 @@ test('the binding target reservation asks the same predicate as the declaration'
       name: 'a plain `napi build` reserves nothing',
       rootLoaderCandidate: false,
       hasWasiFallback: false,
-      emitsWasiLoader: false,
+      emitsWasmLoader: false,
       exports: claimed,
       expected: false,
     },
@@ -2768,7 +2777,7 @@ test('the binding target reservation asks the same predicate as the declaration'
       name: '`--platform --no-js` reserves nothing',
       rootLoaderCandidate: false,
       hasWasiFallback: true,
-      emitsWasiLoader: false,
+      emitsWasmLoader: false,
       exports: claimed,
       expected: false,
     },
@@ -2776,7 +2785,7 @@ test('the binding target reservation asks the same predicate as the declaration'
       name: '`--platform` writes a root loader, so the name is reserved',
       rootLoaderCandidate: true,
       hasWasiFallback: false,
-      emitsWasiLoader: false,
+      emitsWasmLoader: false,
       exports: claimed,
       expected: true,
     },
@@ -2784,7 +2793,7 @@ test('the binding target reservation asks the same predicate as the declaration'
       name: 'a regenerated WASI loader set reserves the name on its own',
       rootLoaderCandidate: false,
       hasWasiFallback: false,
-      emitsWasiLoader: true,
+      emitsWasmLoader: true,
       exports: [],
       expected: true,
     },
@@ -4377,6 +4386,37 @@ test('resolveWasmMemory gives the threadless flavor its own floor', (t) => {
   t.is(
     resolveWasmMemory({ threadlessInitialMemory: 1027 }, true).initialMemory,
     undefined,
+  )
+})
+
+test('resolveEmscriptenMemoryBytes takes the threadless initial memory', (t) => {
+  t.deepEqual(resolveEmscriptenMemoryBytes(undefined), {
+    initialMemory: undefined,
+    maximumMemory: undefined,
+  })
+  // the threaded size is only the fallback
+  t.deepEqual(resolveEmscriptenMemoryBytes({ initialMemory: 16384 }), {
+    initialMemory: 16384 * 65536,
+    maximumMemory: undefined,
+  })
+  t.deepEqual(
+    resolveEmscriptenMemoryBytes({
+      initialMemory: 16384,
+      threadlessInitialMemory: 128,
+      maximumMemory: 65536,
+    }),
+    { initialMemory: 128 * 65536, maximumMemory: 65536 * 65536 },
+  )
+  t.throws(
+    () =>
+      resolveEmscriptenMemoryBytes({
+        threadlessInitialMemory: 2048,
+        maximumMemory: 1024,
+      }),
+    {
+      message:
+        'napi.wasm.threadlessInitialMemory (2048 pages) must not exceed napi.wasm.maximumMemory (1024 pages)',
+    },
   )
 })
 
@@ -6198,3 +6238,61 @@ exit 0
     }
   },
 )
+
+test('removeWasmCustomSection drops the debug sections of a module', (t) => {
+  const customSection = (name: string) => [
+    0,
+    name.length + 2,
+    name.length,
+    ...Buffer.from(name),
+    0xaa,
+  ]
+  const header = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
+  const module = Uint8Array.from([
+    ...header,
+    ...customSection('.debug_info'),
+    ...customSection('producers'),
+    ...customSection('name'),
+    ...customSection('.debug_line'),
+  ])
+  t.deepEqual(
+    removeWasmCustomSection(module, isWasmDebugSection),
+    Uint8Array.from([...header, ...customSection('producers')]),
+  )
+  // a module without debug info comes back as is
+  const release = Uint8Array.from([...header, ...customSection('producers')])
+  t.is(removeWasmCustomSection(release, isWasmDebugSection), release)
+})
+
+test('emscripten wasm artifacts always carry the platform suffix', (t) => {
+  const target = parseTriple('wasm32-unknown-emscripten')
+  for (const platform of [false, true]) {
+    t.is(
+      createArtifactDestinationName(
+        'my-addon',
+        target,
+        'my_addon.wasm',
+        platform,
+      ),
+      'my-addon.wasm32-emscripten.wasm',
+    )
+  }
+})
+
+test('hasCargoTargetSelection finds cargo target-selection flags', (t) => {
+  t.false(hasCargoTargetSelection(undefined))
+  t.false(hasCargoTargetSelection(['--locked', '--offline']))
+  t.false(hasCargoTargetSelection(['--', '--bin', 'tool']))
+  for (const flag of [
+    '--lib',
+    '--bins',
+    '--examples',
+    '--tests',
+    '--benches',
+    '--all-targets',
+  ]) {
+    t.true(hasCargoTargetSelection([flag]), flag)
+  }
+  t.true(hasCargoTargetSelection(['--bin', 'tool']))
+  t.true(hasCargoTargetSelection(['--example=demo']))
+})

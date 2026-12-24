@@ -1,0 +1,4 @@
+*.wasm
+emscripten_reexport.*
+index.d.ts
+index.js

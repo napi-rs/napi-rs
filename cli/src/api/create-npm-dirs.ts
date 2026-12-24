@@ -25,6 +25,8 @@ import {
   commitFileSystemTransaction,
   createWasmModuleTypeDef,
   debugFactory,
+  emscriptenEnvironmentSupportsBrowser,
+  emscriptenPackageLayout,
   MINIMUM_WASI_NODE_VERSION,
   parseTriple,
   readNapiConfig,
@@ -618,6 +620,7 @@ async function createNpmDirsUnlocked(
     )
   ).flat()
   const hasWasmTarget = targets.some((target) => target.arch === 'wasm32')
+  const hasWasiTarget = targets.some((target) => target.platform === 'wasi')
   const emnapiVersion: string | undefined = hasWasmTarget
     ? require('emnapi/package.json').version
     : undefined
@@ -626,7 +629,7 @@ async function createNpmDirsUnlocked(
     join(resolve(options.cwd), 'package.json'),
   ]
   const [wasmRuntimeResolution, asyncRuntimeResolution] = await Promise.all([
-    hasWasmTarget
+    hasWasiTarget
       ? resolveRuntimePackageVersion(
           WASM_RUNTIME_PACKAGE_NAME,
           projectAnchorPaths,
@@ -657,12 +660,16 @@ async function createNpmDirsUnlocked(
     const scopedPackageJson: CommonPackageJsonFields = {
       name: `${packageName}-${target.platformArchABI}`,
       version: packageJson.version,
+      // The Emscripten package is imported by name, never as a fallback, and
+      // npm refuses to install a direct dependency built for another `cpu`.
       cpu:
-        target.arch === 'wasm32'
-          ? wasiPackageCpu(targets, wasm)
-          : target.arch !== 'universal'
-            ? [target.arch]
-            : undefined,
+        target.platform === 'emscripten'
+          ? undefined
+          : target.arch === 'wasm32'
+            ? wasiPackageCpu(targets, wasm)
+            : target.arch !== 'universal'
+              ? [target.arch]
+              : undefined,
       main: binaryFileName,
       files: [binaryFileName],
       ...pick(
@@ -687,6 +694,33 @@ async function createNpmDirsUnlocked(
     }
     if (target.arch !== 'wasm32') {
       scopedPackageJson.os = [target.platform]
+    } else if (target.platform === 'emscripten') {
+      const layout = emscriptenPackageLayout(
+        binaryName,
+        target.platformArchABI,
+        emscriptenEnvironmentSupportsBrowser(wasm?.emscripten?.environment),
+      )
+      wasmModuleTypeDef = layout.wasmTypeDef
+      scopedPackageJson.main = layout.loader
+      scopedPackageJson.types = layout.loaderTypeDef
+      if (layout.browser) {
+        scopedPackageJson.browser = layout.browser
+      }
+      scopedPackageJson.type = 'module'
+      scopedPackageJson.files = layout.packageFiles
+      scopedPackageJson.exports = layout.exports
+      scopedPackageJson.engines = {
+        ...scopedPackageJson.engines,
+        node: scopedPackageJson.engines?.node
+          ? restrictWasiNodeEngine(scopedPackageJson.engines.node)
+          : MINIMUM_WASI_NODE_VERSION,
+      }
+      scopedPackageJson.dependencies = {
+        '@emnapi/runtime': emnapiVersion!,
+        ...(asyncRuntimeResolution
+          ? { '@napi-rs/async-runtime': `^${asyncRuntimeResolution.version}` }
+          : {}),
+      }
     } else {
       const loaderSuffix = wasiLoaderSuffix(target.platformArchABI)
       const entry = `${binaryName}.${loaderSuffix}.cjs`

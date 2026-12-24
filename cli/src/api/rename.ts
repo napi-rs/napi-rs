@@ -19,6 +19,7 @@ import { isNil, omitBy, pick } from 'es-toolkit'
 import { applyDefaultRenameOptions, type RenameOptions } from '../def/rename.js'
 import {
   commitFileSystemTransaction,
+  emscriptenPackageLayout,
   parseWasiArtifactMetadata,
   readConfig,
   readFileAsync,
@@ -284,6 +285,20 @@ function createManagedWasiFiles(binaryName: string, targets: Target[]) {
       ]) {
         add(suffix)
       }
+    }
+  }
+
+  for (const target of targets) {
+    if (target.platform === 'emscripten') {
+      const layout = emscriptenPackageLayout(
+        binaryName,
+        target.platformArchABI,
+        true,
+      )
+      for (const file of layout.packageFiles) {
+        files.add(file)
+      }
+      add(`${target.platformArchABI}.debug.wasm`)
     }
   }
 
@@ -1524,7 +1539,7 @@ async function renameProjectUnlocked(
     if (!pathExists(directory)) {
       continue
     }
-    if (target.platform === 'wasi') {
+    if (target.platform === 'wasi' || target.platform === 'emscripten') {
       managedFileRenames.push(
         ...collectManagedFileRenames(directory, managedWasiRenames),
       )
@@ -1583,7 +1598,7 @@ async function renameProjectUnlocked(
       if (!pathExists(directory)) {
         continue
       }
-      if (target.platform === 'wasi') {
+      if (target.platform === 'wasi' || target.platform === 'emscripten') {
         for (const file of createManagedWasiFiles(newName, [target])) {
           await prepareManagedTextWrite(
             plan,

@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.8.0](https://github.com/napi-rs/napi-rs/compare/napi-build-v2.7.0...napi-build-v2.8.0) - 2026-12-22
+
+### Added
+
+- add wasm32-unknown-emscripten target support ([#3781](https://github.com/napi-rs/napi-rs/pull/3781))
+
+### Fixed
+
+- *(deps)* update emnapi to v2.0.0-rc.1 ([#3799](https://github.com/napi-rs/napi-rs/pull/3799))
+
 ## [2.7.0](https://github.com/napi-rs/napi-rs/compare/napi-build-v2.6.0...napi-build-v2.7.0) - 2026-11-23
 
 ### Added

@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { existsSync } from 'node:fs'
+import { existsSync, readdirSync } from 'node:fs'
 import {
   mkdir,
   mkdtemp,
@@ -11,11 +11,14 @@ import {
   writeFile,
 } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { performance } from 'node:perf_hooks'
-import { setTimeout as delay } from 'node:timers/promises'
+import {
+  setImmediate as nextMacrotask,
+  setTimeout as delay,
+} from 'node:timers/promises'
 
-import ava, { type TestFn } from 'ava'
+import ava, { type ExecutionContext, type TestFn } from 'ava'
 
 import {
   createProcessIncarnationGetter,
@@ -62,6 +65,33 @@ const incompleteIdentity: ProcessExecutionIdentity = {
 // so no acquisition pays a real probe inside its lock-acquisition budget.
 const testIncarnation = 'test-incarnation:1'
 const getProcessIncarnation = async () => testIncarnation
+
+// An injected probe is called only after the filesystem work that captures the
+// lock identities, which an abort does not interrupt. Aborting after `reached`
+// therefore hits the wait under test, however slow the filesystem is. `reached`
+// resolves one macrotask late, so that the other injected probes, which settle
+// within microtasks, are done and cannot be what the abort interrupts.
+function createSyncPoint() {
+  let reach!: () => void
+  const reached = new Promise<void>((resolve) => {
+    reach = resolve
+  }).then(() => nextMacrotask())
+  return { reach, reached }
+}
+
+// `waiting` must be something only the abort can settle. Rejecting at all then
+// proves that the abort ended it, so no elapsed time is compared: the timeout
+// only turns a hang into a prompt failure.
+async function abortEndsWait(
+  t: ExecutionContext<{ tmpDir: string }>,
+  waiting: Promise<unknown>,
+  controller: AbortController,
+  reason: Error,
+) {
+  t.timeout(60_000, `Still waiting after: ${reason.message}`)
+  controller.abort(reason)
+  t.is(await t.throwsAsync(waiting), reason)
+}
 
 async function collectFileNames(root: string): Promise<string[]> {
   const names: string[] = []
@@ -739,6 +769,7 @@ test('aborting lock acquisition stops waiting and keeps no lock', async (t) => {
   const options = {
     getProcessExecutionIdentity: async () => completeIdentity,
     getProcessIncarnation,
+    lockAcquisitionTimeout: Number.POSITIVE_INFINITY,
   }
 
   // A live owner holds the shared locks. The waiter goes through another
@@ -760,7 +791,7 @@ test('aborting lock acquisition stops waiting and keeps no lock', async (t) => {
         releaseHolder = resolveRelease
       })
     },
-    { ...options, lockAcquisitionTimeout: 10_000 },
+    options,
   )
   await holding
 
@@ -771,18 +802,27 @@ test('aborting lock acquisition stops waiting and keeps no lock', async (t) => {
     async () => {
       operationRan = true
     },
-    {
-      ...options,
-      lockAcquisitionTimeout: Number.POSITIVE_INFINITY,
-      signal: controller.signal,
-    },
+    { ...options, signal: controller.signal },
   )
+  // The waiter writes a candidate file next to a lock before it finds the lock
+  // held, and removes it several filesystem calls later. It runs on this event
+  // loop, so looking once per macrotask cannot miss the file.
+  const heldCandidates = holderLocks.map((lock) =>
+    basename(lock).replace(/\.swp$/, '.candidate.'),
+  )
+  while (
+    !readdirSync(realDir).some((name) =>
+      heldCandidates.some((candidate) => name.startsWith(candidate)),
+    )
+  ) {
+    await nextMacrotask()
+  }
+  // Let it go on to wait for the lock. The holder keeps the locks until after
+  // the rejection and acquisition never times out, so only the abort can reject
+  // with this reason: giving up on an owner that cannot be verified, as the
+  // waiter does after a while, is a different error.
   await delay(200)
-  const reason = new Error('stop waiting')
-  controller.abort(reason)
-  const startedAt = performance.now()
-  t.is(await t.throwsAsync(waiting), reason)
-  t.true(performance.now() - startedAt < 1_000)
+  await abortEndsWait(t, waiting, controller, new Error('stop waiting'))
   t.false(operationRan)
   t.deepEqual(await collectReconciliationLocks(t.context.tmpDir), holderLocks)
 
@@ -921,29 +961,34 @@ test('aborting during hanging identity or incarnation probes rejects at once', a
   await mkdir(anchor)
 
   const identityController = new AbortController()
+  const identityProbe = createSyncPoint()
   let identityOpRan = false
-  const identityReason = new Error('abort identity probe')
   const waitingOnIdentity = withFileSystemReconciliation(
     anchor,
     async () => {
       identityOpRan = true
     },
     {
-      getProcessExecutionIdentity: () => new Promise(() => {}),
+      getProcessExecutionIdentity: () => {
+        identityProbe.reach()
+        return new Promise(() => {})
+      },
       getProcessIncarnation,
       signal: identityController.signal,
     },
   )
-  await delay(50)
-  const identityAbortAt = performance.now()
-  identityController.abort(identityReason)
-  t.is(await t.throwsAsync(waitingOnIdentity), identityReason)
-  t.true(performance.now() - identityAbortAt < 1_000)
+  await identityProbe.reached
+  await abortEndsWait(
+    t,
+    waitingOnIdentity,
+    identityController,
+    new Error('abort identity probe'),
+  )
   t.false(identityOpRan)
 
   const incarnationController = new AbortController()
+  const incarnationProbe = createSyncPoint()
   let incarnationOpRan = false
-  const incarnationReason = new Error('abort incarnation probe')
   const waitingOnIncarnation = withFileSystemReconciliation(
     anchor,
     async () => {
@@ -951,21 +996,26 @@ test('aborting during hanging identity or incarnation probes rejects at once', a
     },
     {
       getProcessExecutionIdentity: async () => completeIdentity,
-      getProcessIncarnation: () => new Promise(() => {}),
+      getProcessIncarnation: () => {
+        incarnationProbe.reach()
+        return new Promise(() => {})
+      },
       signal: incarnationController.signal,
     },
   )
-  await delay(50)
-  const incarnationAbortAt = performance.now()
-  incarnationController.abort(incarnationReason)
-  t.is(await t.throwsAsync(waitingOnIncarnation), incarnationReason)
-  t.true(performance.now() - incarnationAbortAt < 1_000)
+  await incarnationProbe.reached
+  await abortEndsWait(
+    t,
+    waitingOnIncarnation,
+    incarnationController,
+    new Error('abort incarnation probe'),
+  )
   t.false(incarnationOpRan)
 
   const retryController = new AbortController()
+  const retrying = createSyncPoint()
   let probeReads = 0
   let retryOpRan = false
-  const retryReason = new Error('abort identity retry loop')
   const waitingOnRetry = withFileSystemReconciliation(
     anchor,
     async () => {
@@ -974,20 +1024,27 @@ test('aborting during hanging identity or incarnation probes rejects at once', a
     {
       getProcessExecutionIdentity: async () => {
         probeReads += 1
+        if (probeReads === 2) {
+          retrying.reach()
+        }
         return incompleteIdentity
       },
       getProcessIncarnation,
-      identityWaitTimeout: 10_000,
+      // Never expires, so the loop cannot end by running out of budget.
+      identityWaitTimeout: Number.POSITIVE_INFINITY,
       signal: retryController.signal,
     },
   )
-  await delay(50)
-  const retryAbortAt = performance.now()
-  retryController.abort(retryReason)
-  t.is(await t.throwsAsync(waitingOnRetry), retryReason)
-  t.true(performance.now() - retryAbortAt < 1_000)
-  t.false(retryOpRan)
+  // The loop is now in its delay between two probes.
+  await retrying.reached
   const readsAtAbort = probeReads
+  await abortEndsWait(
+    t,
+    waitingOnRetry,
+    retryController,
+    new Error('abort identity retry loop'),
+  )
+  t.false(retryOpRan)
   await delay(80)
   t.is(probeReads, readsAtAbort)
   t.deepEqual(await collectReconciliationLocks(t.context.tmpDir), [])

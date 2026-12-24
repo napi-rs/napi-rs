@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.9.0](https://github.com/napi-rs/napi-rs/compare/napi-derive-v3.8.0...napi-derive-v3.9.0) - 2026-12-22
+
+### Added
+
+- add wasm32-unknown-emscripten target support ([#3781](https://github.com/napi-rs/napi-rs/pull/3781))
+
 ## [3.8.0](https://github.com/napi-rs/napi-rs/compare/napi-derive-v3.7.2...napi-derive-v3.8.0) - 2026-12-07
 
 ### Added

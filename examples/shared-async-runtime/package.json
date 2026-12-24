@@ -8,6 +8,7 @@
     "build": "napi-raw build --platform --js index.cjs --dts index.d.cts",
     "build:wasi": "napi-raw build --target wasm32-wasip1 --platform --js index.cjs --dts index.d.cts",
     "build:wasi-threads": "napi-raw build --target wasm32-wasip1-threads --platform --js index.cjs --dts index.d.cts",
+    "build:emscripten": "napi-raw build --target wasm32-unknown-emscripten --platform --js index.cjs --dts index.d.cts",
     "test:wasi": "node --test test-wasi.mjs",
     "test:wasi-threads-crash": "node --test test-wasi-threads-crash.mjs",
     "test:wasi-threads-pool": "node --test test-wasi-threads-pool.mjs",
@@ -28,7 +29,7 @@
     "@napi-rs/wasm-runtime": "workspace:*"
   },
   "dependencies": {
-    "@emnapi/core": "2.0.0-beta.6",
-    "@emnapi/runtime": "2.0.0-beta.6"
+    "@emnapi/core": "2.0.0-rc.1",
+    "@emnapi/runtime": "2.0.0-rc.1"
   }
 }

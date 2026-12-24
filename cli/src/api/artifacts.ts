@@ -21,7 +21,11 @@ import {
   canonicalizeManagedPackagePath,
   commitFileSystemTransaction,
   debugFactory,
+  emscriptenEnvironmentSupportsBrowser,
+  emscriptenPackageLayout,
   fileExists,
+  isWasmArtifact,
+  isWasmTarget,
   managedPackagePathIsWithin,
   parseTriple,
   readFileAsync,
@@ -80,11 +84,14 @@ async function collectArtifactsUnlocked(
   }
   const packageJsonPath = resolvedPaths.packageJsonPath
   const packageRoot = resolvedPaths.packageRoot
-  const { targets, binaryName, packageName, packageJson } =
+  const { targets, binaryName, packageName, packageJson, wasm } =
     await readNapiConfig(
       packageJsonPath,
       options.configPath ? resolvePath(options.configPath) : undefined,
     )
+  const emscriptenSupportsBrowser = emscriptenEnvironmentSupportsBrowser(
+    wasm?.emscripten?.environment,
+  )
   const npmDir = resolvedPaths.managedPaths[0]
   const outputDir = await realpath(resolvePath(options.outputDir))
   const buildOutputDir = options.buildOutputDir
@@ -162,19 +169,48 @@ async function collectArtifactsUnlocked(
   }
 
   const wasiTargets = targets.filter((target) => target.platform === 'wasi')
+  const emscriptenTargets = targets.filter(
+    (target) => target.platform === 'emscripten',
+  )
   const wasiSources = new Map<string, WasiArtifactSource>()
-  for (const target of wasiTargets) {
+  const emscriptenSources = new Map<string, WasiArtifactSource>()
+  for (const target of [...wasiTargets, ...emscriptenTargets]) {
     const artifactPath = artifactsByIdentity.get(
       artifactName(binaryName, target),
     )![0]
-    const candidates = options.buildOutputDir
-      ? [buildOutputDir]
-      : [...new Set([dirname(artifactPath), cwd])]
+    const candidates =
+      target.platform === 'emscripten'
+        ? // The glue is the other half of the `.wasm`'s link, so it comes from
+          // the same build even with `--build-output-dir`.
+          [dirname(artifactPath)]
+        : options.buildOutputDir
+          ? [buildOutputDir]
+          : [...new Set([dirname(artifactPath), cwd])]
     try {
-      wasiSources.set(
-        target.platformArchABI,
-        await findWasiArtifactSource(candidates, binaryName, target),
-      )
+      if (target.platform === 'wasi') {
+        wasiSources.set(
+          target.platformArchABI,
+          await findArtifactSource(
+            candidates,
+            target,
+            requiredWasiFiles(binaryName, target),
+            ['browser.js'],
+          ),
+        )
+      } else {
+        emscriptenSources.set(
+          target.platformArchABI,
+          await findArtifactSource(
+            candidates,
+            target,
+            requiredEmscriptenFiles(
+              binaryName,
+              target,
+              emscriptenSupportsBrowser,
+            ),
+          ),
+        )
+      }
     } catch (error) {
       await removeTargetDestinations(
         resolvedPaths.boundary,
@@ -200,6 +236,29 @@ async function collectArtifactsUnlocked(
       content,
     )
     addPendingWrite(pendingWrites, join(packageRoot, identity), source, content)
+    if (target.platform === 'emscripten') {
+      const emscriptenSource = emscriptenSources.get(target.platformArchABI)!
+      for (const fileName of requiredEmscriptenFiles(
+        binaryName,
+        target,
+        emscriptenSupportsBrowser,
+      )) {
+        const filePath = emscriptenSource.files.get(fileName)!
+        const fileContent = await readFileAsync(filePath)
+        addPendingWrite(
+          pendingWrites,
+          join(npmDir, target.platformArchABI, fileName),
+          filePath,
+          fileContent,
+        )
+        addPendingWrite(
+          pendingWrites,
+          join(packageRoot, fileName),
+          filePath,
+          fileContent,
+        )
+      }
+    }
   }
 
   const browserTarget =
@@ -326,8 +385,7 @@ async function commitArtifactReconciliation(
 }
 
 function artifactName(binaryName: string, target: Target) {
-  const extension =
-    target.platform === 'wasi' || target.platform === 'wasm' ? 'wasm' : 'node'
+  const extension = isWasmArtifact(target) ? 'wasm' : 'node'
   return `${binaryName}.${target.platformArchABI}.${extension}`
 }
 
@@ -354,12 +412,12 @@ function requiredWasiFiles(binaryName: string, target: Target) {
   return files
 }
 
-async function findWasiArtifactSource(
+async function findArtifactSource(
   candidateDirs: string[],
-  binaryName: string,
   target: Target,
+  requiredFiles: string[],
+  optionalFiles: string[] = [],
 ): Promise<WasiArtifactSource> {
-  const requiredFiles = requiredWasiFiles(binaryName, target)
   const failures: string[] = []
   for (const dir of candidateDirs) {
     const files = new Map<string, string>()
@@ -372,9 +430,11 @@ async function findWasiArtifactSource(
         missing.push(fileName)
       }
     }
-    const browserPath = join(dir, 'browser.js')
-    if (await fileExists(browserPath)) {
-      files.set('browser.js', browserPath)
+    for (const fileName of optionalFiles) {
+      const path = join(dir, fileName)
+      if (await fileExists(path)) {
+        files.set(fileName, path)
+      }
     }
     if (missing.length === 0) {
       return { dir, files }
@@ -508,7 +568,7 @@ async function addArtifactRootEntry({
   wasiSources: Map<string, WasiArtifactSource>
   requireArtifactSourceRootEntry: boolean
 }) {
-  const nativeTargets = targets.filter((target) => target.platform !== 'wasi')
+  const nativeTargets = targets.filter((target) => !isWasmTarget(target))
 
   // The WASI loader metadata records which file was generated as the package
   // root entry when the loaders were built (`--js` on `napi build`, e.g.
@@ -1153,6 +1213,22 @@ async function removeTargetDestinations(
   const paths = targets.flatMap((target) =>
     targetDestinationPaths(packageRoot, npmDir, binaryName, target),
   )
+  for (const target of targets) {
+    if (target.platform !== 'emscripten') {
+      continue
+    }
+    const { glue } = emscriptenPackageLayout(
+      binaryName,
+      target.platformArchABI,
+      true,
+    )
+    for (const fileName of allManagedEmscriptenFiles(binaryName, target)) {
+      const path = join(packageRoot, fileName)
+      if (await isOwnedEmscriptenRootFile(path, fileName, glue, true)) {
+        paths.push(path)
+      }
+    }
+  }
   const removals = [
     ...new Set(
       paths.filter((path) => !protectedSourcePaths.has(resolve(path))),
@@ -1183,6 +1259,11 @@ function targetDestinationPaths(
       paths.push(join(packageRoot, fileName))
     }
     paths.push(join(packageRoot, `${binaryName}.wasm`))
+  } else if (target.platform === 'emscripten') {
+    const emscriptenDir = join(npmDir, target.platformArchABI)
+    for (const fileName of allManagedEmscriptenFiles(binaryName, target)) {
+      paths.push(join(emscriptenDir, fileName))
+    }
   }
   return paths
 }
@@ -1217,6 +1298,12 @@ async function collectStaleManagedDestinations(
       managedWasiFiles.add(fileName)
     }
   }
+  const managedEmscriptenFiles = new Set(
+    allManagedEmscriptenFiles(
+      binaryName,
+      parseTriple('wasm32-unknown-emscripten'),
+    ),
+  )
 
   for (const target of targets) {
     const targetDir = join(npmDir, target.platformArchABI)
@@ -1230,7 +1317,9 @@ async function collectStaleManagedDestinations(
       if (
         entry.isFile() &&
         (managedBinaryFiles.has(entry.name) ||
-          (target.platform === 'wasi' && managedWasiFiles.has(entry.name))) &&
+          (target.platform === 'wasi' && managedWasiFiles.has(entry.name)) ||
+          (target.platform === 'emscripten' &&
+            managedEmscriptenFiles.has(entry.name))) &&
         !pendingWrites.has(path)
       ) {
         stalePaths.push(path)
@@ -1239,14 +1328,29 @@ async function collectStaleManagedDestinations(
   }
 
   if (await fileExists(packageRoot)) {
+    const { glue: emscriptenGlueName, wasm: emscriptenWasmName } =
+      emscriptenPackageLayout(binaryName, 'wasm32-emscripten', true)
+    const hasManagedEmscriptenPresence =
+      targets.some((target) => target.platform === 'emscripten') ||
+      (await fileExists(join(packageRoot, emscriptenWasmName))) ||
+      (await fileExists(join(npmDir, 'wasm32-emscripten')))
     for (const entry of await readdirAsync(packageRoot, {
       withFileTypes: true,
     })) {
       const path = join(packageRoot, entry.name)
-      if (
-        entry.isFile() &&
-        managedBinaryFiles.has(entry.name) &&
-        !pendingWrites.has(path)
+      if (!entry.isFile() || pendingWrites.has(path)) {
+        continue
+      }
+      if (managedBinaryFiles.has(entry.name)) {
+        stalePaths.push(path)
+      } else if (
+        managedEmscriptenFiles.has(entry.name) &&
+        (await isOwnedEmscriptenRootFile(
+          path,
+          entry.name,
+          emscriptenGlueName,
+          hasManagedEmscriptenPresence,
+        ))
       ) {
         stalePaths.push(path)
       }
@@ -1277,6 +1381,51 @@ async function collectStaleManagedDestinations(
       stalePaths.filter((path) => !protectedSourcePaths.has(resolve(path))),
     ),
   ]
+}
+
+async function isOwnedEmscriptenRootFile(
+  filePath: string,
+  fileName: string,
+  emscriptenGlueName: string,
+  hasManagedEmscriptenPresence: boolean,
+): Promise<boolean> {
+  // Never delete a same-named handwritten file in a package that has no
+  // Emscripten build markers. Generated loaders and declarations carry the
+  // NAPI-RS banner; the paired Emscripten glue `.mjs` is only removed when
+  // Emscripten build artifacts/dirs are present alongside it.
+  if (fileName === emscriptenGlueName) {
+    return hasManagedEmscriptenPresence
+  }
+  try {
+    const content = await readFileAsync(filePath, 'utf8')
+    const header = content.slice(0, 512)
+    return (
+      header.includes('auto-generated by NAPI-RS') ||
+      content.includes("__napiBindingTarget = 'wasm32-emscripten'") ||
+      content.includes("__napiBindingTarget: 'wasm32-emscripten'")
+    )
+  } catch {
+    return false
+  }
+}
+
+function requiredEmscriptenFiles(
+  binaryName: string,
+  target: Pick<Target, 'platformArchABI'>,
+  supportsBrowser: boolean,
+) {
+  return emscriptenPackageLayout(
+    binaryName,
+    target.platformArchABI,
+    supportsBrowser,
+  ).loaderFiles
+}
+
+function allManagedEmscriptenFiles(
+  binaryName: string,
+  target: Pick<Target, 'platformArchABI'>,
+) {
+  return requiredEmscriptenFiles(binaryName, target, true)
 }
 
 function allManagedWasiFiles(binaryName: string, target: Target) {
