@@ -146,6 +146,21 @@ pub(crate) fn is_disposed_sentinel_of<T: ?Sized>(wrapped: *mut c_void) -> bool {
     && existing_class_id_of::<T>().is_some_and(|class_id| wrapped == disposed_sentinel(class_id))
 }
 
+#[inline]
+fn recorded_class_id(wrapped: *mut c_void) -> ClassId {
+  REFERENCE_MAP
+    .with(|cell| cell.borrow_mut(|map| map.get(&wrapped).and_then(|entry| entry.class_id)))
+}
+
+/// The class recorded for `wrapped`, when it is `T`.
+#[inline]
+fn recorded_class_id_of<T>(wrapped: *mut c_void) -> ClassId {
+  recorded_class_id(wrapped).filter(|class_id| {
+    cached_class_type_id(class_id.get() as usize - 1)
+      .is_some_and(|registered| registered == type_id_of::<T>())
+  })
+}
+
 /// Check that `wrapped`, a `napi_unwrap` result, may be cast to `*mut T`.
 /// `wrapped` is only used as a map key and for address checks; it is never read.
 #[cfg(test)]
@@ -177,10 +192,8 @@ fn check_class_identity_with<T>(
     }
     return Ok(());
   }
-  let recorded =
-    REFERENCE_MAP.with(|cell| cell.borrow_mut(|map| map.get(&wrapped).map(|entry| entry.class_id)));
-  let is_t = match recorded {
-    Some(Some(class_id)) => registered_type_id(class_id.get() as usize - 1)
+  let is_t = match recorded_class_id(wrapped) {
+    Some(class_id) => registered_type_id(class_id.get() as usize - 1)
       .is_some_and(|registered| registered == type_id_of::<T>()),
     // `#[napi(disposable)]` classes can only be wrapped by this addon's class
     // glue and always record `Some(class_id)` in `REFERENCE_MAP`. Reject
@@ -223,15 +236,7 @@ pub(crate) fn check_class_identity_strict<T>(
   wrapped: *mut c_void,
   class_name: fn() -> &'static str,
 ) -> crate::Result<()> {
-  let recorded =
-    REFERENCE_MAP.with(|cell| cell.borrow_mut(|map| map.get(&wrapped).map(|entry| entry.class_id)));
-  let is_t = matches!(
-    recorded,
-    Some(Some(class_id))
-      if cached_class_type_id(class_id.get() as usize - 1)
-        .is_some_and(|registered| registered == type_id_of::<T>())
-  );
-  if is_t {
+  if recorded_class_id_of::<T>(wrapped).is_some() {
     Ok(())
   } else {
     Err(rejected_class_error::<T>(wrapped, class_name))
@@ -272,17 +277,7 @@ pub(crate) fn check_class_identity_for_dispose<T>(
   wrapped: *mut c_void,
   class_name: &str,
 ) -> crate::Result<NonZeroU32> {
-  let recorded =
-    REFERENCE_MAP.with(|cell| cell.borrow_mut(|map| map.get(&wrapped).map(|entry| entry.class_id)));
-  match recorded {
-    Some(Some(class_id))
-      if cached_class_type_id(class_id.get() as usize - 1)
-        .is_some_and(|registered| registered == type_id_of::<T>()) =>
-    {
-      Ok(class_id)
-    }
-    _ => Err(wrong_class_error(class_name)),
-  }
+  recorded_class_id_of::<T>(wrapped).ok_or_else(|| wrong_class_error(class_name))
 }
 
 #[cfg(test)]

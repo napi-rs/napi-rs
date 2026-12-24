@@ -113,10 +113,7 @@ unsafe fn finalize_detached_class_value<T: ObjectFinalize>(
   env: sys::napi_env,
   finalize_data: *mut c_void,
 ) -> Result<()> {
-  let data: Box<T> = unsafe { Box::from_raw(finalize_data.cast()) };
-  let finalize_result = data.finalize(Env::from_raw(env));
-  unsafe { free_empty_class_placeholder::<T>(finalize_data) };
-  finalize_result
+  unsafe { finish_class_instance::<T>(env, finalize_data, None) }
 }
 
 /// Throws `err` from a deferred `ObjectFinalize::finalize` call only when `env`

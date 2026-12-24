@@ -496,15 +496,7 @@ pub(super) fn create_wrapped(
   if exception_pending(env) {
     return Ok(None);
   }
-  let handle = with_slots(|slots| {
-    slots.insert(Slot {
-      env,
-      owned,
-      state: SlotState::Waiting,
-      extra: ptr::null_mut(),
-    })
-  });
-  let Some(handle) = handle else {
+  let Some(handle) = insert_waiting(env, owned) else {
     return Ok(None);
   };
   // Dropping the settler on an error below frees the slot.
@@ -551,6 +543,18 @@ pub(super) fn create_wrapped(
   ))
 }
 
+/// A slot for a promise whose resolving functions have not arrived yet.
+fn insert_waiting(env: sys::napi_env, owned: bool) -> Option<Handle> {
+  with_slots(|slots| {
+    slots.insert(Slot {
+      env,
+      owned,
+      state: SlotState::Waiting,
+      extra: ptr::null_mut(),
+    })
+  })
+}
+
 /// Settles `deferred` right away with a thenable whose `then` hands the promise's resolving
 /// functions to the returned settler. Only used without a promise wrapper (see the module docs).
 pub(super) fn create_thenable_settler(
@@ -558,14 +562,7 @@ pub(super) fn create_thenable_settler(
   deferred: sys::napi_deferred,
   cached_then: Option<sys::napi_ref>,
 ) -> Result<ThenableSettler> {
-  let handle = with_slots(|slots| {
-    slots.insert(Slot {
-      env,
-      owned: true,
-      state: SlotState::Waiting,
-      extra: ptr::null_mut(),
-    })
-  });
+  let handle = insert_waiting(env, true);
   // Dropping the settler on an error below frees the slot.
   let mut settler = ThenableSettler {
     env,
