@@ -102,9 +102,10 @@ fn run_runnable(metrics: &RuntimeMetrics, runnable: Runnable) {
 static NEXT_RUNTIME_EXECUTOR_ID: AtomicU64 = AtomicU64::new(1);
 
 #[cfg(test)]
-// The wasm lanes gate out whole classes of tests (see the three rules below),
-// which strands their helper fns, statics and driver registries. That is the
-// point of the gates, not a defect, and 100+ dead-code warnings would bury a
-// real one in the `cargo check --tests` guard CI runs on both WASI triples.
+// The wasm lanes gate out whole classes of tests (see the gate rules at the top
+// of `tests/mod.rs`), which strands their helper fns, statics and driver
+// registries. That is the point of the gates, not a defect, and 100+ dead-code
+// warnings would bury a real one in the `cargo check --tests` guard CI runs on
+// both WASI triples.
 #[cfg_attr(target_family = "wasm", allow(dead_code, unused_imports))]
 mod tests;

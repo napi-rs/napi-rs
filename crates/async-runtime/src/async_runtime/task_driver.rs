@@ -378,8 +378,9 @@ impl CurrentThreadTaskDriverRegistry {
         (CurrentThreadTaskDriverSnapshot::new(live), swept, retry)
       };
 
-      // A reentrant probe can unregister multiple snapshot-only drivers.
-      // See the implementation notes in this crate's README.
+      // A reentrant probe may have unregistered several of these drivers, which
+      // leaves their last references in this snapshot. Its `Drop` contains each
+      // destructor on its own; no registry lock is held here.
       drop(snapshot);
       for entry in swept {
         let _ = catch_unwind_contained(|| entry.driver.on_swept());

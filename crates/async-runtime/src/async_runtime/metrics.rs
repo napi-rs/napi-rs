@@ -134,14 +134,14 @@ impl RuntimeMetrics {
     }
   }
 
-  /// Coarse liveness fingerprint for deadline-based deadlock detection (wake
-  /// -path §8.5): any of these counters advancing between two reads means the
-  /// runtime did SOMETHING (scheduled or polled a runnable, completed a task,
-  /// scheduled, started or finished a blocking job), so a parked driver
-  /// observing an advance re-arms its deadline instead of firing. Both ENQUEUE
-  /// counters (`runnable_schedules`, `blocking_tasks_scheduled`) are included
-  /// so a submission is progress the moment it is made -- not only once a
-  /// worker gets to run it.
+  /// Coarse liveness fingerprint for deadline-based deadlock detection: any of
+  /// these counters advancing between two reads means the runtime did SOMETHING
+  /// (scheduled or polled a runnable, completed a task, scheduled, started or
+  /// finished a blocking job), so a parked driver observing an advance re-arms
+  /// its deadline instead of firing. Both ENQUEUE counters
+  /// (`runnable_schedules`, `blocking_tasks_scheduled`) are included so a
+  /// submission is progress the moment it is made -- not only once a worker
+  /// gets to run it.
   pub(super) fn progress_fingerprint(&self) -> ProgressFingerprint {
     loop {
       let reset_generation = self.reset_generation.load(Ordering::SeqCst);

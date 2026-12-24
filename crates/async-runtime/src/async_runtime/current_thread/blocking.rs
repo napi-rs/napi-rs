@@ -62,7 +62,6 @@ impl CurrentThreadExecutor {
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
   {
-    // See the implementation notes in this crate's README.
     self.metrics.blocking_scheduled();
     let mut function = Some(function);
     let mut registration = Some(registration);

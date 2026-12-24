@@ -11,7 +11,6 @@ enum OwnedBlockingOutcome {
 
 impl MultiThreadExecutor {
   fn wake_one_owner_dependency(&self, owner: BlockingOwnerToken) -> bool {
-    // See the implementation notes in this crate's README.
     let _publication = self.deadlock_state.owner_handoff_publication_guard();
     self.parked_drivers.wake_one_owner_dependency(owner)
   }
@@ -336,20 +335,16 @@ impl MultiThreadExecutor {
       if self.stop.is_stopping() {
         return BlockOnOutcome::Stopped;
       }
-      // TIMER-BOUNDED PARK: while any heap
-      // timer is pending, this park is a TIMER WAIT, not a deadlock
-      // candidate -- the wall clock is a guaranteed wake source -- so it uses
-      // its own bounded primitive instead of `park`/`park_with_deadline` and
-      // fires whatever came due on the way out. An armed park deadline is
-      // deliberately NOT evaluated during a timer wait: the fire schedules
-      // the woken task (fingerprint progress), and the next timerless park
-      // arms a fresh full window, so genuine-deadlock detection is delayed
-      // past the timer, never lost. This is also load-bearing for liveness:
-      // on a 1-worker pool whose only thread is parked HERE, the timekeeper
-      // job has no free thread to run on, so this driver must fire due
-      // timers itself. (A timer registered between the deadline read and the
-      // park re-arms this parker through `note_earlier_timer`'s
-      // `wake_one` -- we are registered -- or wakes the timekeeper.)
+      // TIMER-BOUNDED PARK: a pending heap timer is a guaranteed wake source
+      // (the wall clock), so this park is a timer wait, not a deadlock
+      // candidate. It uses plain `park_timeout` and fires whatever came due on
+      // the way out, so it does not depend on the order of wakes from the
+      // timekeeper thread. An armed park deadline is deliberately NOT
+      // evaluated: the fire schedules the woken task (fingerprint progress),
+      // and the next timerless park arms a fresh full window, so a real
+      // deadlock is detected later, never missed. A timer registered between
+      // this deadline read and the park is still served: `note_earlier_timer`
+      // unparks the timekeeper and wakes a registered driver.
       if let Some(next) = self.next_timer_deadline() {
         let now = Instant::now();
         if next > now {
@@ -383,10 +378,10 @@ impl MultiThreadExecutor {
               // expiry:
               //   * permit: a `wake_one` (or direct future-wake) that landed
               //     while still registered MUST be acted on;
-              //   * queued work: the work behind such a wake was pushed
-              //     under the queue mutex BEFORE `wake_one` popped us, so
-              //     even if its `unpark` is still in flight the queue
-              //     re-check observes it;
+              //   * queued work: the work behind such a wake was pushed BEFORE
+              //     `wake_one` popped us, and that pop precedes our
+              //     `deregister` on the registry mutex, so the queue re-check
+              //     sees it even if its `unpark` is still in flight;
               //   * pending timers: arming a timer bumps NO progress counter
               //     by design, so a registration racing this already-
               //     committed park (it read an empty heap before parking) is
@@ -420,14 +415,14 @@ impl MultiThreadExecutor {
               if self.metrics.progress_fingerprint() != armed {
                 continue;
               }
-              // Pending-timer re-check LAST, after even the fingerprint:
-              // arming a timer bumps no counter, so it is the one healthy
-              // wake source that can land after every earlier re-check and
-              // still be invisible to the fingerprint read above. (A
-              // registration racing the instructions after this line is the
-              // same inherent residue class as the bare future-wake -- and
-              // its timer is still served: `note_earlier_timer` claims the
-              // timekeeper independently of this driver.)
+              // Pending-timer re-check LAST, after even the fingerprint: arming
+              // a timer bumps no counter, so it is the one healthy wake source
+              // that can land after every earlier re-check and still be
+              // invisible to the fingerprint read above. (A registration racing
+              // the instructions after this line is the same inherent residue
+              // class as the bare future-wake -- and its timer is still served:
+              // `note_earlier_timer` unparks the timekeeper thread, whatever
+              // happens to this driver.)
               if self.next_timer_deadline().is_some() {
                 continue;
               }

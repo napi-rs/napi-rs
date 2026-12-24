@@ -105,19 +105,14 @@ impl CurrentThreadExecutor {
   /// can inflate follows them; see `request_rejected_work_retirement`.
   pub(super) const REJECTED_WORK_RETIREMENT_ATTEMPTS: usize = 8;
 
-  /// Build-default construction, kept for the pre-existing unit tests
-  /// (production goes through [`Self::with_detection`] in
-  /// `RuntimeBackend::new`, which also resolves the env deadline).
+  /// Test construction: the build's own [`THREADLESS_BUILD`], deadline off.
   #[cfg(test)]
   pub(super) fn new(metrics: Arc<RuntimeMetrics>) -> Self {
     Self::with_detection(metrics, THREADLESS_BUILD, None)
   }
 
-  /// Full constructor for the deadlock-detection knobs: `new` fixes
-  /// `threadless` to the build's [`THREADLESS_BUILD`] with the deadline off;
-  /// `RuntimeBackend::new` resolves the deadline from
-  /// `RuntimeOptions::park_deadline` / [`PARK_DEADLINE_ENV`]; tests inject a
-  /// native `threadless` stand-in and short deadlines through it.
+  /// Test construction that sets the deadlock-detection knobs: a native
+  /// stand-in for `threadless`, and short deadlines.
   #[cfg(test)]
   pub(super) fn with_detection(
     metrics: Arc<RuntimeMetrics>,

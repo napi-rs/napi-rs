@@ -166,7 +166,6 @@ impl Future for Sleep {
         // invoking any arbitrary callback. An earlier driver may unregister a
         // later one and then unwind; both the Sleep and the contained snapshot
         // must still own that later driver while the original panic propagates.
-        // See the implementation notes in this crate's README.
         let missing = current
           .as_slice()
           .iter()

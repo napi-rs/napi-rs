@@ -25,8 +25,8 @@ pub(super) struct BlockingOwnerToken {
   pub(super) frame: u64,
 }
 
-// Process-global owner-frame source for per-frame dependency-lending
-// isolation. Executor ids use `NEXT_RUNTIME_EXECUTOR_ID` above on every target.
+// Process-global owner-frame source for per-frame dependency-lending isolation.
+// Executor ids use `NEXT_RUNTIME_EXECUTOR_ID` on every target.
 pub(super) static NEXT_BLOCKING_FRAME: AtomicU64 = AtomicU64::new(1);
 #[cfg(napi_runtime_os_threads)]
 static NEXT_OWNER_RESERVATION: AtomicU64 = AtomicU64::new(1);
@@ -38,12 +38,12 @@ thread_local! {
     const { std::cell::Cell::new(None) };
 }
 
-// Save/replace/restore guard for `BLOCKING_OWNER`. Enter with `Some(token)` while
-// running a counted blocking closure, or with `None` while a cooperative driver
-// runs a plain queued runnable (ownership is LEXICAL to the blocking closure: a
-// runnable an owner happens to drive via `run_one` is a logical non-owner and
-// must not inherit the owner's over-cap privilege). Restored on drop, so the
-// pattern is panic-safe even though `run_runnable` already catches panics.
+// Save/replace/restore guard for `BLOCKING_OWNER`. Enter with `Some(token)`
+// while running a counted blocking closure, or with `None` while a cooperative
+// driver runs a plain queued runnable (ownership is LEXICAL to the blocking
+// closure: a runnable an owner happens to drive is a logical non-owner and must
+// not inherit the owner's over-cap privilege). Restored on drop, so the pattern
+// is panic-safe even though `run_runnable` already catches panics.
 #[cfg(napi_runtime_os_threads)]
 pub(super) struct BlockingOwnerGuard(Option<BlockingOwnerToken>);
 
@@ -164,12 +164,12 @@ impl Drop for OwnerLaneReservation<'_> {
   }
 }
 
-// A blocking job queued for the pool. Its stable id is copied into the returned
-// JoinHandle and propagated through async JoinHandle dependencies, allowing a
-// saturated owner to run exactly the job its nested block_on awaits.
 #[cfg(napi_runtime_os_threads)]
 pub(super) type BlockingClosure = Box<dyn FnOnce() + Send + 'static>;
 
+// A blocking job queued for the pool. Its stable id is copied into the returned
+// JoinHandle and propagated through async JoinHandle dependencies, allowing a
+// saturated owner to run exactly the job its nested block_on awaits.
 #[cfg(napi_runtime_os_threads)]
 pub(super) struct QueuedBlocking {
   pub(super) id: BlockingJobId,

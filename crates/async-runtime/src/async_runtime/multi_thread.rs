@@ -42,13 +42,12 @@ pub(super) struct MultiThreadExecutor {
   scheduler_idle_lock: Mutex<usize>,
   scheduler_idle: Condvar,
   pub(super) worker_lifecycle: Arc<WorkerLifecycle>,
-  // Registry of pool workers currently parked inside a re-entrant cooperative
-  // `block_on`, woken ONE at a time when new queue work is scheduled. The pool
-  // has a fixed number of OS threads, so a parked worker cannot rely on
-  // `ensure_drainer` spawning a replacement (there is no free thread to run
-  // it) -- it must wake and run the work itself. Future-wakes do NOT go
-  // through this registry: each driver's own `DriverParker` is its awaited
-  // future's waker (see the wake-domain note at `DriverParker`).
+  // Pool workers parked in a re-entrant cooperative `block_on` or lingering
+  // idle in `drain`, woken ONE at a time when queue work is scheduled. The pool
+  // has a fixed number of OS threads, so a worker parked in `block_on` cannot
+  // rely on `ensure_drainer` for a replacement (no free thread would run it):
+  // it must wake and run the work itself. Future-wakes do not go through this
+  // registry; see the module docs of `parker`.
   pub(super) parked_drivers: ParkedDrivers,
   pub(super) active_blocking_owners: ActiveBlockingOwners,
   #[cfg(test)]
@@ -305,14 +304,12 @@ impl MultiThreadExecutor {
     self.wake_for_new_work();
   }
 
-  /// Queue-wake tail shared by `schedule` and `schedule_blocking`: wake ONE
-  /// parked cooperative driver; when none is parked, fall back to spawning a
-  /// drainer. A single wake suffices because the woken driver re-checks
-  /// every work source in its loop before re-parking, and a wake it absorbs
-  /// without consuming is handed on at `cooperative_block_on` exit (miss
-  /// compensation). MUST be called AFTER the work was pushed
-  /// under its queue mutex -- see the lost-wakeup argument at
-  /// [`ParkedDrivers::wake_one`].
+  /// Queue-wake for a runnable: wake ONE parked driver, or spawn a drainer when
+  /// none is parked. MUST be called AFTER the push; see the lost-wakeup
+  /// argument at [`ParkedDrivers::wake_one`]. One wake is enough: the woken
+  /// driver re-checks every work source before it parks again, and a wake it
+  /// absorbs without consuming is handed on at `cooperative_block_on` exit
+  /// (miss compensation).
   fn wake_for_new_work(self: &Arc<Self>) {
     if !self.parked_drivers.wake_one() {
       self.ensure_drainer();

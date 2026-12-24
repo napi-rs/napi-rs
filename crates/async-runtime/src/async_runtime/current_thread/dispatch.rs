@@ -255,7 +255,6 @@ impl CurrentThreadExecutor {
     scheduler: &mut CurrentThreadSchedulerState,
     dispatch: u64,
   ) -> Option<CurrentThreadDispatchCall<'a>> {
-    // See the implementation notes in this crate's README.
     if let Some(publication) = scheduler
       .dispatch_publications
       .iter_mut()
@@ -442,8 +441,7 @@ impl CurrentThreadExecutor {
   }
 
   /// Drive a host turn whose scheduler role was claimed while the controller
-  /// still held the lifecycle mutex. See
-  /// the implementation notes in this crate's README.
+  /// still held the lifecycle mutex.
   fn drive_admitted_host_turn(self: &Arc<Self>, host_turn: &mut CurrentThreadHostTurn) {
     // A host turn is the continuation a terminal failure on a waker's stack
     // relies on: cancel the work it moved aside before polling anything new.
@@ -535,7 +533,6 @@ impl CurrentThreadExecutor {
     self: &Arc<Self>,
     failure: CurrentThreadTaskDispatchFailure,
   ) {
-    // See the implementation notes in this crate's README.
     let failure = {
       let mut scheduler = self.scheduler_idle_lock.lock_unpoisoned();
       self.begin_host_dispatch_failure_locked(&mut scheduler, failure)

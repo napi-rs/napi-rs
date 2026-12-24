@@ -1,24 +1,24 @@
-use super::*;
+//! One private parker per driver, and the two kinds of wake that reach it.
+//!
+//! * FUTURE-WAKES have one target: the driver that awaits the future. Its
+//!   `block_on` polls with its OWN [`DriverParker`] as the waker. A wake that
+//!   lands while that driver is running (mid-poll, or running queued work)
+//!   sticks as the permit, so the driver skips its next park instead of losing
+//!   the wake.
+//! * QUEUE-WAKES (`schedule`, `schedule_blocking`) can be served by any parked
+//!   driver, so they go through the `ParkedDrivers` registry and wake ONE of
+//!   them. `ensure_drainer` is the fallback when none is parked, and a driver
+//!   hands on a wake it absorbed without using when it leaves
+//!   `cooperative_block_on` (miss compensation).
+//!
+//! Only drivers that run the MultiThread queues register there: cooperative
+//! `block_on` frames and lingering drainers. A `block_on` from outside the
+//! pool, a CurrentThread `block_on` and the timekeeper thread each park on a
+//! `DriverParker` too, but stay out of the registry; CurrentThread queue-wakes
+//! reach its `block_on` through `GenerationStop::wake_all`. Owning its park
+//! site is what lets the CurrentThread `block_on` detect a deadlock.
 
-// ---------------------------------------------------------------------------
-// Targeted wake machinery for cooperative re-entrant `block_on` drivers.
-//
-// WAKE-DOMAIN SPLIT: future wakes and queue wakes have different targets:
-//   * FUTURE-WAKES: `cooperative_block_on` polls its future with the driver's
-//     OWN `DriverParker` as the waker, so a future-wake reaches exactly the
-//     driver that awaits it. The permit bit makes a wake delivered while that
-//     driver is RUNNING (mid-poll / mid-run_one) stick: the driver skips its
-//     next park instead of losing the wake.
-//   * QUEUE-WAKES (`schedule` / `schedule_blocking`): any parked driver can
-//     serve queue work, so these go through the `ParkedDrivers` registry and
-//     wake ONE parked driver; `ensure_drainer` remains the fallback when none
-//     is parked, and an absorbed wake is handed on at `cooperative_block_on`
-//     exit (miss compensation).
-// Foreign-thread (napi caller) parks in `block_on` use
-// `futures::executor::block_on`'s own parker and are OUTSIDE this mechanism.
-// The CurrentThread flavor's `block_on` reuses `DriverParker` (one per
-// frame, no registry) so it too OWNS its park site for deadlock detection
-// while `ParkedDrivers` remains MultiThread-only.
+use super::*;
 
 /// No permit; the driver is running (or consumed its last permit).
 const PARKER_EMPTY: usize = 0;

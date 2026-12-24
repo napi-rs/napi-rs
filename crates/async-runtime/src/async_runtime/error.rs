@@ -73,7 +73,7 @@ impl BlockOnDeadlock {
   }
 
   // The MultiThread executor (and thus this constructor's caller) does not
-  // exist on wasm builds.
+  // exist on threadless builds.
   #[cfg(napi_runtime_os_threads)]
   pub(super) fn multi_thread_cooperative(deadline: Duration) -> Self {
     Self {

@@ -55,28 +55,29 @@ impl ParkedDrivers {
     drop(removed);
   }
 
-  /// Wake one parked driver -- most recently parked first, its stack and
-  /// caches are the warmest -- returning whether anyone was woken.
+  /// Wake one parked driver, the most recently parked first (its stack and
+  /// caches are the warmest), and return whether anyone was woken.
   ///
-  /// LOST-WAKEUP ARGUMENT. A scheduler pushes
-  /// work under a work-queue mutex Q, THEN calls `wake_one`; a parking driver
-  /// registers itself (the `count` store above, under the registry mutex),
-  /// THEN re-checks the work queues under Q, and only then parks. Order the
-  /// two Q critical sections:
-  ///   * If the driver's re-check locks Q after the scheduler's push unlocked
-  ///     it, the re-check observes the work and the driver does not park --
-  ///     skipping the wake (fast path below) is safe.
-  ///   * Otherwise the driver's re-check unlocked Q before the scheduler's
-  ///     push locked it. The driver's `count` store is sequenced before its
-  ///     re-check, the re-check's unlock of Q synchronizes-with the push's
-  ///     lock of Q, and the push is sequenced before the fast-path load
-  ///     below; the load therefore happens-after the `count` store and must
-  ///     observe `count >= 1`: the slow path pops a registered parker and
-  ///     wakes it.
+  /// LOST-WAKEUP ARGUMENT. The scheduler pushes work, THEN loads `count` here.
+  /// A parking driver registers (the `count` store), THEN re-checks the queues,
+  /// and only then parks. One of the two always sees the other:
   ///
-  /// A wake delivered to a driver that raced out of its park (or aborted it)
-  /// is stored as that driver's permit; the driver re-checks every work
-  /// source before it can sleep on the next park, so the wake still lands.
+  /// * Runnables (lock-free injector): a SeqCst fence sits between the two
+  ///   steps on each side, after the push in `push_to_queue_and_wake` and
+  ///   before the emptiness check in `has_queued_runnable`. If the driver's
+  ///   fence is ordered first, this load sees the registration, and the slow
+  ///   path pops a registered parker and wakes it. If the scheduler's fence is
+  ///   ordered first, the re-check sees the work and the driver does not park,
+  ///   so the fast path may skip the wake.
+  /// * Blocking jobs ([`Self::wake_one_blocking`]): the push and the re-check
+  ///   both lock the blocking queue. A re-check that locks it after the push
+  ///   sees the job. A re-check that unlocked it before the push also orders
+  ///   the driver's `count` store before the push, so this load sees the
+  ///   registration.
+  ///
+  /// A driver that is woken after it left (or aborted) its park keeps the wake
+  /// as its permit, and it re-checks every work source before it can sleep
+  /// again, so the wake still lands.
   pub(in crate::async_runtime) fn wake_one(&self) -> bool {
     if self.count.load(Ordering::SeqCst) == 0 {
       // No-waiter fast path: nobody is parked or committed to parking (any
