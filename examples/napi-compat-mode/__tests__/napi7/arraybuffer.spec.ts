@@ -1,11 +1,7 @@
-import ava from 'ava'
-
-import { napiVersion } from '../napi-version'
+import test from 'ava'
 
 // @ts-expect-error
 import bindings from '../../index.node'
-
-const test = napiVersion >= 7 ? ava : ava.skip
 
 test('should be able to detach ArrayBuffer', (t) => {
   const buf = Buffer.from('hello world')

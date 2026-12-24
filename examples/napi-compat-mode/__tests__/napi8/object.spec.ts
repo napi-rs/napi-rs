@@ -1,11 +1,7 @@
-import ava from 'ava'
-
-import { napiVersion } from '../napi-version'
+import test from 'ava'
 
 // @ts-expect-error
 import bindings from '../../index.node'
-
-const test = napiVersion >= 8 ? ava : ava.skip
 
 test('should be able to freeze object', (t) => {
   const obj: any = {}
