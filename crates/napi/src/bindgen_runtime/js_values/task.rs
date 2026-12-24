@@ -345,11 +345,16 @@ fn on_abort_impl(
       )?;
       return Ok(undefined);
     }
-    let reason = abort_reason(&signal);
     // The signal aborts only once, so its entries are done after this. Take them out of the stack
-    // before any callback runs: a callback can run JavaScript that converts this signal again,
-    // which pushes onto the stack. A repeated `abort` event finds no callback to run twice.
+    // before any more JavaScript runs. A callback can convert this signal again, which pushes onto
+    // the stack, and a `reason` getter can dispatch another `abort` event, which would reject the
+    // tasks with the reason it reads. A repeated `abort` event finds nothing to do.
     let entries = std::mem::take(&mut (*stack).entries);
+    let reason = if entries.is_empty() {
+      None
+    } else {
+      abort_reason(&signal)
+    };
     // Mark every entry aborted before any callback runs: a callback can register on another
     // entry of the same signal, and that registration must run at once too.
     for abort_controller in entries.iter() {

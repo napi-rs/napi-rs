@@ -260,6 +260,31 @@ test.serial(
   },
 )
 
+// The getter runs while the task is being aborted. The task takes the reason that this read gives,
+// not one read for another `abort` event in the meantime.
+test.serial(
+  'an abort event dispatched by a reason getter does not change the reason',
+  async (t) => {
+    const controller = new AbortController()
+    const { signal } = controller
+    let nested = false
+    Object.defineProperty(signal, 'reason', {
+      get() {
+        if (nested) {
+          return 'inner'
+        }
+        nested = true
+        signal.dispatchEvent(new Event('abort'))
+        return 'outer'
+      },
+    })
+    await t.throwsAsync(
+      settledWithin(asyncTaskAbortProbeAfter(signal, () => controller.abort())),
+      { any: true, is: 'outer' },
+    )
+  },
+)
+
 // The addon listens with `addEventListener`, so an `onabort` handler set by the caller is kept
 // and still runs.
 test.serial(
