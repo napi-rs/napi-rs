@@ -43,10 +43,6 @@ jobs:
           toolchain: nightly
           components: rust-src
 
-      - name: Install rust-src (Linux)
-        if: matrix.os == 'ubuntu-24.04'
-        run: rustup component add rust-src --toolchain nightly-x86_64-unknown-linux-gnu
-
       # Windows-specific setup
       - name: Install Rust (Windows)
         if: matrix.os == 'windows-latest'
