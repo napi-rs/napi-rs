@@ -73,6 +73,11 @@ impl ParkedDrivers {
   ///   both lock the blocking queue. A re-check that locks it after the push
   ///   sees the job. A re-check that unlocked it before the push also orders
   ///   the driver's `count` store before the push, so this load sees the
+  ///   registration. The exception is a full blocking cap: the re-check then
+  ///   returns without the lock, and a woken driver could not take the job
+  ///   anyway. The thread that frees the slot covers that case: every caller of
+  ///   `run_one_blocking` checks the queue again before it parks or exits. It
+  ///   finds a job pushed before that check; a later push sees the
   ///   registration.
   ///
   /// A driver that is woken after it left (or aborted) its park keeps the wake

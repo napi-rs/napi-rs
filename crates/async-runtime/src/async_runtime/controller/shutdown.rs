@@ -67,8 +67,9 @@ impl RuntimeController {
         // it belongs to the generation it was opened against, and
         // `forget_shutdown_handoff` drops it at every `start`.
         //
-        // Answer off the lifecycle lock: probing a backend takes the generation
-        // and executor locks, which must not nest under this one.
+        // Answer off the lifecycle lock: probing a backend waits for the
+        // generation and executor locks, and nothing here needs the lifecycle
+        // lock any more.
         drop(state);
         return Ok(outstanding.is_some_and(|backend| backend.work_pending(PendingRead::Locked)));
       }

@@ -413,10 +413,10 @@ fn multi_thread_blocking_enqueue_between_queue_recheck_and_verdict_is_not_report
   // Runnable and blocking submissions must both advance the progress
   // fingerprint when they are queued. A blocking job that lands after
   // `has_queued_work()` but before the last fingerprint read has pushed work,
-  // while its wake finds no parked driver, so only `blocking_tasks_scheduled`
-  // shows it to the verdict. `DEADLINE_VERDICT_TEST_HOOK` fires in that window,
-  // on the driver thread. `active_drainers` is saturated, so no worker can
-  // start the job and advance `blocking_tasks_started` instead.
+  // while its wake finds no parked driver, so `blocking_tasks_scheduled` is the
+  // first check that shows it to the verdict. `DEADLINE_VERDICT_TEST_HOOK`
+  // fires in that window, on the driver thread. `active_drainers` is saturated,
+  // so no worker can start the job and advance `blocking_tasks_started` instead.
   use std::sync::mpsc;
 
   run_within(Duration::from_secs(10), move || {
@@ -464,7 +464,7 @@ fn multi_thread_blocking_enqueue_between_queue_recheck_and_verdict_is_not_report
       .expect("the verdict hook must have fired");
     assert_eq!(
       registered_at_hook, 0,
-      "the hook fires post-deregister: no permit can be delivered, only the fingerprint's          enqueue counter can catch this submission"
+      "the hook fires post-deregister: no permit can be delivered for this submission"
     );
     executor.active_drainers.store(0, Ordering::SeqCst);
   })

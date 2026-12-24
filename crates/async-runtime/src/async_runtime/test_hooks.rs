@@ -44,8 +44,9 @@ test_hooks! {
 
   // Fired AFTER the expiry decision's permit and queued-work re-checks both
   // came up empty (parker already deregistered) and BEFORE the fingerprint
-  // re-check -- the window in which only its ENQUEUE counter in the fingerprint
-  // can prevent an enqueue from ending in a false BlockOnDeadlock.
+  // re-check. An enqueue in this window is seen first through its ENQUEUE
+  // counter in the fingerprint; the synchronized verdict would also see it, in
+  // the queues and in the publication epoch.
   run_deadline_verdict_test_hook => DEADLINE_VERDICT_TEST_HOOK;
 
   // Fired after every unsynchronized permit/queue/fingerprint/timer check and
