@@ -96,9 +96,7 @@ fn multi_thread_exact_dependency_precedes_last_slot_fifo_admission() {
         started.send(()).unwrap();
       }
       let (released, changed) = &*self.released;
-      let mut released = released
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let mut released = released.lock_unpoisoned();
       while !*released {
         released = changed
           .wait(released)
@@ -156,9 +154,7 @@ fn multi_thread_exact_dependency_precedes_last_slot_fifo_admission() {
       let observed = unrelated_started.load(Ordering::SeqCst);
       unrelated_observed_tx.send(observed).unwrap();
       let (ready, changed) = &*unrelated_signal;
-      let mut ready = ready
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let mut ready = ready.lock_unpoisoned();
       while !*ready {
         ready = changed
           .wait(ready)
@@ -171,9 +167,7 @@ fn multi_thread_exact_dependency_precedes_last_slot_fifo_admission() {
     let exact = owner_executor.schedule_blocking(move || {
       exact_started.store(true, Ordering::SeqCst);
       let (ready, changed) = &*exact_signal;
-      *ready
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+      *ready.lock_unpoisoned() = true;
       changed.notify_all();
       41usize
     });
@@ -205,9 +199,7 @@ fn multi_thread_exact_dependency_precedes_last_slot_fifo_admission() {
         // Let a broken implementation recover so the regression fails
         // deterministically instead of leaving blocked Rayon workers behind.
         let (released, changed) = &*released;
-        *released
-          .lock()
-          .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        *released.lock_unpoisoned() = true;
         changed.notify_all();
         (
           false,
@@ -223,9 +215,7 @@ fn multi_thread_exact_dependency_precedes_last_slot_fifo_admission() {
 
   {
     let (released, changed) = &*released;
-    *released
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+    *released.lock_unpoisoned() = true;
     changed.notify_all();
   }
   owner_waiter.join().unwrap();
@@ -1609,10 +1599,7 @@ fn owner_lending_claims_live_dependency_not_stale_snapshot() {
   let live_ran = Arc::new(AtomicBool::new(false));
   let live_job_ran = Arc::clone(&live_ran);
   {
-    let mut queue = executor
-      .blocking_queue
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut queue = executor.blocking_queue.lock_unpoisoned();
     queue.push(QueuedBlocking {
       id: stale,
       run: Box::new(move || stale_job_ran.store(true, Ordering::SeqCst)),
@@ -1639,8 +1626,7 @@ fn owner_lending_claims_live_dependency_not_stale_snapshot() {
   );
   let remaining = executor
     .blocking_queue
-    .lock()
-    .unwrap_or_else(std::sync::PoisonError::into_inner)
+    .lock_unpoisoned()
     .jobs
     .keys()
     .copied()

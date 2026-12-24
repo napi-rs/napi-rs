@@ -269,10 +269,7 @@ fn current_thread_shutdown_waits_for_continuation_dispatch_publication() {
     shutdown_tx.send(shutdown_controller.shutdown()).unwrap();
   });
   wait_until("CurrentThread shutdown to leave Running", || {
-    let state = controller
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let state = controller.state.lock_unpoisoned();
     !matches!(
       &state.lifecycle,
       RuntimeLifecycle::Running(backend) if backend.generation() == old_generation
@@ -362,10 +359,7 @@ fn current_thread_shutdown_waits_for_initial_dispatch_publication() {
     shutdown_tx.send(shutdown_controller.shutdown()).unwrap();
   });
   wait_until("CurrentThread shutdown to leave Running", || {
-    let state = controller
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let state = controller.state.lock_unpoisoned();
     !matches!(
       &state.lifecycle,
       RuntimeLifecycle::Running(backend) if backend.generation() == old_generation
@@ -447,10 +441,7 @@ fn current_thread_dispatch_publication_unwind_releases_owner_and_can_republish()
   );
   let dispatch = executor.dispatch_pending.load(Ordering::Acquire);
   {
-    let scheduler = executor
-      .scheduler_idle_lock
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let scheduler = executor.scheduler_idle_lock.lock_unpoisoned();
     assert_eq!(scheduler.active_dispatch_calls, 0);
     assert!(scheduler.dispatch_publications.is_empty());
   }
@@ -466,10 +457,7 @@ fn current_thread_dispatch_publication_unwind_releases_owner_and_can_republish()
     "a later host registration must retry the same pending capability"
   );
   {
-    let scheduler = executor
-      .scheduler_idle_lock
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let scheduler = executor.scheduler_idle_lock.lock_unpoisoned();
     assert_eq!(scheduler.active_dispatch_calls, 0);
     assert!(scheduler.dispatch_publications.is_empty());
   }
@@ -517,10 +505,7 @@ fn current_thread_publication_unwind_services_armed_republish_before_resuming_pa
   let dispatch = executor.dispatch_pending.load(Ordering::Acquire);
   executor.request_drain_if_queued();
   let publication_state = {
-    let scheduler = executor
-      .scheduler_idle_lock
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let scheduler = executor.scheduler_idle_lock.lock_unpoisoned();
     (
       scheduler.active_dispatch_calls,
       scheduler.dispatch_publications.len(),
@@ -545,10 +530,7 @@ fn current_thread_publication_unwind_services_armed_republish_before_resuming_pa
     "the armed request must retry automatically before the original panic resumes"
   );
   {
-    let scheduler = executor
-      .scheduler_idle_lock
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let scheduler = executor.scheduler_idle_lock.lock_unpoisoned();
     assert_eq!(scheduler.active_dispatch_calls, 0);
     assert!(scheduler.dispatch_publications.is_empty());
   }
@@ -575,8 +557,7 @@ fn current_thread_first_panic_survives_failed_republish_and_nested_recovery_pani
   {
     let state = CURRENT_THREAD_AUTHORITATIVE_PANIC_TASK_DRIVERS
       .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+      .lock_unpoisoned();
     assert!(state.entries.is_empty());
     assert!(state.dispatches.is_empty());
   }
@@ -657,8 +638,7 @@ fn current_thread_first_panic_survives_failed_republish_and_nested_recovery_pani
   {
     let state = CURRENT_THREAD_AUTHORITATIVE_PANIC_TASK_DRIVERS
       .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+      .lock_unpoisoned();
     assert!(
       !state.dispatches.contains_key(&failed_dispatch),
       "nested recovery unwind must retire the exact failed epoch"
@@ -706,8 +686,7 @@ fn current_thread_first_panic_survives_failed_republish_and_nested_recovery_pani
   CURRENT_THREAD_AUTHORITATIVE_PANIC_TASK_DRIVERS.unregister(healthy_registration);
   let state = CURRENT_THREAD_AUTHORITATIVE_PANIC_TASK_DRIVERS
     .state
-    .lock()
-    .unwrap_or_else(std::sync::PoisonError::into_inner);
+    .lock_unpoisoned();
   assert!(state.entries.is_empty());
   assert!(state.dispatches.is_empty());
 }
@@ -747,10 +726,7 @@ fn current_thread_shutdown_suppresses_queued_republish() {
   let dispatch = executor.dispatch_pending.load(Ordering::Acquire);
   executor.request_drain_if_queued();
   let publication_state = {
-    let scheduler = executor
-      .scheduler_idle_lock
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let scheduler = executor.scheduler_idle_lock.lock_unpoisoned();
     (
       scheduler.active_dispatch_calls,
       scheduler.dispatch_publications.len(),
@@ -770,10 +746,7 @@ fn current_thread_shutdown_suppresses_queued_republish() {
     1
   );
   {
-    let scheduler = executor
-      .scheduler_idle_lock
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let scheduler = executor.scheduler_idle_lock.lock_unpoisoned();
     assert_eq!(scheduler.active_dispatch_calls, 0);
     assert!(scheduler.dispatch_publications.is_empty());
   }
@@ -830,10 +803,7 @@ fn current_thread_republish_bit_rearms_across_successive_broadcasts() {
   executor.request_drain_if_queued();
   executor.request_drain_if_queued();
   let first_publication_state = {
-    let scheduler = executor
-      .scheduler_idle_lock
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let scheduler = executor.scheduler_idle_lock.lock_unpoisoned();
     (
       scheduler.active_dispatch_calls,
       scheduler.dispatch_publications.len(),
@@ -849,10 +819,7 @@ fn current_thread_republish_bit_rearms_across_successive_broadcasts() {
   executor.request_drain_if_queued();
   executor.request_drain_if_queued();
   let second_publication_state = {
-    let scheduler = executor
-      .scheduler_idle_lock
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let scheduler = executor.scheduler_idle_lock.lock_unpoisoned();
     (
       scheduler.active_dispatch_calls,
       scheduler.dispatch_publications.len(),
@@ -872,10 +839,7 @@ fn current_thread_republish_bit_rearms_across_successive_broadcasts() {
     "each newly armed republish bit must add one broadcast while duplicate requests coalesce"
   );
   {
-    let scheduler = executor
-      .scheduler_idle_lock
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let scheduler = executor.scheduler_idle_lock.lock_unpoisoned();
     assert_eq!(scheduler.active_dispatch_calls, 0);
     assert!(scheduler.dispatch_publications.is_empty());
   }
@@ -1040,8 +1004,7 @@ fn current_thread_replacement_failed_retries_armed_republish_before_cancellation
   {
     let state = CURRENT_THREAD_REPLACEMENT_FAILED_REPUBLISH_TASK_DRIVERS
       .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+      .lock_unpoisoned();
     assert!(state.entries.is_empty());
     assert!(state.dispatches.is_empty());
   }
@@ -1095,10 +1058,7 @@ fn current_thread_replacement_failed_retries_armed_republish_before_cancellation
     .register(Arc::clone(&healthy) as Arc<dyn CurrentThreadTaskDriver>);
   executor.request_drain_if_queued();
   let publication_state = {
-    let scheduler = executor
-      .scheduler_idle_lock
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let scheduler = executor.scheduler_idle_lock.lock_unpoisoned();
     (
       scheduler.active_dispatch_calls,
       scheduler.dispatch_publications.len(),
@@ -1154,8 +1114,7 @@ fn current_thread_replacement_failed_retries_armed_republish_before_cancellation
   CURRENT_THREAD_REPLACEMENT_FAILED_REPUBLISH_TASK_DRIVERS.unregister(healthy_registration);
   let state = CURRENT_THREAD_REPLACEMENT_FAILED_REPUBLISH_TASK_DRIVERS
     .state
-    .lock()
-    .unwrap_or_else(std::sync::PoisonError::into_inner);
+    .lock_unpoisoned();
   assert!(state.entries.is_empty());
   assert!(state.dispatches.is_empty());
 }
@@ -1168,8 +1127,7 @@ fn current_thread_delayed_failure_cannot_cancel_successfully_rearmed_epoch() {
   {
     let state = CURRENT_THREAD_STALE_FAILURE_TASK_DRIVERS
       .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+      .lock_unpoisoned();
     assert!(state.entries.is_empty());
     assert!(state.dispatches.is_empty());
   }
@@ -1229,8 +1187,7 @@ fn current_thread_delayed_failure_cannot_cancel_successfully_rearmed_epoch() {
   {
     let state = CURRENT_THREAD_STALE_FAILURE_TASK_DRIVERS
       .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+      .lock_unpoisoned();
     let dispatch_state = state
       .dispatches
       .get(&dispatch)
@@ -1249,8 +1206,7 @@ fn current_thread_delayed_failure_cannot_cancel_successfully_rearmed_epoch() {
   assert_eq!(
     CURRENT_THREAD_STALE_FAILURE_TASK_DRIVERS
       .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .lock_unpoisoned()
       .dispatches
       .get(&dispatch)
       .map(|state| (state.epoch, state.phase)),
@@ -1286,8 +1242,7 @@ fn current_thread_delayed_failure_cannot_cancel_successfully_rearmed_epoch() {
   CURRENT_THREAD_STALE_FAILURE_TASK_DRIVERS.unregister(healthy_registration);
   let state = CURRENT_THREAD_STALE_FAILURE_TASK_DRIVERS
     .state
-    .lock()
-    .unwrap_or_else(std::sync::PoisonError::into_inner);
+    .lock_unpoisoned();
   assert!(state.entries.is_empty());
   assert!(state.dispatches.is_empty());
 }
@@ -1300,8 +1255,7 @@ fn current_thread_failed_replacement_closes_ownerless_registration_gap() {
   {
     let state = CURRENT_THREAD_LATE_REGISTRATION_TASK_DRIVERS
       .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+      .lock_unpoisoned();
     assert!(state.entries.is_empty());
     assert!(state.dispatches.is_empty());
   }
@@ -1321,8 +1275,7 @@ fn current_thread_failed_replacement_closes_ownerless_registration_gap() {
   metrics.runnable_scheduled();
   executor
     .queue
-    .lock()
-    .unwrap_or_else(std::sync::PoisonError::into_inner)
+    .lock_unpoisoned()
     .runnables
     .push_back(runnable);
   let replacement_dispatch = next_current_thread_dispatch_id();
@@ -1378,10 +1331,7 @@ fn current_thread_failed_replacement_closes_ownerless_registration_gap() {
   assert_eq!(metrics.queued_runnables.load(Ordering::Relaxed), 0);
   assert_eq!(futures::executor::block_on(task.fallible()), None);
   {
-    let scheduler = executor
-      .scheduler_idle_lock
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let scheduler = executor.scheduler_idle_lock.lock_unpoisoned();
     assert_eq!(scheduler.active_dispatch_calls, 0);
     assert!(scheduler.dispatch_publications.is_empty());
   }
@@ -1416,8 +1366,7 @@ fn current_thread_failed_replacement_closes_ownerless_registration_gap() {
   CURRENT_THREAD_LATE_REGISTRATION_TASK_DRIVERS.unregister(healthy_registration);
   let state = CURRENT_THREAD_LATE_REGISTRATION_TASK_DRIVERS
     .state
-    .lock()
-    .unwrap_or_else(std::sync::PoisonError::into_inner);
+    .lock_unpoisoned();
   assert!(state.entries.is_empty());
   assert!(state.dispatches.is_empty());
 }
@@ -1432,8 +1381,7 @@ fn current_thread_nested_replacement_unwind_finalizes_old_dispatch_and_retries_s
   {
     let state = CURRENT_THREAD_NESTED_UNWIND_TASK_DRIVERS
       .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+      .lock_unpoisoned();
     assert!(state.entries.is_empty());
     assert!(state.dispatches.is_empty());
   }
@@ -1484,18 +1432,14 @@ fn current_thread_nested_replacement_unwind_finalizes_old_dispatch_and_retries_s
     replacement_dispatch
   );
   {
-    let scheduler = executor
-      .scheduler_idle_lock
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let scheduler = executor.scheduler_idle_lock.lock_unpoisoned();
     assert_eq!(scheduler.active_dispatch_calls, 0);
     assert!(scheduler.dispatch_publications.is_empty());
   }
   {
     let state = CURRENT_THREAD_NESTED_UNWIND_TASK_DRIVERS
       .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+      .lock_unpoisoned();
     assert!(
       !state.dispatches.contains_key(&failed_dispatch),
       "outer unwind cleanup must retire the exact old cancelling dispatch"
@@ -1544,8 +1488,7 @@ fn current_thread_nested_replacement_unwind_finalizes_old_dispatch_and_retries_s
   CURRENT_THREAD_NESTED_UNWIND_TASK_DRIVERS.unregister(healthy_registration);
   let state = CURRENT_THREAD_NESTED_UNWIND_TASK_DRIVERS
     .state
-    .lock()
-    .unwrap_or_else(std::sync::PoisonError::into_inner);
+    .lock_unpoisoned();
   assert!(state.entries.is_empty());
   assert!(state.dispatches.is_empty());
 }

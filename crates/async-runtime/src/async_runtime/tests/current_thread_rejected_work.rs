@@ -296,8 +296,7 @@ fn current_thread_synchronous_dispatch_failure_does_not_sweep_on_the_waker_stack
     {
       let state = CURRENT_THREAD_WAKER_STACK_FAILURE_TASK_DRIVERS
         .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+        .lock_unpoisoned();
       assert!(state.entries.is_empty());
       assert!(state.dispatches.is_empty());
     }
@@ -398,8 +397,7 @@ fn current_thread_synchronous_dispatch_failure_does_not_sweep_on_the_waker_stack
     CURRENT_THREAD_WAKER_STACK_FAILURE_TASK_DRIVERS.unregister(registration);
     let state = CURRENT_THREAD_WAKER_STACK_FAILURE_TASK_DRIVERS
       .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+      .lock_unpoisoned();
     assert!(state.entries.is_empty());
     assert!(state.dispatches.is_empty());
     done_tx.send(()).unwrap();
@@ -445,10 +443,7 @@ fn current_thread_submission_after_waker_stack_failure_is_delivered_to_a_healthy
   std::thread::spawn(move || {
     let registry = &*CURRENT_THREAD_HEALTHY_AFTER_WAKER_STACK_FAILURE_TASK_DRIVERS;
     {
-      let state = registry
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let state = registry.state.lock_unpoisoned();
       assert!(state.entries.is_empty());
       assert!(state.dispatches.is_empty());
     }
@@ -545,10 +540,7 @@ fn current_thread_submission_after_waker_stack_failure_is_delivered_to_a_healthy
     drop(shared);
 
     registry.unregister(registration);
-    let state = registry
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let state = registry.state.lock_unpoisoned();
     assert!(state.entries.is_empty());
     assert!(state.dispatches.is_empty());
     done_tx.send(()).unwrap();
@@ -586,10 +578,7 @@ fn current_thread_waker_stack_failure_publishes_its_own_retirement_turn() {
   std::thread::spawn(move || {
     let registry = &*CURRENT_THREAD_RETIREMENT_TURN_TASK_DRIVERS;
     {
-      let state = registry
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let state = registry.state.lock_unpoisoned();
       assert!(state.entries.is_empty());
       assert!(state.dispatches.is_empty());
     }
@@ -687,10 +676,7 @@ fn current_thread_waker_stack_failure_publishes_its_own_retirement_turn() {
     drop(shared);
 
     registry.unregister(registration);
-    let state = registry
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let state = registry.state.lock_unpoisoned();
     assert!(state.entries.is_empty());
     assert!(state.dispatches.is_empty());
     done_tx.send(()).unwrap();
@@ -739,10 +725,7 @@ fn current_thread_nested_retirement_failure_keeps_its_continuation() {
   std::thread::spawn(move || {
     let registry = &*CURRENT_THREAD_NESTED_RETIREMENT_TASK_DRIVERS;
     {
-      let state = registry
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let state = registry.state.lock_unpoisoned();
       assert!(state.entries.is_empty());
       assert!(state.dispatches.is_empty());
     }
@@ -881,10 +864,7 @@ fn current_thread_nested_retirement_failure_keeps_its_continuation() {
     drop(shared);
 
     registry.unregister(registration);
-    let state = registry
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let state = registry.state.lock_unpoisoned();
     assert!(state.entries.is_empty());
     assert!(state.dispatches.is_empty());
     done_tx.send(()).unwrap();
@@ -946,10 +926,7 @@ fn current_thread_rejected_work_retirement_is_bounded_under_a_sustained_producer
   std::thread::spawn(move || {
     let registry = &*CURRENT_THREAD_SUSTAINED_PRODUCER_TASK_DRIVERS;
     {
-      let state = registry
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let state = registry.state.lock_unpoisoned();
       assert!(state.entries.is_empty());
       assert!(state.dispatches.is_empty());
     }
@@ -1102,10 +1079,7 @@ fn current_thread_rejected_work_retirement_is_bounded_under_a_sustained_producer
     drop(shared);
 
     registry.unregister(registration);
-    let state = registry
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let state = registry.state.lock_unpoisoned();
     assert!(state.entries.is_empty());
     assert!(state.dispatches.is_empty());
     done_tx.send(()).unwrap();
@@ -1171,10 +1145,7 @@ fn current_thread_final_retirement_offer_outlives_a_producer_that_spends_the_bud
 
     let registry = &*CURRENT_THREAD_FINAL_RETIREMENT_OFFER_TASK_DRIVERS;
     {
-      let state = registry
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let state = registry.state.lock_unpoisoned();
       assert!(state.entries.is_empty());
       assert!(state.dispatches.is_empty());
     }
@@ -1325,10 +1296,7 @@ fn current_thread_final_retirement_offer_outlives_a_producer_that_spends_the_bud
     drop(shared);
 
     registry.unregister(registration);
-    let state = registry
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let state = registry.state.lock_unpoisoned();
     assert!(state.entries.is_empty());
     assert!(state.dispatches.is_empty());
     done_tx.send(()).unwrap();
@@ -1371,10 +1339,7 @@ fn current_thread_rejected_work_retirement_offers_again_when_the_host_refuses() 
 
     let registry = &*CURRENT_THREAD_RETIREMENT_RETRY_TASK_DRIVERS;
     {
-      let state = registry
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let state = registry.state.lock_unpoisoned();
       assert!(state.entries.is_empty());
       assert!(state.dispatches.is_empty());
     }
@@ -1466,10 +1431,7 @@ fn current_thread_rejected_work_retirement_offers_again_when_the_host_refuses() 
     drop(shared);
 
     registry.unregister(registration);
-    let state = registry
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let state = registry.state.lock_unpoisoned();
     assert!(state.entries.is_empty());
     assert!(state.dispatches.is_empty());
     done_tx.send(()).unwrap();
@@ -1529,10 +1491,7 @@ fn current_thread_final_retirement_offer_serviced_inside_dispatch_leaves_a_conti
 
     let registry = &*CURRENT_THREAD_INLINE_FINAL_OFFER_TASK_DRIVERS;
     {
-      let state = registry
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let state = registry.state.lock_unpoisoned();
       assert!(state.entries.is_empty());
       assert!(state.dispatches.is_empty());
     }
@@ -1655,10 +1614,7 @@ fn current_thread_final_retirement_offer_serviced_inside_dispatch_leaves_a_conti
     drop(shared);
 
     registry.unregister(registration);
-    let state = registry
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let state = registry.state.lock_unpoisoned();
     assert!(state.entries.is_empty());
     assert!(state.dispatches.is_empty());
     done_tx.send(()).unwrap();
@@ -1688,10 +1644,7 @@ fn current_thread_submission_dispatch_failure_cancels_on_the_submitter_stack() {
 
   let registry = &*CURRENT_THREAD_SUBMISSION_FAILURE_TASK_DRIVERS;
   {
-    let state = registry
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let state = registry.state.lock_unpoisoned();
     assert!(state.entries.is_empty());
     assert!(state.dispatches.is_empty());
   }
@@ -1748,10 +1701,7 @@ fn current_thread_submission_dispatch_failure_cancels_on_the_submitter_stack() {
   );
 
   registry.unregister(registration);
-  let state = registry
-    .state
-    .lock()
-    .unwrap_or_else(std::sync::PoisonError::into_inner);
+  let state = registry.state.lock_unpoisoned();
   assert!(state.entries.is_empty());
   assert!(state.dispatches.is_empty());
 }

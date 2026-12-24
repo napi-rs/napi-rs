@@ -245,12 +245,7 @@ fn accepted_current_thread_submission_destruction_blocks_shutdown_and_restart() 
 
   impl Drop for BlockingDropFuture {
     fn drop(&mut self) {
-      let active = self
-        .work
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .active;
+      let active = self.work.state.lock_unpoisoned().active;
       self
         .entered
         .send((ACTIVE_RUNTIME_GENERATION.with(std::cell::Cell::get), active))
@@ -300,11 +295,7 @@ fn accepted_current_thread_submission_destruction_blocks_shutdown_and_restart() 
     shutdown_tx.send(shutdown_controller.shutdown()).unwrap();
   });
   wait_until("CurrentThread shutdown to close the runnable queue", || {
-    executor
-      .queue
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .closed
+    executor.queue.lock_unpoisoned().closed
   });
   release_submission_tx.send(()).unwrap();
 
@@ -368,12 +359,7 @@ fn accepted_multi_thread_blocking_destruction_blocks_shutdown_and_restart() {
 
   impl Drop for BlockingDrop {
     fn drop(&mut self) {
-      let active = self
-        .work
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .active;
+      let active = self.work.state.lock_unpoisoned().active;
       self
         .entered
         .send((ACTIVE_RUNTIME_GENERATION.with(std::cell::Cell::get), active))
@@ -437,8 +423,7 @@ fn accepted_multi_thread_blocking_destruction_blocks_shutdown_and_restart() {
       .upgrade()
       .expect("the retiring executor must remain alive until shutdown completes")
       .blocking_queue
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .lock_unpoisoned()
       .closed
   });
   release_submission_tx.send(()).unwrap();
@@ -749,9 +734,7 @@ fn multi_thread_fifo_claim_after_stop_publication_cancels_without_polling() {
     executor.pool.spawn(move || {
       worker_ready_tx.send(()).unwrap();
       let (released, changed) = &*release_workers;
-      let mut released = released
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let mut released = released.lock_unpoisoned();
       while !*released {
         released = changed
           .wait(released)
@@ -783,16 +766,12 @@ fn multi_thread_fifo_claim_after_stop_publication_cancels_without_polling() {
   AFTER_GENERATION_STOP_PUBLICATION_TEST_HOOK.with(|slot| {
     *slot.borrow_mut() = Some(Box::new(move || {
       let (released, changed) = &*release_workers;
-      *released
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+      *released.lock_unpoisoned() = true;
       changed.notify_all();
       wait_until("the stopped FIFO runnable claim", || {
         hook_metrics.queued_runnables.load(Ordering::SeqCst) == 0
       });
-      *hook_observed_queue
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+      *hook_observed_queue.lock_unpoisoned() =
         Some(hook_metrics.queued_runnables.load(Ordering::SeqCst));
     }));
   });
@@ -801,12 +780,7 @@ fn multi_thread_fifo_claim_after_stop_publication_cancels_without_polling() {
     .shutdown()
     .expect("shutdown must cancel the stopped FIFO claim");
   assert_eq!(polls.load(Ordering::SeqCst), 0);
-  assert_eq!(
-    *observed_queue
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner),
-    Some(0)
-  );
+  assert_eq!(*observed_queue.lock_unpoisoned(), Some(0));
   assert_eq!(
     controller.metrics.queued_runnables.load(Ordering::SeqCst),
     0
@@ -873,9 +847,7 @@ fn multi_thread_lifo_claim_after_stop_publication_cancels_without_polling() {
       let result = claim_done_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("the stopped LIFO runnable claim must complete before abort");
-      *hook_observed_claim
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(result);
+      *hook_observed_claim.lock_unpoisoned() = Some(result);
     }));
   });
 
@@ -883,12 +855,7 @@ fn multi_thread_lifo_claim_after_stop_publication_cancels_without_polling() {
     .shutdown()
     .expect("shutdown must cancel the stopped LIFO claim");
   assert_eq!(polls.load(Ordering::SeqCst), 0);
-  assert_eq!(
-    *observed_claim
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner),
-    Some((true, 0))
-  );
+  assert_eq!(*observed_claim.lock_unpoisoned(), Some((true, 0)));
   assert_eq!(
     controller.metrics.queued_runnables.load(Ordering::SeqCst),
     0
@@ -1295,10 +1262,7 @@ fn current_thread_shutdown_waits_for_host_driven_detached_output_drop() {
   wait_until(
     "CurrentThread shutdown to enter the old generation's stopping state",
     || {
-      let state = controller
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let state = controller.state.lock_unpoisoned();
       matches!(
         &state.lifecycle,
         RuntimeLifecycle::Stopping(identity) if identity.generation == old_generation
@@ -1455,11 +1419,7 @@ fn rejected_destructor_holds_stopping_generation_until_drop_finishes() {
   });
   wait_until("the runtime entered Stopping", || {
     matches!(
-      controller
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .lifecycle,
+      controller.state.lock_unpoisoned().lifecycle,
       RuntimeLifecycle::Stopping(_)
     )
   });
@@ -1946,10 +1906,7 @@ fn multi_thread_restart_waits_for_old_generation_worker_exit() {
     shutdown_done_tx.send(()).unwrap();
   });
   wait_until("controller entered Stopping", || {
-    let state = controller
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let state = controller.state.lock_unpoisoned();
     matches!(&state.lifecycle, RuntimeLifecycle::Stopping(_))
   });
 

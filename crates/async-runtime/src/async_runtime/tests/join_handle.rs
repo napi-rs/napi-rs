@@ -44,25 +44,16 @@ impl JoinAwaiterWakerState {
   fn record(&self, kind: JoinAwaiterWakerEventKind) {
     self
       .events
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .lock_unpoisoned()
       .push((kind, active_runtime_generation()));
   }
 
   fn clear(&self) {
-    self
-      .events
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .clear();
+    self.events.lock_unpoisoned().clear();
   }
 
   fn snapshot(&self) -> Vec<(JoinAwaiterWakerEventKind, Option<u64>)> {
-    self
-      .events
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .clone()
+    self.events.lock_unpoisoned().clone()
   }
 }
 

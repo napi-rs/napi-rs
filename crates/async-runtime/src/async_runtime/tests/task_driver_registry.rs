@@ -190,10 +190,7 @@ fn current_thread_registry_publication_unwind_releases_barrier_and_can_retry() {
     "delivery-id exhaustion on the second host must unwind the publication"
   );
   {
-    let state = registry
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let state = registry.state.lock_unpoisoned();
     assert!(
       !state.dispatches.contains_key(&38),
       "unwind cleanup must release the exact registry publication barrier"
@@ -259,18 +256,8 @@ fn current_thread_registry_publication_unwind_releases_barrier_and_can_retry() {
       .failed_dispatches
       .is_empty()
   );
-  assert!(
-    registry
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .dispatches
-      .is_empty()
-  );
-  let state = registry
-    .state
-    .lock()
-    .unwrap_or_else(std::sync::PoisonError::into_inner);
+  assert!(registry.state.lock_unpoisoned().dispatches.is_empty());
+  let state = registry.state.lock_unpoisoned();
   assert!(
     state
       .entries
@@ -422,10 +409,7 @@ fn current_thread_task_driver_indexes_preserve_large_pool_lifecycle() {
     .map(|driver| driver.deliveries()[0])
     .collect::<Vec<_>>();
   {
-    let state = registry
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let state = registry.state.lock_unpoisoned();
     assert_eq!(state.delivery_drivers.len(), HOSTS);
     assert_eq!(
       state
@@ -461,10 +445,7 @@ fn current_thread_task_driver_indexes_preserve_large_pool_lifecycle() {
     );
   }
   {
-    let state = registry
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let state = registry.state.lock_unpoisoned();
     assert!(state.delivery_drivers.is_empty());
     assert!(state.dispatches.is_empty());
   }
@@ -495,10 +476,7 @@ fn current_thread_task_driver_indexes_preserve_large_pool_lifecycle() {
   for id in expected {
     registry.unregister(id);
   }
-  let state = registry
-    .state
-    .lock()
-    .unwrap_or_else(std::sync::PoisonError::into_inner);
+  let state = registry.state.lock_unpoisoned();
   assert!(state.entries.is_empty());
   assert!(state.oldest.is_none());
   assert!(state.newest.is_none());
@@ -1067,10 +1045,7 @@ fn current_thread_task_driver_registry_snapshot_contains_each_driver_drop() {
     );
     assert_eq!(first_drops.load(Ordering::SeqCst), 1);
     assert_eq!(second_drops.load(Ordering::SeqCst), 1);
-    let state = registry
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let state = registry.state.lock_unpoisoned();
     assert_eq!(state.entries.len(), 1);
     assert!(state.entries.contains_key(&fallback_id));
     assert!(state.dispatches.is_empty());
@@ -1122,10 +1097,7 @@ fn current_thread_task_driver_dispatch_contains_each_delivery_driver_drop() {
     assert_eq!(first_drops.load(Ordering::SeqCst), 1);
     assert_eq!(second_drops.load(Ordering::SeqCst), 1);
     registry.finish_cancellation(failure);
-    let state = registry
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let state = registry.state.lock_unpoisoned();
     assert!(state.entries.is_empty());
     assert!(state.dispatches.is_empty());
   }

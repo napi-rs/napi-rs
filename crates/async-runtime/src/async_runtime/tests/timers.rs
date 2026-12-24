@@ -72,17 +72,8 @@ struct ScheduleAfterTimerWakeRelease {
 impl ScheduleAfterTimerWakeRelease {
   fn publish(&self) {
     self.entered.send(()).unwrap();
-    self
-      .release
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .recv()
-      .unwrap();
-    let runnable = self
-      .runnable
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .take();
+    self.release.lock_unpoisoned().recv().unwrap();
+    let runnable = self.runnable.lock_unpoisoned().take();
     if let Some(runnable) = runnable {
       self.executor.schedule(runnable);
     }
@@ -107,11 +98,7 @@ fn insert_timer_for_fire_admission_test(
   waker: Waker,
   fired: Arc<AtomicBool>,
 ) {
-  let mut inner = executor
-    .timers
-    .inner
-    .lock()
-    .unwrap_or_else(std::sync::PoisonError::into_inner);
+  let mut inner = executor.timers.inner.lock_unpoisoned();
   inner.entries.insert(id, HeapTimerEntry { waker, fired });
   inner.queue.push(deadline, id);
 }
@@ -500,9 +487,7 @@ fn pending_timer_preserves_every_configured_rayon_worker() {
     executor.pool.spawn(move || {
       started_tx.send(()).unwrap();
       let (lock, changed) = &*released;
-      let mut released = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let mut released = lock.lock_unpoisoned();
       while !*released {
         released = changed
           .wait(released)
@@ -518,9 +503,7 @@ fn pending_timer_preserves_every_configured_rayon_worker() {
   let second = started_rx.recv_timeout(Duration::from_secs(2));
   {
     let (lock, changed) = &*released;
-    *lock
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+    *lock.lock_unpoisoned() = true;
     changed.notify_all();
   }
   drop(sleep);
@@ -885,8 +868,7 @@ fn timer_thread_can_drop_the_final_executor_arc_from_a_waker() {
     fn wake(self: Arc<Self>) {
       let executor = self
         .executor
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .lock_unpoisoned()
         .take()
         .expect("the timer waker must own the final executor reference");
       assert_eq!(

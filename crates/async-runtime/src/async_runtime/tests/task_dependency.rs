@@ -246,12 +246,7 @@ fn double_polled_then_detached_handle_does_not_outrank_a_live_dependency() {
   // handle leaves two live entries for J1 and can retire only the newer one.
   assert!(Pin::new(&mut h1).poll(&mut cx).is_pending());
   assert!(Pin::new(&mut h1).poll(&mut cx).is_pending());
-  let entries_after_double_poll = parent
-    .state
-    .lock()
-    .unwrap_or_else(std::sync::PoisonError::into_inner)
-    .current
-    .len();
+  let entries_after_double_poll = parent.state.lock_unpoisoned().current.len();
   drop(h1);
 
   let mut h2 = JoinHandle(JoinHandleInner::Blocking {
@@ -498,12 +493,7 @@ fn mass_detach_of_pending_blocking_handles_stays_linear() {
     assert!(Pin::new(handle).poll(&mut cx).is_pending());
   }
   assert_eq!(
-    parent
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .current
-      .len(),
+    parent.state.lock_unpoisoned().current.len(),
     HANDLE_COUNT,
     "every handle must be registered and still pending before the detach"
   );
@@ -857,8 +847,7 @@ fn detaching_task_clears_many_parent_publications_linearly() {
   fn latest_publication(dependency: &TaskDependency) -> DependencyPublication {
     dependency
       .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .lock_unpoisoned()
       .current
       .back()
       .expect("the sentinel publication must be appended")
@@ -947,10 +936,7 @@ fn detaching_task_clears_many_parent_publications_linearly() {
   );
 
   {
-    let state = parent
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let state = parent.state.lock_unpoisoned();
     assert_eq!(state.current.len(), 3);
     // The `job_sequences` index is gone -- a blocking handle retires its own
     // entry by sequence -- so "the index retains no stale sequence" is

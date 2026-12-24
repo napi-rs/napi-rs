@@ -178,10 +178,7 @@ fn initial_lifecycle_start_preserves_lazy_configuration() {
     })
     .expect("module-registration start must not consume the configuration window");
 
-  let state = controller
-    .state
-    .lock()
-    .unwrap_or_else(std::sync::PoisonError::into_inner);
+  let state = controller.state.lock_unpoisoned();
   assert!(matches!(&state.lifecycle, RuntimeLifecycle::Initial));
 }
 
@@ -194,11 +191,7 @@ fn zero_work_lifecycle_cycles_preserve_lazy_configuration() {
       .start()
       .expect("zero-work lifecycle start must succeed");
     assert!(matches!(
-      &controller
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .lifecycle,
+      &controller.state.lock_unpoisoned().lifecycle,
       RuntimeLifecycle::Initial
     ));
 
@@ -206,11 +199,7 @@ fn zero_work_lifecycle_cycles_preserve_lazy_configuration() {
       .shutdown()
       .expect("zero-work lifecycle shutdown must succeed");
     assert!(matches!(
-      &controller
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .lifecycle,
+      &controller.state.lock_unpoisoned().lifecycle,
       RuntimeLifecycle::StoppedBeforeFirstUse
     ));
   }
@@ -229,10 +218,7 @@ fn zero_work_lifecycle_cycles_preserve_lazy_configuration() {
     })
     .expect("zero-work lifecycle cycles must not consume the configuration window");
 
-  let state = controller
-    .state
-    .lock()
-    .unwrap_or_else(std::sync::PoisonError::into_inner);
+  let state = controller.state.lock_unpoisoned();
   assert!(matches!(&state.lifecycle, RuntimeLifecycle::Initial));
 }
 
@@ -297,11 +283,7 @@ fn failed_initial_submission_destruction_blocks_retry_and_shutdown() {
   });
   wait_until("initial shutdown to close runtime admission", || {
     matches!(
-      controller
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .lifecycle,
+      controller.state.lock_unpoisoned().lifecycle,
       RuntimeLifecycle::StoppingWithoutBackend(ZeroBackendShutdownTarget::StoppedBeforeFirstUse)
     )
   });
@@ -407,11 +389,7 @@ fn stopped_shutdown_blocks_restart_until_rejected_destruction_retires() {
     "stopped shutdown to enter its zero-backend transition",
     || {
       matches!(
-        controller
-          .state
-          .lock()
-          .unwrap_or_else(std::sync::PoisonError::into_inner)
-          .lifecycle,
+        controller.state.lock_unpoisoned().lifecycle,
         RuntimeLifecycle::StoppingWithoutBackend(ZeroBackendShutdownTarget::Stopped)
       )
     },
@@ -491,10 +469,7 @@ fn failed_initial_submission_destructor_cannot_reenter_shutdown() {
     .expect_err("rejected destruction cannot wait for its own shutdown");
   assert!(error.to_string().contains("rejected submission"));
   {
-    let state = controller
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let state = controller.state.lock_unpoisoned();
     assert!(matches!(&state.lifecycle, RuntimeLifecycle::Initial));
     assert_eq!(state.rejected_drops, 0);
   }
@@ -555,10 +530,7 @@ fn failed_initial_submission_destructor_cannot_reenter_start() {
     .expect_err("rejected destruction must not report a successful runtime start");
   assert!(error.to_string().contains("rejected submission"));
   {
-    let state = controller
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let state = controller.state.lock_unpoisoned();
     assert!(matches!(&state.lifecycle, RuntimeLifecycle::Initial));
     assert_eq!(state.rejected_drops, 1);
   }
@@ -597,10 +569,7 @@ fn failed_initial_submission_destructor_cannot_reenter_start() {
   starter.join().unwrap();
 
   {
-    let state = controller
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let state = controller.state.lock_unpoisoned();
     assert!(matches!(&state.lifecycle, RuntimeLifecycle::Initial));
     assert_eq!(state.rejected_drops, 0);
   }
@@ -782,11 +751,7 @@ fn real_generation_after_zero_work_cycle_keeps_frozen_restart_semantics() {
     .shutdown()
     .expect("the first real generation must stop");
   assert!(matches!(
-    &controller
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .lifecycle,
+    &controller.state.lock_unpoisoned().lifecycle,
     RuntimeLifecycle::Stopped
   ));
   let error = controller
@@ -801,10 +766,7 @@ fn real_generation_after_zero_work_cycle_keeps_frozen_restart_semantics() {
     .start()
     .expect("the stopped real generation must restart");
   let restarted_generation = {
-    let state = controller
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let state = controller.state.lock_unpoisoned();
     let RuntimeLifecycle::Running(backend) = &state.lifecycle else {
       panic!("a real generation restart must eagerly create its replacement backend");
     };
@@ -873,10 +835,7 @@ fn runtime_controller_rejects_submissions_after_shutdown() {
     "the async runtime configuration is frozen; configure it before the first async call"
   );
 
-  let state = controller
-    .state
-    .lock()
-    .unwrap_or_else(std::sync::PoisonError::into_inner);
+  let state = controller.state.lock_unpoisoned();
   assert!(matches!(&state.lifecycle, RuntimeLifecycle::Stopped));
 }
 
@@ -1185,7 +1144,7 @@ fn retained_blocking_output_cannot_wait_on_replacement_shutdown() {
   });
   wait_until("the replacement generation to enter Stopping", || {
     matches!(
-      controller.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).lifecycle,
+      controller.state.lock_unpoisoned().lifecycle,
       RuntimeLifecycle::Stopping(identity) if identity.generation == new_generation
     )
   });
@@ -1249,10 +1208,7 @@ fn admitted_current_thread_host_turn_holds_shutdown_until_it_retires() {
   wait_until(
     "shutdown to close the admitted CurrentThread generation",
     || {
-      let state = controller
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let state = controller.state.lock_unpoisoned();
       matches!(
         &state.lifecycle,
         RuntimeLifecycle::Stopping(identity) if identity.generation == generation
@@ -1323,10 +1279,7 @@ fn spawn_racing_shutdown_cannot_recreate_backend() {
     !ran.load(Ordering::SeqCst),
     "the rejected task must never run"
   );
-  let state = controller
-    .state
-    .lock()
-    .unwrap_or_else(std::sync::PoisonError::into_inner);
+  let state = controller.state.lock_unpoisoned();
   assert!(
     matches!(&state.lifecycle, RuntimeLifecycle::Stopped),
     "the rejected submission must not lazily recreate a backend"

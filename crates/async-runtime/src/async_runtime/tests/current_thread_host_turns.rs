@@ -173,18 +173,12 @@ fn current_thread_terminal_dispatch_cancellation_outranks_runnable_claim() {
   );
   executor.schedule(runnable);
 
-  let queue = executor
-    .queue
-    .lock()
-    .unwrap_or_else(std::sync::PoisonError::into_inner);
+  let queue = executor.queue.lock_unpoisoned();
   let (cancellation_published_tx, cancellation_published_rx) = mpsc::channel();
   let (cancellation_done_tx, cancellation_done_rx) = mpsc::channel();
   let cancelling_executor = Arc::clone(&executor);
   let cancellation = std::thread::spawn(move || {
-    let scheduler = cancelling_executor
-      .scheduler_idle_lock
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let scheduler = cancelling_executor.scheduler_idle_lock.lock_unpoisoned();
     let cancelling = cancelling_executor
       .begin_failed_dispatch_cancellation()
       .expect("the test must publish terminal dispatch cancellation");
@@ -254,10 +248,7 @@ fn current_thread_stopped_dispatch_claim_is_rejected_under_scheduler_lock() {
     accept_current_thread_host_dispatch,
   ));
   let dispatch = current_thread_dispatch(&executor);
-  let scheduler = executor
-    .scheduler_idle_lock
-    .lock()
-    .unwrap_or_else(std::sync::PoisonError::into_inner);
+  let scheduler = executor.scheduler_idle_lock.lock_unpoisoned();
   let (claiming_tx, claiming_rx) = mpsc::channel();
   let (claimed_tx, claimed_rx) = mpsc::channel();
   let claiming_executor = Arc::clone(&executor);
@@ -295,10 +286,7 @@ fn current_thread_stopped_dispatch_publication_is_rejected_under_scheduler_lock(
     Arc::clone(&metrics),
     count_current_thread_stopped_host_dispatch,
   ));
-  let scheduler = executor
-    .scheduler_idle_lock
-    .lock()
-    .unwrap_or_else(std::sync::PoisonError::into_inner);
+  let scheduler = executor.scheduler_idle_lock.lock_unpoisoned();
   let (publication_blocked_tx, publication_blocked_rx) = mpsc::channel();
   let scheduling_executor = Arc::clone(&executor);
   let scheduling = std::thread::spawn(move || {
@@ -484,8 +472,7 @@ fn current_thread_hostless_submission_wakes_sleeping_block_on_driver() {
       executor
         .stop
         .parkers
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .lock_unpoisoned()
         .iter()
         .filter_map(Weak::upgrade)
         .any(|parker| parker.state.load(Ordering::SeqCst) == PARKER_SLEEPING)
@@ -553,8 +540,7 @@ fn current_thread_submission_wakes_older_driver_when_newer_is_blocked_in_poll() 
     executor
       .stop
       .parkers
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .lock_unpoisoned()
       .iter()
       .filter_map(Weak::upgrade)
       .any(|parker| parker.state.load(Ordering::SeqCst) == PARKER_SLEEPING)
@@ -919,10 +905,7 @@ fn current_thread_host_turn_yields_after_inline_blocking_releases_queued_fifo() 
                   let observed = Arc::clone(&producer_observed);
                   producer_executor.schedule_blocking(
                     move || {
-                      observed
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .push(index);
+                      observed.lock_unpoisoned().push(index);
                     },
                     registration,
                   )
@@ -946,10 +929,7 @@ fn current_thread_host_turn_yields_after_inline_blocking_releases_queued_fifo() 
   executor.schedule(runnable);
   executor.drive_host_turn();
 
-  let first_turn = observed
-    .lock()
-    .unwrap_or_else(std::sync::PoisonError::into_inner)
-    .clone();
+  let first_turn = observed.lock_unpoisoned().clone();
   assert!(
     !first_turn.is_empty(),
     "the first host turn must service queued blocking work"
@@ -966,12 +946,7 @@ fn current_thread_host_turn_yields_after_inline_blocking_releases_queued_fifo() 
   );
 
   let mut continuation_turns = 0;
-  while observed
-    .lock()
-    .unwrap_or_else(std::sync::PoisonError::into_inner)
-    .len()
-    < QUEUED_BLOCKING_JOBS
-  {
+  while observed.lock_unpoisoned().len() < QUEUED_BLOCKING_JOBS {
     continuation_turns += 1;
     assert!(
       continuation_turns <= QUEUED_BLOCKING_JOBS,
@@ -983,9 +958,7 @@ fn current_thread_host_turn_yields_after_inline_blocking_releases_queued_fifo() 
   futures::executor::block_on(task);
 
   assert_eq!(
-    *observed
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner),
+    *observed.lock_unpoisoned(),
     (0..QUEUED_BLOCKING_JOBS).collect::<Vec<_>>(),
     "blocking jobs must preserve FIFO order across host turns"
   );

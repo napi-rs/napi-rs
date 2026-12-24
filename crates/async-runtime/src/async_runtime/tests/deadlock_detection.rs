@@ -704,11 +704,7 @@ fn multi_thread_cross_thread_publication_epoch_at_final_verdict_prevents_deadloc
           .send((
             hook_exec.deadlock_state.publications(),
             !hook_exec.has_queued_runnable(),
-            hook_exec
-              .blocking_queue
-              .lock()
-              .unwrap_or_else(std::sync::PoisonError::into_inner)
-              .is_empty(),
+            hook_exec.blocking_queue.lock_unpoisoned().is_empty(),
             hook_exec.next_timer_deadline().is_none(),
             hook_exec.metrics.progress_fingerprint() == baseline_fingerprint,
             hook_exec.parked_drivers.count.load(Ordering::SeqCst),
@@ -857,13 +853,7 @@ fn multi_thread_selected_owner_handoff_before_unpark_vetoes_gated_deadlock() {
         "reservation release must publish lane availability before handoff selection"
       );
       assert!(!verdict_executor.has_queued_runnable());
-      assert!(
-        verdict_executor
-          .blocking_queue
-          .lock()
-          .unwrap_or_else(std::sync::PoisonError::into_inner)
-          .is_empty()
-      );
+      assert!(verdict_executor.blocking_queue.lock_unpoisoned().is_empty());
       assert!(verdict_executor.next_timer_deadline().is_none());
       assert!(
         verdict_executor.metrics.progress_fingerprint() == baseline_fingerprint,
@@ -992,13 +982,7 @@ fn multi_thread_owner_release_after_parker_deregistration_vetoes_gated_deadlock(
       );
       assert!(verdict_executor.active_blocking_owners.is_available(owner));
       assert!(!verdict_executor.has_queued_runnable());
-      assert!(
-        verdict_executor
-          .blocking_queue
-          .lock()
-          .unwrap_or_else(std::sync::PoisonError::into_inner)
-          .is_empty()
-      );
+      assert!(verdict_executor.blocking_queue.lock_unpoisoned().is_empty());
       assert!(verdict_executor.next_timer_deadline().is_none());
       assert!(
         verdict_executor.metrics.progress_fingerprint() == baseline_fingerprint,
@@ -1133,10 +1117,7 @@ fn multi_thread_shutdown_stop_precedes_abort_wake_at_gated_deadlock_verdict() {
     .recv_timeout(Duration::from_secs(2))
     .expect("the accepted task's abort wake must reach the closed verdict gate");
   let lifecycle_is_stopping = {
-    let state = controller
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let state = controller.state.lock_unpoisoned();
     matches!(&state.lifecycle, RuntimeLifecycle::Stopping(_))
   };
   let stop_was_published = weak_executor

@@ -56,13 +56,7 @@ fn current_thread_blocking_work_obeys_single_lane_across_callers() {
   });
 
   wait_until("both CurrentThread blocking calls to be accepted", || {
-    backend
-      .work
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .active
-      == 2
+    backend.work.state.lock_unpoisoned().active == 2
   });
   assert!(
     second_started_rx
@@ -206,11 +200,7 @@ fn current_thread_hot_runnable_yields_to_exact_blocking_dependency() {
     let job = BlockingJobId(u64::MAX - 70);
     let (result_tx, result_rx) = oneshot::channel();
     {
-      let mut state = executor
-        .blocking_admission
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+      let mut state = executor.blocking_admission.state.lock_unpoisoned();
       state.owner = Some(owner);
       let exact_stop = Arc::clone(&runner_stop);
       state.queue.push(QueuedBlocking {
@@ -250,12 +240,7 @@ fn current_thread_hot_runnable_yields_to_exact_blocking_dependency() {
         BlockOnOutcome::Completed
       );
     }
-    executor
-      .blocking_admission
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .owner = None;
+    executor.blocking_admission.state.lock_unpoisoned().owner = None;
     done_tx.send(value.unwrap()).unwrap();
   });
 
@@ -312,8 +297,7 @@ fn current_thread_cross_driver_dependency_reuses_the_owner_lane() {
     executor
       .stop
       .parkers
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .lock_unpoisoned()
       .iter()
       .filter_map(Weak::upgrade)
       .any(|parker| parker.state.load(Ordering::SeqCst) == PARKER_SLEEPING)
@@ -373,8 +357,7 @@ fn current_thread_cross_driver_dependency_reuses_the_owner_lane() {
       executor
         .stop
         .parkers
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .lock_unpoisoned()
         .iter()
         .filter_map(Weak::upgrade)
         .any(|parker| parker.state.load(Ordering::SeqCst) == PARKER_SLEEPING)
@@ -515,11 +498,7 @@ fn current_thread_fifo_blocking_claim_rechecks_stop_under_lock() {
   let ran = Arc::new(AtomicBool::new(false));
   let job_ran = Arc::clone(&ran);
   {
-    let mut state = executor
-      .blocking_admission
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut state = executor.blocking_admission.state.lock_unpoisoned();
     state.queue.push(QueuedBlocking {
       id: BlockingJobId(u64::MAX - 71),
       run: Box::new(move || {
@@ -564,8 +543,7 @@ fn current_thread_fifo_blocking_claim_rechecks_stop_under_lock() {
     !executor
       .blocking_admission
       .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .lock_unpoisoned()
       .queue
       .is_empty(),
     "the rejected FIFO job must remain queued for shutdown cancellation"
@@ -576,8 +554,7 @@ fn current_thread_fifo_blocking_claim_rechecks_stop_under_lock() {
     executor
       .blocking_admission
       .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .lock_unpoisoned()
       .queue
       .is_empty()
   );
@@ -594,11 +571,7 @@ fn current_thread_fifo_blocking_claim_rechecks_terminal_cancellation_under_lock(
   let ran = Arc::new(AtomicBool::new(false));
   let job_ran = Arc::clone(&ran);
   {
-    let mut state = executor
-      .blocking_admission
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut state = executor.blocking_admission.state.lock_unpoisoned();
     state.queue.push(QueuedBlocking {
       id: BlockingJobId(u64::MAX - 73),
       run: Box::new(move || {
@@ -670,8 +643,7 @@ fn current_thread_fifo_blocking_claim_rechecks_terminal_cancellation_under_lock(
     executor
       .blocking_admission
       .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .lock_unpoisoned()
       .queue
       .is_empty(),
     "terminal cancellation must drain the rejected FIFO job"
@@ -692,11 +664,7 @@ fn current_thread_owned_blocking_claim_rechecks_stop_under_lock() {
   let ran = Arc::new(AtomicBool::new(false));
   let job_ran = Arc::clone(&ran);
   {
-    let mut state = executor
-      .blocking_admission
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut state = executor.blocking_admission.state.lock_unpoisoned();
     state.owner = Some(owner);
     state.queue.push(QueuedBlocking {
       id: job,
@@ -749,26 +717,19 @@ fn current_thread_owned_blocking_claim_rechecks_stop_under_lock() {
     !executor
       .blocking_admission
       .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .lock_unpoisoned()
       .queue
       .is_empty(),
     "the rejected exact-owner job must remain queued for shutdown cancellation"
   );
 
-  executor
-    .blocking_admission
-    .state
-    .lock()
-    .unwrap_or_else(std::sync::PoisonError::into_inner)
-    .owner = None;
+  executor.blocking_admission.state.lock_unpoisoned().owner = None;
   executor.close_blocking_admission();
   assert!(
     executor
       .blocking_admission
       .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .lock_unpoisoned()
       .queue
       .is_empty()
   );
@@ -787,11 +748,7 @@ fn current_thread_owned_blocking_claim_rechecks_terminal_cancellation_under_lock
   let ran = Arc::new(AtomicBool::new(false));
   let job_ran = Arc::clone(&ran);
   {
-    let mut state = executor
-      .blocking_admission
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut state = executor.blocking_admission.state.lock_unpoisoned();
     state.owner = Some(owner);
     state.queue.push(QueuedBlocking {
       id: job,
@@ -871,8 +828,7 @@ fn current_thread_owned_blocking_claim_rechecks_terminal_cancellation_under_lock
     executor
       .blocking_admission
       .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .lock_unpoisoned()
       .queue
       .is_empty(),
     "terminal cancellation must drain the rejected exact-owner job"
@@ -931,13 +887,7 @@ fn current_thread_shutdown_cancels_waiting_blocking_work() {
       .unwrap();
   });
   wait_until("both CurrentThread blocking calls to be accepted", || {
-    backend
-      .work
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .active
-      == 2
+    backend.work.state.lock_unpoisoned().active == 2
   });
 
   let (shutdown_tx, shutdown_rx) = mpsc::channel();
@@ -1037,12 +987,7 @@ fn current_thread_blocking_result_panic_payload_retains_generation_identity() {
   // Hold the physical lane long enough to force scheduler-owned delivery.
   // Dropping the receiver then makes the queued sender destroy the result.
   let owner = executor.fresh_owner_token();
-  executor
-    .blocking_admission
-    .state
-    .lock()
-    .unwrap_or_else(std::sync::PoisonError::into_inner)
-    .owner = Some(owner);
+  executor.blocking_admission.state.lock_unpoisoned().owner = Some(owner);
   let (result_tx, result_rx) = mpsc::channel();
   let payload_controller = Arc::clone(&controller);
   let handle = controller
@@ -1054,12 +999,7 @@ fn current_thread_blocking_result_panic_payload_retains_generation_identity() {
     })
     .unwrap_or_else(|_| panic!("the CurrentThread runtime must accept blocking work"));
   drop(handle);
-  executor
-    .blocking_admission
-    .state
-    .lock()
-    .unwrap_or_else(std::sync::PoisonError::into_inner)
-    .owner = None;
+  executor.blocking_admission.state.lock_unpoisoned().owner = None;
   let dispatch = current_thread_dispatch(&executor);
   controller.drive_current_thread_dispatch(dispatch, false);
 

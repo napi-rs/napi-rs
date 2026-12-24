@@ -73,10 +73,7 @@ fn two_phase_shutdown_matches_single_call() {
     .finish_shutdown()
     .expect("phase 2 must complete the outstanding phase 1");
   {
-    let state = controller
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let state = controller.state.lock_unpoisoned();
     assert!(matches!(&state.lifecycle, RuntimeLifecycle::Stopped));
     assert!(
       state.draining.is_none(),
@@ -164,10 +161,7 @@ fn concurrent_shutdown_during_two_phase_still_reports_success() {
     .expect("a concurrent single-call shutdown must still succeed");
 
   assert_eq!(futures::executor::block_on(handle).unwrap(), 3usize);
-  let state = controller
-    .state
-    .lock()
-    .unwrap_or_else(std::sync::PoisonError::into_inner);
+  let state = controller.state.lock_unpoisoned();
   assert!(matches!(&state.lifecycle, RuntimeLifecycle::Stopped));
   assert!(state.draining.is_none());
 }
@@ -268,10 +262,7 @@ fn a_phase_one_during_the_in_flight_drain_answers_without_waiting() {
 
   assert_eq!(futures::executor::block_on(handle).unwrap(), 11usize);
   {
-    let state = controller
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let state = controller.state.lock_unpoisoned();
     assert!(matches!(&state.lifecycle, RuntimeLifecycle::Stopped));
     assert!(
       state.draining.is_none(),
@@ -331,10 +322,7 @@ fn phase_one_owner_finishes_after_a_concurrent_shutdown_drains() {
     .expect("the concurrent shutdown thread must not panic")
     .expect("a concurrent single-call shutdown must still succeed");
   {
-    let state = controller
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let state = controller.state.lock_unpoisoned();
     assert!(
       matches!(&state.lifecycle, RuntimeLifecycle::Stopped),
       "the concurrent call must have published the stop"
@@ -360,10 +348,7 @@ fn phase_one_owner_finishes_after_a_concurrent_shutdown_drains() {
     .finish_shutdown()
     .expect("phase 2 after a restart is a no-op, not an error");
   {
-    let state = controller
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let state = controller.state.lock_unpoisoned();
     assert!(
       matches!(&state.lifecycle, RuntimeLifecycle::Running(_)),
       "the no-op phase 2 must not stop the restarted generation"
@@ -393,10 +378,7 @@ fn begin_shutdown_twice_does_not_block() {
     "an idle generation has nothing for the host to wait for"
   );
   {
-    let state = controller
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let state = controller.state.lock_unpoisoned();
     assert!(matches!(&state.lifecycle, RuntimeLifecycle::Stopping(_)));
   }
   assert!(
@@ -410,10 +392,7 @@ fn begin_shutdown_twice_does_not_block() {
     .finish_shutdown()
     .expect("one phase 2 completes the single outstanding phase 1");
   {
-    let state = controller
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let state = controller.state.lock_unpoisoned();
     assert!(matches!(&state.lifecycle, RuntimeLifecycle::Stopped));
     assert!(state.draining.is_none());
   }
@@ -422,10 +401,7 @@ fn begin_shutdown_twice_does_not_block() {
     .finish_shutdown()
     .expect("a second phase 2 repeats the completed stop instead of erroring");
   {
-    let state = controller
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let state = controller.state.lock_unpoisoned();
     assert!(
       matches!(&state.lifecycle, RuntimeLifecycle::Stopped),
       "the repeated phase 2 must change nothing"
@@ -456,10 +432,7 @@ fn current_thread_two_phase_is_idle_immediately() {
   );
   controller.finish_shutdown().expect("phase 2 must complete");
   {
-    let state = controller
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let state = controller.state.lock_unpoisoned();
     assert!(matches!(&state.lifecycle, RuntimeLifecycle::Stopped));
   }
 
@@ -509,10 +482,7 @@ fn a_restart_does_not_inherit_a_settled_shutdown_handoff() {
   );
   controller.start().expect("a stopped runtime must restart");
   {
-    let state = controller
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let state = controller.state.lock_unpoisoned();
     assert!(
       state.draining.is_none(),
       "a fresh generation must not inherit the settled handoff"
@@ -524,10 +494,7 @@ fn a_restart_does_not_inherit_a_settled_shutdown_handoff() {
     .shutdown()
     .expect("the second shutdown must stop the restarted generation");
   {
-    let state = controller
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let state = controller.state.lock_unpoisoned();
     assert!(
       matches!(&state.lifecycle, RuntimeLifecycle::Stopped),
       "the restarted generation must really be stopped, not reported stopped"
@@ -572,10 +539,7 @@ fn a_settled_phase_one_is_reported_by_every_finish_across_a_restart() {
   );
   controller.start().expect("a stopped runtime must restart");
   {
-    let state = controller
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let state = controller.state.lock_unpoisoned();
     assert!(
       state.draining.is_none(),
       "the restart must drop the settled handoff"
@@ -593,10 +557,7 @@ fn a_settled_phase_one_is_reported_by_every_finish_across_a_restart() {
     .finish_shutdown()
     .expect("and to every phase 2 after it -- the call is idempotent");
   {
-    let state = controller
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let state = controller.state.lock_unpoisoned();
     assert!(
       matches!(&state.lifecycle, RuntimeLifecycle::Running(_)),
       "neither phase 2 may stop the generation the restart published"
@@ -647,10 +608,7 @@ fn shutdown_racing_a_start_still_reports_ok() {
   );
 
   {
-    let state = controller
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let state = controller.state.lock_unpoisoned();
     assert!(
       matches!(&state.lifecycle, RuntimeLifecycle::Running(_)),
       "the racing start wins the window: its generation is live, not stopped"
@@ -676,10 +634,7 @@ fn shutdown_racing_a_start_still_reports_ok() {
   controller
     .shutdown()
     .expect("the restarted generation must still shut down");
-  let state = controller
-    .state
-    .lock()
-    .unwrap_or_else(std::sync::PoisonError::into_inner);
+  let state = controller.state.lock_unpoisoned();
   assert!(matches!(&state.lifecycle, RuntimeLifecycle::Stopped));
   assert!(state.draining.is_none());
 }
@@ -734,10 +689,7 @@ fn concurrent_split_finish_racing_a_single_call_shutdown() {
     "an idle generation has nothing for the host to wait for"
   );
 
-  let state = controller
-    .state
-    .lock()
-    .unwrap_or_else(std::sync::PoisonError::into_inner);
+  let state = controller.state.lock_unpoisoned();
   assert!(
     matches!(&state.lifecycle, RuntimeLifecycle::Stopped),
     "the generation must really be stopped, not reported stopped"
@@ -767,10 +719,7 @@ fn repeated_begin_start_pairs_leave_no_residue() {
     controller
       .start()
       .expect("a zero-backend window must let a restart through");
-    let state = controller
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let state = controller.state.lock_unpoisoned();
     assert!(
       state.draining.is_none(),
       "the restart must drop the settled handoff"
@@ -782,10 +731,7 @@ fn repeated_begin_start_pairs_leave_no_residue() {
     .finish_shutdown()
     .expect("a phase 2 with nothing outstanding is a no-op Ok");
   {
-    let state = controller
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let state = controller.state.lock_unpoisoned();
     assert!(
       matches!(&state.lifecycle, RuntimeLifecycle::Running(_)),
       "the no-op phase 2 must not stop the generation the last restart published"
@@ -795,10 +741,7 @@ fn repeated_begin_start_pairs_leave_no_residue() {
   controller
     .shutdown()
     .expect("a full shutdown after the begin/start pairs must still work");
-  let state = controller
-    .state
-    .lock()
-    .unwrap_or_else(std::sync::PoisonError::into_inner);
+  let state = controller.state.lock_unpoisoned();
   assert!(matches!(&state.lifecycle, RuntimeLifecycle::Stopped));
   assert!(state.draining.is_none());
 }
@@ -841,10 +784,7 @@ fn a_restart_after_a_settled_phase_one_still_joins_its_workers() {
     "phase 2 must join the restarted generation's workers"
   );
   {
-    let state = controller
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let state = controller.state.lock_unpoisoned();
     assert!(matches!(&state.lifecycle, RuntimeLifecycle::Stopped));
     assert!(state.draining.is_none());
   }
@@ -974,10 +914,7 @@ fn begin_shutdown_does_not_wait_for_rejected_destruction_on_a_stopped_runtime() 
     "the poll must report the destruction, or the host stops turning the loop that frees it"
   );
   {
-    let state = controller
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let state = controller.state.lock_unpoisoned();
     assert!(matches!(
       &state.lifecycle,
       RuntimeLifecycle::StoppingWithoutBackend(ZeroBackendShutdownTarget::Stopped)
@@ -1019,10 +956,7 @@ fn begin_shutdown_does_not_wait_for_rejected_destruction_on_a_stopped_runtime() 
   join_within("the phase 2 thread", finisher, Duration::from_secs(2));
 
   {
-    let state = controller
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let state = controller.state.lock_unpoisoned();
     assert!(matches!(&state.lifecycle, RuntimeLifecycle::Stopped));
     assert!(state.draining.is_none());
   }
@@ -1052,10 +986,7 @@ fn begin_shutdown_does_not_wait_for_rejected_destruction_on_an_initial_runtime()
   );
   assert!(controller.runtime_work_pending());
   {
-    let state = controller
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let state = controller.state.lock_unpoisoned();
     assert!(matches!(
       &state.lifecycle,
       RuntimeLifecycle::StoppingWithoutBackend(ZeroBackendShutdownTarget::StoppedBeforeFirstUse)
@@ -1091,10 +1022,7 @@ fn begin_shutdown_does_not_wait_for_rejected_destruction_on_an_initial_runtime()
   join_within("the phase 2 thread", finisher, Duration::from_secs(2));
 
   {
-    let state = controller
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let state = controller.state.lock_unpoisoned();
     assert!(
       matches!(&state.lifecycle, RuntimeLifecycle::StoppedBeforeFirstUse),
       "a generation that never had a backend must stop before first use"
@@ -1235,10 +1163,7 @@ fn zero_backend_phase_one_settles_through_the_poll_before_finish() {
   join_within("the phase 2 thread", finisher, Duration::from_secs(2));
 
   {
-    let state = controller
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let state = controller.state.lock_unpoisoned();
     assert!(matches!(&state.lifecycle, RuntimeLifecycle::Stopped));
     assert!(state.draining.is_none());
   }

@@ -292,10 +292,7 @@ fn timer_driver_registry_large_reentrant_sweep_preserves_keyed_order() {
   );
 
   {
-    let state = registry
-      .state
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let state = registry.state.lock_unpoisoned();
     assert_eq!(state.entries.len(), DRIVER_PAIRS);
     assert_eq!(state.oldest, live_ids.first().copied());
     assert_eq!(state.newest, live_ids.last().copied());
@@ -380,15 +377,7 @@ fn timer_driver_registry_snapshot_contains_each_driver_drop() {
     assert_eq!(second_cancels.load(Ordering::SeqCst), 0);
     assert_eq!(first_drops.load(Ordering::SeqCst), 1);
     assert_eq!(second_drops.load(Ordering::SeqCst), 1);
-    assert_eq!(
-      registry
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .entries
-        .len(),
-      1
-    );
+    assert_eq!(registry.state.lock_unpoisoned().entries.len(), 1);
   }
 }
 
@@ -429,14 +418,7 @@ fn timer_driver_registry_live_result_contains_each_driver_drop() {
     assert_eq!(second_cancels.load(Ordering::SeqCst), 0);
     assert_eq!(first_drops.load(Ordering::SeqCst), 1);
     assert_eq!(second_drops.load(Ordering::SeqCst), 1);
-    assert!(
-      registry
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .entries
-        .is_empty()
-    );
+    assert!(registry.state.lock_unpoisoned().entries.is_empty());
   }
 }
 

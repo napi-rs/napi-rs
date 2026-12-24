@@ -296,10 +296,7 @@ fn multi_thread_blocking_active_never_exceeds_max_blocking() {
       (holder_count + extra_count) as u64
     );
 
-    *peak_slot
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner) =
-      Some(metrics.max_active_blocking_tasks.load(Ordering::Relaxed));
+    *peak_slot.lock_unpoisoned() = Some(metrics.max_active_blocking_tasks.load(Ordering::Relaxed));
     let _ = done_tx.send(());
   });
 
@@ -307,10 +304,7 @@ fn multi_thread_blocking_active_never_exceeds_max_blocking() {
     Ok(()) => runner.join().unwrap(),
     Err(error) => panic!("blocking-cap test did not complete ({error})"),
   }
-  let peak = peak_out
-    .lock()
-    .unwrap_or_else(std::sync::PoisonError::into_inner)
-    .expect("peak captured");
+  let peak = peak_out.lock_unpoisoned().expect("peak captured");
   assert!(
     peak >= 1,
     "at least one blocking job must have run (peak {peak})"

@@ -92,8 +92,7 @@ fn wait_for_generation_parker_to_sleep(stop: &GenerationStop) {
   wait_until("the block_on driver to sleep", || {
     stop
       .parkers
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .lock_unpoisoned()
       .iter()
       .filter_map(Weak::upgrade)
       .any(|parker| parker.state.load(Ordering::SeqCst) == PARKER_SLEEPING)
