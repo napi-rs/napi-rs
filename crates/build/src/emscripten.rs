@@ -2,7 +2,14 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use self::{
+  ar::parse_ar_archive,
+  js_library::{failing_js_library, sanitize_emnapi_js_library},
+};
 use crate::wasi::validate_stack_size;
+
+mod ar;
+mod js_library;
 
 /// Default Emscripten linear-memory stack size (1 MiB).
 ///
@@ -88,165 +95,6 @@ fn resolve_out_js_path(
   (out_dir.join(format!("{stem}.mjs")), env_out_js.is_none())
 }
 
-/// Parse a standard Unix `ar` archive (`libemnapi.a`) and return `(member_name, bytes)` pairs,
-/// skipping symbol tables and the GNU long-filename table.
-pub(crate) fn parse_ar_archive(data: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
-  const MAGIC: &[u8] = b"!<arch>\n";
-  if data.len() < MAGIC.len() || &data[..MAGIC.len()] != MAGIC {
-    return Err("invalid ar archive header".to_string());
-  }
-
-  let mut members = Vec::new();
-  let mut gnu_long_names: Option<&[u8]> = None;
-  let mut offset = MAGIC.len();
-
-  while offset + 60 <= data.len() {
-    let header = &data[offset..offset + 60];
-    if &header[58..60] != b"`\n" {
-      return Err(format!("corrupt ar member header at byte offset {offset}"));
-    }
-    let raw_name = std::str::from_utf8(&header[0..16])
-      .map_err(|e| format!("non-UTF-8 ar member name at {offset}: {e}"))?
-      .trim_end();
-    let size_str = std::str::from_utf8(&header[48..58])
-      .map_err(|e| format!("non-UTF-8 ar member size at {offset}: {e}"))?
-      .trim();
-    let size: usize = size_str
-      .parse()
-      .map_err(|e| format!("invalid ar member size {size_str:?} at {offset}: {e}"))?;
-
-    offset += 60;
-    if offset + size > data.len() {
-      return Err(format!("truncated ar member {raw_name:?} at {offset}"));
-    }
-    let mut body = &data[offset..offset + size];
-    offset += size;
-    if offset % 2 == 1 && offset < data.len() {
-      offset += 1;
-    }
-
-    if raw_name == "//" {
-      gnu_long_names = Some(body);
-      continue;
-    }
-    if raw_name == "/" || raw_name == "/SYM64/" {
-      continue;
-    }
-
-    let name = if let Some(rest) = raw_name.strip_prefix('/') {
-      let name_offset: usize = rest
-        .parse()
-        .map_err(|e| format!("invalid GNU long name offset {raw_name:?}: {e}"))?;
-      let table =
-        gnu_long_names.ok_or_else(|| format!("GNU long name {raw_name:?} without // table"))?;
-      let slice = table
-        .get(name_offset..)
-        .ok_or_else(|| format!("GNU long name offset {name_offset} out of bounds"))?;
-      let end = slice
-        .iter()
-        .position(|&b| b == b'/' || b == b'\n' || b == 0)
-        .unwrap_or(slice.len());
-      std::str::from_utf8(&slice[..end])
-        .map_err(|e| format!("non-UTF-8 GNU long name: {e}"))?
-        .to_string()
-    } else if let Some(rest) = raw_name.strip_prefix("#1/") {
-      let name_len: usize = rest
-        .parse()
-        .map_err(|e| format!("invalid BSD long name length {raw_name:?}: {e}"))?;
-      if name_len > body.len() {
-        return Err(format!(
-          "BSD long name length {name_len} exceeds member size"
-        ));
-      }
-      let name_bytes = &body[..name_len];
-      body = &body[name_len..];
-      let end = name_bytes
-        .iter()
-        .position(|&b| b == 0)
-        .unwrap_or(name_bytes.len());
-      std::str::from_utf8(&name_bytes[..end])
-        .map_err(|e| format!("non-UTF-8 BSD long name: {e}"))?
-        .to_string()
-    } else {
-      raw_name.trim_end_matches('/').to_string()
-    };
-    // BSD symbol table, short (`__.SYMDEF`) or long (`#1/20` + `__.SYMDEF SORTED`) form.
-    if name.starts_with("__.SYMDEF") {
-      continue;
-    }
-
-    members.push((name, body.to_vec()));
-  }
-
-  Ok(members)
-}
-
-const INIT_REGION_START: &str = "//#region src/emscripten/init.ts";
-const INIT_REGION_END: &str = "//#endregion src/emscripten/init.ts";
-
-/// Strip duplicate Emscripten `init.ts` helper declarations bundled into
-/// `emnapi`'s standalone `library_async_work.js` and
-/// `library_threadsafe_function.js` files so they can be linked alongside
-/// `library_napi.js` without duplicate-identifier errors in Emscripten's JS
-/// library compiler.
-///
-/// This matches the exact bundler output of emnapi 2.0.0-beta.2 .. rc.1.
-/// It returns an error when that output changes, so the build fails here
-/// instead of with a confusing emcc error.
-pub(crate) fn sanitize_emnapi_js_library(source: &str) -> Result<String, String> {
-  let (Some(start), Some(end_marker)) =
-    (source.find(INIT_REGION_START), source.find(INIT_REGION_END))
-  else {
-    return Err(format!("missing `{INIT_REGION_START}` region"));
-  };
-  let after_end = source[end_marker..]
-    .find('\n')
-    .map(|idx| end_marker + idx + 1)
-    .unwrap_or(source.len());
-  let without_init = format!("{}{}", &source[..start], &source[after_end..]);
-
-  let mut out = String::with_capacity(without_init.len());
-  for line in without_init.split_inclusive('\n') {
-    let trimmed = line.trim();
-    if trimmed == "$emnapiEnv: \"undefined\","
-      || trimmed == "$emnapiEnv$1: \"undefined\","
-      || trimmed == "emnapiTSFN.init();"
-      || trimmed == "emnapiPluginCtx.emnapiTSFN = emnapiTSFN;"
-    {
-      continue;
-    }
-    if line.contains("\"$emnapiEnv$1\", ") {
-      out.push_str(&line.replace("\"$emnapiEnv$1\", ", ""));
-    } else if line.contains(", \"$emnapiEnv$1\"") {
-      out.push_str(&line.replace(", \"$emnapiEnv$1\"", ""));
-    } else if line.contains("emnapiEnv$1") {
-      out.push_str(&line.replace("emnapiEnv$1", "emnapiEnv"));
-    } else {
-      out.push_str(line);
-    }
-  }
-
-  // Anything left from the bundler's renaming would clash with `library_napi.js`.
-  if out.contains("emnapiPluginCtx") {
-    return Err("unexpected `emnapiPluginCtx` reference".to_string());
-  }
-  if let Some(name) = find_renamed_identifier(&out) {
-    return Err(format!("unexpected bundler-renamed identifier `{name}`"));
-  }
-  Ok(out)
-}
-
-/// Find an identifier with a bundler rename suffix such as `foo$1`.
-fn find_renamed_identifier(source: &str) -> Option<&str> {
-  source
-    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
-    .find(|word| {
-      word
-        .match_indices('$')
-        .any(|(i, _)| i > 0 && word[i + 1..].starts_with(|c: char| c.is_ascii_digit()))
-    })
-}
-
 /// Write `bytes` to `path` unless it already holds them, so an unchanged input
 /// does not make the next incremental build link again.
 fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -315,11 +163,6 @@ fn read_emnapi_version(dist_dir: &Path) -> String {
     .and_then(|(_, rest)| rest.split('"').nth(1))
     .unwrap_or("unknown version")
     .to_string()
-}
-
-/// An emcc `--js-library` that fails the link with `message`.
-fn failing_js_library(message: &str) -> String {
-  format!("throw new Error({message:?});\n")
 }
 
 fn find_emnapi_dist_dir(emnapi_link_dir: &Path) -> Option<PathBuf> {
@@ -537,128 +380,6 @@ fn link_emnapi(out_dir: &Path) {
 #[cfg(test)]
 mod tests {
   use super::*;
-
-  fn build_ar(entries: &[(&str, &[u8])]) -> Vec<u8> {
-    let mut out = b"!<arch>\n".to_vec();
-    for (name, body) in entries {
-      let mut header = [b' '; 60];
-      let name_bytes = name.as_bytes();
-      header[..name_bytes.len()].copy_from_slice(name_bytes);
-      let size_str = body.len().to_string();
-      header[48..48 + size_str.len()].copy_from_slice(size_str.as_bytes());
-      header[58..60].copy_from_slice(b"`\n");
-      out.extend_from_slice(&header);
-      out.extend_from_slice(body);
-      if body.len() % 2 == 1 {
-        out.push(b'\n');
-      }
-    }
-    out
-  }
-
-  #[test]
-  fn parses_ar_with_gnu_long_names_and_skips_stubs() {
-    let long_table = b"async_cleanup_hook.c.o/\nthreadsafe_function.c.o/\n";
-    let archive = build_ar(&[
-      ("/", b"\x00\x00\x00\x00"),
-      ("//", long_table),
-      ("node_api.c.o/", b"OBJ1"),
-      ("async_work.c.o/", b"STUB1"),
-      ("/0", b"OBJ2!"),
-      ("/24", b"STUB2"),
-    ]);
-
-    let members = parse_ar_archive(&archive).unwrap();
-    let names: Vec<&str> = members.iter().map(|(n, _)| n.as_str()).collect();
-    assert_eq!(
-      names,
-      vec![
-        "node_api.c.o",
-        "async_work.c.o",
-        "async_cleanup_hook.c.o",
-        "threadsafe_function.c.o",
-      ]
-    );
-    assert_eq!(members[2].1, b"OBJ2!");
-
-    let filtered: Vec<&str> = names
-      .into_iter()
-      .filter(|name| !SINGLE_THREAD_STUB_MEMBERS.contains(name))
-      .collect();
-    assert_eq!(filtered, vec!["node_api.c.o", "async_cleanup_hook.c.o"]);
-  }
-
-  #[test]
-  fn sanitizes_emnapi_js_library_duplicates() {
-    let input = concat!(
-      "//#region src/emscripten/init.ts\n",
-      "const emnapiModule = {};\n",
-      "//#endregion src/emscripten/init.ts\n",
-      "var emnapiTSFN = {};\n",
-      "const envObject = emnapiEnv$1;\n",
-      "emnapiTSFN.init();\n",
-      "emnapiPluginCtx.emnapiTSFN = emnapiTSFN;\n",
-      "addToLibrary({\n",
-      "    $emnapiEnv: \"undefined\",\n",
-      "    $emnapiEnv$1: \"undefined\",\n",
-      "    $emnapiAWST__deps: [\"$emnapiEnv$1\", \"$emnapiCtx\"],\n",
-      "});\n",
-    );
-    let cleaned = sanitize_emnapi_js_library(input).unwrap();
-    assert!(!cleaned.contains("emnapiModule"));
-    assert!(!cleaned.contains("emnapiTSFN.init();"));
-    assert!(!cleaned.contains("emnapiPluginCtx.emnapiTSFN"));
-    assert!(!cleaned.contains("$emnapiEnv: \"undefined\""));
-    assert!(!cleaned.contains("$emnapiEnv$1"));
-    assert!(cleaned.contains("const envObject = emnapiEnv;"));
-    assert!(cleaned.contains("$emnapiAWST__deps: [\"$emnapiCtx\"],"));
-  }
-
-  #[test]
-  fn sanitizer_fails_on_unknown_emnapi_output() {
-    let err = sanitize_emnapi_js_library("var emnapiTSFN = {};\n").unwrap_err();
-    assert!(err.contains("src/emscripten/init.ts"), "{err}");
-
-    let renamed = concat!(
-      "//#region src/emscripten/init.ts\n",
-      "//#endregion src/emscripten/init.ts\n",
-      "const envObject = emnapiEnv$2;\n",
-    );
-    let err = sanitize_emnapi_js_library(renamed).unwrap_err();
-    assert!(err.contains("emnapiEnv$2"), "{err}");
-
-    let plugin = concat!(
-      "//#region src/emscripten/init.ts\n",
-      "//#endregion src/emscripten/init.ts\n",
-      "emnapiPluginCtx.other = 1;\n",
-    );
-    assert!(sanitize_emnapi_js_library(plugin).is_err());
-
-    // Template literals and `$` deps are not renames.
-    assert_eq!(find_renamed_identifier("`${a}` \"$emnapiCtx\" $1"), None);
-  }
-
-  #[test]
-  fn sanitizes_real_emnapi_dist_when_present() {
-    // Runs against the repo's installed emnapi, if any.
-    let dist = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../node_modules/emnapi/dist");
-    for lib_name in ["library_async_work.js", "library_threadsafe_function.js"] {
-      let Ok(source) = fs::read_to_string(dist.join(lib_name)) else {
-        return;
-      };
-      sanitize_emnapi_js_library(&source).unwrap_or_else(|e| panic!("{lib_name}: {e}"));
-    }
-  }
-
-  #[test]
-  fn skips_bsd_long_name_symbol_table() {
-    let mut symdef = b"__.SYMDEF SORTED\0\0\0\0".to_vec();
-    symdef.extend_from_slice(b"TABLE");
-    let archive = build_ar(&[("#1/20", &symdef), ("node_api.c.o/", b"OBJ1")]);
-    let members = parse_ar_archive(&archive).unwrap();
-    let names: Vec<&str> = members.iter().map(|(n, _)| n.as_str()).collect();
-    assert_eq!(names, vec!["node_api.c.o"]);
-  }
 
   #[test]
   fn resolves_out_js_path() {
