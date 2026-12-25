@@ -200,7 +200,13 @@ if (bun) {
   testRunner = (title, spec) => {
     test(title, async () => {
       const { t, finish } = createTestContext(title)
-      await spec(t)
+      const result = spec(t)
+      // AVA also waits for an Observable.
+      await (typeof result?.subscribe === 'function'
+        ? new Promise((resolve, reject) => {
+            result.subscribe({ error: reject, complete: resolve })
+          })
+        : result)
       finish()
     })
   }
