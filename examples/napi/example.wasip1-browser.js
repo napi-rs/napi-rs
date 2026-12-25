@@ -1976,6 +1976,7 @@ export const referenceAsCallback = __napiModule.exports.referenceAsCallback;
 export const referenceWithTupleArg = __napiModule.exports.referenceWithTupleArg;
 export const reflectRefsDeletedAtTeardown = __napiModule.exports.reflectRefsDeletedAtTeardown;
 export const refThenCopy = __napiModule.exports.refThenCopy;
+export const rejectDeferredWithLongMessage = __napiModule.exports.rejectDeferredWithLongMessage;
 export const releaseDisposableAsyncGate = __napiModule.exports.releaseDisposableAsyncGate;
 export const removeWrappedObjectAsU8Rejected = __napiModule.exports.removeWrappedObjectAsU8Rejected;
 export const resolveDeferredWithEmptyHandle = __napiModule.exports.resolveDeferredWithEmptyHandle;

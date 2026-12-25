@@ -1508,6 +1508,7 @@ module.exports.referenceAsCallback = nativeBinding.referenceAsCallback
 module.exports.referenceWithTupleArg = nativeBinding.referenceWithTupleArg
 module.exports.reflectRefsDeletedAtTeardown = nativeBinding.reflectRefsDeletedAtTeardown
 module.exports.refThenCopy = nativeBinding.refThenCopy
+module.exports.rejectDeferredWithLongMessage = nativeBinding.rejectDeferredWithLongMessage
 module.exports.releaseDisposableAsyncGate = nativeBinding.releaseDisposableAsyncGate
 module.exports.removeWrappedObjectAsU8Rejected = nativeBinding.removeWrappedObjectAsU8Rejected
 module.exports.resolveDeferredWithEmptyHandle = nativeBinding.resolveDeferredWithEmptyHandle

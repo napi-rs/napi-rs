@@ -20,8 +20,8 @@ use napi::{bindgen_prelude::*, AsyncWorkPromise};
 //   promise's settle state too;
 // * an exception thrown while a `#[napi] async fn` result is converted used to stay pending, so
 //   its promise never settled;
-// * a `JsDeferred` whose value converts to an empty handle must reject, and must not crash a
-//   worker.
+// * a `JsDeferred` whose value converts to an empty handle, or whose rejection napi cannot build,
+//   must reject, in a release build too, and must not crash a worker.
 
 static RESOLVE_CALLS: AtomicU32 = AtomicU32::new(0);
 static FINALLY_CALLS: AtomicU32 = AtomicU32::new(0);
@@ -147,6 +147,28 @@ impl ToNapiValue for EmptyHandle {
 pub fn resolve_deferred_with_empty_handle(env: &Env) -> Result<Object<'_>> {
   let (deferred, promise) = env.create_deferred::<EmptyHandle, fn(Env) -> Result<EmptyHandle>>()?;
   deferred.resolve(|_| Ok(EmptyHandle));
+  Ok(promise)
+}
+
+/// Rejects a deferred with a message of `length` NUL characters. napi cannot build the rejection
+/// when that is longer than a JavaScript string can be. The settle-time callback leaves an
+/// exception pending when `callback_throws` is set.
+#[napi(ts_return_type = "Promise<void>")]
+pub fn reject_deferred_with_long_message(
+  env: &Env,
+  length: u32,
+  callback_throws: bool,
+) -> Result<Object<'_>> {
+  let (mut deferred, promise) = env.create_deferred::<(), fn(Env) -> Result<()>>()?;
+  if callback_throws {
+    deferred.set_finalize_callback(Some(Box::new(|env| {
+      let _ = Env::from_raw(env).throw_error("thrown by the settle-time callback", None);
+    })));
+  }
+  let mut error = Error::from_status(Status::GenericFailure);
+  // Zeroed memory that is only read takes no RAM. `Error::new` would copy it.
+  error.reason = String::from_utf8(vec![0; length as usize]).expect("NUL is valid UTF-8");
+  deferred.reject(error);
   Ok(promise)
 }
 

@@ -13,6 +13,10 @@ pub fn register_js(exports: &mut JsObject, env: &Env) -> Result<()> {
   exports.create_named_method("testTokioReadfile", test_tokio_readfile)?;
   exports.create_named_method("testTsfnWithRef", test_tsfn_with_ref)?;
   exports.create_named_method("testDeferred", deferred::test_deferred)?;
+  exports.create_named_method(
+    "testDeferredLongMessage",
+    deferred::test_deferred_long_message,
+  )?;
 
   let obj = env.define_class::<Unknown>(
     "A",

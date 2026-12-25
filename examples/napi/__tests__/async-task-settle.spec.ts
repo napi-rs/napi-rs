@@ -1,4 +1,5 @@
 import { createHook } from 'node:async_hooks'
+import { constants } from 'node:buffer'
 import { EventEmitter, getEventListeners } from 'node:events'
 
 import test from 'ava'
@@ -20,6 +21,7 @@ import {
   asyncTaskSettleCounters,
   asyncTaskThrowInResolve,
   panicInAsync,
+  rejectDeferredWithLongMessage,
   resolveDeferredWithEmptyHandle,
   spawnAsyncTask,
   throwAsyncError,
@@ -124,9 +126,34 @@ test.serial(
   },
 )
 
+// napi cannot build this rejection. The long timeout is for a debug build, where one scan of the
+// message takes seconds. Not on WASI: emnapi throws through the wasm frames for such a string.
+const TOO_LONG = constants.MAX_STRING_LENGTH + 1
+for (const [what, callbackThrows, message] of [
+  ['a fallback error', false, 'Rejection failed'],
+  [
+    'what the settle-time callback threw',
+    true,
+    'thrown by the settle-time callback',
+  ],
+] as const) {
+  test.serial.skipIf(Boolean(process.env.WASI_TEST))(
+    `a rejection that cannot be built rejects with ${what}`,
+    async (t) => {
+      await t.throwsAsync(
+        settledWithin(
+          rejectDeferredWithLongMessage(TOO_LONG, callbackThrows),
+          60_000,
+        ),
+        { message },
+      )
+    },
+  )
+}
+
 // The same in a worker, which settles through the thenable.
 test.skipIf(Boolean(process.env.WASI_TEST))(
-  'a worker rejects a promise whose value cannot be converted',
+  'a worker rejects a promise whose value or rejection cannot be built',
   async (t) => {
     const result = await runInWorker(`
       ${LOAD_IN_WORKER}
@@ -134,7 +161,7 @@ test.skipIf(Boolean(process.env.WASI_TEST))(
       const settled = (promise) => {
         let timer
         const pending = new Promise((resolve) => {
-          timer = setTimeout(resolve, 5000, 'pending')
+          timer = setTimeout(resolve, 60_000, 'pending')
         })
         return Promise.race([
           promise.then(() => 'fulfilled', (e) => (e instanceof Error ? e.message : e)),
@@ -145,12 +172,16 @@ test.skipIf(Boolean(process.env.WASI_TEST))(
         settled(native.asyncFnThrowInConversion(true)),
         settled(native.asyncFnThrowInConversion(false)),
         settled(native.resolveDeferredWithEmptyHandle()),
+        settled(native.rejectDeferredWithLongMessage(${TOO_LONG}, false)),
+        settled(native.rejectDeferredWithLongMessage(${TOO_LONG}, true)),
       ]).then((out) => parentPort.postMessage(out))
     `)
     t.deepEqual(result, [
       'thrown in conversion',
       'thrown in conversion',
       'Resolve deferred value failed',
+      'Rejection failed',
+      'thrown by the settle-time callback',
     ])
   },
 )

@@ -17,7 +17,7 @@ use super::FinalizeCallback;
 use super::{
   abandon::abandon_on_js_thread, ABANDONED_QUEUED, ABANDON_REJECTED, TASK_CANCELLED_ERROR,
 };
-use crate::raw::take_pending_exception;
+use crate::raw::{exception_pending, take_pending_exception};
 use crate::{bindgen_runtime::ToNapiValue, check_status, sys, Env, Error, Result, Status};
 
 /// The rejection message of a promise whose user `JsDeferred` (`Env::create_deferred`) was
@@ -162,16 +162,13 @@ pub(super) extern "C" fn napi_resolve_deferred<
   settle_deferred::<Data, Resolver>(env, *deferred_data);
 }
 
-/// Whether `err` is an env's refusal to run JavaScript, not an exception: the status of a
-/// refused call (`napi_pending_exception`, or `napi_cannot_run_js` for a Node-API 10 module,
-/// which has no [`Status`](crate::Status) of its own) with no exception pending.
-fn refused_by_env(env: sys::napi_env, err: &Error) -> bool {
-  let mut pending = false;
+/// Whether `status`, returned by a settling call, is the refusal of an env that cannot run
+/// JavaScript any more (worker terminate, env teardown), not an exception.
+fn refused_by_env(env: sys::napi_env, status: sys::napi_status) -> bool {
   matches!(
-    err.status,
-    crate::Status::PendingException | crate::Status::Unknown
-  ) && unsafe { sys::napi_is_exception_pending(env, &mut pending) } == sys::Status::napi_ok
-    && !pending
+    status,
+    sys::Status::napi_pending_exception | sys::Status::napi_cannot_run_js
+  ) && !exception_pending(env)
 }
 
 /// `value`, or an error when the handle is empty. A promise cannot be settled with an empty handle:
@@ -182,6 +179,25 @@ fn non_empty(value: sys::napi_value, reason: &str) -> Result<sys::napi_value> {
   } else {
     Ok(value)
   }
+}
+
+/// `new Error('Rejection failed')`, for a promise whose own rejection could not be built. `None`
+/// when the env cannot make even that.
+fn fallback_rejection(env: sys::napi_env) -> Option<sys::napi_value> {
+  let message = "Rejection failed";
+  let mut raw_message = ptr::null_mut();
+  let mut error = ptr::null_mut();
+  // An empty `raw_message` makes the second call fail, and `error` stays empty.
+  unsafe {
+    sys::napi_create_string_utf8(
+      env,
+      message.as_ptr().cast(),
+      message.len() as isize,
+      &mut raw_message,
+    );
+    sys::napi_create_error(env, ptr::null_mut(), raw_message, &mut error);
+  }
+  (!error.is_null()).then_some(error)
 }
 
 /// Settles the promise this deferred owns, releasing the threadsafe function's thread count on
@@ -278,6 +294,14 @@ pub(super) fn settle_deferred<Data: ToNapiValue, Resolver: FnOnce(Env) -> Result
       }
     }
     Err(e) => {
+      let reject = |error| {
+        let status = target.settle(env, false, error);
+        #[cfg(not(target_family = "wasm"))]
+        if abandon_rejects {
+          ABANDON_REJECTED.fetch_add(1, Ordering::Relaxed);
+        }
+        status
+      };
       #[cfg(feature = "deferred_trace")]
       let error = match (thrown, trace) {
         // As is: building an `Error` around it can throw again on wasm (see below).
@@ -302,20 +326,17 @@ pub(super) fn settle_deferred<Data: ToNapiValue, Resolver: FnOnce(Env) -> Result
         Some(thrown) => Ok(thrown),
         None => unsafe { ToNapiValue::to_napi_value(env, e) },
       };
-      // Building the rejection on the trace error can throw. On wasm, emnapi defines a property
-      // through a JavaScript descriptor object, which a polluted `Object.prototype` (`get`, `set`)
-      // makes invalid. The promise must not stay pending for ever, with the exception reported as
-      // uncaught (or, for an abandon that rejects, cleared below and never reported): reject with
-      // what was thrown.
-      let error = error.or_else(|err| take_pending_exception(env).ok_or(err));
+      // Building the rejection can fail: a message longer than a JavaScript string can be, or an
+      // exception (on wasm, emnapi defines a property through a JavaScript descriptor object,
+      // which a polluted `Object.prototype` (`get`, `set`) makes invalid). The promise must not
+      // stay pending for ever: reject with what was thrown, or else with the fallback.
+      let error = error
+        .and_then(|error| non_empty(error, "Build the rejection failed"))
+        .or_else(|err| take_pending_exception(env).ok_or(err));
 
       match error {
         Ok(error) => {
-          target.settle(env, false, error);
-          #[cfg(not(target_family = "wasm"))]
-          if abandon_rejects {
-            ABANDON_REJECTED.fetch_add(1, Ordering::Relaxed);
-          }
+          reject(error);
           if let Some(finalize_callback) = finalize_callback {
             finalize_callback(env);
           }
@@ -324,26 +345,15 @@ pub(super) fn settle_deferred<Data: ToNapiValue, Resolver: FnOnce(Env) -> Result
           if let Some(finalize_callback) = finalize_callback {
             finalize_callback(env);
           }
-          if cfg!(debug_assertions) {
-            // An env that cannot run JavaScript any more (worker terminate, env teardown) refuses
-            // to build the rejection, and would refuse to deliver it. That is expected, and it
+          // What the callback threw would stop the settling call: reject with it instead.
+          let error = take_pending_exception(env).or_else(|| fallback_rejection(env));
+          if let Some(error) = error {
+            let status = reject(error);
+            // An env that cannot run JavaScript refuses the call. That is expected, and it
             // happens once per promise in flight: say nothing.
-            if !refused_by_env(env, &err) {
+            if cfg!(debug_assertions) && !refused_by_env(env, status) {
               eprintln!("Failed to reject deferred: {err:?}");
             }
-            let message = "Rejection failed";
-            let mut err = ptr::null_mut();
-            let mut err_msg = ptr::null_mut();
-            unsafe {
-              sys::napi_create_string_utf8(
-                env,
-                message.as_ptr().cast(),
-                message.len() as isize,
-                &mut err_msg,
-              );
-              sys::napi_create_error(env, ptr::null_mut(), err_msg, &mut err);
-            }
-            target.settle(env, false, err);
           }
         }
       }
