@@ -1,4 +1,4 @@
-import { execSync } from 'node:child_process'
+import { execFileSync } from 'node:child_process'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -34,16 +34,20 @@ test('should get js function called from a thread', async (t) => {
 
 test('should be able to throw error in tsfn', (t) => {
   t.throws(() => {
-    execSync(
-      `node --import @oxc-node/core/register ${join(__dirname, 'tsfn-throw.js')}`,
-    )
+    execFileSync(process.execPath, [
+      '--import',
+      '@oxc-node/core/register',
+      join(__dirname, 'tsfn-throw.js'),
+    ])
   })
 })
 
 test('tsfn dua instance', (t) => {
   t.notThrows(() => {
-    execSync(
-      `node --import @oxc-node/core/register ${join(__dirname, 'tsfn-dua-instance.js')}`,
-    )
+    execFileSync(process.execPath, [
+      '--import',
+      '@oxc-node/core/register',
+      join(__dirname, 'tsfn-dua-instance.js'),
+    ])
   })
 })
