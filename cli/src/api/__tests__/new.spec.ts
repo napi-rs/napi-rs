@@ -24,6 +24,22 @@ test.afterEach.always(async (t) => {
   await rm(t.context.tmpDir, { recursive: true, force: true })
 })
 
+/** Creates a project and returns its parsed CI workflow. */
+async function generateCi(
+  tmpDir: string,
+  name: string,
+  options: Parameters<typeof newProject>[0],
+) {
+  const projectPath = join(tmpDir, name)
+  await newProject({ ...options, path: projectPath })
+  return yamlLoad(
+    await readFile(
+      join(projectPath, '.github', 'workflows', 'CI.yml'),
+      'utf-8',
+    ),
+  ) as any
+}
+
 test('create a new project with default options', async (t) => {
   const projectPath = join(t.context.tmpDir, 'default-project')
 
@@ -280,6 +296,22 @@ test('should remove test-linux-binding job if no Linux targets are enabled', asy
   const yamlObject = yamlLoad(ciYaml) as any
   t.falsy(yamlObject.jobs['test-linux-binding'])
   t.falsy(yamlObject.jobs.publish.needs.includes('test-linux-binding'))
+})
+
+test('the pnpm template keeps its FreeBSD test only with the FreeBSD target', async (t) => {
+  const withoutFreeBsd = await generateCi(t.context.tmpDir, 'no-freebsd', {
+    packageManager: 'pnpm',
+    enableDefaultTargets: true,
+  })
+  t.falsy(withoutFreeBsd.jobs['test-freebsd'])
+  t.false(withoutFreeBsd.jobs.publish.needs.includes('test-freebsd'))
+
+  const withFreeBsd = await generateCi(t.context.tmpDir, 'freebsd', {
+    packageManager: 'pnpm',
+    targets: ['x86_64-unknown-freebsd'],
+  })
+  t.truthy(withFreeBsd.jobs['test-freebsd'])
+  t.true(withFreeBsd.jobs.publish.needs.includes('test-freebsd'))
 })
 
 test('should fail when no path is provided', async (t) => {
