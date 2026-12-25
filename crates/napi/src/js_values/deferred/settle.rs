@@ -333,10 +333,16 @@ pub(super) fn settle_deferred<Data: ToNapiValue, Resolver: FnOnce(Env) -> Result
           if !refused_by_env(env, &err) {
             eprintln!("Failed to reject deferred: {err:?}");
           }
+          let message = "Rejection failed";
           let mut err = ptr::null_mut();
           let mut err_msg = ptr::null_mut();
           unsafe {
-            sys::napi_create_string_utf8(env, c"Rejection failed".as_ptr().cast(), 0, &mut err_msg);
+            sys::napi_create_string_utf8(
+              env,
+              message.as_ptr().cast(),
+              message.len() as isize,
+              &mut err_msg,
+            );
             sys::napi_create_error(env, ptr::null_mut(), err_msg, &mut err);
           }
           target.settle(env, false, err);
