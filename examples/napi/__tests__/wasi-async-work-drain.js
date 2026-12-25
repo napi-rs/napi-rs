@@ -55,7 +55,7 @@ if (mode.startsWith('deferred-')) {
       new URL(`../.deferred-rollback-${process.pid}.js`, import.meta.url),
     )
     const source = await readFile(fileURLToPath(loaderUrl), 'utf8')
-    // The tracked loader is formatted with semicolons. A fresh build writes none.
+    // `build.mjs` formats the loader with semicolons. The CLI writes none.
     const stamp =
       /__napiStampBindingTarget\(__napiModule\.exports, __napiBindingTarget\);?\n/g
     if (source.match(stamp)?.length !== 1) {

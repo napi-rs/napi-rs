@@ -37,10 +37,9 @@
 //! path because its main thread does not run the default loop there.
 //!
 //! In deferred mode a settling call that fails after Node freed the deferred gives
-//! `Err(generic_failure)` or `Ok(false)` from [`conclude`] and the promise stays pending;
-//! `napi_invalid_arg` from a null `napi_value` leaves the deferred unsettled; on WASI, a replaced
-//! `globalThis.Promise` whose resolving functions throw leaves one emnapi deferred reference and
-//! its promise pending.
+//! `Err(generic_failure)` or `Ok(false)` from [`conclude`] and the promise stays pending; on WASI,
+//! a replaced `globalThis.Promise` whose resolving functions throw leaves one emnapi deferred
+//! reference and its promise pending.
 //!
 //! In thenable mode no deferred exists. [`create`] calls the env's *promise wrapper*, a function
 //! compiled once per env, `(then, handle) => settle({ then, handle })` where `settle` is
