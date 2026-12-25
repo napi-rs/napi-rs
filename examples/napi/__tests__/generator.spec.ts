@@ -548,6 +548,11 @@ test.skipIf(noTokioAsync)(
   },
 )
 
+test('the iterator methods have the name of their symbol', (t) => {
+  t.is(new Fib()[Symbol.iterator].name, 'Iterator')
+  t.is(new DelayedCounter(1, 0)[Symbol.asyncIterator].name, 'AsyncIterator')
+})
+
 test('an async generator that fails to start does not keep its instance alive', async (t) => {
   const gc = await getGc()
   if (!gc) {

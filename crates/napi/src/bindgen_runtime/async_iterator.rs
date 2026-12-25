@@ -96,20 +96,15 @@ fn try_create_async_iterator<T: AsyncGenerator>(
     },
     "Get Symbol.asyncIterator failed",
   )?;
-  let mut generator_function = ptr::null_mut();
-  check_status!(
-    unsafe {
-      sys::napi_create_function(
-        env,
-        c"AsyncIterator".as_ptr().cast(),
-        8,
-        Some(symbol_async_generator::<T>),
-        generator_ptr.cast(),
-        &mut generator_function,
-      )
-    },
-    "Create asyncIterator function failed",
-  )?;
+  let generator_function = unsafe {
+    create_generator_method(
+      env,
+      c"AsyncIterator",
+      Some(symbol_async_generator::<T>),
+      generator_ptr.cast(),
+      "Create asyncIterator function failed",
+    )?
+  };
   check_status!(
     unsafe { sys::napi_set_property(env, instance, iterator_symbol, generator_function) },
     "Failed to set Symbol.asyncIterator on class instance",
@@ -153,7 +148,7 @@ fn create_generator_object<T: AsyncGenerator>(
       c"return",
       Some(generator_return::<T>),
       generator_ptr,
-      "Create next function failed",
+      "Create return function failed",
     )?
   };
   let throw_function = unsafe {
@@ -162,7 +157,7 @@ fn create_generator_object<T: AsyncGenerator>(
       c"throw",
       Some(generator_throw::<T>),
       generator_ptr,
-      "Create next function failed",
+      "Create throw function failed",
     )?
   };
 
