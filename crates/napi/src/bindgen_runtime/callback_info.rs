@@ -3,12 +3,76 @@ use std::ffi::c_void;
 use std::ptr;
 use std::sync::Arc;
 
+#[cfg(not(feature = "noop"))]
+use crate::raw::named_property;
 use crate::{bindgen_prelude::*, check_status, iterator::ScopedGenerator};
 
 thread_local! {
   #[doc(hidden)]
   /// Determined is `constructor` called from Class `factory`
   pub static ___CALL_FROM_FACTORY: Cell<bool> = const { Cell::new(false) };
+  /// The class whose factory is creating an instance.
+  static CLASS_OF_FACTORY: Cell<sys::napi_value> = const { Cell::new(ptr::null_mut()) };
+}
+
+/// `object instanceof class` without `class[Symbol.hasInstance]`, which can depend on properties that
+/// an object does not have before its constructor ran. `false` when the runtime cannot tell.
+#[cfg(not(feature = "noop"))]
+fn is_instance_of(env: sys::napi_env, mut object: sys::napi_value, class: sys::napi_value) -> bool {
+  let Some(class_prototype) = named_property(env, class, c"prototype") else {
+    return false;
+  };
+  loop {
+    let mut prototype = ptr::null_mut();
+    let mut value_type = sys::ValueType::napi_null;
+    let mut is_same = false;
+    unsafe {
+      sys::napi_get_prototype(env, object, &mut prototype);
+      sys::napi_typeof(env, prototype, &mut value_type);
+      sys::napi_strict_equals(env, prototype, class_prototype, &mut is_same);
+    }
+    // Still null after a call that failed.
+    if is_same || value_type == sys::ValueType::napi_null {
+      return is_same;
+    }
+    object = prototype;
+  }
+}
+
+/// The native constructor of a class whose constructor is on the struct. `data` is the generated
+/// one, which always wraps a value.
+///
+/// A factory creates the object first and wraps its value then, so this skips the generated one for
+/// that object, but not for others: the class can be a JavaScript subclass, whose constructor can
+/// create some.
+#[cfg(not(feature = "noop"))]
+pub(crate) unsafe extern "C" fn struct_constructor(
+  env: sys::napi_env,
+  info: sys::napi_callback_info,
+) -> sys::napi_value {
+  let mut this = ptr::null_mut();
+  let mut constructor = ptr::null_mut();
+  let status = unsafe {
+    sys::napi_get_cb_info(
+      env,
+      info,
+      ptr::null_mut(),
+      ptr::null_mut(),
+      &mut this,
+      &mut constructor,
+    )
+  };
+  if status != sys::Status::napi_ok {
+    return ptr::null_mut();
+  }
+  let class = CLASS_OF_FACTORY.get();
+  if !class.is_null() && is_instance_of(env, this, class) {
+    // The subclass can create more objects of itself after `super()`.
+    CLASS_OF_FACTORY.set(ptr::null_mut());
+    return ptr::null_mut();
+  }
+  let constructor: crate::Callback = unsafe { std::mem::transmute(constructor) };
+  unsafe { constructor(env, info) }
 }
 
 #[doc(hidden)]
@@ -224,10 +288,12 @@ impl<const N: usize> CallbackInfo<N> {
     }
     // Intern after releasing the factory reference so saturation cannot leak it.
     let class_id = class_id_of::<T>()?;
+    let outer_class = CLASS_OF_FACTORY.replace(this);
     ___CALL_FROM_FACTORY.with(|s| s.set(true));
     let status =
       unsafe { sys::napi_new_instance(self.env, this, 0, ptr::null_mut(), &mut instance) };
     ___CALL_FROM_FACTORY.with(|s| s.set(false));
+    CLASS_OF_FACTORY.set(outer_class);
     // Error thrown in `constructor`
     if status == sys::Status::napi_pending_exception {
       let mut exception = ptr::null_mut();

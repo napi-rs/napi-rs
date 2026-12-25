@@ -209,6 +209,12 @@ export declare class ClassInArray {
 
 export declare class ClassReturnInPromise {}
 
+/** The getter and the constructor have the same property name, and the constructor wins. */
+export declare class ClassWithConstructorGetter {
+  value: number
+  constructor(value: number)
+}
+
 export declare class ClassWithFactory {
   name: string
   static withName(name: string): ClassWithFactory
@@ -765,6 +771,17 @@ export declare class PackageJsonReader {
 export declare class Reader {
   constructor()
   read(): Buffer
+}
+
+/** The constructor is on the struct, and the factories are in the `impl`. */
+export declare class Rectangle {
+  width: number
+  height: number
+  constructor(width: number, height: number)
+  static square(size: number): Rectangle
+  static squareLater(size: number): Promise<Rectangle>
+  area(): number
+  static unitLater(): Promise<Rectangle>
 }
 
 /**

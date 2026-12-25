@@ -681,12 +681,18 @@ unsafe fn register_classes(
           let props = &class_registration.props;
           let (ctor, props): (Vec<_>, Vec<_>) = props.iter().partition(|prop| prop.is_ctor);
 
-          let ctor = ctor
-            .first()
-            .map(|c| c.raw(env))
-            .transpose()?
-            .and_then(|c| c.method)
-            .unwrap_or(noop);
+          let ctor = ctor.first().map(|c| c.raw(env)).transpose()?;
+          // Only data that is the constructor itself marks the constructor of a struct. A getter that
+          // is called `constructor` shares the property with the constructor of an `impl`.
+          let ctor_data = ctor
+            .as_ref()
+            .filter(|c| c.method.is_some_and(|method| method as *mut _ == c.data))
+            .map_or(ptr::null_mut(), |c| c.data);
+          let ctor = if ctor_data.is_null() {
+            ctor.and_then(|c| c.method).unwrap_or(noop)
+          } else {
+            crate::bindgen_runtime::struct_constructor
+          };
           let raw_props = props
             .iter()
             .map(|prop| prop.raw(env))
@@ -701,7 +707,7 @@ unsafe fn register_classes(
               js_class_name.as_ptr(),
               js_name.len() as isize - 1,
               Some(ctor),
-              ptr::null_mut(),
+              ctor_data,
               raw_props.len(),
               raw_props.as_ptr(),
               &mut class_ptr,

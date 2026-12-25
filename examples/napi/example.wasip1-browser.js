@@ -1404,6 +1404,7 @@ export const CatchOnConstructor = __napiModule.exports.CatchOnConstructor;
 export const CatchOnConstructor2 = __napiModule.exports.CatchOnConstructor2;
 export const ClassInArray = __napiModule.exports.ClassInArray;
 export const ClassReturnInPromise = __napiModule.exports.ClassReturnInPromise;
+export const ClassWithConstructorGetter = __napiModule.exports.ClassWithConstructorGetter;
 export const ClassWithFactory = __napiModule.exports.ClassWithFactory;
 export const ClassWithFactoryPair = __napiModule.exports.ClassWithFactoryPair;
 export const ClassWithLifetime = __napiModule.exports.ClassWithLifetime;
@@ -1472,6 +1473,7 @@ export const OptionalConditionalBeforeRequiredClass =
   __napiModule.exports.OptionalConditionalBeforeRequiredClass;
 export const PackageJsonReader = __napiModule.exports.PackageJsonReader;
 export const Reader = __napiModule.exports.Reader;
+export const Rectangle = __napiModule.exports.Rectangle;
 export const ReentrantBorrowOrderTest = __napiModule.exports.ReentrantBorrowOrderTest;
 export const RenamedDisposable = __napiModule.exports.RenamedDisposable;
 export const DisposableCustomJsName = __napiModule.exports.DisposableCustomJsName;

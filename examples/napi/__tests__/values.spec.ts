@@ -95,6 +95,8 @@ import {
   NinjaTurtle,
   ClassWithFactory,
   ClassWithFactoryPair,
+  Rectangle,
+  ClassWithConstructorGetter,
   CustomNumEnum,
   Context,
   GetterSetterWithClosures,
@@ -1323,6 +1325,53 @@ test('define class', (t) => {
 test.skipIf(noTokioAsync)('async self in class', async (t) => {
   const b = new Bird('foo')
   t.is(await b.getNameAsync(), 'foo')
+})
+
+test('class with a constructor on the struct and factories', async (t) => {
+  t.is(new Rectangle(2, 3).area(), 6)
+  t.throws(() => new Rectangle(undefined as never, 1))
+
+  const square = Rectangle.square(4)
+  t.true(square instanceof Rectangle)
+  t.is(square.area(), 16)
+
+  if (!noTokioAsync) {
+    t.is((await Rectangle.squareLater(5)).area(), 25)
+    t.is((await Rectangle.unitLater()).area(), 1)
+    await t.throwsAsync(() => Rectangle.squareLater(0), {
+      message: 'size is zero',
+    })
+  }
+})
+
+test('class with a getter named constructor', (t) => {
+  t.is(new ClassWithConstructorGetter(3).value, 3)
+})
+
+test('a factory of a subclass of a class with a constructor on the struct', (t) => {
+  // The constructor of the struct is skipped for the object of the factory, and for no other.
+  const create = () => [new Rectangle(1, 2), Rectangle.square(3)]
+  for (const beforeSuper of [true, false]) {
+    class Framed extends Rectangle {
+      inner: Rectangle[]
+      constructor(width: number, height: number, isInner = false) {
+        const early = beforeSuper && create()
+        super(width, height)
+        this.inner = early || create()
+        if (!isInner) {
+          this.inner.push(new Framed(2, 5, true))
+        }
+      }
+    }
+    for (const framed of [Framed.square(5) as Framed, new Framed(5, 5)]) {
+      t.true(framed instanceof Framed)
+      t.is(framed.area(), 25)
+      t.deepEqual(
+        framed.inner.map((rectangle) => rectangle.area()),
+        [2, 9, 10],
+      )
+    }
+  }
 })
 
 test('class factory', (t) => {

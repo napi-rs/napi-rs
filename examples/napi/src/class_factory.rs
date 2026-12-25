@@ -116,3 +116,79 @@ impl ClassWithFactoryPair {
     }
   }
 }
+
+/// The getter and the constructor have the same property name, and the constructor wins.
+#[napi]
+pub struct ClassWithConstructorGetter {
+  pub value: u32,
+}
+
+#[napi]
+impl ClassWithConstructorGetter {
+  #[napi(constructor)]
+  pub fn new(value: u32) -> Self {
+    Self { value }
+  }
+
+  // TypeScript allows no accessor with this name.
+  #[napi(getter, js_name = "constructor", skip_typescript)]
+  pub fn constructor_getter(&self) -> u32 {
+    self.value
+  }
+}
+
+/// The constructor is on the struct, and the factories are in the `impl`.
+#[napi(constructor)]
+pub struct Rectangle {
+  pub width: u32,
+  pub height: u32,
+}
+
+#[napi]
+impl Rectangle {
+  #[napi(factory)]
+  pub fn square(size: u32) -> Self {
+    Self {
+      width: size,
+      height: size,
+    }
+  }
+
+  #[napi(factory)]
+  pub async fn square_later(size: u32) -> Result<Self> {
+    if size == 0 {
+      return Err(Error::from_reason("size is zero"));
+    }
+    Ok(Self::square(size))
+  }
+
+  #[napi]
+  pub fn area(&self) -> u32 {
+    self.width * self.height
+  }
+}
+
+/// Shadows names that generated code could use by accident.
+mod shadowed_names {
+  #![allow(dead_code, non_snake_case, non_upper_case_globals, unused_macros)]
+
+  use super::Rectangle;
+
+  const c: f64 = 299_792_458.0;
+
+  fn Ok() {}
+
+  fn Err() {}
+
+  macro_rules! format {
+    () => {};
+  }
+
+  #[napi]
+  impl Rectangle {
+    #[napi(factory)]
+    pub async fn unit_later() -> napi::Result<Self> {
+      Result::Ok(Self::square(1))
+    }
+  }
+}

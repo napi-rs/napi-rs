@@ -258,7 +258,15 @@ impl NapiStruct {
     let mut props = vec![];
 
     if class.ctor {
-      props.push(quote! { napi::bindgen_prelude::Property::new().with_utf8_name("constructor").unwrap().with_ctor(constructor) });
+      // The data tells `napi` that this constructor does not check `___CALL_FROM_FACTORY`, unlike
+      // that of an `impl`.
+      props.push(quote! {
+        napi::bindgen_prelude::Property::new()
+          .with_utf8_name("constructor")
+          .unwrap()
+          .with_ctor(constructor)
+          .with_data(constructor as *mut _)
+      });
     }
 
     for field in class.fields.iter() {
