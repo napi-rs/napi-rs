@@ -598,6 +598,19 @@ async function filterTargetsInGithubActions(
     }
   }
 
+  // GitHub rejects a workflow with an empty matrix, so a test job that has no
+  // enabled target left is removed.
+  const untestedJobs = [
+    ['test-macOS-windows-binding', 'settings'],
+    ['test-linux-binding', 'target'],
+  ]
+    .filter(
+      ([jobName, key]) =>
+        yaml?.jobs?.[jobName]?.strategy?.matrix?.[key]?.length === 0,
+    )
+    .map(([jobName]) => jobName)
+  jobsToRemove.push(...untestedJobs)
+
   if (wasiTargets.length === 0) {
     jobsToRemove.push('test-wasi')
   } else if (yaml.jobs?.['test-wasi']) {
@@ -665,6 +678,10 @@ async function filterTargetsInGithubActions(
     yaml.jobs.publish.needs = yaml.jobs.publish.needs.filter(
       (need: string) => !jobsToRemove.includes(need),
     )
+    if (untestedJobs.length > 0) {
+      // Publishing waited for the build through the removed test jobs.
+      yaml.jobs.publish.needs.push('build')
+    }
   }
 
   // Write back the filtered YAML

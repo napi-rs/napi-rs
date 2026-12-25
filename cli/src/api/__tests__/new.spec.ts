@@ -314,6 +314,19 @@ test('the pnpm template keeps its FreeBSD test only with the FreeBSD target', as
   t.true(withFreeBsd.jobs.publish.needs.includes('test-freebsd'))
 })
 
+test('targets that the template does not test leave no empty test matrix', async (t) => {
+  const { jobs } = await generateCi(t.context.tmpDir, 'untested-targets', {
+    targets: ['aarch64-linux-android', 'i686-pc-windows-msvc'],
+  })
+  for (const [name, job] of Object.entries<any>(jobs)) {
+    for (const [key, values] of Object.entries(job.strategy?.matrix ?? {})) {
+      t.notDeepEqual(values, [], `${name}: matrix.${key}`)
+    }
+  }
+  // No test job is left to wait for, so publishing needs the build itself.
+  t.deepEqual(jobs.publish.needs, ['lint', 'build'])
+})
+
 test('should fail when no path is provided', async (t) => {
   await t.throwsAsync(
     async () => {
