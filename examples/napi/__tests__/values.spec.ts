@@ -4166,6 +4166,16 @@ test('Class with getter setter closures', (t) => {
   t.is(instance[instance.ageSymbol], 0.3)
 })
 
+test('Setter closure called with a different number of arguments', (t) => {
+  const instance = new GetterSetterWithClosures() as { name?: string }
+  const { set } = Object.getOwnPropertyDescriptor(instance, 'name')!
+  Reflect.apply(set!, instance, ['Allie', 'Bob', 'Carol'])
+  t.is(instance.name, `I'm Allie`)
+  t.throws(() => Reflect.apply(set!, instance, []), {
+    message: 'Missing argument in property setter',
+  })
+})
+
 test('Date to chrono::NativeDateTime test', (t) => {
   const fixture = new Date()
   t.is(chronoNativeDateTime(fixture), fixture.valueOf())

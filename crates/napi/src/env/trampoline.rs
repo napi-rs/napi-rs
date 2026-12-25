@@ -119,7 +119,8 @@ pub(crate) unsafe extern "C" fn trampoline_setter<
         &mut data_ptr,
       )
     };
-    unsafe { raw_args.set_len(argc) };
+    // `argc` is the number of arguments passed, which can be more than one.
+    raw_args.truncate(argc);
     debug_assert!(
       Status::from(status) == Status::Ok,
       "napi_get_cb_info failed"
