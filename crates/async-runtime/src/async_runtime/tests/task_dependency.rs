@@ -645,7 +645,7 @@ fn task_dependency_clear_contains_panicking_waiter() {
 
 #[cfg(panic = "unwind")]
 #[test]
-fn task_dependency_clear_if_contains_panicking_waiter() {
+fn task_dependency_retire_contains_panicking_waiter() {
   let dependency = TaskDependency::default();
   let blocking = BlockingDependency {
     job: BlockingJobId(u64::MAX),
