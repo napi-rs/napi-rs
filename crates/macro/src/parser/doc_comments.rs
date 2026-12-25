@@ -1,98 +1,23 @@
-use std::str::Chars;
+use syn::{Expr, ExprLit, Lit, Meta, MetaNameValue};
 
-use syn::ExprLit;
-
-/// Extract the documentation comments from a Vec of attributes
+/// The text of each `///` or `/** */` comment and each `#[doc = "..."]` attribute.
+///
+/// Skips a value that is not a literal, such as `include_str!`, whose text a macro cannot read.
 pub(super) fn extract_doc_comments(attrs: &[syn::Attribute]) -> Vec<String> {
   attrs
     .iter()
-    .filter_map(|a| {
-      // if the path segments include an ident of "doc" we know this
-      // this is a doc comment
-      let name_value = a.meta.require_name_value();
-      if let Ok(name) = name_value {
-        if a.path().is_ident("doc") {
-          Some(
-            // We want to filter out any Puncts so just grab the Literals
-            match &name.value {
-              syn::Expr::Lit(ExprLit {
-                lit: syn::Lit::Str(str),
-                ..
-              }) => {
-                let quoted = str.token().to_string();
-                Some(try_unescape(&quoted).unwrap_or(quoted))
-              }
-              _ => None,
-            },
-          )
-        } else {
-          None
-        }
-      } else {
-        None
-      }
+    .filter_map(|attr| match &attr.meta {
+      Meta::NameValue(MetaNameValue {
+        path,
+        value: Expr::Lit(ExprLit {
+          lit: Lit::Str(text),
+          ..
+        }),
+        ..
+      }) if path.is_ident("doc") => Some(text.value()),
+      _ => None,
     })
-    //Fold up the [[String]] iter we created into Vec<String>
-    .fold(vec![], |mut acc, a| {
-      acc.extend(a);
-      acc
-    })
-}
-
-// Unescaped a quoted string. char::escape_debug() was used to escape the text.
-fn try_unescape(s: &str) -> Option<String> {
-  if s.is_empty() {
-    return Some(String::new());
-  }
-  let mut result = String::with_capacity(s.len());
-  let mut chars = s.chars();
-  for i in 0.. {
-    let c = match chars.next() {
-      Some(c) => c,
-      None => {
-        if result.ends_with('"') {
-          result.pop();
-        }
-        return Some(result);
-      }
-    };
-    if i == 0 && c == '"' {
-      // ignore it
-    } else if c == '\\' {
-      let c = chars.next()?;
-      match c {
-        't' => result.push('\t'),
-        'r' => result.push('\r'),
-        'n' => result.push('\n'),
-        '\\' | '\'' | '"' => result.push(c),
-        'u' => result.push(unescape_unicode(&mut chars)?),
-        _ => return None,
-      }
-    } else {
-      result.push(c);
-    }
-  }
-  None
-}
-
-/// Reads the `{...}` of a `\u{...}` escape: 1 to 6 hex digits, with `_` allowed after the first.
-fn unescape_unicode(chars: &mut Chars) -> Option<char> {
-  if chars.next()? != '{' {
-    return None;
-  }
-  let mut value = chars.next()?.to_digit(16)?;
-  let mut digits = 1;
-  loop {
-    match chars.next()? {
-      '}' => return char::from_u32(value),
-      '_' => {}
-      _ if digits == 6 => return None,
-      c => {
-        value = (value << 4) | c.to_digit(16)?;
-        digits += 1;
-      }
-    }
-  }
+    .collect()
 }
 
 #[cfg(test)]
@@ -123,17 +48,33 @@ mod tests {
   }
 
   #[test]
-  fn doc_attributes_accept_every_form_of_a_unicode_escape() {
-    // A literal in `#[doc = "..."]` reaches the macro as it is written.
+  fn doc_attributes_accept_every_form_of_a_string_literal() {
+    // A literal in `#[doc = "..."]` reaches the macro as it is written. `macro_rules!` passes a
+    // `///` comment that it matched as `$(#[$attr:meta])*` on as a raw string literal.
     for (literal, text) in [
-      (r#""\u{9}""#, "\t"),
-      (r#""\u{200B}""#, "\u{200b}"),
+      (r#""\t\r\n\\ \' \"""#, "\t\r\n\\ ' \""),
+      (r#""\x41\0""#, "A\0"),
       (r#""\u{200_b}""#, "\u{200b}"),
-      (r#""\u{00200b}""#, "\u{200b}"),
-      (r#""\u{10_ff_fd_}""#, "\u{10fffd}"),
+      ("\"one \\\n   line\"", "one line"),
+      (r#"r"raw \d""#, r"raw \d"),
+      (r##"r#"raw "\d""#"##, r#"raw "\d""#),
     ] {
       let attrs = parse_attrs(&format!("#[doc = {literal}]"));
       assert_eq!(extract_doc_comments(&attrs), [text], "{literal}");
     }
+  }
+
+  #[test]
+  fn attributes_without_a_string_literal_are_not_doc_comments() {
+    let attrs = parse_attrs(
+      r#"
+        #[doc = include_str!("README.md")]
+        #[doc(hidden)]
+        #[doc(alias = "other")]
+        #[deprecated = "old"]
+        /// text
+      "#,
+    );
+    assert_eq!(extract_doc_comments(&attrs), [" text"]);
   }
 }
