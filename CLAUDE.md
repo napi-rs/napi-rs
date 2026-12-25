@@ -6,7 +6,7 @@
 
 - `/crates/` - Rust implementation
   - `napi/` - Main runtime library (Node-API bindings)
-  - `napi-sys/` - Low-level FFI bindings
+  - `sys/` - Low-level FFI bindings (the `napi-sys` crate)
   - `macro/` - Procedural macros (`#[napi]` attributes)
   - `backend/` - Code generation and TypeScript definitions
   - `build/` - Build utilities
@@ -26,7 +26,7 @@
 
 ```bash
 # Build all tests
-yarn build:tests
+yarn build:test
 
 # Build specific example (most common for testing changes)
 yarn workspace @examples/napi build
