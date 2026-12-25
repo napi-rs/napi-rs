@@ -20,6 +20,7 @@ import {
   asyncTaskSettleCounters,
   asyncTaskThrowInResolve,
   panicInAsync,
+  resolveDeferredWithEmptyHandle,
   spawnAsyncTask,
   throwAsyncError,
 } from '../index.cjs'
@@ -113,9 +114,19 @@ for (const [kind, error] of [
   )
 }
 
+test.serial(
+  'a JsDeferred whose value has no JavaScript handle rejects',
+  async (t) => {
+    await t.throwsAsync(settledWithin(resolveDeferredWithEmptyHandle()), {
+      message: 'Resolve deferred value failed',
+      code: 'InvalidArg',
+    })
+  },
+)
+
 // The same in a worker, which settles through the thenable.
 test.skipIf(Boolean(process.env.WASI_TEST))(
-  'a worker async fn rejects with what was thrown while its result is converted',
+  'a worker rejects a promise whose value cannot be converted',
   async (t) => {
     const result = await runInWorker(`
       ${LOAD_IN_WORKER}
@@ -133,9 +144,14 @@ test.skipIf(Boolean(process.env.WASI_TEST))(
       Promise.all([
         settled(native.asyncFnThrowInConversion(true)),
         settled(native.asyncFnThrowInConversion(false)),
+        settled(native.resolveDeferredWithEmptyHandle()),
       ]).then((out) => parentPort.postMessage(out))
     `)
-    t.deepEqual(result, ['thrown in conversion', 'thrown in conversion'])
+    t.deepEqual(result, [
+      'thrown in conversion',
+      'thrown in conversion',
+      'Resolve deferred value failed',
+    ])
   },
 )
 

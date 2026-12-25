@@ -1510,6 +1510,7 @@ module.exports.reflectRefsDeletedAtTeardown = nativeBinding.reflectRefsDeletedAt
 module.exports.refThenCopy = nativeBinding.refThenCopy
 module.exports.releaseDisposableAsyncGate = nativeBinding.releaseDisposableAsyncGate
 module.exports.removeWrappedObjectAsU8Rejected = nativeBinding.removeWrappedObjectAsU8Rejected
+module.exports.resolveDeferredWithEmptyHandle = nativeBinding.resolveDeferredWithEmptyHandle
 module.exports.returnCString = nativeBinding.returnCString
 module.exports.returnEither = nativeBinding.returnEither
 module.exports.returnEitherClass = nativeBinding.returnEitherClass

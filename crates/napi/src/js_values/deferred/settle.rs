@@ -17,7 +17,8 @@ use super::FinalizeCallback;
 use super::{
   abandon::abandon_on_js_thread, ABANDONED_QUEUED, ABANDON_REJECTED, TASK_CANCELLED_ERROR,
 };
-use crate::{bindgen_runtime::ToNapiValue, check_status, sys, Env, Error, Result};
+use crate::raw::take_pending_exception;
+use crate::{bindgen_runtime::ToNapiValue, check_status, sys, Env, Error, Result, Status};
 
 /// The rejection message of a promise whose user `JsDeferred` (`Env::create_deferred`) was
 /// dropped unsettled on a thread other than its JavaScript thread.
@@ -110,7 +111,7 @@ impl AbandonReason {
       AbandonReason::TaskDropped => TASK_CANCELLED_ERROR,
       AbandonReason::DeferredDropped => DEFERRED_DROPPED_ERROR,
     };
-    Error::new(crate::Status::GenericFailure, reason)
+    Error::new(Status::GenericFailure, reason)
   }
 }
 
@@ -173,6 +174,16 @@ fn refused_by_env(env: sys::napi_env, err: &Error) -> bool {
     && !pending
 }
 
+/// `value`, or an error when the handle is empty. A promise cannot be settled with an empty handle:
+/// `napi_resolve_deferred` refuses it, and passing it to a function (thenable mode) crashes Node.
+fn non_empty(value: sys::napi_value, reason: &str) -> Result<sys::napi_value> {
+  if value.is_null() {
+    Err(Error::new(Status::InvalidArg, reason))
+  } else {
+    Ok(value)
+  }
+}
+
 /// Settles the promise this deferred owns, releasing the threadsafe function's thread count on
 /// the way.
 ///
@@ -227,12 +238,13 @@ pub(super) fn settle_deferred<Data: ToNapiValue, Resolver: FnOnce(Env) -> Result
   });
   let result = resolver
     .and_then(|resolver| resolver(Env::from_raw(env)))
-    .and_then(|res| unsafe { ToNapiValue::to_napi_value(env, res) });
+    .and_then(|res| unsafe { ToNapiValue::to_napi_value(env, res) })
+    .and_then(|value| non_empty(value, "Resolve deferred value failed"));
   // The resolver or the conversion of its value may have thrown. No settling call succeeds while
   // that exception is pending: take it, and reject with it below, as an `AsyncTask` does.
-  let thrown = crate::raw::take_pending_exception(env);
+  let thrown = take_pending_exception(env);
   let result = if thrown.is_some() {
-    Err(Error::from_status(crate::Status::PendingException))
+    Err(Error::from_status(Status::PendingException))
   } else {
     result
   };
@@ -244,113 +256,98 @@ pub(super) fn settle_deferred<Data: ToNapiValue, Resolver: FnOnce(Env) -> Result
     "Release threadsafe function in JsDeferred failed"
   );
 
-  // Whether the resolving call ran. It may have freed a `napi_deferred` even when it failed, so
-  // only a promise it never touched is rejected with an exception from building the rejection.
-  #[cfg(feature = "deferred_trace")]
-  let mut resolve_attempted = false;
-  if let Err(e) = release_tsfn_result.and(result).and_then(|res| {
-    #[cfg(feature = "deferred_trace")]
-    {
-      resolve_attempted = true;
-    }
-    check_status!(
-      target.settle(env, true, res),
-      "Resolve deferred value failed"
-    )
-    .map(|_| {
+  // Every path below makes one settling call, with no exception pending. Never a second one, not
+  // even after a failure: Node frees the `napi_deferred` inside the call, also when it then
+  // reports a failure. Only a refused call leaves it alone, and that env refuses the next one too.
+  match release_tsfn_result.and(result) {
+    Ok(value) => {
+      // A failure is a refusal, or left an exception pending, which the host reports.
+      target.settle(env, true, value);
       #[cfg(feature = "deferred_trace")]
-      if let Some(trace) = &trace {
-        let _status = unsafe { sys::napi_delete_reference(env, trace.0) };
-        if _status != sys::Status::napi_ok && cfg!(debug_assertions) {
+      if let Some(trace) = trace {
+        let status = unsafe { sys::napi_delete_reference(env, trace.0) };
+        if status != sys::Status::napi_ok && cfg!(debug_assertions) {
           eprintln!(
             "Failed to delete reference in deferred {}",
-            crate::Status::from(_status)
+            Status::from(status)
           );
         }
       }
-    })
-  }) {
-    // An exception pending now is not from building the rejection (the resolve call left it).
-    #[cfg(feature = "deferred_trace")]
-    let pending_before_build = crate::raw::exception_pending(env);
-    #[cfg(feature = "deferred_trace")]
-    let error = match (thrown, trace) {
-      // As is: building an `Error` around it can throw again on wasm (see below).
-      (Some(thrown), trace) => {
-        if let Some(trace) = trace {
-          let _ = unsafe { sys::napi_delete_reference(env, trace.0) };
+      if let Some(finalize_callback) = finalize_callback {
+        finalize_callback(env);
+      }
+    }
+    Err(e) => {
+      #[cfg(feature = "deferred_trace")]
+      let error = match (thrown, trace) {
+        // As is: building an `Error` around it can throw again on wasm (see below).
+        (Some(thrown), trace) => {
+          if let Some(trace) = trace {
+            let _ = unsafe { sys::napi_delete_reference(env, trace.0) };
+          }
+          Ok(thrown)
         }
-        Ok(thrown)
-      }
-      (None, Some(trace)) => trace.into_rejected(env, e),
-      // No trace: the slot is gone, so the settle below finds nothing to settle.
-      (None, None) => unsafe { ToNapiValue::to_napi_value(env, e) },
-    };
-    // `ToNapiValue for Error` hands back the retained value verbatim and only
-    // synthesizes a fresh `Error` when there is nothing to hand back.
-    // `JsError::into_value` cannot be used here: it gates the reuse on
-    // `napi_is_error`, so a promise rejected with a string, a number or a plain
-    // object would settle with a newly created `Error` instead of the value
-    // JavaScript actually rejected with.
-    #[cfg(not(feature = "deferred_trace"))]
-    let error = match thrown {
-      Some(thrown) => Ok(thrown),
-      None => unsafe { ToNapiValue::to_napi_value(env, e) },
-    };
-    // Building the rejection on the trace error can throw. On wasm, emnapi defines a property
-    // through a JavaScript descriptor object, which a polluted `Object.prototype` (`get`, `set`)
-    // makes invalid. The promise must not stay pending for ever, with the exception reported as
-    // uncaught (or, for an abandon that rejects, cleared below and never reported): reject with
-    // what was thrown. Only an exception that building the rejection made is taken, and only
-    // when nothing called the promise's settling function yet, so this is its one settling call.
-    #[cfg(feature = "deferred_trace")]
-    let error = match error {
-      Err(err) if !resolve_attempted && !pending_before_build => {
-        crate::raw::take_pending_exception(env).ok_or(err)
-      }
-      error => error,
-    };
+        (None, Some(trace)) => trace.into_rejected(env, e),
+        // No trace: the slot is gone, so the settle below finds nothing to settle.
+        (None, None) => unsafe { ToNapiValue::to_napi_value(env, e) },
+      };
+      // `ToNapiValue for Error` hands back the retained value verbatim and only
+      // synthesizes a fresh `Error` when there is nothing to hand back.
+      // `JsError::into_value` cannot be used here: it gates the reuse on
+      // `napi_is_error`, so a promise rejected with a string, a number or a plain
+      // object would settle with a newly created `Error` instead of the value
+      // JavaScript actually rejected with.
+      #[cfg(not(feature = "deferred_trace"))]
+      let error = match thrown {
+        Some(thrown) => Ok(thrown),
+        None => unsafe { ToNapiValue::to_napi_value(env, e) },
+      };
+      // Building the rejection on the trace error can throw. On wasm, emnapi defines a property
+      // through a JavaScript descriptor object, which a polluted `Object.prototype` (`get`, `set`)
+      // makes invalid. The promise must not stay pending for ever, with the exception reported as
+      // uncaught (or, for an abandon that rejects, cleared below and never reported): reject with
+      // what was thrown.
+      let error = error.or_else(|err| take_pending_exception(env).ok_or(err));
 
-    match error {
-      Ok(error) => {
-        target.settle(env, false, error);
-        #[cfg(not(target_family = "wasm"))]
-        if abandon_rejects {
-          ABANDON_REJECTED.fetch_add(1, Ordering::Relaxed);
-        }
-        if let Some(finalize_callback) = finalize_callback {
-          finalize_callback(env);
-        }
-      }
-      Err(err) => {
-        if let Some(finalize_callback) = finalize_callback {
-          finalize_callback(env);
-        }
-        if cfg!(debug_assertions) {
-          // An env that cannot run JavaScript any more (worker terminate, env teardown) refuses
-          // to build the rejection, and would refuse to deliver it. That is expected, and it
-          // happens once per promise in flight: say nothing.
-          if !refused_by_env(env, &err) {
-            eprintln!("Failed to reject deferred: {err:?}");
+      match error {
+        Ok(error) => {
+          target.settle(env, false, error);
+          #[cfg(not(target_family = "wasm"))]
+          if abandon_rejects {
+            ABANDON_REJECTED.fetch_add(1, Ordering::Relaxed);
           }
-          let message = "Rejection failed";
-          let mut err = ptr::null_mut();
-          let mut err_msg = ptr::null_mut();
-          unsafe {
-            sys::napi_create_string_utf8(
-              env,
-              message.as_ptr().cast(),
-              message.len() as isize,
-              &mut err_msg,
-            );
-            sys::napi_create_error(env, ptr::null_mut(), err_msg, &mut err);
+          if let Some(finalize_callback) = finalize_callback {
+            finalize_callback(env);
           }
-          target.settle(env, false, err);
+        }
+        Err(err) => {
+          if let Some(finalize_callback) = finalize_callback {
+            finalize_callback(env);
+          }
+          if cfg!(debug_assertions) {
+            // An env that cannot run JavaScript any more (worker terminate, env teardown) refuses
+            // to build the rejection, and would refuse to deliver it. That is expected, and it
+            // happens once per promise in flight: say nothing.
+            if !refused_by_env(env, &err) {
+              eprintln!("Failed to reject deferred: {err:?}");
+            }
+            let message = "Rejection failed";
+            let mut err = ptr::null_mut();
+            let mut err_msg = ptr::null_mut();
+            unsafe {
+              sys::napi_create_string_utf8(
+                env,
+                message.as_ptr().cast(),
+                message.len() as isize,
+                &mut err_msg,
+              );
+              sys::napi_create_error(env, ptr::null_mut(), err_msg, &mut err);
+            }
+            target.settle(env, false, err);
+          }
         }
       }
     }
-  } else if let Some(finalize_callback) = finalize_callback {
-    finalize_callback(env);
   }
   // Settled, refused or failed: the slot goes. A kept outcome stays for `then` (or the sweep).
   target.release(env);
@@ -358,6 +355,6 @@ pub(super) fn settle_deferred<Data: ToNapiValue, Resolver: FnOnce(Env) -> Result
   if abandon_rejects {
     // Entered with no exception pending (see above), so one pending now came from the calls
     // above. Left pending, Node would report it as uncaught.
-    let _ = crate::raw::take_pending_exception(env);
+    let _ = take_pending_exception(env);
   }
 }

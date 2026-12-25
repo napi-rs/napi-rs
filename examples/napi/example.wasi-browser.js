@@ -2483,6 +2483,7 @@ export const reflectRefsDeletedAtTeardown = __napiModule.exports.reflectRefsDele
 export const refThenCopy = __napiModule.exports.refThenCopy
 export const releaseDisposableAsyncGate = __napiModule.exports.releaseDisposableAsyncGate
 export const removeWrappedObjectAsU8Rejected = __napiModule.exports.removeWrappedObjectAsU8Rejected
+export const resolveDeferredWithEmptyHandle = __napiModule.exports.resolveDeferredWithEmptyHandle
 export const returnCString = __napiModule.exports.returnCString
 export const returnEither = __napiModule.exports.returnEither
 export const returnEitherClass = __napiModule.exports.returnEitherClass

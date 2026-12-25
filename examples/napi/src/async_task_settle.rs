@@ -19,7 +19,9 @@ use napi::{bindgen_prelude::*, AsyncWorkPromise};
 //   threadsafe function: a worker terminated with them in flight or queued must free every
 //   promise's settle state too;
 // * an exception thrown while a `#[napi] async fn` result is converted used to stay pending, so
-//   its promise never settled.
+//   its promise never settled;
+// * a `JsDeferred` whose value converts to an empty handle must reject, and must not crash a
+//   worker.
 
 static RESOLVE_CALLS: AtomicU32 = AtomicU32::new(0);
 static FINALLY_CALLS: AtomicU32 = AtomicU32::new(0);
@@ -129,6 +131,23 @@ impl ToNapiValue for ThrowInConversion {
 #[napi(ts_return_type = "Promise<void>")]
 pub async fn async_fn_throw_in_conversion(error: bool) -> ThrowInConversion {
   ThrowInConversion { error }
+}
+
+/// A result whose conversion reports success and gives an empty handle.
+pub struct EmptyHandle;
+
+impl ToNapiValue for EmptyHandle {
+  unsafe fn to_napi_value(_env: sys::napi_env, _val: Self) -> Result<sys::napi_value> {
+    Ok(std::ptr::null_mut())
+  }
+}
+
+/// Resolves a deferred with a value that has no JavaScript handle: the promise must reject.
+#[napi(ts_return_type = "Promise<void>")]
+pub fn resolve_deferred_with_empty_handle(env: &Env) -> Result<Object<'_>> {
+  let (deferred, promise) = env.create_deferred::<EmptyHandle, fn(Env) -> Result<EmptyHandle>>()?;
+  deferred.resolve(|_| Ok(EmptyHandle));
+  Ok(promise)
 }
 
 /// How this env settles `AsyncTask` promises: `deferred` (main thread, WASI) or `thenable`

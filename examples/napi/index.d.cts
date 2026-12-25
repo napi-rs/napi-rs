@@ -2613,6 +2613,9 @@ export interface RequestInit {
   headers?: Record<string, string>
 }
 
+/** Resolves a deferred with a value that has no JavaScript handle: the promise must reject. */
+export declare function resolveDeferredWithEmptyHandle(): Promise<void>
+
 export declare function returnCString(): string
 
 export declare function returnEither(input: number): string | number
