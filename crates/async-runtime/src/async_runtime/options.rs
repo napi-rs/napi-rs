@@ -189,7 +189,7 @@ pub const PARK_DEADLINE_ENV: &str = "NAPI_RUNTIME_PARK_DEADLINE_MS";
 /// Environment variable overriding the MultiThread drainer idle-linger budget
 /// in MICROSECONDS ([`RuntimeOptions::drain_linger`], consumed by
 /// `MultiThreadExecutor::drain`). After a drainer runs the runnable/blocking
-/// queues empty it parks on its own [`DriverParker`] (registered with
+/// queues empty it parks on its own `DriverParker` (registered with
 /// `parked_drivers`) for up to this long before returning its thread to
 /// rayon. A wave of work arriving within the budget is resumed by ONE
 /// targeted condvar wake instead of a `spawn_fifo` respawn through rayon's
@@ -199,7 +199,7 @@ pub const PARK_DEADLINE_ENV: &str = "NAPI_RUNTIME_PARK_DEADLINE_MS";
 /// wave-shaped loads. `0` disables lingering (legacy exit-and-respawn on
 /// every empty queue); values above [`MAX_DRAIN_LINGER_MICROS`] are clamped.
 /// A frame's TOTAL lingering residence is additionally capped at
-/// [`DRAIN_LINGER_FRAME_FACTOR`] times this budget so periodic sub-budget
+/// `DRAIN_LINGER_FRAME_FACTOR` times this budget so periodic sub-budget
 /// work cannot pin a rayon worker inside one drain frame forever.
 ///
 /// Like [`PARK_DEADLINE_ENV`], the runtime does NOT read this variable
