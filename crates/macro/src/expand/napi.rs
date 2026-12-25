@@ -539,6 +539,41 @@ mod tests {
   }
 
   #[test]
+  fn a_relative_path_is_adjusted_to_the_module_of_the_generated_code() {
+    let expanded = expand_mod(
+      quote! {},
+      quote! {
+        impl PathUser {
+          #[napi]
+          pub fn convert(
+            &self,
+            own: self::a::Own,
+            list: Vec<super::Parent>,
+            absolute: crate::Absolute,
+            bare: Option<Bare>,
+            sized: [u8; <super::Sized as super::HasLen>::LEN],
+            this: This<super::Parent>,
+          ) -> super::super::Output {
+            unreachable!()
+          }
+        }
+      },
+    );
+    let (_, generated) = expanded.split_once("mod __napi_impl_helper").unwrap();
+    for ty in [
+      quote! { <super::a::Own as },
+      quote! { <Vec<super::super::Parent> as },
+      quote! { <crate::Absolute as },
+      quote! { <Option<Bare> as },
+      quote! { <[u8; <super::super::Sized as super::super::HasLen>::LEN] as },
+      quote! { <super::super::Parent as },
+      quote! { <super::super::super::Output as },
+    ] {
+      assert!(generated.contains(&ty.to_string()), "{ty} in {generated}");
+    }
+  }
+
+  #[test]
   fn a_returned_self_reference_converts_to_this() {
     // What `$t` with `$t:ty` becomes in the output of a `macro_rules!` macro.
     let fragment = |ty: TokenStream| TokenTree::from(Group::new(Delimiter::None, ty));

@@ -5,6 +5,7 @@ use crate::BindgenResult;
 mod r#const;
 mod r#enum;
 mod r#fn;
+mod helper_mod;
 mod r#struct;
 mod r#type;
 

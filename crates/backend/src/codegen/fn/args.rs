@@ -71,12 +71,8 @@ impl NapiFn {
                     if let Some(syn::GenericArgument::Type(generic_type)) =
                       angle_bracketed_args.first()
                     {
-                      if let syn::Type::Path(syn::TypePath {
-                        path: syn::Path { segments, .. },
-                        ..
-                      }) = generic_type
-                      {
-                        if let Some(syn::PathSegment { ident, .. }) = segments.first() {
+                      if let syn::Type::Path(syn::TypePath { path, .. }) = generic_type {
+                        if let Some(syn::PathSegment { ident, .. }) = path.segments.first() {
                           if let Some((primitive_type, _)) =
                             crate::PRIMITIVE_TYPES.iter().find(|(p, _)| ident == *p)
                           {
@@ -86,13 +82,14 @@ impl NapiFn {
                               primitive_type
                             );
                           }
+                          let ty = without_arguments(path);
                           this_conversions.push(quote! {
                             let #injected_ident =
-                              <#ident as napi::bindgen_prelude::FromNapiValue>::from_napi_value(env, cb.this())?;
+                              <#ty as napi::bindgen_prelude::FromNapiValue>::from_napi_value(env, cb.this())?;
                           });
                           args.push(quote! { #injected_ident.into() });
                           async_check_args
-                            .push(quote! { __napi_phantom_from_napi_value::<#ident>().into() });
+                            .push(quote! { __napi_phantom_from_napi_value::<#ty>().into() });
                           skipped_arg_count += 1;
                           continue;
                         }
@@ -102,23 +99,20 @@ impl NapiFn {
                         ..
                       }) = generic_type
                       {
-                        if let syn::Type::Path(syn::TypePath {
-                          path: syn::Path { segments, .. },
-                          ..
-                        }) = elem.as_ref()
-                        {
-                          if let Some(syn::PathSegment { ident, .. }) = segments.first() {
+                        if let syn::Type::Path(syn::TypePath { path, .. }) = elem.as_ref() {
+                          if !path.segments.is_empty() {
+                            let ty = without_arguments(path);
                             refs.push(make_ref(quote! { cb.this() }));
                             let (token, check_arg) = if mutability.is_some() {
                               mut_ref_spans.push(generic_type.span());
                               (
-                                quote! { <#ident as napi::bindgen_prelude::FromNapiMutRef>::from_napi_mut_ref(env, cb.this())? },
-                                quote! { __napi_phantom_from_napi_mut_ref::<#ident>().into() },
+                                quote! { <#ty as napi::bindgen_prelude::FromNapiMutRef>::from_napi_mut_ref(env, cb.this())? },
+                                quote! { __napi_phantom_from_napi_mut_ref::<#ty>().into() },
                               )
                             } else {
                               (
-                                quote! { <#ident as napi::bindgen_prelude::FromNapiRef>::from_napi_ref(env, cb.this())? },
-                                quote! { __napi_phantom_from_napi_ref::<#ident>().into() },
+                                quote! { <#ty as napi::bindgen_prelude::FromNapiRef>::from_napi_ref(env, cb.this())? },
+                                quote! { __napi_phantom_from_napi_ref::<#ty>().into() },
                               )
                             };
                             this_conversions.push(quote! {
@@ -413,6 +407,15 @@ impl NapiFn {
       };
     })
   }
+}
+
+/// The path with inferred lifetimes and types: `Object` for `Object<'a>`.
+fn without_arguments(path: &syn::Path) -> syn::Path {
+  let mut path = path.clone();
+  for segment in &mut path.segments {
+    segment.arguments = syn::PathArguments::None;
+  }
+  path
 }
 
 pub(super) fn hidden_ty_lifetime(ty: &mut syn::Type) -> BindgenResult<()> {

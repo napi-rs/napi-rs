@@ -51,7 +51,7 @@ impl NapiImpl {
     for item in self.items.iter() {
       let item_str = item.name.to_string();
       let intermediate_name = get_intermediate_ident(&item_str);
-      methods.push(item.try_to_token_stream()?);
+      methods.push(item.to_helper_mod().try_to_token_stream()?);
 
       let mut attribute =
         property_attribute_bits(item.writable, item.enumerable, item.configurable);

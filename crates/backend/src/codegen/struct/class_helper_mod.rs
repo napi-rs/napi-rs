@@ -26,6 +26,7 @@ fn field_accessor_ident(prefix: &str, field: &syn::Member) -> Ident {
 
 impl NapiStruct {
   pub(super) fn gen_helper_mod(&self, class: &NapiClass) -> TokenStream {
+    let class = &class.to_helper_mod();
     let mod_name = Ident::new(&format!("__napi_helper__{}", self.name), Span::call_site());
 
     let ctor = if class.ctor {
