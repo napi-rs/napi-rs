@@ -435,21 +435,28 @@ test.serial(
   'every target has a CI build or is reported as missing one',
   async (t) => {
     const consoleError = console.error
-    const output: string[] = []
-    console.error = (...args) => output.push(args.join(' '))
+    const warnings: string[] = []
+    // Ignores other output: a host whose identity probes fail (ARM Windows
+    // runners) also warns about the lock it skips.
+    console.error = (...args) => {
+      const line = args.join(' ')
+      if (line.includes('The generated CI')) {
+        warnings.push(line)
+      }
+    }
     try {
       await generateCi(t.context.tmpDir, 'default-targets', {
         enableDefaultTargets: true,
       })
-      t.deepEqual(output, [])
+      t.deepEqual(warnings, [])
 
       const { jobs } = await generateCi(t.context.tmpDir, 'all-targets', {
         enableAllTargets: true,
         enableDefaultTargets: false,
       })
       const unbuilt = ['x86_64-pc-windows-gnu', 'powerpc64le-unknown-freebsd']
-      t.is(output.length, 1)
-      t.true(output[0].includes(`has no build for ${unbuilt.join(', ')}.`))
+      t.is(warnings.length, 1)
+      t.true(warnings[0].includes(`has no build for ${unbuilt.join(', ')}.`))
       t.truthy(jobs['build-freebsd'])
       t.deepEqual(
         [
