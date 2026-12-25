@@ -768,6 +768,8 @@ jobs:
             package: 'napi'
           - features: 'async,compat-mode'
             package: 'napi'
+          - features: 'web_stream'
+            package: 'napi'
           - features: 'compat-mode,strict,type-def,noop,full,default'
             package: 'napi-derive'
           - features: 'noop'
