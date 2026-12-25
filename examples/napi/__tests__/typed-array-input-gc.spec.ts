@@ -1,6 +1,11 @@
 import test from 'ava'
 
-import { convertU32Array, eitherUint16OrFloat64Array } from '../index.cjs'
+import {
+  convertExternalTypedArray,
+  convertU32Array,
+  eitherUint16OrFloat64Array,
+  externalTypedArraysReleased,
+} from '../index.cjs'
 import { getGc } from './gc-helpers.js'
 
 // Pins that a typed array argument which fails conversion (wrong element
@@ -84,3 +89,46 @@ test('a typed array argument that a failed Either variant saw can be collected',
   // 'Uint16Array' shows GC ran; the Float64Array leaked before the fix.
   t.deepEqual([...collected].sort(), expected)
 })
+
+// The other direction: the data of a typed array converted to JS is released exactly once, after
+// JS dropped the value, or at once when the conversion fails or there is no data to hand over.
+for (const byMutRef of [false, true]) {
+  const how = byMutRef ? 'through &mut' : 'by value'
+
+  for (const length of [4, 0]) {
+    test.serial(
+      `${length} external bytes converted ${how} are released`,
+      async (t) => {
+        const gc = await getGc()
+        if (!gc) {
+          t.pass('gc not exposed; skipping')
+          return
+        }
+        const before = externalTypedArraysReleased()
+        ;(() => {
+          t.deepEqual(
+            convertExternalTypedArray(length, byMutRef, false),
+            new Uint8Array(length).fill(7),
+          )
+          t.is(externalTypedArraysReleased(), length ? before : before + 1)
+        })()
+        for (let i = 0; i < 50; i++) {
+          gc()
+          await new Promise((resolve) => setImmediate(resolve))
+        }
+        t.is(externalTypedArraysReleased(), before + 1)
+      },
+    )
+  }
+
+  test.serial(
+    `external bytes that fail to convert ${how} are released`,
+    (t) => {
+      const before = externalTypedArraysReleased()
+      t.throws(() => convertExternalTypedArray(4, byMutRef, true), {
+        message: 'already pending',
+      })
+      t.is(externalTypedArraysReleased(), before + 1)
+    },
+  )
+}

@@ -40,8 +40,7 @@ macro_rules! impl_typed_array {
       fn drop(&mut self) {
         if let Some((ref_, env)) = self.raw {
           // If the ref is null, it means the TypedArray has been called `ToNapiValue::to_napi_value`, and the `ref` has been deleted
-          // If the env is null, it means the TypedArray is copied in `&mut TypedArray ToNapiValue::to_napi_value`, and the `ref` will be deleted in the raw TypedArray
-          if ref_.is_null() || env.is_null() {
+          if ref_.is_null() {
             return;
           }
           #[cfg(all(feature = "napi4", not(feature = "noop")))]
@@ -183,6 +182,62 @@ macro_rules! impl_typed_array {
         }
       }
 
+      /// Create the JS typed array for data that JS does not hold yet (`raw` is `None`).
+      ///
+      /// The data moves out of `self` and into the finalizer of the `ArrayBuffer`, so it always
+      /// has exactly one owner, also when a later step fails. Where the runtime refuses external
+      /// buffers, JS gets a copy and the data is freed here.
+      unsafe fn move_into_js(&mut self, env: sys::napi_env) -> Result<sys::napi_value> {
+        let mut arraybuffer_value = ptr::null_mut();
+        let val_length = self.length;
+        let length = val_length * mem::size_of::<$rust_type>();
+        if length == 0 {
+          // Rust uses 0x1 as the data pointer for empty buffers,
+          // but NAPI/V8 only allows multiple buffers to have
+          // the same data pointer if it's 0x0.
+          check_status!(
+            unsafe {
+              sys::napi_create_arraybuffer(env, length, ptr::null_mut(), &mut arraybuffer_value)
+            },
+            "Create external arraybuffer failed"
+          )?;
+        } else {
+          let val_data = self.data;
+          let hint_ptr = Box::into_raw(Box::new(mem::replace(self, $name::new(Vec::new()))));
+          let mut status = unsafe {
+            sys::napi_create_external_arraybuffer(
+              env,
+              val_data.cast(),
+              length,
+              Some(finalizer::<$name>),
+              hint_ptr.cast(),
+              &mut arraybuffer_value,
+            )
+          };
+          if status == sys::Status::napi_no_external_buffers_allowed {
+            let hint = unsafe { Box::from_raw(hint_ptr) };
+            let mut underlying_data = ptr::null_mut();
+            status = unsafe {
+              sys::napi_create_arraybuffer(
+                env,
+                length,
+                &mut underlying_data,
+                &mut arraybuffer_value,
+              )
+            };
+            if status == sys::Status::napi_ok {
+              unsafe { std::ptr::copy_nonoverlapping(hint.data.cast(), underlying_data, length) };
+            }
+          } else if status != sys::Status::napi_ok && status != sys::Status::napi_generic_failure {
+            // Refused before the runtime took the data. Only after a `napi_generic_failure`
+            // does Node still run the finalizer.
+            *self = *unsafe { Box::from_raw(hint_ptr) };
+          }
+          check_status!(status, "Create external arraybuffer failed")?;
+        }
+        create_typedarray(env, $typed_array_type, val_length, arraybuffer_value)
+      }
+
       #[allow(clippy::should_implement_trait)]
       /// # Safety
       ///
@@ -298,53 +353,7 @@ macro_rules! impl_typed_array {
           val.raw = Some((ptr::null_mut(), ptr::null_mut()));
           return Ok(napi_value);
         }
-        let mut arraybuffer_value = ptr::null_mut();
-        let ratio = mem::size_of::<$rust_type>();
-        let val_length = val.length;
-        let length = val_length * ratio;
-        let val_data = val.data;
-        if length == 0 {
-          // Rust uses 0x1 as the data pointer for empty buffers,
-          // but NAPI/V8 only allows multiple buffers to have
-          // the same data pointer if it's 0x0.
-          check_status!(
-            unsafe {
-              sys::napi_create_arraybuffer(env, length, ptr::null_mut(), &mut arraybuffer_value)
-            },
-            "Create external arraybuffer failed"
-          )?;
-        } else {
-          let hint_ptr = Box::into_raw(Box::new(val));
-          let mut status = unsafe {
-            sys::napi_create_external_arraybuffer(
-              env,
-              val_data.cast(),
-              length,
-              Some(finalizer::<$name>),
-              hint_ptr.cast(),
-              &mut arraybuffer_value,
-            )
-          };
-          if status == napi_sys::Status::napi_no_external_buffers_allowed {
-            let hint = unsafe { Box::from_raw(hint_ptr) };
-            let mut underlying_data = ptr::null_mut();
-            status = unsafe {
-              sys::napi_create_arraybuffer(
-                env,
-                length,
-                &mut underlying_data,
-                &mut arraybuffer_value,
-              )
-            };
-            check_status!(status, "Create external arraybuffer failed")?;
-            if length > 0 {
-              unsafe { std::ptr::copy_nonoverlapping(hint.data.cast(), underlying_data, length) };
-            }
-          } else {
-            check_status!(status, "Create external arraybuffer failed")?;
-          }
-        }
-        create_typedarray(env, $typed_array_type, val_length, arraybuffer_value)
+        unsafe { val.move_into_js(env) }
       }
     }
 
@@ -358,91 +367,18 @@ macro_rules! impl_typed_array {
           )?;
           return Ok(napi_value);
         }
-        let mut arraybuffer_value = ptr::null_mut();
-        let ratio = mem::size_of::<$rust_type>();
-        let val_length = val.length;
-        let length = val_length * ratio;
-        let val_data = val.data;
-        let mut copied_val = None;
-        if length == 0 {
-          // Rust uses 0x1 as the data pointer for empty buffers,
-          // but NAPI/V8 only allows multiple buffers to have
-          // the same data pointer if it's 0x0.
-          check_status!(
-            unsafe {
-              sys::napi_create_arraybuffer(env, length, ptr::null_mut(), &mut arraybuffer_value)
-            },
-            "Create external arraybuffer failed"
-          )?;
-        } else {
-          // manually copy the data instead of implement `Clone` & `Copy` for TypedArray
-          // the TypedArray can't be copied if raw is not None
-          let val_copy = $name {
-            data: val.data,
-            length: val.length,
-            capacity: val.capacity,
-            byte_offset: val.byte_offset,
-            raw: None,
-            #[cfg(all(feature = "napi4", not(feature = "noop")))]
-            custom_gc_handle: None,
-            finalizer_notify: val.finalizer_notify,
-          };
-          let hint_ref: &mut $name = Box::leak(Box::new(val_copy));
-          let hint_ptr = hint_ref as *mut $name;
-          copied_val = Some(hint_ref);
-          let mut status = unsafe {
-            sys::napi_create_external_arraybuffer(
-              env,
-              val_data.cast(),
-              length,
-              Some(finalizer::<$name>),
-              hint_ptr.cast(),
-              &mut arraybuffer_value,
-            )
-          };
-          if status == napi_sys::Status::napi_no_external_buffers_allowed {
-            let hint = unsafe { Box::from_raw(hint_ptr) };
-            // `hint` owns the data again and frees it when dropped, also on an early return
-            // below, so nothing else may point to the data from here on.
-            copied_val = None;
-            val.data = ptr::null_mut();
-            val.length = 0;
-            val.capacity = 0;
-            val.finalizer_notify = ptr::null_mut::<fn(*mut $rust_type, usize)>();
-            let mut underlying_data = ptr::null_mut();
-            status = unsafe {
-              sys::napi_create_arraybuffer(
-                env,
-                length,
-                &mut underlying_data,
-                &mut arraybuffer_value,
-              )
-            };
-            check_status!(status, "Create external arraybuffer failed")?;
-            if length > 0 {
-              unsafe { std::ptr::copy_nonoverlapping(hint.data.cast(), underlying_data, length) };
-            }
-          } else {
-            check_status!(status, "Create external arraybuffer failed")?;
-          }
-        }
-        let napi_val = create_typedarray(env, $typed_array_type, val_length, arraybuffer_value)?;
+        let napi_val = unsafe { val.move_into_js(env) }?;
         let mut ref_ = ptr::null_mut();
         check_status!(
           unsafe { sys::napi_create_reference(env, napi_val, 1, &mut ref_) },
           "Failed to delete reference in ArrayBuffer::to_napi_value"
         )?;
+        // The data is with JS now. Frees data of length 0, which does not move.
+        *val = $name::new(Vec::new());
         val.raw = Some((ref_, env));
         #[cfg(all(feature = "napi4", not(feature = "noop")))]
         {
           val.custom_gc_handle = custom_gc_handle_for_env(env);
-        }
-        if let Some(copied_val) = copied_val {
-          val.finalizer_notify = ptr::null_mut::<fn(*mut $rust_type, usize)>();
-          val.data = ptr::null_mut();
-          val.length = 0;
-          val.capacity = 0;
-          copied_val.raw = Some((ref_, ptr::null_mut()));
         }
         Ok(napi_val)
       }

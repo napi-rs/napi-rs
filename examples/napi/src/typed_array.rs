@@ -1,5 +1,8 @@
 use std::cell::RefCell;
-use std::sync::Arc;
+use std::sync::{
+  atomic::{AtomicU32, Ordering},
+  Arc,
+};
 
 use napi::bindgen_prelude::*;
 
@@ -234,6 +237,41 @@ fn either_uint16_or_float64_array(input: Either<Uint16Array, Float64Array>) -> S
 #[napi]
 fn create_external_typed_array() -> Uint32Array {
   Uint32Array::new(vec![1, 2, 3, 4, 5])
+}
+
+static EXTERNAL_TYPED_ARRAYS_RELEASED: AtomicU32 = AtomicU32::new(0);
+
+/// Converts an external `Uint8Array` by value or through `&mut`. With `exception_pending`
+/// the conversion fails.
+#[napi(ts_return_type = "Uint8Array")]
+fn convert_external_typed_array(
+  env: &Env,
+  length: u32,
+  by_mut_ref: bool,
+  exception_pending: bool,
+) -> Result<Unknown<'_>> {
+  let data: &mut [u8] = Box::leak(vec![7; length as usize].into_boxed_slice());
+  let mut array = unsafe {
+    Uint8Array::with_external_data(data.as_mut_ptr(), data.len(), |data, length| {
+      drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+        data, length,
+      )));
+      EXTERNAL_TYPED_ARRAYS_RELEASED.fetch_add(1, Ordering::Relaxed);
+    })
+  };
+  if exception_pending {
+    env.throw_error("already pending", None)?;
+  }
+  if by_mut_ref {
+    (&mut array).into_unknown(env)
+  } else {
+    array.into_unknown(env)
+  }
+}
+
+#[napi]
+fn external_typed_arrays_released() -> u32 {
+  EXTERNAL_TYPED_ARRAYS_RELEASED.load(Ordering::Relaxed)
 }
 
 #[napi]
