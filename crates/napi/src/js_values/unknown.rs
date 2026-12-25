@@ -111,7 +111,7 @@ unsafe impl<const LEAK_CHECK: bool> Send for UnknownRef<LEAK_CHECK> {}
 impl<const LEAK_CHECK: bool> Drop for UnknownRef<LEAK_CHECK> {
   fn drop(&mut self) {
     if LEAK_CHECK && !self.inner.is_null() {
-      eprintln!("ObjectRef is not unref, it considered as a memory leak");
+      eprintln!("UnknownRef is not unref, it considered as a memory leak");
     }
   }
 }

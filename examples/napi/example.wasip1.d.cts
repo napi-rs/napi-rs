@@ -1840,6 +1840,9 @@ export declare function dropHeldFunctionRefsAtTeardown(): void
  */
 export declare function dropKeptDeferreds(): number
 
+/** Reports each reference on stderr, because `unref` was not called on it. */
+export declare function dropRefsWithoutUnref(object: object, symbol: symbol, unknown: unknown): void
+
 /** Drops the stashed cancel handle, on the calling thread. */
 export declare function dropStashedCancelHandle(): void
 

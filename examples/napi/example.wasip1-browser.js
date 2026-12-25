@@ -1752,6 +1752,7 @@ export const dropDeferredWithExceptionPending =
 export const dropErrorFromValueOffThread = __napiModule.exports.dropErrorFromValueOffThread;
 export const dropHeldFunctionRefsAtTeardown = __napiModule.exports.dropHeldFunctionRefsAtTeardown;
 export const dropKeptDeferreds = __napiModule.exports.dropKeptDeferreds;
+export const dropRefsWithoutUnref = __napiModule.exports.dropRefsWithoutUnref;
 export const dropStashedCancelHandle = __napiModule.exports.dropStashedCancelHandle;
 export const either3 = __napiModule.exports.either3;
 export const either4 = __napiModule.exports.either4;

@@ -12,7 +12,10 @@ macro_rules! impl_value_ref {
     impl<const LEAK_CHECK: bool> Drop for $name<LEAK_CHECK> {
       fn drop(&mut self) {
         if LEAK_CHECK && !self.inner.is_null() {
-          eprintln!("ObjectRef is not unref, it considered as a memory leak");
+          eprintln!(concat!(
+            stringify!($name),
+            " is not unref, it considered as a memory leak"
+          ));
         }
       }
     }

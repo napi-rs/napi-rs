@@ -1298,6 +1298,7 @@ module.exports.dropDeferredWithExceptionPending = nativeBinding.dropDeferredWith
 module.exports.dropErrorFromValueOffThread = nativeBinding.dropErrorFromValueOffThread
 module.exports.dropHeldFunctionRefsAtTeardown = nativeBinding.dropHeldFunctionRefsAtTeardown
 module.exports.dropKeptDeferreds = nativeBinding.dropKeptDeferreds
+module.exports.dropRefsWithoutUnref = nativeBinding.dropRefsWithoutUnref
 module.exports.dropStashedCancelHandle = nativeBinding.dropStashedCancelHandle
 module.exports.either3 = nativeBinding.either3
 module.exports.either4 = nativeBinding.either4

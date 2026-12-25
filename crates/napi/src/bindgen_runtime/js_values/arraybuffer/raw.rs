@@ -252,7 +252,10 @@ pub(super) fn typed_array_view<T>(
   if typed_array_type != expected as i32 {
     return Err(Error::new(
       Status::InvalidArg,
-      format!("Expected $name, got {typed_array_type}"),
+      format!(
+        "Expected {kind}, got {}Array",
+        TypedArrayType::from(typed_array_type).as_ref()
+      ),
     ));
   }
   // `slice::from_raw_parts` needs a non-null pointer, also for an empty view.
