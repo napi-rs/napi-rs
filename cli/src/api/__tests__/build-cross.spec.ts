@@ -379,8 +379,8 @@ test('napiCrossToolchainEnvs ignores CC/CXX when the toolchain compiler is effec
     { PATH: '/usr/bin', CC: '/usr/bin/clang', CXX: '/opt/llvm/bin/clang++' },
   )
 
-  t.true(envs.TARGET_CC.endsWith('-gcc'))
-  t.true(envs.TARGET_CXX.endsWith('-g++'))
+  t.true(envs.TARGET_CC!.endsWith('-gcc'))
+  t.true(envs.TARGET_CXX!.endsWith('-g++'))
   t.is(envs.TARGET_CFLAGS, undefined)
   t.is(envs.TARGET_CXXFLAGS, undefined)
 })
@@ -427,7 +427,7 @@ test('napiCrossToolchainEnvs injects no flags on either side when only CC=clang 
     { PATH: '/usr/bin', CC: 'clang' },
   )
 
-  t.true(envs.TARGET_CC.endsWith('-gcc'))
+  t.true(envs.TARGET_CC!.endsWith('-gcc'))
   t.is(envs.TARGET_CFLAGS, undefined)
   t.is(envs.TARGET_CXXFLAGS, undefined)
 })
@@ -627,7 +627,7 @@ const crossEnvs = (env: NodeJS.ProcessEnv) =>
     'x86_64-unknown-linux-gnu',
   )
 // Any target-scoped key (either spelling) other than the cargo linker.
-const targetScopedKeys = (envs: Record<string, string>) =>
+const targetScopedKeys = (envs: Record<string, unknown>) =>
   Object.keys(envs).filter(
     (key) =>
       /_aarch64[-_]unknown[-_]linux[-_]gnu$/i.test(key) &&
@@ -899,7 +899,7 @@ test('napiCrossToolchainEnvs host build uses the cargo triple for keys and the a
     envs.CC_s390x_unknown_linux_gnu,
     join(s390xPath, 'bin', 's390x-ibm-linux-gnu-gcc'),
   )
-  t.true(envs.AR_s390x_unknown_linux_gnu.endsWith('s390x-ibm-linux-gnu-ar'))
+  t.true(envs.AR_s390x_unknown_linux_gnu!.endsWith('s390x-ibm-linux-gnu-ar'))
 })
 
 test('resolveNapiCrossHostTriple returns the rustc host triple', (t) => {

@@ -111,7 +111,7 @@ function createPoolReconcile(code: string, state: PoolReconcileState) {
   const reads = { count: 0 }
   const wasiWorkers = new Set<PoolWorkerStub>()
   if (state.manager && 'onCreate' in state.manager) {
-    state.manager.onCreate = (worker) => wasiWorkers.add(worker)
+    state.manager.onCreate = (worker: PoolWorkerStub) => wasiWorkers.add(worker)
   }
   const exports: Record<string, unknown> = {}
   if (state.poolWorkers !== undefined) {

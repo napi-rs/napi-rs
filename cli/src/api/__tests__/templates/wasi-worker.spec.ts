@@ -418,7 +418,7 @@ test('browser WASI worker writes crash report and raises loader + addon crash fl
           },
         },
       },
-      beforeReportError() {
+      beforeReportError(_error: unknown, _type: string) {
         fallbackCalls.push('emnapi')
       },
       handle() {},
@@ -782,7 +782,7 @@ parentPort.postMessage({
     t.teardown(() => worker.terminate())
 
     let resolveWaiting!: () => void
-    let rejectWaiting!: (err: Error) => void
+    let rejectWaiting!: (err: unknown) => void
     const waitingPromise = new Promise<void>((resolve, reject) => {
       resolveWaiting = resolve
       rejectWaiting = reject

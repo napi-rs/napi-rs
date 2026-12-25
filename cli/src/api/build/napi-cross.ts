@@ -34,7 +34,7 @@ export function napiCrossToolchainEnvs(
   targetTriple: string,
   env: NodeJS.ProcessEnv = process.env,
   hostTriple?: string,
-): Record<string, string> {
+): Record<string, string | undefined> {
   const alias: Record<string, string> = {
     's390x-unknown-linux-gnu': 's390x-ibm-linux-gnu',
   }

@@ -1590,7 +1590,7 @@ exit 0
       for (const file of wasiFiles) {
         t.is(
           await readFile(join(distDir, file), 'utf8'),
-          baselineContents.get(file),
+          baselineContents.get(file)!,
           `${file} must match baseline byte-for-byte under --no-root-dts`,
         )
       }

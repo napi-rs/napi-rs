@@ -29,11 +29,15 @@ const NO_REPOSITORY = {
   octokit: undefined,
 }
 
+type RepoInfo =
+  | typeof NO_REPOSITORY
+  | { owner: string; repo: string; pkgInfo: PackageInfo; octokit: Octokit }
+
 export async function createGhRelease(
   options: ResolvedPrePublishOptions,
   packageName: string,
   version: string,
-) {
+): Promise<RepoInfo> {
   if (!options.ghRelease) {
     return NO_REPOSITORY
   }
@@ -77,7 +81,7 @@ export function getRepoInfo(
   options: ResolvedPrePublishOptions,
   packageName: string,
   version: string,
-) {
+): RepoInfo {
   const headCommit = execSync('git log -1 --pretty=%B', {
     cwd: options.cwd,
     encoding: 'utf-8',

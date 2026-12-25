@@ -1700,7 +1700,7 @@ return {
 
     // Wire real browser worker crash hook to the browser loader's crashFlag & crashReport.
     const workerHandler = {
-      beforeReportError() {},
+      beforeReportError(_error: unknown, _type: string) {},
       handle() {},
     }
     const postToWorker = installBrowserWorkerCrashHook(workerHandler)

@@ -1,8 +1,8 @@
+import type { Writable } from 'node:stream'
+
 const WATCH_BUILD_FINISHED_RE = /Finished\s(`dev`|`release`)/
 
-export function createWatchStderrWriter(
-  target: NodeJS.WritableStream = process.stderr,
-): {
+export function createWatchStderrWriter(target: Writable = process.stderr): {
   write: (chunk: string) => void
   dispose: () => void
 } {
