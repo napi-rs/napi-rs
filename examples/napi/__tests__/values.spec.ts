@@ -181,6 +181,8 @@ import {
   createExternalRef,
   xxh2,
   xxh3,
+  imperial,
+  Temperature,
   xxh64Alias,
   deep,
   tsRename,
@@ -2967,6 +2969,31 @@ test('js mod test', (t) => {
   const xx3 = new xxh3.Xxh3()
   xx3.update(Buffer.from('hello world'))
   t.is(xx3.digest(), BigInt('1116'))
+})
+
+test('classes of the same name in two namespaces', (t) => {
+  const celsius = new Temperature(100)
+  const fahrenheit: imperial.Temperature = celsius.toFahrenheit()
+  t.true(fahrenheit instanceof imperial.Temperature)
+  t.false(fahrenheit instanceof Temperature)
+  t.is(fahrenheit.degrees, 212)
+
+  const converted: Temperature = fahrenheit.toCelsius()
+  t.true(converted instanceof Temperature)
+  t.false(converted instanceof imperial.Temperature)
+  t.is(converted.toFahrenheit().degrees, 212)
+
+  t.true(Temperature.isCelsius(celsius))
+  t.false(Temperature.isCelsius(fahrenheit))
+  t.is(Temperature.first([celsius, converted]), celsius)
+  t.throws(() => Temperature.first([fahrenheit as unknown as Temperature]), {
+    code: 'InvalidArg',
+  })
+
+  celsius[Symbol.dispose]()
+  t.is(celsius.degrees, NaN)
+  fahrenheit[Symbol.dispose]()
+  t.throws(() => fahrenheit.degrees)
 })
 
 test('nested namespaces', (t) => {

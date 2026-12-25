@@ -8,6 +8,7 @@ mod item_enum;
 mod item_fn;
 mod item_impl;
 mod item_struct;
+mod structs;
 mod symbol_key;
 mod types;
 

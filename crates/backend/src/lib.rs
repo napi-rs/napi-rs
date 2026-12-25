@@ -1,3 +1,4 @@
+extern crate proc_macro;
 #[macro_use]
 extern crate quote;
 
@@ -10,6 +11,7 @@ use proc_macro2::TokenStream;
 pub mod error;
 pub mod ast;
 pub mod codegen;
+mod named_items;
 #[cfg(feature = "type-def")]
 pub mod typegen;
 mod util;
@@ -17,6 +19,8 @@ mod util;
 pub use ast::*;
 pub use codegen::*;
 pub use error::{BindgenResult, Diagnostic};
+#[doc(hidden)]
+pub use named_items::NamedItems;
 #[cfg(feature = "type-def")]
 pub use semver;
 #[cfg(feature = "type-def")]

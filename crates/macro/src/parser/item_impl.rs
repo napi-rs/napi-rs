@@ -5,11 +5,12 @@ use quote::ToTokens;
 use syn::{PathSegment, Type, Visibility};
 
 use super::{
-  attrs::{check_recorded_struct_for_impl, is_recorded_struct_disposable, BindgenAttrs},
+  attrs::BindgenAttrs,
   doc_comments::extract_doc_comments,
   get_register_ident,
-  item_fn::napi_fn_from_decl,
+  item_fn::{napi_fn_from_decl, ParentImpl},
   reject_class_struct_attrs, reject_fn_only_attrs,
+  structs::{check_struct_of_impl, struct_of_impl},
   types::{extract_path_ident, get_ty},
   ConvertToAST, ParseNapi,
 };
@@ -39,7 +40,7 @@ impl ParseNapi for syn::ItemImpl {
 
 impl ConvertToAST for syn::ItemImpl {
   fn convert_to_ast(&mut self, impl_opts: &BindgenAttrs) -> BindgenResult<Napi> {
-    let struct_name = match get_ty(&mut self.self_ty) {
+    let struct_path = match get_ty(&mut self.self_ty) {
       syn::Type::Path(syn::TypePath {
         ref mut path,
         qself: None,
@@ -50,16 +51,21 @@ impl ConvertToAST for syn::ItemImpl {
       }
     };
 
-    let (struct_name, has_lifetime) = extract_path_ident(struct_name)?;
+    let (struct_name, has_lifetime) = extract_path_ident(struct_path)?;
 
-    // Check if this struct was recorded with a custom js_name, fallback to default if not found
-    let mut struct_js_name =
-      match check_recorded_struct_for_impl(&struct_name, &BindgenAttrs::default()) {
-        Ok(recorded_js_name) => recorded_js_name,
-        Err(_) => to_case(struct_name.to_string(), Case::UpperCamel),
-      };
     let namespace = impl_opts.namespace().map(|(m, _)| m.to_owned());
-    let parent_is_disposable = is_recorded_struct_disposable(&struct_name);
+    // Not found for a `Task`, whose struct needs no `#[napi]`.
+    let expanded_struct = struct_of_impl(struct_path);
+    let struct_has_namespace = expanded_struct
+      .as_ref()
+      .is_some_and(|expanded| expanded.namespace.is_some());
+    let parent_is_disposable = expanded_struct
+      .as_ref()
+      .is_some_and(|expanded| expanded.disposable);
+    let struct_js_name = expanded_struct.map_or_else(
+      || to_case(struct_name.to_string(), Case::UpperCamel),
+      |expanded| expanded.js_name,
+    );
     let mut items = vec![];
     let mut task_output_type = None;
     let mut iterator_yield_type = None;
@@ -113,7 +119,7 @@ impl ConvertToAST for syn::ItemImpl {
         }
 
         if opts.constructor().is_some() || opts.factory().is_some() {
-          struct_js_name = check_recorded_struct_for_impl(&struct_name, &opts)?;
+          check_struct_of_impl(struct_path, opts.constructor().is_some())?;
         }
 
         let vis = method.vis.clone();
@@ -130,9 +136,12 @@ impl ConvertToAST for syn::ItemImpl {
           &opts,
           method.attrs.clone(),
           vis,
-          Some(&struct_name),
-          Some(struct_js_name.clone()),
-          namespace.as_deref(),
+          Some(ParentImpl {
+            struct_name: &struct_name,
+            struct_js_name: &struct_js_name,
+            namespace: namespace.as_deref(),
+            struct_has_namespace,
+          }),
         )?;
 
         if parent_is_disposable

@@ -2,7 +2,7 @@ use proc_macro2::{Ident, TokenStream};
 use syn::{Type, TypePath, TypeReference};
 
 use super::args::hidden_ty_lifetime;
-use crate::{BindgenResult, FnKind, NapiFn};
+use crate::{codegen::gen_get_class_constructor, BindgenResult, FnKind, NapiFn};
 
 /// Throws the error of the `Result` in `ret`, which can be any that converts to a `JsError`, or
 /// evaluates `convert`, a `napi::Result` that reads the value from `ret`.
@@ -61,7 +61,8 @@ impl NapiFn {
     // An object shares its address with its first field, hence the `instanceof`. `parent` can be
     // a type without a `#[napi]` class, so nothing here may need a trait of that class.
     let class_name = self.parent_js_name.as_deref().unwrap_or_default();
-    let class_key = format!("{class_name}\0");
+    let get_class_constructor =
+      gen_get_class_constructor(quote! { env }, self.js_mod.as_deref(), class_name);
     let message = format!(
       "The value returned by `{class_name}.{}` does not belong to a live JavaScript object",
       self.js_name,
@@ -75,7 +76,7 @@ impl NapiFn {
       .ok()
       .filter(|value| {
         let mut is_instance = false;
-        if let Some(ctor_ref) = napi::bindgen_prelude::get_class_constructor_in_env(env, #class_key) {
+        if let Some(ctor_ref) = #get_class_constructor {
           let mut ctor = std::ptr::null_mut();
           napi::sys::napi_get_reference_value(env, ctor_ref, &mut ctor);
           napi::sys::napi_instanceof(env, *value, ctor, &mut is_instance);

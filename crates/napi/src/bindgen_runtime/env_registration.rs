@@ -31,6 +31,7 @@
 //! neither a hook nor a finalizer and instead clears earlier records without
 //! deleting their references; see [`begin`].)
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 #[cfg(not(feature = "noop"))]
@@ -57,9 +58,41 @@ pub(crate) type RegistrationId = usize;
 #[cfg(not(feature = "noop"))]
 static NEXT_REGISTRATION_ID: AtomicUsize = AtomicUsize::new(1);
 
-/// One load's class constructor references, keyed by the class's JS name with its
-/// trailing NUL (the key generated code passes).
-pub(crate) type ClassConstructors = HashMap<&'static str, sys::napi_ref, FxBuildHasher>;
+/// One load's class constructor references.
+#[derive(Default)]
+pub(crate) struct ClassConstructors {
+  /// Every reference once.
+  #[cfg(not(feature = "noop"))]
+  references: Vec<sys::napi_ref>,
+  /// By `"namespace\0JsName\0"`, where the namespace is empty for a class at the root, and by
+  /// `"JsName\0"`, which the code of older napi-derive versions looks up. Classes of different
+  /// namespaces can share the second key, and the last one wins it.
+  by_key: HashMap<Cow<'static, str>, sys::napi_ref, FxBuildHasher>,
+}
+
+#[cfg(not(feature = "noop"))]
+impl ClassConstructors {
+  /// Adds a class whose Rust type was registered with `js_name` in each of `js_mods`. All of them
+  /// have their trailing NUL. A type has two classes when the struct and its `impl` are in different
+  /// namespaces, and every lookup for the type finds the last one.
+  pub(crate) fn add(
+    &mut self,
+    reference: sys::napi_ref,
+    js_name: &'static str,
+    js_mods: impl Iterator<Item = Option<&'static str>>,
+  ) {
+    self.references.push(reference);
+    self.by_key.insert(js_name.into(), reference);
+    for js_mod in js_mods {
+      let key = format!("{}{js_name}", js_mod.unwrap_or("\0"));
+      self.by_key.insert(key.into(), reference);
+    }
+  }
+
+  pub(crate) fn into_references(self) -> impl Iterator<Item = sys::napi_ref> {
+    self.references.into_iter()
+  }
+}
 
 /// How many cached `Reflect` holder references env teardown has deleted, across
 /// every env of this process.
@@ -566,7 +599,7 @@ unsafe fn release_registration(registration: EnvRegistration) {
   }
   // `napi_delete_reference` does not throw, on Node or on emnapi, so there is no
   // pending exception to clear.
-  for reference in registration.classes.into_values() {
+  for reference in registration.classes.into_references() {
     if unsafe { sys::napi_delete_reference(registration.env, reference) } == sys::Status::napi_ok {
       CLASS_REFS_DELETED.fetch_add(1, Ordering::Relaxed);
     }
@@ -744,7 +777,7 @@ pub(crate) fn set_classes(
         .rev()
         .find(|registration| registration.id == id)
       {
-        Some(registration) if registration.classes.is_empty() => {
+        Some(registration) if registration.classes.references.is_empty() => {
           registration.classes = classes;
           Ok(())
         }
@@ -878,30 +911,30 @@ pub(crate) fn reflect_intrinsics(env: sys::napi_env) -> Option<sys::napi_ref> {
   read_record(env, |registration| registration.reflect_intrinsics)
 }
 
-/// The constructor reference of class `js_name` in `env`, from `env`'s newest
-/// live record.
+/// The constructor reference of the class with `key` (see [`ClassConstructors`]) in `env`, from
+/// `env`'s newest live record.
 ///
 /// `None` when `env` has no live record (never registered, already torn down) or
 /// that load defined no such class. Never falls back to another env's classes.
 pub(crate) fn class_constructor_in_env(
   env: sys::napi_env,
-  js_name: &'static str,
+  key: &'static str,
 ) -> Option<sys::napi_ref> {
   read_record(env, |registration| {
-    registration.classes.get(js_name).copied()
+    registration.classes.by_key.get(key).copied()
   })
 }
 
-/// The constructor reference of class `js_name` from the newest live record on
+/// The constructor reference of the class with `key` from the newest live record on
 /// this thread that has one, whatever its env.
-pub(crate) fn class_constructor_on_thread(js_name: &'static str) -> Option<sys::napi_ref> {
+pub(crate) fn class_constructor_on_thread(key: &'static str) -> Option<sys::napi_ref> {
   ENV_REGISTRATIONS
     .try_with(|registrations| {
       let registrations = registrations.try_borrow().ok()?;
       registrations
         .iter()
         .rev()
-        .find_map(|registration| registration.classes.get(js_name).copied())
+        .find_map(|registration| registration.classes.by_key.get(key).copied())
     })
     .ok()
     .flatten()

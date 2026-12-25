@@ -1,12 +1,11 @@
 use quote::ToTokens;
 
 use super::{
-  add_alias, format_js_property_name,
-  r#struct::{ClassStructRef, CLASS_STRUCTS, TASK_STRUCTS},
-  ts_type::handle_generic_type,
+  format_js_property_name,
+  named_types::{add_type, forget_types},
+  r#struct::TASK_STRUCTS,
   ty_to_ts_type,
   type_def::{escape_json, BUFFER_TYPE_IMPORT_MARKER_BASE, BUFFER_TYPE_IMPORT_SENTINEL},
-  type_refs::ALIAS,
   JSDoc, ToTypeDef, TypeDef, TypeRefs,
 };
 
@@ -27,22 +26,13 @@ fn type_def(item: crate::NapiItem) -> TypeDef {
   crate::Napi { item }.to_type_def().expect("type def")
 }
 
-fn register_class(rust_name: &str, js_name: &str, js_mod: Option<&str>) {
-  let class = ClassStructRef {
-    js_name: js_name.to_owned(),
-    js_mod: js_mod.map(str::to_owned),
-  };
-  CLASS_STRUCTS.with(|classes| classes.borrow_mut().insert(rust_name.to_owned(), class));
-}
-
 /// Forgets the types a test registered: with `--test-threads=1` all tests share a thread.
 struct ForgetTypes;
 
 impl Drop for ForgetTypes {
   fn drop(&mut self) {
-    ALIAS.with(|aliases| aliases.borrow_mut().clear());
-    CLASS_STRUCTS.with(|classes| classes.borrow_mut().clear());
-    TASK_STRUCTS.with(|tasks| tasks.borrow_mut().clear());
+    forget_types();
+    TASK_STRUCTS.take();
   }
 }
 
@@ -162,7 +152,7 @@ fn type_def_display_chooses_a_structurally_unique_import_marker() {
 #[test]
 fn user_class_named_buffer_precedes_the_builtin_buffer_mapping() {
   let _forget = ForgetTypes;
-  register_class("Buffer", "UserBuffer", None);
+  add_type(&ident("Buffer"), "UserBuffer", None, true);
   assert_eq!(
     ty_to_ts_type(&parse_ty("Buffer"), false, false, false),
     ("UserBuffer".to_owned(), false)
@@ -174,34 +164,66 @@ fn class_reference_across_namespaces_keeps_namespace_qualifier() {
   // napi-rs/napi-rs#3406: a bare `js_name` dangles outside its namespace, and is
   // ambiguous when two namespaces share it.
   let _forget = ForgetTypes;
-  register_class("AlphaClient", "Client", Some("alpha"));
-  register_class("BetaClient", "Client", Some("beta"));
+  add_type(&ident("AlphaClient"), "Client", Some("alpha"), true);
+  add_type(&ident("BetaClient"), "Client", Some("beta"), true);
 
-  assert_eq!(
-    ty_to_ts_type(&parse_ty("AlphaClient"), false, false, false),
-    ("alpha.Client".to_owned(), false)
-  );
-  assert_eq!(
-    ty_to_ts_type(&parse_ty("BetaClient"), false, false, false),
-    ("beta.Client".to_owned(), false)
-  );
+  assert_eq!(render("AlphaClient", false), "alpha.Client");
+  assert_eq!(render("BetaClient", false), "beta.Client");
 }
 
 #[test]
 fn non_class_alias_across_namespaces_keeps_namespace_qualifier() {
-  // #3406 again, for enums, consts and type aliases: they resolve through `ALIAS`,
-  // not `CLASS_STRUCTS`.
+  // #3406 again, for enums, consts and type aliases.
   let _forget = ForgetTypes;
-  add_alias("AlphaStatus".to_owned(), "Status".to_owned(), Some("alpha"));
-  add_alias("BetaStatus".to_owned(), "Status".to_owned(), Some("beta"));
+  add_type(&ident("AlphaStatus"), "Status", Some("alpha"), false);
+  add_type(&ident("BetaStatus"), "Status", Some("beta"), false);
 
+  assert_eq!(render("AlphaStatus", false), "alpha.Status");
+  assert_eq!(render("BetaStatus", false), "beta.Status");
+}
+
+#[test]
+fn a_type_name_means_the_last_struct_or_else_the_last_type() {
+  // The modules are not known in a unit test. `examples/napi/src/js_mod.rs` has types that are.
+  let _forget = ForgetTypes;
+  add_type(&ident("Same"), "Status", Some("a"), false);
+  assert_eq!(render("Same", false), "a.Status");
+  add_type(&ident("Same"), "Same", Some("b"), true);
+  add_type(&ident("Same"), "SameEnum", None, false);
+  assert_eq!(render("a::Same", false), "b.Same");
+  add_type(&ident("Same"), "Same", None, true);
+  assert_eq!(render("b::Same", false), "Same");
+}
+
+#[test]
+fn a_factory_returns_the_class_of_its_namespace() {
+  // The CLI replaces `Client`, the text of the reference to the root type, everywhere in the class.
+  let _forget = ForgetTypes;
+  let factory = || {
+    let factory = crate::NapiFn {
+      kind: crate::FnKind::Factory,
+      fn_self: None,
+      parent: Some(ident("Holder")),
+      parent_js_name: Some("Client".to_owned()),
+      ..test_fn("open", "fn open() -> Self", &[])
+    };
+    let class = type_def(crate::NapiItem::Impl(crate::NapiImpl {
+      js_name: "Client".to_owned(),
+      items: vec![factory],
+      js_mod: Some("api".to_owned()),
+      ..test_impl("Holder")
+    }));
+    (class.def, class.type_refs.root)
+  };
+  add_type(&ident("Holder"), "Client", Some("api"), true);
+  assert_eq!(factory(), ("static open(): Client".to_owned(), vec![]));
+  add_type(&ident("RootClient"), "Client", None, true);
   assert_eq!(
-    handle_generic_type("AlphaStatus", &[]),
-    Some(("alpha.Status".to_owned(), false))
-  );
-  assert_eq!(
-    handle_generic_type("BetaStatus", &[]),
-    Some(("beta.Status".to_owned(), false))
+    factory(),
+    (
+      "static open(): api.Client".to_owned(),
+      vec!["::api.Client".to_owned()]
+    )
   );
 }
 
@@ -210,8 +232,8 @@ fn type_refs_record_the_napi_types_a_definition_names() {
   // napi-rs/napi-rs#3476: the CLI fixes up the recorded references across namespaces, and
   // leaves hand-written `ts_type` text alone.
   let _forget = ForgetTypes;
-  register_class("RefsClass", "Client", Some("outer.inner"));
-  add_alias("RefsStatus".to_owned(), "Status".to_owned(), None);
+  add_type(&ident("RefsClass"), "Client", Some("outer.inner"), true);
+  add_type(&ident("RefsStatus"), "Status", None, false);
 
   let type_def = super::collect_type_refs(|| {
     Some(TypeDef {
@@ -258,15 +280,12 @@ fn async_task_outputs_record_the_task_output_type_refs() {
   // A function returning `AsyncTask<T>` writes the text stored when the
   // `Task` impl was processed, so it must record that text's references too.
   let _forget = ForgetTypes;
-  register_class("TaskRefsOutput", "Output", Some("q"));
+  add_type(&ident("TaskRefsOutput"), "Output", Some("q"), true);
   let ((output, _), task_refs) =
     super::with_type_refs(|| ty_to_ts_type(&parse_ty("TaskRefsOutput"), false, true, false));
   assert_eq!(output, "q.Output");
-  TASK_STRUCTS.with(|tasks| {
-    tasks
-      .borrow_mut()
-      .insert("TaskRefsTask".to_owned(), (output, task_refs));
-  });
+  TASK_STRUCTS
+    .with_borrow_mut(|tasks| tasks.insert("TaskRefsTask".to_owned(), (output, task_refs)));
 
   let ((def, _), type_refs) = super::with_type_refs(|| {
     ty_to_ts_type(&parse_ty("AsyncTask<TaskRefsTask>"), false, true, false)
@@ -409,8 +428,8 @@ fn ts_overrides_do_not_record_the_inferred_type_refs() {
   // `namespace api` means `api.Input`. If the Rust type's reference were recorded,
   // the CLI would rewrite it to the top-level `Input`.
   let _forget = ForgetTypes;
-  add_alias("OvInput".to_owned(), "Input".to_owned(), None);
-  add_alias("OvOther".to_owned(), "Other".to_owned(), None);
+  add_type(&ident("OvInput"), "Input", None, false);
+  add_type(&ident("OvOther"), "Other", None, false);
   let methods = type_def(crate::NapiItem::Impl(crate::NapiImpl {
     js_name: "Holder".to_owned(),
     items: vec![
@@ -480,16 +499,12 @@ fn type_params_are_not_recorded_as_type_refs() {
   // napi-rs/napi-rs#3476: `type ItemList<Item> = Vec<Item>` names its own
   // parameter, not a `#[napi]` type `Item` declared before or after it.
   let _forget = ForgetTypes;
-  add_alias("TpSeen".to_owned(), "TpSeen".to_owned(), None);
-  add_alias("TpOther".to_owned(), "Other".to_owned(), None);
+  add_type(&ident("TpSeen"), "TpSeen", None, false);
+  add_type(&ident("TpOther"), "Other", None, false);
   // Registered under other JS names, so a substitution would show.
-  add_alias(
-    "TpRenamed".to_owned(),
-    "JsRenamed".to_owned(),
-    Some("models"),
-  );
-  register_class("TpClass", "TpClass", None);
-  register_class("TpMoved", "Moved", Some("models"));
+  add_type(&ident("TpRenamed"), "JsRenamed", Some("models"), false);
+  add_type(&ident("TpClass"), "TpClass", None, true);
+  add_type(&ident("TpMoved"), "Moved", Some("models"), true);
   let alias_def = |name: &str, type_params: &[&str], value: &str| {
     type_def(crate::NapiItem::Type(crate::NapiType {
       js_mod: Some("ns".to_owned()),
@@ -793,6 +808,7 @@ fn trait_callback_return_tuple_is_path_like() {
 
 #[test]
 fn task_and_iterator_outputs_are_js_strings() {
+  let _forget = ForgetTypes;
   let path_like = format!("string | {BUFFER_TYPE_IMPORT_SENTINEL} | URL");
 
   let task_output = |task: &str, output: &str| {
@@ -800,10 +816,8 @@ fn task_and_iterator_outputs_are_js_strings() {
       task_output_type: Some(parse_ty(output)),
       ..test_impl(task)
     }));
-    let (stored, _) = TASK_STRUCTS
-      .with(|tasks| tasks.borrow_mut().remove(task))
-      .expect("task output");
-    stored
+    let promise = render(&format!("AsyncTask<{task}>"), true);
+    promise["Promise<".len()..promise.len() - 1].to_owned()
   };
   assert_eq!(task_output("PathTask", "Option<PathBuf>"), "string | null");
   assert_eq!(

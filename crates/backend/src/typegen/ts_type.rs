@@ -5,11 +5,12 @@ use super::{
     fill_ty, is_generic_function_type, is_ts_function_type_notation, is_ts_union_type,
     FUNCTION_ARG_TY, KNOWN_TYPES, KNOWN_TYPES_IGNORE_ARG, TSFN_RUST_TY,
   },
+  named_types::{find_type, NamedType},
   path_form::{
     is_os_string_or_path_buf, path_renders_as_js_string, PathJsForm, PathJsFormGuard, PATH_JS_FORM,
   },
   r#fn, r#struct,
-  type_refs::{is_type_param, record_type_ref, replay_type_refs, ALIAS},
+  type_refs::{is_type_param, record_path_ref, record_unresolved_ref, replay_type_refs},
 };
 
 /// Handles conversion of Option<T> to TypeScript
@@ -41,34 +42,29 @@ fn handle_option_type(
 
 /// Handles conversion of AsyncTask<T> to Promise<T>
 fn handle_async_task_type(args: &[(String, bool)]) -> Option<(String, bool)> {
-  r#struct::TASK_STRUCTS.with(|t| {
-    let (output_type, _) = args.first()?.to_owned();
-    if let Some((o, type_refs)) = t.borrow().get(&output_type) {
-      replay_type_refs(type_refs);
-      Some((format!("Promise<{o}>"), false))
-    } else {
-      Some(("Promise<unknown>".to_owned(), false))
-    }
+  let (task, _) = args.first()?;
+  let output = task_output(task).unwrap_or_else(|| "unknown".to_owned());
+  Some((format!("Promise<{output}>"), false))
+}
+
+/// The output type of `name`, if that is a `Task`.
+fn task_output(name: &str) -> Option<String> {
+  r#struct::TASK_STRUCTS.with_borrow(|tasks| {
+    let (output, type_refs) = tasks.get(name)?;
+    replay_type_refs(type_refs);
+    Some(output.clone())
   })
 }
 
 /// Handles conversion of Reference<T> and WeakReference<T>
 fn handle_reference_type(args: &[(String, bool)], rust_ty: String) -> Option<(String, bool)> {
-  r#struct::TASK_STRUCTS.with(|t| {
+  let ty = match args.first() {
     // Reference<T> => T
-    if let Some(arg) = args.first() {
-      let (output_type, _) = arg.to_owned();
-      if let Some((o, type_refs)) = t.borrow().get(&output_type) {
-        replay_type_refs(type_refs);
-        Some((o.to_owned(), false))
-      } else {
-        Some((output_type, false))
-      }
-    } else {
-      // Not NAPI-RS `Reference`
-      Some((rust_ty, false))
-    }
-  })
+    Some((ty, _)) => task_output(ty).unwrap_or_else(|| ty.clone()),
+    // Not NAPI-RS `Reference`
+    None => rust_ty,
+  };
+  Some((ty, false))
 }
 
 /// Handles conversion of AsyncBlock<T> to Promise<T>
@@ -180,21 +176,20 @@ fn handle_known_type(
 }
 
 /// Handles generic type conversion and aliasing
-pub(super) fn handle_generic_type(
+fn handle_generic_type(
   rust_ty: &str,
+  type_alias: Option<(String, bool)>,
   args: &[(String, bool)],
 ) -> Option<(String, bool)> {
-  let type_alias =
-    ALIAS.with(|aliases| aliases.borrow().get(rust_ty).map(|a| (a.to_owned(), false)));
   match &type_alias {
     // A type parameter names no `#[napi]` type, even when one shares its name.
     _ if is_type_param(rust_ty) => {}
-    Some((alias, _)) => record_type_ref(
-      alias.split_once('<').map_or(alias.as_str(), |(t, _)| t),
-      true,
-    ),
+    Some((alias, is_exact)) => {
+      let path = alias.split_once('<').map_or(alias.as_str(), |(t, _)| t);
+      record_path_ref(path, *is_exact);
+    }
     // `Self` is rewritten by the caller; anything else is a type not seen yet.
-    None if rust_ty != "Self" => record_type_ref(rust_ty, false),
+    None if rust_ty != "Self" => record_unresolved_ref(rust_ty),
     None => {}
   }
 
@@ -208,12 +203,13 @@ pub(super) fn handle_generic_type(
     let mut ty = rust_ty;
     if let Some((alias, _)) = type_alias {
       // If alias contains '<', take the base type as &str, then convert to String for formatting
-      ty = alias.split_once('<').map(|(t, _)| t).unwrap();
+      ty = alias.split_once('<').map_or(alias.as_str(), |(t, _)| t);
       return Some((format!("{}<{}>", ty, arg_str), false));
     }
     Some((format!("{}<{}>", ty, arg_str), false))
   } else {
-    type_alias.or(Some((rust_ty.to_string(), false)))
+    let ty = type_alias.map_or_else(|| rust_ty.to_owned(), |(alias, _)| alias);
+    Some((ty, false))
   }
 }
 
@@ -373,6 +369,7 @@ fn handle_type_path(
   let ts_ty = if let Some(syn::PathSegment { ident, arguments }) = path.segments.last() {
     let rust_ty = ident.to_string();
     let args = process_generic_arguments(arguments, &rust_ty, is_return_ty);
+    let named_type = find_type(path);
 
     // A type parameter in scope (`type List<Item> = Vec<Item>`) is written as
     // itself, never as a `#[napi]` type of the same Rust name.
@@ -391,21 +388,25 @@ fn handle_type_path(
     } else if rust_ty == "FnArgs" {
       is_passthrough_type = true;
       Some(args.first().unwrap().to_owned())
-    } else if let Some(t) = crate::typegen::r#struct::CLASS_STRUCTS.with(|c| {
-      c.borrow_mut()
-        .get(rust_ty.as_str())
-        .map(|c| c.qualified_name())
-    }) {
+    } else if let Some((
+      NamedType {
+        path,
+        is_struct: true,
+      },
+      is_exact,
+    )) = named_type
+    {
       if !is_type_param(&rust_ty) {
-        record_type_ref(&t, true);
+        record_path_ref(&path, is_exact);
       }
-      Some((t, false))
+      Some((path, false))
     } else if let Some(&(known_ty, _, _)) = KNOWN_TYPES.get(rust_ty.as_str()) {
       handle_known_type(&rust_ty, known_ty, args, is_return_ty)
     } else if rust_ty == TSFN_RUST_TY {
       handle_threadsafe_function_type(&args)
     } else {
-      handle_generic_type(&rust_ty, &args)
+      let type_alias = named_type.map(|(named_type, is_exact)| (named_type.path, is_exact));
+      handle_generic_type(&rust_ty, type_alias, &args)
     }
   } else {
     None

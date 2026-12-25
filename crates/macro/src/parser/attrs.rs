@@ -1,8 +1,6 @@
 use std::cell::Cell;
-use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
 
-use napi_derive_backend::{bail_span, BindgenResult, Diagnostic};
+use napi_derive_backend::{bail_span, Diagnostic};
 use proc_macro2::{Delimiter, Ident, Span, TokenTree};
 use quote::ToTokens;
 use syn::parse::{Parse, ParseStream};
@@ -10,19 +8,6 @@ use syn::spanned::Spanned;
 use syn::{parse_quote, Attribute, Token};
 
 use crate::parser::AnyIdent;
-
-static STRUCTS: OnceLock<StructParseState> = OnceLock::new();
-
-#[derive(Default)]
-struct StructParseState {
-  parsed: Mutex<HashMap<String, ParsedStruct>>,
-}
-
-struct ParsedStruct {
-  js_name: String,
-  ctor_defined: bool,
-  disposable: bool,
-}
 
 #[derive(Debug)]
 /// Parsed attributes from a `#[napi(..)]`.
@@ -319,56 +304,6 @@ macro_rules! gen_bindgen_attr {
 }
 
 attrgen!(gen_bindgen_attr);
-
-pub fn record_struct(ident: &Ident, js_name: String, opts: &BindgenAttrs) {
-  let state = STRUCTS.get_or_init(StructParseState::default);
-  let mut map = state.parsed.lock().unwrap();
-  let struct_name = ident.to_string();
-
-  map.insert(
-    struct_name,
-    ParsedStruct {
-      js_name,
-      ctor_defined: opts.constructor().is_some(),
-      disposable: opts.disposable().is_some(),
-    },
-  );
-}
-
-pub fn is_recorded_struct_disposable(ident: &Ident) -> bool {
-  let state = STRUCTS.get_or_init(StructParseState::default);
-  let map = state.parsed.lock().unwrap();
-  map
-    .get(&ident.to_string())
-    .is_some_and(|parsed| parsed.disposable)
-}
-
-pub fn check_recorded_struct_for_impl(ident: &Ident, opts: &BindgenAttrs) -> BindgenResult<String> {
-  let state = STRUCTS.get_or_init(StructParseState::default);
-  let mut map = state.parsed.lock().unwrap();
-  let struct_name = ident.to_string();
-  if let Some(parsed) = map.get_mut(&struct_name) {
-    if opts.constructor().is_some() && !cfg!(debug_assertions) {
-      if parsed.ctor_defined {
-        bail_span!(
-          ident,
-          "Constructor has already been defined for struct `{}`",
-          &struct_name
-        );
-      } else {
-        parsed.ctor_defined = true;
-      }
-    }
-
-    Ok(parsed.js_name.clone())
-  } else {
-    bail_span!(
-      ident,
-      "Did not find struct `{}` parsed before expand #[napi] for impl",
-      &struct_name,
-    )
-  }
-}
 
 impl Parse for BindgenAttrs {
   fn parse(input: ParseStream) -> syn::Result<Self> {

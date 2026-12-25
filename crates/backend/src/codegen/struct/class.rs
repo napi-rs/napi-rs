@@ -1,27 +1,23 @@
 use proc_macro2::{Ident, Literal, TokenStream};
 
-use crate::{NapiClass, NapiStruct};
+use crate::{codegen::gen_get_class_constructor, NapiClass, NapiStruct};
 
-// The trait implementations of a class.
-//
-// `js_name` is the key its constructor is registered under, so `validate()` must look
-// the constructor up by it. `name`, the Rust ident, is for the rest: `type_name()`,
-// error text and the type tag.
+/// The trait implementations of a class. `type_name()`, the error texts and the type tag have its
+/// Rust name.
 pub(super) fn gen_napi_value_map_impl(
-  name: &Ident,
-  js_name: &str,
-  to_napi_val_impl: TokenStream,
-  has_lifetime: bool,
-  type_tag: Option<&str>,
+  napi_struct: &NapiStruct,
   copy: bool,
+  to_napi_val_impl: TokenStream,
 ) -> TokenStream {
+  let name = &napi_struct.name;
+  let has_lifetime = napi_struct.has_lifetime;
   let name_str = name.to_string();
   // The type tag is derived from `crate@version::module_path::ClassName`. This is a
   // compile-time constant, so the tag is the same when the addon is loaded again, and
   // Rust forbids a duplicate `module_path::ident`, so no two classes of a crate share
   // one. `#[napi(type_tag = "SALT")]` replaces `crate@version`, for a class that could
   // collide with an unrelated addon of the same crate name, version, module and class.
-  let type_tag_body = match type_tag {
+  let type_tag_body = match &napi_struct.type_tag {
     Some(salt) => {
       let salt_lit = Literal::string(salt);
       quote! {
@@ -48,10 +44,10 @@ pub(super) fn gen_napi_value_map_impl(
   } else {
     quote! { napi::ValueType::Function }
   };
-  let js_name_str = format!("{js_name}\0");
+  let get_class_constructor = napi_struct.gen_get_class_constructor(quote! { env });
   let validate = quote! {
     unsafe fn validate(env: napi::sys::napi_env, napi_val: napi::sys::napi_value) -> napi::Result<napi::sys::napi_value> {
-      if let Some(ctor_ref) = napi::bindgen_prelude::get_class_constructor_in_env(env, #js_name_str) {
+      if let Some(ctor_ref) = #get_class_constructor {
         let mut ctor = std::ptr::null_mut();
         napi::check_status!(
           napi::sys::napi_get_reference_value(env, ctor_ref, &mut ctor),
@@ -247,13 +243,19 @@ fn gen_from_napi_ref_impl(name: &TokenStream, name_str: &str, is_mut: bool) -> T
 }
 
 impl NapiStruct {
+  fn gen_get_class_constructor(&self, env: TokenStream) -> TokenStream {
+    gen_get_class_constructor(env, self.js_mod.as_deref(), &self.js_name)
+  }
+
   pub(super) fn gen_to_napi_value_ctor_impl_for_non_default_constructor_struct(
     &self,
     class: &NapiClass,
   ) -> TokenStream {
     let name = &self.name;
-    let js_name_raw = &self.js_name;
-    let js_name_str = format!("{js_name_raw}\0");
+    let js_name = &self.js_name;
+    let get_class_constructor = self.gen_get_class_constructor(quote! { env });
+    // `into_instance` and the others get an `Env`.
+    let get_class_constructor_of_env = self.gen_get_class_constructor(quote! { env.raw() });
     let iterator_implementation = self.gen_iterator_property(class, name);
     let async_iterator_implementation = self.gen_async_iterator_property(class, name);
     let to_napi_value_impl = self.gen_impl_header(quote! { napi::bindgen_prelude::ToNapiValue });
@@ -298,7 +300,7 @@ impl NapiStruct {
           env: napi::sys::napi_env,
           val: #name
         ) -> napi::Result<napi::bindgen_prelude::sys::napi_value> {
-          if let Some(ctor_ref) = napi::__private::get_class_constructor_in_env(env, #js_name_str) {
+          if let Some(ctor_ref) = #get_class_constructor {
             let wrapped_value = napi::bindgen_prelude::alloc_class_value(val);
             let instance_value = napi::bindgen_prelude::new_instance::<#name>(env, wrapped_value.cast(), ctor_ref)?;
             #iterator_implementation
@@ -306,7 +308,7 @@ impl NapiStruct {
             Ok(instance_value)
           } else {
             Err(napi::bindgen_prelude::Error::new(
-              napi::bindgen_prelude::Status::InvalidArg, format!("Failed to get constructor of class `{}` in `ToNapiValue`", #js_name_raw))
+              napi::bindgen_prelude::Status::InvalidArg, format!("Failed to get constructor of class `{}` in `ToNapiValue`", #js_name))
             )
           }
         }
@@ -318,7 +320,7 @@ impl NapiStruct {
       #javascript_class_ext_impl {
         fn into_instance<'scope>(self, env: &'scope napi::Env) -> napi::Result<napi::bindgen_prelude::ClassInstance<'scope, Self>>
          {
-          if let Some(ctor_ref) = napi::bindgen_prelude::get_class_constructor_in_env(env.raw(), #js_name_str) {
+          if let Some(ctor_ref) = #get_class_constructor_of_env {
             unsafe {
               let wrapped_value = napi::bindgen_prelude::alloc_class_value(self);
               let instance_value = napi::bindgen_prelude::new_instance::<#name>(env.raw(), wrapped_value.cast(), ctor_ref)?;
@@ -328,13 +330,13 @@ impl NapiStruct {
             }
           } else {
             Err(napi::bindgen_prelude::Error::new(
-              napi::bindgen_prelude::Status::InvalidArg, format!("Failed to get constructor of class `{}`", #js_name_raw))
+              napi::bindgen_prelude::Status::InvalidArg, format!("Failed to get constructor of class `{}`", #js_name))
             )
           }
         }
 
         fn into_reference(self, env: napi::Env) -> napi::Result<napi::bindgen_prelude::Reference<Self>> {
-          if let Some(ctor_ref) = napi::bindgen_prelude::get_class_constructor_in_env(env.raw(), #js_name_str) {
+          if let Some(ctor_ref) = #get_class_constructor_of_env {
             unsafe {
               let wrapped_value = napi::bindgen_prelude::alloc_class_value(self);
               let instance_value = napi::bindgen_prelude::new_instance::<#name>(env.raw(), wrapped_value.cast(), ctor_ref)?;
@@ -347,28 +349,28 @@ impl NapiStruct {
             }
           } else {
             Err(napi::bindgen_prelude::Error::new(
-              napi::bindgen_prelude::Status::InvalidArg, format!("Failed to get constructor of class `{}`", #js_name_raw))
+              napi::bindgen_prelude::Status::InvalidArg, format!("Failed to get constructor of class `{}`", #js_name))
             )
           }
         }
 
         fn instance_of<'env, V: napi::JsValue<'env>>(env: &napi::bindgen_prelude::Env, value: &V) -> napi::bindgen_prelude::Result<bool> {
-          if let Some(ctor_ref) = napi::bindgen_prelude::get_class_constructor_in_env(env.raw(), #js_name_str) {
+          if let Some(ctor_ref) = #get_class_constructor_of_env {
             let mut ctor = std::ptr::null_mut();
             napi::check_status!(
               unsafe { napi::sys::napi_get_reference_value(env.raw(), ctor_ref, &mut ctor) },
               "Failed to get constructor reference of class `{}`",
-              #js_name_str
+              #js_name
             )?;
             let mut is_instance_of = false;
             napi::check_status!(
               unsafe { napi::sys::napi_instanceof(env.raw(), value.value().value, ctor, &mut is_instance_of) },
               "Failed to run instanceof for class `{}`",
-              #js_name_str
+              #js_name
             )?;
             Ok(is_instance_of)
           } else {
-            Err(napi::Error::new(napi::Status::GenericFailure, format!("Failed to get constructor of class `{}`", #js_name_str)))
+            Err(napi::Error::new(napi::Status::GenericFailure, format!("Failed to get constructor of class `{}`", #js_name)))
           }
         }
       }
@@ -397,8 +399,8 @@ impl NapiStruct {
 
   pub(super) fn gen_to_napi_value_ctor_impl(&self, class: &NapiClass) -> TokenStream {
     let name = &self.name;
-    let js_name_without_null = &self.js_name;
-    let js_name_str = format!("{}\0", self.js_name);
+    let js_name = &self.js_name;
+    let get_class_constructor = self.gen_get_class_constructor(quote! { env });
 
     let mut field_conversions = vec![];
     let mut field_destructions = vec![];
@@ -452,13 +454,13 @@ impl NapiStruct {
           env: napi::bindgen_prelude::sys::napi_env,
           val: #name,
         ) -> napi::bindgen_prelude::Result<napi::bindgen_prelude::sys::napi_value> {
-          if let Some(ctor_ref) = napi::bindgen_prelude::get_class_constructor_in_env(env, #js_name_str) {
+          if let Some(ctor_ref) = #get_class_constructor {
             let mut ctor = std::ptr::null_mut();
 
             napi::bindgen_prelude::check_status!(
               napi::bindgen_prelude::sys::napi_get_reference_value(env, ctor_ref, &mut ctor),
               "Failed to get constructor reference of class `{}`",
-              #js_name_without_null
+              #js_name
             )?;
 
             let mut instance_value = std::ptr::null_mut();
@@ -468,13 +470,13 @@ impl NapiStruct {
             napi::bindgen_prelude::check_status!(
               napi::bindgen_prelude::sys::napi_new_instance(env, ctor, args.len(), args.as_ptr(), &mut instance_value),
               "Failed to construct class `{}`",
-              #js_name_without_null
+              #js_name
             )?;
 
             Ok(instance_value)
           } else {
             Err(napi::bindgen_prelude::Error::new(
-              napi::bindgen_prelude::Status::InvalidArg, format!("Failed to get constructor of class `{}`", #js_name_str))
+              napi::bindgen_prelude::Status::InvalidArg, format!("Failed to get constructor of class `{}`", #js_name))
             )
           }
         }

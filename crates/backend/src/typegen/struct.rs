@@ -1,9 +1,7 @@
-use std::collections::HashMap;
-use std::vec::Vec;
-use std::{cell::RefCell, iter};
+use std::{cell::RefCell, collections::HashMap, iter};
 
 use super::{
-  add_alias, format_js_property_name, ts_type_or_infer, ty_to_ts_type, with_type_refs, ToTypeDef,
+  add_type, format_js_property_name, ts_type_or_infer, ty_to_ts_type, with_type_refs, ToTypeDef,
   TypeDef, TypeRefs,
 };
 use crate::{typegen::JSDoc, util::to_case, NapiImpl, NapiStruct, NapiStructField, NapiStructKind};
@@ -11,48 +9,12 @@ use crate::{typegen::JSDoc, util::to_case, NapiImpl, NapiStruct, NapiStructField
 thread_local! {
   /// A `Task`'s output type text, plus the `#[napi]` type references it holds
   /// so a function returning `AsyncTask<T>` records them too.
-  pub(crate) static TASK_STRUCTS: RefCell<HashMap<String, (String, TypeRefs)>> = Default::default();
-  pub(crate) static CLASS_STRUCTS: RefCell<HashMap<String, ClassStructRef>> = Default::default();
-}
-
-/// A registered `#[napi]` class's JS name plus the namespace it was declared
-/// in, so lookups elsewhere (cross-references to the class from other type
-/// positions) can rebuild a namespace-qualified reference instead of the
-/// bare `js_name`, which would be ambiguous or dangling once two classes in
-/// different namespaces share a `js_name`.
-#[derive(Clone)]
-pub(crate) struct ClassStructRef {
-  pub(crate) js_name: String,
-  pub(crate) js_mod: Option<String>,
-}
-
-impl ClassStructRef {
-  /// Renders the class's JS name qualified by its namespace (`{js_mod}.{js_name}`),
-  /// or the bare `js_name` when it has none.
-  pub(crate) fn qualified_name(&self) -> String {
-    match &self.js_mod {
-      Some(js_mod) => format!("{js_mod}.{}", self.js_name),
-      None => self.js_name.clone(),
-    }
-  }
+  pub(super) static TASK_STRUCTS: RefCell<HashMap<String, (String, TypeRefs)>> = Default::default();
 }
 
 impl ToTypeDef for NapiStruct {
   fn to_type_def(&self) -> Option<TypeDef> {
-    CLASS_STRUCTS.with(|c| {
-      c.borrow_mut().insert(
-        self.name.to_string(),
-        ClassStructRef {
-          js_name: self.js_name.clone(),
-          js_mod: self.js_mod.clone(),
-        },
-      );
-    });
-    add_alias(
-      self.name.to_string(),
-      self.js_name.to_string(),
-      self.js_mod.as_deref(),
-    );
+    add_type(&self.name, &self.js_name, self.js_mod.as_deref(), true);
 
     let mut js_doc = JSDoc::new(&self.comments);
     if self.is_generator {

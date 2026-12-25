@@ -228,6 +228,7 @@ export declare class ClassWithFactory {
   setName(name: string): this
   appendName(suffix: string): this
   appendNonEmptyName(suffix: string): this
+  appendShortName(suffix: string): this
   flush(): Promise<this>
   appendNameLater(suffix: string): Promise<this>
   static pick(value: ClassWithFactory): ClassWithFactory
@@ -869,6 +870,17 @@ export declare class SymbolNamedClass {
 export declare class SymbolNamedFields {
   label: string
   constructor(value: number, label: string)
+}
+
+/** The namespace `imperial` has a class of the same name. */
+export declare class Temperature {
+  degrees: number
+  constructor(degrees: number)
+  toFahrenheit(): imperial.Temperature
+  static isCelsius(value: Temperature | imperial.Temperature): boolean
+  static first(values: Array<Temperature>): Temperature
+  /** Written by hand, unlike in `imperial`, where `disposable` generates it. */
+  [globalThis.Symbol.dispose](): void
 }
 
 export declare class Thing {}
@@ -3177,6 +3189,15 @@ export declare namespace deep.right.DeepRight {
   export function describe(): string
 }
 
+export declare namespace imperial {
+  export class Temperature {
+    degrees: number
+    [globalThis.Symbol.dispose](): void
+    constructor(degrees: number)
+    toCelsius(): __NapiRsRoot_Temperature
+  }
+}
+
 export declare namespace xxh2 {
   export function xxh2Plus(a: number, b: number): number
   export function xxh3Xxh64Alias(input: Buffer): bigint
@@ -3214,3 +3235,5 @@ export declare class ComplexClass {
 export interface Shared {
   value: number
 }
+
+type __NapiRsRoot_Temperature = Temperature

@@ -52,7 +52,9 @@ const ROOT_ALIAS_BASE = '__NapiRsRoot_'
  * `ts_override_names`) is left as written where that name resolves, since
  * the two cannot be told apart there. A reference to a type whose Rust name
  * two `#[napi]` types share is left as written too: napi-derive may have
- * named the wrong one.
+ * named the wrong one. It marks a reference with `::` when it is certain, and
+ * that one is replaced unless the declaration has an uncertain one that reads
+ * the same.
  *
  * `reservedDeclarationText` (the `--dts-header`) is parsed in front of the
  * declarations, so a name it declares counts as resolved.
@@ -96,6 +98,8 @@ export function resolveNapiTypeReferences(
     {
       root: Set<string>
       unresolved: Map<string, string>
+      exact: Set<string>
+      ambiguous: Set<string>
       overrides: Set<string>
     }
   >()
@@ -106,30 +110,43 @@ export function resolveNapiTypeReferences(
     const refs = refsByDeclaration.get(key) ?? {
       root: new Set<string>(),
       unresolved: new Map<string, string>(),
+      exact: new Set<string>(),
+      ambiguous: new Set<string>(),
       overrides,
     }
-    for (const ref of def.js_mod ? (def.root_refs ?? []) : []) {
+    for (const rootRef of def.js_mod ? (def.root_refs ?? []) : []) {
+      const isExact = rootRef.startsWith('::')
+      const ref = isExact ? rootRef.slice(2) : rootRef
       const rustName = rustNames.get(ref)
-      if (
-        !overrides.has(ref) &&
-        (rustName === undefined || typePaths.get(rustName) !== null)
-      ) {
+      if (overrides.has(ref)) {
+        continue
+      }
+      if (isExact) {
+        refs.exact.add(ref)
+      } else if (rustName === undefined || typePaths.get(rustName) !== null) {
         refs.root.add(ref)
+      } else {
+        refs.ambiguous.add(ref)
       }
     }
     for (const ref of def.unresolved_refs ?? []) {
       const path = typePaths.get(ref)
+      if (path === null) {
+        refs.ambiguous.add(ref)
+      }
       // A top-level reference to a top-level type of the same JS name already
       // reads right.
       if (path && (path !== ref || def.js_mod)) {
         refs.unresolved.set(ref, path)
       }
     }
-    if (refs.root.size || refs.unresolved.size) {
-      refsByDeclaration.set(key, refs)
-    }
+    refsByDeclaration.set(key, refs)
   }
-  if (refsByDeclaration.size === 0) {
+  if (
+    ![...refsByDeclaration.values()].some(
+      (refs) => refs.root.size || refs.exact.size || refs.unresolved.size,
+    )
+  ) {
     return source
   }
 
@@ -212,7 +229,10 @@ export function resolveNapiTypeReferences(
     }
     const entityName = reference.typeName
     const text = entityNameText(typeScript, entityName)
-    let path = refs.root.has(text) ? text : undefined
+    let path =
+      refs.root.has(text) || (refs.exact.has(text) && !refs.ambiguous.has(text))
+        ? text
+        : undefined
     const unresolvedPath = refs.unresolved.get(text)
     // A name that hand-written text of this declaration spells is left as
     // written: it may mean a type this checker cannot see (a DOM `Request`

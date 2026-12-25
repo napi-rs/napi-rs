@@ -1,4 +1,4 @@
-use std::{cell::RefCell, collections::HashMap};
+use std::cell::RefCell;
 
 use super::TypeDef;
 
@@ -10,7 +10,9 @@ pub struct TypeRefs {
   /// References resolved to a type napi-derive had already seen, written as
   /// its path from the module root (`a.b.Type`, or bare `Type` for a
   /// top-level one). Inside a namespace the first segment can be shadowed
-  /// (`b` inside `namespace a.b`), which only the CLI can see.
+  /// (`b` inside `namespace a.b`), which only the CLI can see. It starts with
+  /// `::` when several types have the Rust name and it is certain which one
+  /// the reference means. The CLI distrusts such a name otherwise.
   pub root: Vec<String>,
   /// Rust type names napi-derive had not seen yet when it wrote the
   /// reference (a type declared later in the crate), written as-is. The CLI
@@ -25,7 +27,6 @@ pub struct TypeRefs {
 }
 
 thread_local! {
-  pub(super) static ALIAS: RefCell<HashMap<String, String>> = Default::default();
   static TYPE_REFS: RefCell<Option<TypeRefs>> = const { RefCell::new(None) };
   /// The type parameters in scope (a generic `#[napi] type`'s), which name no
   /// `#[napi]` type.
@@ -136,41 +137,37 @@ pub(super) fn with_type_refs<T>(f: impl FnOnce() -> T) -> (T, TypeRefs) {
 /// type) that is written into the definition being built now.
 pub(super) fn replay_type_refs(type_refs: &TypeRefs) {
   for name in &type_refs.root {
-    record_type_ref(name, true);
+    record_path_ref(name, false);
   }
   for name in &type_refs.unresolved {
-    record_type_ref(name, false);
+    record_unresolved_ref(name);
   }
   for name in &type_refs.ts_override_names {
     record_ts_override(name);
   }
 }
 
-pub(super) fn record_type_ref(name: &str, resolved: bool) {
-  TYPE_REFS.with(|refs| {
-    if let Some(refs) = refs.borrow_mut().as_mut() {
-      let list = if resolved {
-        &mut refs.root
-      } else {
-        &mut refs.unresolved
-      };
-      if !list.iter().any(|existing| existing == name) {
-        list.push(name.to_owned());
-      }
-    }
-  });
+/// Records a reference to the `#[napi]` type with `path` from the module root. `is_exact` when
+/// several types have the Rust name and it is certain which one the reference means.
+pub(super) fn record_path_ref(path: &str, is_exact: bool) {
+  record_type_ref(
+    |refs| &mut refs.root,
+    format!("{}{path}", if is_exact { "::" } else { "" }),
+  );
 }
 
-/// Registers `name` (a Rust type identifier) as an alias for `alias` (its JS
-/// name), qualified by `js_mod` when the item was declared in a namespace, so
-/// later lookups by Rust identifier resolve to a reference that's valid from
-/// outside that namespace too.
-pub(super) fn add_alias(name: String, alias: String, js_mod: Option<&str>) {
-  let alias = match js_mod {
-    Some(js_mod) => format!("{js_mod}.{alias}"),
-    None => alias,
-  };
-  ALIAS.with(|aliases| {
-    aliases.borrow_mut().insert(name, alias);
+/// Records a reference to a type that napi-derive had not seen yet.
+pub(super) fn record_unresolved_ref(name: &str) {
+  record_type_ref(|refs| &mut refs.unresolved, name.to_owned());
+}
+
+fn record_type_ref(list: impl FnOnce(&mut TypeRefs) -> &mut Vec<String>, name: String) {
+  TYPE_REFS.with_borrow_mut(|refs| {
+    if let Some(refs) = refs {
+      let list = list(refs);
+      if !list.contains(&name) {
+        list.push(name);
+      }
+    }
   });
 }

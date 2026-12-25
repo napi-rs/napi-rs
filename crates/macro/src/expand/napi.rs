@@ -539,6 +539,30 @@ mod tests {
   }
 
   #[test]
+  fn an_impl_belongs_to_the_last_struct_when_the_modules_are_not_known() {
+    let struct_twin = |attrs, name: &str| {
+      let method = quote::format_ident!("{}", name.to_lowercase());
+      expand_mod(attrs, quote! { pub struct Twin { pub value: u32 } });
+      let expanded = expand_mod(
+        quote! {},
+        quote! {
+          impl Twin {
+            #[napi(factory)]
+            pub fn #method() -> Self { Twin { value: 1 } }
+          }
+        },
+      );
+      assert!(expanded.contains(&format!("\"{name}\\0\"")), "{expanded}");
+    };
+    struct_twin(quote! { js_name = "RootTwin" }, "RootTwin");
+    struct_twin(
+      quote! { js_name = "NamespaceTwin", namespace = "twins" },
+      "NamespaceTwin",
+    );
+    struct_twin(quote! { js_name = "LastTwin" }, "LastTwin");
+  }
+
+  #[test]
   fn a_relative_path_is_adjusted_to_the_module_of_the_generated_code() {
     let expanded = expand_mod(
       quote! {},

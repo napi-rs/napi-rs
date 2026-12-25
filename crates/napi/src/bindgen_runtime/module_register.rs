@@ -31,7 +31,9 @@ use crate::check_status_or_throw;
 #[cfg(all(not(feature = "noop"), feature = "node_version_detect"))]
 use crate::NodeVersion;
 #[cfg(not(feature = "noop"))]
-use crate::{check_status, Error, JsError, Status};
+use crate::{
+  bindgen_runtime::env_registration::ClassConstructors, check_status, Error, JsError, Status,
+};
 use crate::{sys, Property, Result};
 
 // `CustomGcRefCounters` exists in every build, so the rest is gated per item.
@@ -237,8 +239,9 @@ pub fn register_module_export_hook(cb: ExportRegisterHookCallback) {
 #[doc(hidden)]
 pub fn register_module_export_hook(_cb: ExportRegisterHookCallback) {}
 
-/// The constructor reference of the `#[napi]` class `js_name` (its JS name with a trailing
-/// NUL) that this addon defined in `env`.
+/// The constructor reference of a `#[napi]` class that this addon defined in `env`. `js_name` is
+/// `"namespace\0JsName\0"`, with an empty namespace for a class at the root. Only `"JsName\0"` also
+/// works, but can find the class of that name in another namespace.
 ///
 /// Every load of the addon (`process.dlopen` twice, a cache-busted `require`, a hardlinked
 /// `.node`, Electron frames) gets its own env and defines its own classes, so the lookup is by
@@ -556,28 +559,20 @@ pub unsafe extern "C" fn napi_register_module_v1(
   // The record's cleanup hook deletes the references at env teardown, after it has
   // removed the record from the lookups.
   let classes_registered = registration.is_some_and(|registration| {
-    let mut ctor_refs = Vec::new();
-    if let Err(error) = unsafe { register_classes(env, exports, &mut namespaces, &mut ctor_refs) } {
-      for (_, ctor_ref) in ctor_refs {
+    let mut classes = ClassConstructors::default();
+    if let Err(error) = unsafe { register_classes(env, exports, &mut namespaces, &mut classes) } {
+      for ctor_ref in classes.into_references() {
         unsafe { sys::napi_delete_reference(env, ctor_ref) };
       }
       unsafe { JsError::from(error).throw_into(env) };
       return false;
-    }
-    let mut classes = crate::bindgen_runtime::env_registration::ClassConstructors::default();
-    for (js_name, ctor_ref) in ctor_refs {
-      // Two classes under one JS name: the last one wins the lookup, and the
-      // reference nothing can find any more is deleted.
-      if let Some(superseded) = classes.insert(js_name, ctor_ref) {
-        unsafe { sys::napi_delete_reference(env, superseded) };
-      }
     }
     match crate::bindgen_runtime::env_registration::set_classes(registration, classes) {
       Ok(()) => true,
       // Unreachable: the record was created above on this thread and only its own
       // env's teardown removes it.
       Err(classes) => {
-        for ctor_ref in classes.into_values() {
+        for ctor_ref in classes.into_references() {
           unsafe { sys::napi_delete_reference(env, ctor_ref) };
         }
         unsafe {
@@ -665,13 +660,13 @@ pub unsafe extern "C" fn napi_register_module_v1(
 /// its `js_mod` namespace for `Namespaces::attach`.
 ///
 /// Stops at the first failure and returns it without throwing. Every constructor
-/// reference made before that point is in `ctor_refs`, so the caller can delete them.
+/// reference made before that point is in `classes`, so the caller can delete them.
 #[cfg(not(feature = "noop"))]
 unsafe fn register_classes(
   env: sys::napi_env,
   exports: sys::napi_value,
   namespaces: &mut Namespaces,
-  ctor_refs: &mut Vec<(&'static str, sys::napi_ref)>,
+  classes: &mut ClassConstructors,
 ) -> Result<()> {
   MODULE_CLASS_PROPERTIES.borrow(|inner| {
     for js_mods in inner.values() {
@@ -740,7 +735,12 @@ unsafe fn register_classes(
             &js_name,
           )?;
 
-          ctor_refs.push((js_name, ctor_ref));
+          // An `impl` that is expanded before its struct does not know the `js_name` of the struct.
+          let js_mods = js_mods
+            .iter()
+            .filter(|(_, registration)| registration.js_name == js_name)
+            .map(|(js_mod, _)| *js_mod);
+          classes.add(ctor_ref, js_name, js_mods);
 
           // A namespaced class reaches `exports` only in `Namespaces::attach`, so it is
           // never left on `exports` when a later class fails.

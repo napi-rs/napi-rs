@@ -1485,6 +1485,7 @@ export const SpawnedAsyncTask = __napiModule.exports.SpawnedAsyncTask;
 export const StaticPropertyFlags = __napiModule.exports.StaticPropertyFlags;
 export const SymbolNamedClass = __napiModule.exports.SymbolNamedClass;
 export const SymbolNamedFields = __napiModule.exports.SymbolNamedFields;
+export const Temperature = __napiModule.exports.Temperature;
 export const Thing = __napiModule.exports.Thing;
 export const ThingList = __napiModule.exports.ThingList;
 export const TypeTagA = __napiModule.exports.TypeTagA;
@@ -2136,6 +2137,7 @@ export const withoutAbortController = __napiModule.exports.withoutAbortControlle
 export const withTwoDisposableFinalizeCallbacks =
   __napiModule.exports.withTwoDisposableFinalizeCallbacks;
 export const xxh64Alias = __napiModule.exports.xxh64Alias;
+export const imperial = __napiModule.exports.imperial;
 export const xxh2 = __napiModule.exports.xxh2;
 export const xxh3 = __napiModule.exports.xxh3;
 export const ComplexClass = __napiModule.exports.ComplexClass;

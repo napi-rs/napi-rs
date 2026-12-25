@@ -613,32 +613,44 @@ test('a top-level type declared after its use from a namespace that shadows it g
   t.true(dts.endsWith('\n\ntype __NapiRsRoot_Late = Late\n'))
 })
 
-test('a reference to a type whose Rust name two types share is left as written', async (t) => {
-  // napi-derive keys types by Rust name, so it may have named the wrong one.
-  const { dts } = await processInlineTypeDef([
-    {
-      kind: 'interface',
-      name: 'Shared',
-      original_name: 'Shared',
-      def: 'inner: string',
-      js_mod: 'a',
-    },
-    {
-      kind: 'interface',
-      name: 'Shared',
-      original_name: 'Shared',
-      def: 'top: number',
-    },
-    {
-      kind: 'fn',
-      name: 'g',
-      def: 'function g(s: Shared): string',
-      js_mod: 'a',
-      root_refs: ['Shared'],
-    },
-  ])
+test('a reference to a type whose Rust name two types share', async (t) => {
+  const processWithRefs = (...rootRefs: string[]) =>
+    processInlineTypeDef([
+      {
+        kind: 'interface',
+        name: 'Shared',
+        original_name: 'Shared',
+        def: 'inner: string',
+        js_mod: 'a',
+      },
+      {
+        kind: 'interface',
+        name: 'Shared',
+        original_name: 'Shared',
+        def: 'top: number',
+      },
+      {
+        kind: 'fn',
+        name: 'g',
+        def: 'function g(s: Shared): string',
+        js_mod: 'a',
+        root_refs: rootRefs,
+      },
+    ])
+
+  // napi-derive may have named the wrong one, so it is left as written.
+  const { dts } = await processWithRefs('Shared')
   t.true(dts.includes('export function g(s: Shared): string'))
   t.false(dts.includes('__NapiRsRoot'))
+
+  // `::` marks a reference that is certain.
+  const { dts: exact } = await processWithRefs('::Shared')
+  t.true(exact.includes('export function g(s: __NapiRsRoot_Shared): string'))
+  t.true(exact.endsWith('\n\ntype __NapiRsRoot_Shared = Shared\n'))
+
+  // The text does not tell which of the two references is the certain one.
+  const { dts: mixed } = await processWithRefs('Shared', '::Shared')
+  t.is(mixed, dts)
 })
 
 test('generic types keep their type parameters when references are fixed', async (t) => {

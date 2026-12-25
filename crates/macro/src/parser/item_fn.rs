@@ -1,6 +1,3 @@
-use std::collections::HashMap;
-use std::sync::Mutex;
-
 use convert_case::Case;
 use napi_derive_backend::{
   to_case, BindgenResult, CallbackArg, Diagnostic, FnKind, FnSelf, Napi, NapiFn, NapiFnArg,
@@ -15,8 +12,9 @@ use super::{
   doc_comments::extract_doc_comments,
   get_register_ident,
   item_attr::find_ts_arg_type_and_remove_attribute,
-  item_struct::GENERATOR_STRUCT,
-  reject_class_struct_attrs, symbol_key_attr,
+  reject_class_struct_attrs,
+  structs::struct_in,
+  symbol_key_attr,
   types::{
     extract_callback_trait_types, extract_fn_closure_generics, extract_result_ty, replace_self,
   },
@@ -54,8 +52,6 @@ impl ConvertToAST for syn::ItemFn {
       self.attrs.clone(),
       self.vis.clone(),
       None,
-      None,
-      None,
     )?;
 
     Ok(Napi {
@@ -64,15 +60,23 @@ impl ConvertToAST for syn::ItemFn {
   }
 }
 
+/// The `impl` block of a method.
+pub(super) struct ParentImpl<'a> {
+  pub(super) struct_name: &'a Ident,
+  pub(super) struct_js_name: &'a str,
+  pub(super) namespace: Option<&'a str>,
+  /// Whether the struct is in a namespace too, which can be another one.
+  pub(super) struct_has_namespace: bool,
+}
+
 pub(super) fn napi_fn_from_decl(
   sig: &mut Signature,
   opts: &BindgenAttrs,
   attrs: Vec<Attribute>,
   vis: Visibility,
-  parent: Option<&Ident>,
-  parent_js_name: Option<String>,
-  parent_namespace: Option<&str>,
+  parent_impl: Option<ParentImpl>,
 ) -> BindgenResult<NapiFn> {
+  let parent = parent_impl.as_ref().map(|parent| parent.struct_name);
   reject_class_struct_attrs(opts)?;
   let symbol_for = opts
     .symbol_for()
@@ -226,22 +230,18 @@ pub(super) fn napi_fn_from_decl(
     };
 
     let mut js_mod = opts.namespace().map(|(m, _)| m.to_owned());
-    let (parent_is_generator, parent_is_async_generator) = if let Some(p) = parent {
-      let generator_struct = GENERATOR_STRUCT.get_or_init(|| Mutex::new(HashMap::new()));
-      let generator_struct = generator_struct
-        .lock()
-        .expect("Lock generator struct failed");
-
-      let key = |namespace: &str| format!("{namespace}::{p}");
-      let own_key = js_mod.take().map_or_else(|| p.to_string(), |n| key(&n));
-      let in_namespace = parent_namespace.and_then(|n| generator_struct.get(&key(n)));
-      if in_namespace.is_some() {
-        js_mod = parent_namespace.map(str::to_owned);
+    let (parent_is_generator, parent_is_async_generator) = if let Some(parent) = &parent_impl {
+      let own_namespace = js_mod.take();
+      let in_namespace = parent
+        .namespace
+        .and_then(|namespace| struct_in(parent.struct_name, Some(namespace)));
+      if in_namespace.is_some() || parent.struct_has_namespace {
+        js_mod = parent.namespace.map(str::to_owned);
       }
       // The struct can be outside of the namespace of its `impl`.
       in_namespace
-        .or_else(|| generator_struct.get(&own_key))
-        .copied()
+        .or_else(|| struct_in(parent.struct_name, own_namespace.as_deref()))
+        .map(|parent| (parent.is_generator, parent.is_async_generator))
         .unwrap_or_default()
     } else {
       (false, false)
@@ -301,7 +301,7 @@ pub(super) fn napi_fn_from_decl(
       kind,
       fn_self,
       parent: parent.cloned(),
-      parent_js_name,
+      parent_js_name: parent_impl.map(|parent| parent.struct_js_name.to_owned()),
       comments: extract_doc_comments(&attrs),
       attrs,
       strict: opts.strict().is_some(),

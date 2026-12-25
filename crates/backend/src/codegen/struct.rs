@@ -38,22 +38,14 @@ impl NapiStruct {
     match &self.kind {
       NapiStructKind::Array(array) => self.gen_napi_value_array_impl(array),
       NapiStructKind::Transparent(transparent) => self.gen_napi_value_transparent_impl(transparent),
-      NapiStructKind::Class(class) if !class.ctor => gen_napi_value_map_impl(
-        &self.name,
-        &self.js_name,
-        self.gen_to_napi_value_ctor_impl_for_non_default_constructor_struct(class),
-        self.has_lifetime,
-        self.type_tag.as_deref(),
-        class.copy,
-      ),
-      NapiStructKind::Class(class) => gen_napi_value_map_impl(
-        &self.name,
-        &self.js_name,
-        self.gen_to_napi_value_ctor_impl(class),
-        self.has_lifetime,
-        self.type_tag.as_deref(),
-        class.copy,
-      ),
+      NapiStructKind::Class(class) => {
+        let to_napi_value_impl = if class.ctor {
+          self.gen_to_napi_value_ctor_impl(class)
+        } else {
+          self.gen_to_napi_value_ctor_impl_for_non_default_constructor_struct(class)
+        };
+        gen_napi_value_map_impl(self, class.copy, to_napi_value_impl)
+      }
       NapiStructKind::Object(obj) => self.gen_to_napi_value_obj_impl(obj),
       NapiStructKind::StructuredEnum(structured_enum) => {
         self.gen_to_napi_value_structured_enum_impl(structured_enum)

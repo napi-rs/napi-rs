@@ -3,6 +3,7 @@ mod r#enum;
 mod r#fn;
 mod js_doc;
 mod known_types;
+mod named_types;
 mod path_form;
 pub(crate) mod r#struct;
 #[cfg(test)]
@@ -19,10 +20,9 @@ pub use type_refs::TypeRefs;
 
 pub(crate) use type_refs::collect_type_refs;
 
+use named_types::add_type;
 use path_form::{PathJsForm, PathJsFormGuard};
-use type_refs::{
-  add_alias, record_ts_override, ts_type_or_infer, with_type_params, with_type_refs,
-};
+use type_refs::{record_ts_override, ts_type_or_infer, with_type_params, with_type_refs};
 
 pub trait ToTypeDef {
   fn to_type_def(&self) -> Option<TypeDef>;

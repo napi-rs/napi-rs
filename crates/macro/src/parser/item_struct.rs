@@ -1,5 +1,5 @@
-use std::collections::{HashMap, HashSet};
-use std::sync::{LazyLock, Mutex, OnceLock};
+use std::collections::HashSet;
+use std::sync::LazyLock;
 
 use convert_case::Case;
 use napi_derive_backend::{
@@ -15,15 +15,12 @@ use syn::{
 };
 
 use super::{
-  attrs::{record_struct, BindgenAttrs},
+  attrs::BindgenAttrs,
   doc_comments::extract_doc_comments,
-  get_register_ident, reject_class_struct_attrs, reject_fn_only_attrs, symbol_key_attr,
-  ConvertToAST, ParseNapi,
+  get_register_ident, reject_class_struct_attrs, reject_fn_only_attrs,
+  structs::{record_struct, ExpandedStruct},
+  symbol_key_attr, ConvertToAST, ParseNapi,
 };
-
-/// Stores (is_sync_generator, is_async_generator) for each struct
-pub(super) static GENERATOR_STRUCT: OnceLock<Mutex<HashMap<String, (bool, bool)>>> =
-  OnceLock::new();
 
 static KNOWN_JS_VALUE_TYPES_WITH_LIFETIME: LazyLock<HashSet<&str>> = LazyLock::new(|| {
   [
@@ -133,11 +130,21 @@ impl ConvertToAST for syn::ItemStruct {
       }
     }
 
-    record_struct(&rust_struct_ident, final_js_name_for_struct.clone(), opts);
     let namespace = opts.namespace().map(|(m, _)| m.to_owned());
     let type_tag = opts.type_tag().map(|(s, _)| s.to_owned());
     let implement_iterator = opts.iterator().is_some();
     let implement_async_iterator = opts.async_iterator().is_some();
+    record_struct(
+      &rust_struct_ident,
+      ExpandedStruct {
+        namespace: namespace.clone(),
+        js_name: final_js_name_for_struct.clone(),
+        ctor_defined: opts.constructor().is_some().into(),
+        disposable,
+        is_generator: implement_iterator,
+        is_async_generator: implement_async_iterator,
+      },
+    );
 
     if implement_iterator && implement_async_iterator {
       bail_span!(
@@ -162,17 +169,6 @@ impl ConvertToAST for syn::ItemStruct {
         "Generator structs cannot have public fields named `next`, `throw`, or `return`."
       );
     }
-
-    let generator_struct = GENERATOR_STRUCT.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut generator_struct = generator_struct
-      .lock()
-      .expect("Lock generator struct failed");
-    let key = namespace
-      .as_ref()
-      .map(|n| format!("{n}::{rust_struct_ident}"))
-      .unwrap_or_else(|| rust_struct_ident.to_string());
-    generator_struct.insert(key, (implement_iterator, implement_async_iterator));
-    drop(generator_struct);
 
     let transparent = opts
       .transparent()

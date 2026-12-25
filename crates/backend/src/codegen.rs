@@ -48,6 +48,17 @@ fn property_attribute_bits(writable: bool, enumerable: bool, configurable: bool)
   attribute
 }
 
+/// Looks up the constructor reference of the class `js_name` in namespace `js_mod`.
+fn gen_get_class_constructor(env: TokenStream, js_mod: Option<&str>, js_name: &str) -> TokenStream {
+  let key = format!("{}\0{js_name}\0", js_mod.unwrap_or_default());
+  let js_name = format!("{js_name}\0");
+  // `napi` 3.18 and older only know the JS name, which another namespace can use too.
+  quote! {
+    napi::bindgen_prelude::get_class_constructor_in_env(#env, #key)
+      .or_else(|| napi::bindgen_prelude::get_class_constructor_in_env(#env, #js_name))
+  }
+}
+
 /// Logs a call from JavaScript. Emits nothing without the `tracing` feature.
 fn gen_tracing_debug(class_js_name: Option<&str>, js_name: &str) -> TokenStream {
   if !cfg!(feature = "tracing") {

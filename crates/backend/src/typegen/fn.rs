@@ -5,7 +5,8 @@ use quote::ToTokens;
 use syn::{Member, Pat, PathArguments, PathSegment};
 
 use super::{
-  r#struct::CLASS_STRUCTS, record_ts_override, ts_type_or_infer, ty_to_ts_type, ToTypeDef, TypeDef,
+  named_types::is_root_type, record_ts_override, ts_type_or_infer, ty_to_ts_type,
+  type_refs::record_path_ref, ToTypeDef, TypeDef,
 };
 use crate::{
   typegen::JSDoc,
@@ -339,12 +340,20 @@ impl NapiFn {
   }
 
   fn parent_ts_name(&self) -> Option<String> {
-    let origin_name = self.parent.as_ref()?.to_string();
-    Some(
-      CLASS_STRUCTS
-        .with_borrow(|c| c.get(&origin_name).map(|c| c.js_name.clone()))
-        .unwrap_or_else(|| to_case(origin_name, Case::Pascal)),
-    )
+    let parent = self.parent.as_ref()?;
+    let name = self
+      .parent_js_name
+      .clone()
+      .unwrap_or_else(|| to_case(parent.to_string(), Case::Pascal));
+    match &self.js_mod {
+      // When the class refers to the root type too, the CLI replaces the name everywhere in it.
+      Some(js_mod) if is_root_type(&name) => {
+        let path = format!("{js_mod}.{name}");
+        record_path_ref(&path, true);
+        Some(path)
+      }
+      _ => Some(name),
+    }
   }
 
   fn gen_ts_func_ret(&self) -> String {

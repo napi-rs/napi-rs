@@ -25,7 +25,10 @@ export interface TypeDefLine {
   js_doc?: string
   js_mod?: string
   type_imports?: TypeImport[]
-  /** `#[napi]` types `def` names by their path from the module root. */
+  /**
+   * `#[napi]` types `def` names by their path from the module root. A path starts with `::` when
+   * several types have the Rust name and it is certain which one it means.
+   */
   root_refs?: string[]
   /** Rust names of `#[napi]` types napi-derive had not seen yet. */
   unresolved_refs?: string[]
