@@ -631,27 +631,7 @@ macro_rules! impl_call_apply {
       &self,
       $($ident: $ident),*
     ) -> Result<Return> {
-      let raw_this = unsafe { ToNapiValue::to_napi_value(self.0.env, ()) }?;
-
-      let raw_args = vec![
-        $(
-          unsafe { $ident::to_napi_value(self.0.env, $ident) }?
-        ),*
-      ];
-
-      let mut return_value = ptr::null_mut();
-      check_pending_exception!(self.0.env, unsafe {
-        sys::napi_call_function(
-          self.0.env,
-          raw_this,
-          self.0.value,
-          raw_args.len(),
-          raw_args.as_ptr(),
-          &mut return_value,
-        )
-      })?;
-
-      unsafe { Return::from_napi_value(self.0.env, return_value) }
+      self.$fn_apply_name((), $($ident),*)
     }
 
     #[allow(non_snake_case, deprecated, clippy::too_many_arguments)]
@@ -710,21 +690,7 @@ impl JsFunction {
   }
 
   pub fn call0<Return: FromNapiValue>(&self) -> Result<Return> {
-    let raw_this = unsafe { ToNapiValue::to_napi_value(self.0.env, ()) }?;
-
-    let mut return_value = ptr::null_mut();
-    check_pending_exception!(self.0.env, unsafe {
-      sys::napi_call_function(
-        self.0.env,
-        raw_this,
-        self.0.value,
-        0,
-        ptr::null_mut(),
-        &mut return_value,
-      )
-    })?;
-
-    unsafe { Return::from_napi_value(self.0.env, return_value) }
+    self.apply0(())
   }
 
   impl_call_apply!(call1, apply1, Arg1);
