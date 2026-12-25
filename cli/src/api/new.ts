@@ -641,7 +641,7 @@ async function filterTargetsInGithubActions(
     if (
       jobName.startsWith('test-') &&
       jobName !== 'test-macOS-windows-binding' &&
-      jobName !== 'test-linux-x64-gnu-binding'
+      jobName !== 'test-linux-binding'
     ) {
       // Extract target from job name or config
       const job = jobConfig as any
