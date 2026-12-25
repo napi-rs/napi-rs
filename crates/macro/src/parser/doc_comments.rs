@@ -65,16 +65,7 @@ fn try_unescape(s: &str) -> Option<String> {
         'r' => result.push('\r'),
         'n' => result.push('\n'),
         '\\' | '\'' | '"' => result.push(c),
-        'u' => {
-          if chars.next() != Some('{') {
-            return None;
-          }
-          let (c, next) = unescape_unicode(&mut chars)?;
-          result.push(c);
-          if next != '}' {
-            return None;
-          }
-        }
+        'u' => result.push(unescape_unicode(&mut chars)?),
         _ => return None,
       }
     } else {
@@ -84,27 +75,65 @@ fn try_unescape(s: &str) -> Option<String> {
   None
 }
 
-fn unescape_unicode(chars: &mut Chars) -> Option<(char, char)> {
-  let mut value = 0;
-  for i in 0..7 {
-    let c = chars.next()?;
-    let num = match c {
-      '0'..='9' => c as u32 - '0' as u32,
-      'a'..='f' => c as u32 - 'a' as u32,
-      'A'..='F' => c as u32 - 'A' as u32,
-      _ => {
-        if i == 0 {
-          return None;
-        }
-        let decoded = char::from_u32(value)?;
-        return Some((decoded, c));
-      }
-    };
-
-    if i >= 6 {
-      return None;
-    }
-    value = (value << 4) | num;
+/// Reads the `{...}` of a `\u{...}` escape: 1 to 6 hex digits, with `_` allowed after the first.
+fn unescape_unicode(chars: &mut Chars) -> Option<char> {
+  if chars.next()? != '{' {
+    return None;
   }
-  None
+  let mut value = chars.next()?.to_digit(16)?;
+  let mut digits = 1;
+  loop {
+    match chars.next()? {
+      '}' => return char::from_u32(value),
+      '_' => {}
+      _ if digits == 6 => return None,
+      c => {
+        value = (value << 4) | c.to_digit(16)?;
+        digits += 1;
+      }
+    }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use quote::ToTokens;
+  use syn::parse::Parser;
+
+  use super::extract_doc_comments;
+
+  fn parse_attrs(src: &str) -> Vec<syn::Attribute> {
+    syn::Attribute::parse_outer.parse_str(src).unwrap()
+  }
+
+  #[test]
+  fn doc_comments_keep_the_characters_that_are_printed_as_escapes() {
+    for text in [
+      " \u{26a0}\u{fe0f} an emoji with a variation selector",
+      " \u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467} an emoji with zero-width joiners",
+      " a zero-width\u{200b}space",
+      " a no-break\u{a0}space",
+      " an escape\u{1b}character",
+      " a private use character \u{10fffd}",
+    ] {
+      let attrs = parse_attrs(&format!("///{text}"));
+      assert!(attrs[0].to_token_stream().to_string().contains("\\u{"));
+      assert_eq!(extract_doc_comments(&attrs), [text]);
+    }
+  }
+
+  #[test]
+  fn doc_attributes_accept_every_form_of_a_unicode_escape() {
+    // A literal in `#[doc = "..."]` reaches the macro as it is written.
+    for (literal, text) in [
+      (r#""\u{9}""#, "\t"),
+      (r#""\u{200B}""#, "\u{200b}"),
+      (r#""\u{200_b}""#, "\u{200b}"),
+      (r#""\u{00200b}""#, "\u{200b}"),
+      (r#""\u{10_ff_fd_}""#, "\u{10fffd}"),
+    ] {
+      let attrs = parse_attrs(&format!("#[doc = {literal}]"));
+      assert_eq!(extract_doc_comments(&attrs), [text], "{literal}");
+    }
+  }
 }
