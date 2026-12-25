@@ -202,6 +202,8 @@ export declare class ClassWithFactory {
   static with4Name(name: string): Promise<ClassWithFactory>
   static with4NameResult(name: string): Promise<ClassWithFactory>
   setName(name: string): this
+  appendName(suffix: string): this
+  appendNonEmptyName(suffix: string): this
 }
 
 export declare class ClassWithLifetime {
