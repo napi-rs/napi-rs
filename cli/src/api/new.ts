@@ -649,6 +649,9 @@ async function filterTargetsInGithubActions(
     // The Yarn template builds FreeBSD in its own job. The pnpm template builds
     // it in the matrix and has a job that tests it.
     jobsToRemove.push('build-freebsd', 'test-freebsd')
+  } else if (enabledTargets.length === 1 && yaml.jobs?.['build-freebsd']) {
+    // That job builds the only target, so the build matrix is empty.
+    jobsToRemove.push('build')
   }
 
   // Filter other test jobs based on target

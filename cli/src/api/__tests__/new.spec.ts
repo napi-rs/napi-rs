@@ -327,6 +327,15 @@ test('targets that the template does not test leave no empty test matrix', async
   t.deepEqual(jobs.publish.needs, ['lint', 'build'])
 })
 
+test('the Yarn template with only the FreeBSD target has no empty build job', async (t) => {
+  const { jobs } = await generateCi(t.context.tmpDir, 'only-freebsd', {
+    targets: ['x86_64-unknown-freebsd'],
+  })
+  t.falsy(jobs.build)
+  t.truthy(jobs['build-freebsd'])
+  t.deepEqual(jobs.publish.needs, ['lint', 'build-freebsd'])
+})
+
 test('should fail when no path is provided', async (t) => {
   await t.throwsAsync(
     async () => {
