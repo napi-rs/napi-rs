@@ -5,9 +5,9 @@ use std::{
   task::{Context, Poll},
 };
 
-use super::spi::drop_contained;
 #[cfg(target_family = "wasm")]
 use super::wasm_disposal::park_cancel_for_js_thread;
+use super::{execute::async_task_panic_error, spi::drop_contained};
 #[cfg(doc)]
 use super::{AsyncRuntime, AsyncRuntimeRejection};
 use crate::{js_values::TASK_CANCELLED_ERROR, Error};
@@ -162,18 +162,4 @@ impl Drop for AsyncRuntimeTask {
       );
     }
   }
-}
-
-fn async_task_panic_error(panic_payload: Box<dyn std::any::Any + Send>) -> Error {
-  let reason = if let Some(reason) = panic_payload.downcast_ref::<&str>() {
-    (*reason).to_string()
-  } else if let Some(reason) = panic_payload.downcast_ref::<String>() {
-    reason.clone()
-  } else {
-    "Panic in async function".to_owned()
-  };
-  // This runs outside poll's `catch_unwind`; a payload whose own `Drop` panics must not
-  // unwind into the backend executor.
-  drop_contained(panic_payload);
-  Error::new(crate::Status::GenericFailure, reason)
 }

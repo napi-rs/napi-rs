@@ -286,6 +286,7 @@ import {
   getOptionalExternal,
   mutateOptionalExternal,
   panicInAsync,
+  panicInAsyncWithFormattedMessage,
   CustomStruct,
   ClassWithLifetime,
   uInit8ArrayFromString,
@@ -2496,6 +2497,9 @@ test('panic in async fn', async (t) => {
   if (!process.env.SKIP_UNWIND_TEST && !isWasi && !noTokioAsync) {
     await t.throwsAsync(() => panicInAsync(), {
       message: 'panic in async function',
+    })
+    await t.throwsAsync(() => panicInAsyncWithFormattedMessage(42), {
+      message: 'panic in async function: 42',
     })
   } else {
     t.pass('no unwind runtime')

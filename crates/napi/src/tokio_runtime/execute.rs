@@ -55,6 +55,27 @@ pub(super) struct TaskFuture {
   pub(super) slot: Option<std::sync::Arc<TaskSlot>>,
 }
 
+/// The rejection of the promise of a task that panicked with `payload`.
+#[cfg(any(
+  feature = "async-runtime",
+  all(target_family = "wasm", not(target_os = "emscripten"), tokio_unstable),
+  napi_emscripten_hosted_tokio,
+  not(target_family = "wasm")
+))]
+pub(super) fn async_task_panic_error(payload: Box<dyn std::any::Any + Send>) -> Error {
+  let reason = if let Some(reason) = payload.downcast_ref::<&str>() {
+    (*reason).to_string()
+  } else if let Some(reason) = payload.downcast_ref::<String>() {
+    reason.clone()
+  } else {
+    "Panic in async function".to_owned()
+  };
+  // The callers run outside napi's `catch_unwind`: a payload whose own `Drop` panics must not
+  // unwind into the executor.
+  crate::bindgen_runtime::catch_unwind_safely(move || drop(payload));
+  Error::new(crate::Status::GenericFailure, reason)
+}
+
 pub(super) fn task_cancelled_output() -> ErasedOutput {
   Err((
     Error::new(
@@ -300,15 +321,8 @@ fn execute_erased_future(
       deferred: JsDeferred<Data, Resolver>,
     ) {
       if let Err(err) = jh.await {
-        if let Ok(reason) = err.try_into_panic() {
-          if let Some(s) = reason.downcast_ref::<&str>() {
-            deferred.reject(Error::new(crate::Status::GenericFailure, s));
-          } else {
-            deferred.reject(Error::new(
-              crate::Status::GenericFailure,
-              "Panic in async function",
-            ));
-          }
+        if let Ok(payload) = err.try_into_panic() {
+          deferred.reject(async_task_panic_error(payload));
         }
       }
     }

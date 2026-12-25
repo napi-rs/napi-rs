@@ -1453,6 +1453,7 @@ module.exports.overrideIndividualArgOnFunctionWithCbArg = nativeBinding.override
 module.exports.overrideWholeFunctionType = nativeBinding.overrideWholeFunctionType
 module.exports.panic = nativeBinding.panic
 module.exports.panicInAsync = nativeBinding.panicInAsync
+module.exports.panicInAsyncWithFormattedMessage = nativeBinding.panicInAsyncWithFormattedMessage
 module.exports.passSetToJs = nativeBinding.passSetToJs
 module.exports.passSetToRust = nativeBinding.passSetToRust
 module.exports.passSetWithHasherToJs = nativeBinding.passSetWithHasherToJs

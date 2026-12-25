@@ -1917,6 +1917,8 @@ export const overrideIndividualArgOnFunctionWithCbArg =
 export const overrideWholeFunctionType = __napiModule.exports.overrideWholeFunctionType;
 export const panic = __napiModule.exports.panic;
 export const panicInAsync = __napiModule.exports.panicInAsync;
+export const panicInAsyncWithFormattedMessage =
+  __napiModule.exports.panicInAsyncWithFormattedMessage;
 export const passSetToJs = __napiModule.exports.passSetToJs;
 export const passSetToRust = __napiModule.exports.passSetToRust;
 export const passSetWithHasherToJs = __napiModule.exports.passSetWithHasherToJs;

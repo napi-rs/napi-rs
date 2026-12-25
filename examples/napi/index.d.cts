@@ -2355,6 +2355,8 @@ export declare function panic(): void
 
 export declare function panicInAsync(): Promise<void>
 
+export declare function panicInAsyncWithFormattedMessage(value: number): Promise<void>
+
 export declare function passSetToJs(): Set<string>
 
 export declare function passSetToRust(set: Set<string>): void
