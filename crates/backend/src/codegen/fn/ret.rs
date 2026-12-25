@@ -4,6 +4,21 @@ use syn::{Type, TypePath, TypeReference};
 use super::args::hidden_ty_lifetime;
 use crate::{BindgenResult, FnKind, NapiFn};
 
+/// Throws the error of the `Result` in `ret`, which can be any that converts to a `JsError`, or
+/// evaluates `convert`, a `napi::Result` that reads the value from `ret`.
+fn gen_result_conversion(ret: &Ident, convert: TokenStream) -> TokenStream {
+  // The module of the function can have another `Ok` or `Err`, such as `anyhow::Ok`.
+  quote! {
+    match #ret {
+      std::result::Result::Ok(#ret) => #convert,
+      std::result::Result::Err(err) => {
+        napi::bindgen_prelude::JsError::from(err).throw_into(env);
+        std::result::Result::Ok(std::ptr::null_mut())
+      }
+    }
+  }
+}
+
 impl NapiFn {
   /// Whether the method returns `&Self` or `&mut Self` with an elided lifetime. That is the
   /// receiver's lifetime, or that of the one argument with a reference when there is no receiver.
@@ -36,9 +51,9 @@ impl NapiFn {
             .and_then(|this| napi::bindgen_prelude::ToNapiValue::to_napi_value(env, this))
         }
       } else if self.is_ret_result {
-        quote! { #ret.map(|_| cb.this()) }
+        gen_result_conversion(ret, quote! { std::result::Result::Ok(cb.this()) })
       } else {
-        quote! { Ok(cb.this()) }
+        quote! { std::result::Result::Ok(cb.this()) }
       };
     }
 
@@ -70,7 +85,7 @@ impl NapiFn {
       .ok_or_else(|| napi::Error::new(napi::Status::InvalidArg, #message))
     };
     if self.is_ret_result && !self.is_async {
-      quote! { #ret.and_then(|#ret| #value) }
+      gen_result_conversion(ret, value)
     } else {
       value
     }
@@ -119,17 +134,7 @@ impl NapiFn {
     } else if converts_error {
       quote! { cb.#method(#js_name, #ret?) }
     } else {
-      quote! {
-        match #ret {
-          Ok(value) => {
-            cb.#method(#js_name, value)
-          }
-          Err(err) => {
-            napi::bindgen_prelude::JsError::from(err).throw_into(env);
-            Ok(std::ptr::null_mut())
-          }
-        }
-      }
+      gen_result_conversion(ret, quote! { cb.#method(#js_name, #ret) })
     }
   }
 
@@ -145,15 +150,10 @@ impl NapiFn {
             <#ty as napi::bindgen_prelude::ToNapiValue>::to_napi_value(env, #ret)
           })
         } else {
-          Ok(quote! {
-            match #ret {
-              Ok(value) => napi::bindgen_prelude::ToNapiValue::to_napi_value(env, value),
-              Err(err) => {
-                napi::bindgen_prelude::JsError::from(err).throw_into(env);
-                Ok(std::ptr::null_mut())
-              },
-            }
-          })
+          Ok(gen_result_conversion(
+            ret,
+            quote! { napi::bindgen_prelude::ToNapiValue::to_napi_value(env, #ret) },
+          ))
         }
       } else {
         let mut return_ty = ty.clone();

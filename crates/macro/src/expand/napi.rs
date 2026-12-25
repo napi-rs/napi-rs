@@ -545,8 +545,8 @@ mod tests {
     let self_ty = fragment(quote! { Self });
     let mut_self_ty = fragment(quote! { &mut Self });
     let returns_this = |method: TokenStream| {
-      let method = expand_mod(quote! {}, quote! { impl SelfRef { #[napi] #method } });
-      method.contains("Ok (cb . this ())") || method.contains("map (| _ | cb . this ())")
+      expand_mod(quote! {}, quote! { impl SelfRef { #[napi] #method } })
+        .contains("Ok (cb . this ())")
     };
 
     for ret in [

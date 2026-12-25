@@ -2,6 +2,8 @@ use std::time::Duration;
 
 use napi::{Error, Result};
 
+use crate::error::CustomError;
+
 async fn always_4() -> i32 {
   4
 }
@@ -53,6 +55,14 @@ impl ClassWithFactory {
   }
 
   #[napi]
+  pub fn append_short_name(&mut self, suffix: String) -> Result<&mut Self, CustomError> {
+    if suffix.len() > 2 {
+      return Err(Error::new(CustomError::Panic, "suffix is too long"));
+    }
+    Ok(self.append_name(suffix))
+  }
+
+  #[napi]
   pub async fn flush(&self) -> &Self {
     self
   }
@@ -75,11 +85,11 @@ impl ClassWithFactory {
   }
 
   #[napi]
-  pub fn pick_last(values: Vec<&ClassWithFactory>) -> Result<&Self> {
+  pub fn pick_last(values: Vec<&ClassWithFactory>) -> Result<&Self, CustomError> {
     values
       .last()
       .copied()
-      .ok_or_else(|| Error::from_reason("values is empty"))
+      .ok_or_else(|| Error::new(CustomError::Panic, "values is empty"))
   }
 
   #[napi]

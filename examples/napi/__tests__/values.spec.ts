@@ -1437,7 +1437,12 @@ test('class method returning &mut Self', (t) => {
 
   t.is(duck.appendNonEmptyName('-d').appendNonEmptyName('-e'), duck)
   t.throws(() => duck.appendNonEmptyName(''), { message: 'suffix is empty' })
-  t.is(duck.name, 'D-c-d-e')
+  t.is(duck.appendShortName('-f'), duck)
+  t.throws(() => duck.appendShortName('long'), {
+    code: 'Panic',
+    message: 'suffix is too long',
+  })
+  t.is(duck.name, 'D-c-d-e-f')
 })
 
 test('static class method returning &Self', (t) => {
@@ -1448,7 +1453,10 @@ test('static class method returning &Self', (t) => {
   t.is(ClassWithFactory.rename(duck, 'D'), duck)
   t.is(duck.name, 'D')
   t.is(ClassWithFactory.pickLast([duck, goose]), goose)
-  t.throws(() => ClassWithFactory.pickLast([]), { message: 'values is empty' })
+  t.throws(() => ClassWithFactory.pickLast([]), {
+    code: 'Panic',
+    message: 'values is empty',
+  })
 
   const pair = new ClassWithFactoryPair('a', 'b')
   for (const second of [false, true]) {
