@@ -91,15 +91,7 @@ impl<'env> Serializer for Ser<'env> {
     self.value(v, ValueType::Number)
   }
 
-  #[cfg(all(
-    any(
-      feature = "napi2",
-      feature = "napi3",
-      feature = "napi4",
-      feature = "napi5"
-    ),
-    not(feature = "napi6")
-  ))]
+  #[cfg(not(feature = "napi6"))]
   fn serialize_u64(self, v: u64) -> Result<Self::Ok> {
     if v <= u32::MAX.into() {
       self.serialize_u32(v as u32)
@@ -127,15 +119,7 @@ impl<'env> Serializer for Ser<'env> {
     }
   }
 
-  #[cfg(all(
-    any(
-      feature = "napi2",
-      feature = "napi3",
-      feature = "napi4",
-      feature = "napi5"
-    ),
-    not(feature = "napi6")
-  ))]
+  #[cfg(not(feature = "napi6"))]
   fn serialize_u128(self, v: u128) -> Result<Self::Ok> {
     self.value(v.to_string(), ValueType::Number)
   }
@@ -145,15 +129,7 @@ impl<'env> Serializer for Ser<'env> {
     self.value(v, ValueType::Number)
   }
 
-  #[cfg(all(
-    any(
-      feature = "napi2",
-      feature = "napi3",
-      feature = "napi4",
-      feature = "napi5"
-    ),
-    not(feature = "napi6")
-  ))]
+  #[cfg(not(feature = "napi6"))]
   fn serialize_i128(self, v: i128) -> Result<Self::Ok> {
     self.value(v.to_string(), ValueType::Number)
   }
