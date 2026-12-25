@@ -80,10 +80,13 @@ pub(crate) unsafe fn new_empty_instance(
 
 /// A new id if the value that a constructor is about to wrap is one that a factory can replace later.
 pub(crate) fn take_replaceable() -> Option<NonZeroUsize> {
-  let State::OtherObject = STATE.get() else {
-    return None;
-  };
-  STATE.set(State::Idle);
+  match STATE.get() {
+    State::OtherObject => STATE.set(State::Idle),
+    // The generated constructor of a struct runs in this state, too. Without `napi5`, a value leaks
+    // when it is replaced, so the factory fails instead.
+    State::Waiting(_) if cfg!(feature = "napi5") => {}
+    _ => return None,
+  }
   let id = LAST_REPLACEABLE.get().checked_add(1)?;
   LAST_REPLACEABLE.set(id);
   Some(id)

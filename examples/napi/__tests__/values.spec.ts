@@ -1583,6 +1583,36 @@ test('a factory of a subclass whose constructor does more than `super()`', (t) =
   t.is(tom.name, 'Default')
   t.is(tim.name, 'Default')
 
+  // The same for a class whose constructor is on the struct.
+  class ReturningStruct extends Rectangle {
+    constructor(width: number, height: number) {
+      super(width, height)
+      return new Rectangle(1, 2)
+    }
+  }
+  t.is(ReturningStruct.square(3).area(), 9)
+  t.is(new ReturningStruct(3, 3).area(), 2)
+  const tiles: Rectangle[] = []
+  class PooledStruct extends Rectangle {
+    constructor(width: number, height: number) {
+      if (tiles.length) {
+        return tiles.pop()!
+      }
+      super(width, height)
+    }
+  }
+  class KeeperStruct extends Rectangle {
+    constructor(width: number, height: number) {
+      super(width, height)
+      tiles.push(new PooledStruct(1, 2))
+    }
+  }
+  t.is(KeeperStruct.square(3).area(), 9)
+  const [tile] = tiles
+  t.is(tile.area(), 2)
+  t.is(PooledStruct.square(4), tile)
+  t.is(tile.area(), 16)
+
   // A factory passes no arguments to the constructor.
   class Labelled extends Animal {
     label: TypeTagB
