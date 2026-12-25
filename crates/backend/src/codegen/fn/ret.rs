@@ -24,11 +24,18 @@ impl NapiFn {
     matches!(elem, Type::Path(TypePath { qself: None, path, .. }) if path.is_ident("Self"))
   }
 
-  /// Converts the `&Self` or `&mut Self` in `ret`, or a `Result` of it.
+  /// Converts the `&Self` or `&mut Self` in `ret`, or a sync method's `Result` of it.
   fn gen_self_ref_return(&self, ret: &Ident) -> TokenStream {
     let parent = &self.parent;
     if self.fn_self.is_some() {
-      return if self.is_ret_result {
+      return if self.is_async {
+        // `cb.this()` is dead once the callback has returned. The borrow scope keeps the object
+        // alive until the promise is settled.
+        quote! {
+          napi::bindgen_prelude::Reference::<#parent>::from_value_ptr(this_ptr.cast(), env)
+            .and_then(|this| napi::bindgen_prelude::ToNapiValue::to_napi_value(env, this))
+        }
+      } else if self.is_ret_result {
         quote! { #ret.map(|_| cb.this()) }
       } else {
         quote! { Ok(cb.this()) }
@@ -62,7 +69,7 @@ impl NapiFn {
       })
       .ok_or_else(|| napi::Error::new(napi::Status::InvalidArg, #message))
     };
-    if self.is_ret_result {
+    if self.is_ret_result && !self.is_async {
       quote! { #ret.and_then(|#ret| #value) }
     } else {
       value

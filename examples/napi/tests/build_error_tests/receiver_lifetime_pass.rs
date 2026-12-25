@@ -223,6 +223,23 @@ impl ReceiverCases {
     self.count
   }
 
+  #[napi]
+  pub async fn async_return_self_ref(&self) -> &Self {
+    self
+  }
+
+  #[napi]
+  pub async unsafe fn async_return_mut_self_ref(&mut self) -> &mut Self {
+    self
+  }
+
+  #[napi]
+  pub async fn async_return_self_ref_result(
+    &self,
+  ) -> std::result::Result<&Self, ParametricErr<'_>> {
+    Ok(self)
+  }
+
   #[napi(getter)]
   pub async fn async_getter(&self) -> u32 {
     self.count
@@ -426,6 +443,11 @@ impl<'a> GenericLabel<'a> {
   #[napi]
   pub async fn async_borrow_inner(&'a self) -> u32 {
     self.value.len() as u32
+  }
+
+  #[napi]
+  pub async fn async_return_self_ref(&self) -> &Self {
+    self
   }
 }
 

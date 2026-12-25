@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use napi::{Error, Result};
 
 async fn always_4() -> i32 {
@@ -51,6 +53,17 @@ impl ClassWithFactory {
   }
 
   #[napi]
+  pub async fn flush(&self) -> &Self {
+    self
+  }
+
+  #[napi]
+  pub async unsafe fn append_name_later(&mut self, suffix: String) -> Result<&mut Self> {
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    self.append_non_empty_name(suffix)
+  }
+
+  #[napi]
   pub fn pick(value: &ClassWithFactory) -> &Self {
     value
   }
@@ -67,6 +80,12 @@ impl ClassWithFactory {
       .last()
       .copied()
       .ok_or_else(|| Error::from_reason("values is empty"))
+  }
+
+  #[napi]
+  pub async fn pick_later(value: &ClassWithFactory) -> &Self {
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    value
   }
 
   #[napi]

@@ -239,10 +239,11 @@ impl TryToTokens for NapiFn {
       let call = if self.is_ret_result {
         quote! { #receiver(#(#arg_names),*).await }
       } else {
-        let ret_type = if let Some(t) = &self.ret {
-          quote! { #t }
-        } else {
-          quote! { () }
+        let ret_type = match &self.ret {
+          // `Self` has no meaning outside of the `impl` block.
+          Some(_) if self.returns_self_ref() => quote! { _ },
+          Some(t) => quote! { #t },
+          None => quote! { () },
         };
         quote! { Ok::<#ret_type, napi::Error>(#receiver(#(#arg_names),*).await) }
       };

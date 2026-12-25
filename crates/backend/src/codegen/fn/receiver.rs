@@ -119,7 +119,7 @@ impl NapiFn {
           __napi_assert_factory(_out);
         },
       ),
-      (true, FnKind::Constructor) => (
+      (true, kind) if *kind == FnKind::Constructor || self.returns_self_ref() => (
         quote! {
           fn __napi_unwrap_result<T, E: std::convert::Into<napi::Error>>(
             _: std::result::Result<T, E>,

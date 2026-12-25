@@ -1384,6 +1384,39 @@ test('static class method returning &Self', (t) => {
   }
 })
 
+test.skipIf(noTokioAsync)('async class method returning &Self', async (t) => {
+  const duck = ClassWithFactory.withName('Duck')
+
+  t.is(await duck.flush(), duck)
+  t.is(await (await duck.appendNameLater('-a')).appendNameLater('-b'), duck)
+  t.is(duck.name, 'Duck-a-b')
+  await t.throwsAsync(duck.appendNameLater(''), { message: 'suffix is empty' })
+  // The borrow of a settled call is released.
+  t.is(duck.appendName('-c'), duck)
+  t.is(await ClassWithFactory.pickLater(duck), duck)
+})
+
+test.skipIf(noTokioAsync)(
+  'an object is alive until its async method resolves with it',
+  async (t) => {
+    const gc = await getGc()
+    const pending = Array.from({ length: 100 }, (_, i) =>
+      i % 2
+        ? ClassWithFactory.withName(`${i}`).appendNameLater('!')
+        : ClassWithFactory.pickLater(ClassWithFactory.withName(`${i}!`)),
+    )
+    for (let i = 0; i < 5; i++) {
+      gc?.()
+      await new Promise((resolve) => setImmediate(resolve))
+    }
+    const names = (await Promise.all(pending)).map(({ name }) => name)
+    t.deepEqual(
+      names,
+      Array.from({ length: 100 }, (_, i) => `${i}!`),
+    )
+  },
+)
+
 test.skipIf(noTokioAsync)('async class factory', async (t) => {
   const instance = await ClassWithFactory.with4Name('foo')
   t.is(instance.name, 'foo-4')

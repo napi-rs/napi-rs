@@ -222,9 +222,12 @@ export declare class ClassWithFactory {
   setName(name: string): this
   appendName(suffix: string): this
   appendNonEmptyName(suffix: string): this
+  flush(): Promise<this>
+  appendNameLater(suffix: string): Promise<this>
   static pick(value: ClassWithFactory): ClassWithFactory
   static rename(value: ClassWithFactory, name: string): ClassWithFactory
   static pickLast(values: Array<ClassWithFactory>): ClassWithFactory
+  static pickLater(value: ClassWithFactory): Promise<ClassWithFactory>
   static pickFromPair(pair: ClassWithFactoryPair, second: boolean): ClassWithFactory
 }
 
