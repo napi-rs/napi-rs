@@ -71,6 +71,15 @@ for (const asArrayBuffer of [false, true]) {
     )
   }
 
+  // Electron, where the bytes are copied, does the same in `examples/napi/electron.cjs`.
+  test(`should write to the bytes of a Vec converted to a ${kind}`, (t) => {
+    const value = bindings.convertVec(asArrayBuffer, 3, false)
+    t.deepEqual([...new Uint8Array(value)], [42, 7, 7])
+    t.throws(() => bindings.convertVec(asArrayBuffer, 3, true), {
+      message: 'already pending',
+    })
+  })
+
   test.serial(
     `should free the allocation of an empty Vec converted to a ${kind}`,
     (t) => {

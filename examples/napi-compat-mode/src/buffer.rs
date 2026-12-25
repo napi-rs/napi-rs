@@ -156,6 +156,25 @@ fn convert_cleared_vec(ctx: CallContext) -> Result<Unknown> {
   })
 }
 
+/// `(asArrayBuffer, length, throwFirst)`: converts `length` bytes of 7, and then writes 42 to the
+/// first one through the value. With `throwFirst` an exception is pending, and nothing converts.
+#[js_function(3)]
+fn convert_vec(ctx: CallContext) -> Result<Unknown> {
+  let data = vec![7; ctx.get::<u32>(1)? as usize];
+  if ctx.get(2)? {
+    ctx.env.throw_error("already pending", None)?;
+  }
+  Ok(if ctx.get(0)? {
+    let mut value = ctx.env.create_arraybuffer_with_data(data)?;
+    value[0] = 42;
+    value.into_unknown()
+  } else {
+    let mut value = ctx.env.create_buffer_with_data(data)?;
+    value[0] = 42;
+    value.into_unknown()
+  })
+}
+
 pub fn register_js(exports: &mut JsObject) -> Result<()> {
   exports.create_named_method("getBufferLength", get_buffer_length)?;
   exports.create_named_method("bufferToString", buffer_to_string)?;
@@ -177,5 +196,6 @@ pub fn register_js(exports: &mut JsObject) -> Result<()> {
   exports.create_named_method("refuseBorrowedBytes", refuse_borrowed_bytes)?;
   exports.create_named_method("borrowedBytesReleased", borrowed_bytes_released)?;
   exports.create_named_method("convertClearedVec", convert_cleared_vec)?;
+  exports.create_named_method("convertVec", convert_vec)?;
   Ok(())
 }
