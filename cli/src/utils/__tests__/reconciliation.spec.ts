@@ -1,4 +1,3 @@
-import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { existsSync, readdirSync } from 'node:fs'
 import {
@@ -502,28 +501,15 @@ test('degraded acquisition heals when identity probes recover and reclaims a sta
   )
   t.true(recorded.length > 0)
 
-  const deadPid = await new Promise<number>((resolvePid, rejectPid) => {
-    const child = spawn(process.execPath, ['-e', ''], { stdio: 'ignore' })
-    child.once('error', rejectPid)
-    child.once('exit', () => resolvePid(child.pid as number))
-  })
-
   // Rewrite each owner with a dead PID: same real host identity, so the
-  // dead-PID check in processOwnerState proves staleness. The OS may hand that
-  // PID to a new process before the lock is inspected (Windows recycles PIDs
-  // quickly), so also record an incarnation in this platform's format that no
-  // live process can have: a reused PID is then proven stale by the
-  // incarnation mismatch instead of blocking as a live owner.
-  const unmatchableIncarnation =
-    process.platform === 'linux'
-      ? 'linux-proc:00000000-0000-0000-0000-000000000000:0'
-      : process.platform === 'win32'
-        ? 'windows-start:0'
-        : 'ps-lstart:AA'
+  // dead-PID check in processOwnerState proves staleness. No system assigns a
+  // PID this high. The PID of an exited child could be reused before the lock
+  // is inspected (Windows recycles PIDs quickly), and probing its new process
+  // with powershell for every inspection can outlast the deadline.
+  const deadPid = 0x7ffffffc
   for (const { name, content } of recorded) {
     const owner = JSON.parse(content)
     owner.pid = deadPid
-    owner.incarnation = unmatchableIncarnation
     await writeFile(join(t.context.tmpDir, name), JSON.stringify(owner))
   }
 
