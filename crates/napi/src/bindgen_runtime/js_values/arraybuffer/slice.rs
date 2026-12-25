@@ -73,6 +73,8 @@ macro_rules! impl_from_slice {
       #[doc = "Provided `finalize_callback` will be called when `"]
       #[doc = stringify!($slice_type)]
       #[doc = "` got dropped."]
+      #[doc = "It is also called when this returns an error, so do not release the data again then."]
+      #[doc = "The one exception is the error \"Borrowed data should not be null\"."]
       #[doc = "You can pass in `noop_finalize` if you have nothing to do in finalize phase."]
       #[doc = ""]
       #[doc = "## Safety"]
@@ -427,6 +429,8 @@ impl<'env> Uint8ClampedSlice<'env> {
   /// Mostly the same with `from_data`
   ///
   /// Provided `finalize_callback` will be called when `Uint8ClampedSlice` got dropped.
+  /// It is also called when this returns an error, so do not release the data again then.
+  /// The one exception is the error "Borrowed data should not be null".
   /// You can pass in `noop_finalize` if you have nothing to do in finalize phase.
   ///
   /// ## Safety

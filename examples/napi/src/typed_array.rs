@@ -286,6 +286,42 @@ fn convert_oversized_external_typed_array(env: &Env, by_mut_ref: bool) -> Result
   }
 }
 
+/// Creates a `Buffer` or an `ArrayBuffer` over external bytes. The runtime refuses them, because
+/// an exception is pending or because the length is too long for any runtime.
+#[napi]
+fn refuse_borrowed_bytes(env: &Env, as_array_buffer: bool, oversized: bool) -> Result<()> {
+  let length = if oversized {
+    usize::MAX
+  } else {
+    env.throw_error("already pending", None)?;
+    1
+  };
+  let data = Box::into_raw(Box::new(7u8));
+  let release = |_, data| unsafe {
+    drop(Box::from_raw(data));
+    EXTERNAL_TYPED_ARRAYS_RELEASED.fetch_add(1, Ordering::Relaxed);
+  };
+  unsafe {
+    if as_array_buffer {
+      ArrayBuffer::from_external(env, data, length, data, release).map(drop)
+    } else {
+      BufferSlice::from_external(env, data, length, data, release).map(drop)
+    }
+  }
+}
+
+/// Converts a `Vec` to a JS `Buffer` while an exception is pending, so that it fails.
+#[napi]
+fn refuse_owned_bytes(env: &Env, length: u32, as_slice: bool) -> Result<()> {
+  let data = vec![7; length as usize];
+  env.throw_error("already pending", None)?;
+  if as_slice {
+    BufferSlice::from_data(env, data).map(drop)
+  } else {
+    Buffer::from(data).into_unknown(env).map(drop)
+  }
+}
+
 #[napi]
 fn external_typed_arrays_released() -> u32 {
   EXTERNAL_TYPED_ARRAYS_RELEASED.load(Ordering::Relaxed)

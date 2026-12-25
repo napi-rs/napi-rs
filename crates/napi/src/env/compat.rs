@@ -192,6 +192,8 @@ impl Env {
   /// Mostly the same with `create_buffer_with_data`
   ///
   /// Provided `finalize_callback` will be called when `Buffer` got dropped.
+  /// It is also called when this returns an error, so do not release the data again then.
+  /// The one exception is the error "Borrowed data should not be null".
   ///
   /// You can pass in `noop_finalize` if you have nothing to do in finalize phase.
   ///
@@ -244,6 +246,10 @@ impl Env {
         finalize(*self, hint);
         check_status!(status)?;
       } else {
+        if !external_data_taken(status) {
+          let (hint, finalize) = *Box::from_raw(hint_ptr);
+          finalize(*self, hint);
+        }
         check_status!(status)?;
       }
     };
@@ -365,6 +371,7 @@ impl Env {
   /// Mostly the same with `create_arraybuffer_with_data`
   ///
   /// Provided `finalize_callback` will be called when `Buffer` got dropped.
+  /// It is also called when this returns an error, so do not release the data again then.
   ///
   /// You can pass in `noop_finalize` if you have nothing to do in finalize phase.
   ///
@@ -430,6 +437,10 @@ impl Env {
           data_ptr = underlying_data;
         }
       } else {
+        if !external_data_taken(status) {
+          let (hint, finalize) = *Box::from_raw(hint_ptr);
+          finalize(*self, hint);
+        }
         check_status!(status)?;
       }
     };

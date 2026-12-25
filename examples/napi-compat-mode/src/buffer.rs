@@ -1,5 +1,6 @@
 use std::mem::ManuallyDrop;
 use std::str;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use napi::{
   bindgen_prelude::BufferSlice, noop_finalize, CallContext, ContextlessResult, Env, Error,
@@ -103,6 +104,46 @@ fn mutate_buffer(ctx: CallContext) -> Result<()> {
   Ok(())
 }
 
+static BORROWED_BYTES_RELEASED: AtomicU32 = AtomicU32::new(0);
+
+/// `(asArrayBuffer, oversized)`: the runtime refuses the borrowed bytes, because an exception is
+/// pending or because the length is too long for any runtime.
+#[js_function(2)]
+fn refuse_borrowed_bytes(ctx: CallContext) -> Result<()> {
+  let as_array_buffer: bool = ctx.get(0)?;
+  let length = if ctx.get(1)? {
+    usize::MAX
+  } else {
+    ctx.env.throw_error("already pending", None)?;
+    1
+  };
+  let data = Box::into_raw(Box::new(7u8));
+  let release = |_, data| unsafe {
+    drop(Box::from_raw(data));
+    BORROWED_BYTES_RELEASED.fetch_add(1, Ordering::Relaxed);
+  };
+  unsafe {
+    if as_array_buffer {
+      ctx
+        .env
+        .create_arraybuffer_with_borrowed_data(data, length, data, release)
+        .map(drop)
+    } else {
+      ctx
+        .env
+        .create_buffer_with_borrowed_data(data, length, data, release)
+        .map(drop)
+    }
+  }
+}
+
+#[js_function]
+fn borrowed_bytes_released(ctx: CallContext) -> Result<JsNumber> {
+  ctx
+    .env
+    .create_uint32(BORROWED_BYTES_RELEASED.load(Ordering::Relaxed))
+}
+
 pub fn register_js(exports: &mut JsObject) -> Result<()> {
   exports.create_named_method("getBufferLength", get_buffer_length)?;
   exports.create_named_method("bufferToString", buffer_to_string)?;
@@ -121,5 +162,7 @@ pub fn register_js(exports: &mut JsObject) -> Result<()> {
   )?;
   exports.create_named_method("createEmptyBuffer", create_empty_buffer)?;
   exports.create_named_method("mutateBuffer", mutate_buffer)?;
+  exports.create_named_method("refuseBorrowedBytes", refuse_borrowed_bytes)?;
+  exports.create_named_method("borrowedBytesReleased", borrowed_bytes_released)?;
   Ok(())
 }

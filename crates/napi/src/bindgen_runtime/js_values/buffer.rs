@@ -11,7 +11,8 @@ use std::slice;
 #[cfg(all(feature = "napi4", not(feature = "noop")))]
 use crate::bindgen_prelude::{custom_gc_handle_for_env, CustomGcHandle};
 use crate::{
-  bindgen_prelude::*, check_status, env::EMPTY_VEC, sys, JsValue, Result, Value, ValueType,
+  bindgen_prelude::*, check_status, env::EMPTY_VEC, raw::external_data_taken, sys, JsValue, Result,
+  Value, ValueType,
 };
 
 /// Zero copy buffer slice shared between Rust and Node.js.
@@ -179,23 +180,23 @@ impl<'env> BufferSlice<'env> {
       )
     };
     let mut copied = false;
-    if status == sys::Status::napi_no_external_buffers_allowed {
-      unsafe {
-        let _ = Box::from_raw(finalize_hint);
-      }
-      status = unsafe {
-        sys::napi_create_buffer_copy(
-          env.0,
-          len,
-          data.as_mut_ptr().cast(),
-          ptr::null_mut(),
-          &mut buf,
-        )
-      };
-      // The engine owns the copy; `data` is dropped when this function returns.
-      copied = true;
-    } else {
+    if external_data_taken(status) {
       mem::forget(data);
+    } else {
+      // `data` is dropped when this function returns.
+      drop(unsafe { Box::from_raw(finalize_hint) });
+      if status == sys::Status::napi_no_external_buffers_allowed {
+        status = unsafe {
+          sys::napi_create_buffer_copy(
+            env.0,
+            len,
+            data.as_mut_ptr().cast(),
+            ptr::null_mut(),
+            &mut buf,
+          )
+        };
+        copied = true;
+      }
     }
     check_status!(status, "Failed to create buffer slice from data")?;
 
@@ -222,6 +223,8 @@ impl<'env> BufferSlice<'env> {
   /// Mostly the same with `from_data`
   ///
   /// Provided `finalize_callback` will be called when `BufferSlice` got dropped.
+  /// It is also called when this returns an error, so do not release the data again then.
+  /// The one exception is the error "Borrowed data should not be null".
   /// You can pass in `noop_finalize` if you have nothing to do in finalize phase.
   ///
   /// ## Safety
@@ -264,17 +267,17 @@ impl<'env> BufferSlice<'env> {
       )
     };
     let mut copied = false;
-    status = if status == sys::Status::napi_no_external_buffers_allowed {
+    if !external_data_taken(status) {
       let (hint, finalize) = *Box::from_raw(hint_ptr);
-      let status =
-        unsafe { sys::napi_create_buffer_copy(env.0, len, data.cast(), ptr::null_mut(), &mut buf) };
+      if status == sys::Status::napi_no_external_buffers_allowed {
+        status = unsafe {
+          sys::napi_create_buffer_copy(env.0, len, data.cast(), ptr::null_mut(), &mut buf)
+        };
+        copied = true;
+      }
       // `finalize` reclaims `data`, so from here on only the copy is live.
       finalize(*env, hint);
-      copied = true;
-      status
-    } else {
-      status
-    };
+    }
     check_status!(status, "Failed to create buffer slice from data")?;
 
     // `inner` must point at the bytes, not at `buf` (the `napi_value`): the
@@ -662,17 +665,19 @@ impl ToNapiValue for Buffer {
             &mut ret,
           )
         };
-        if status == napi_sys::Status::napi_no_external_buffers_allowed {
+        if !external_data_taken(status) {
           let value = unsafe { Box::from_raw(val_box_ptr) };
-          status = unsafe {
-            sys::napi_create_buffer_copy(
-              env,
-              len,
-              value.inner.as_ptr() as *mut c_void,
-              ptr::null_mut(),
-              &mut ret,
-            )
-          };
+          if status == sys::Status::napi_no_external_buffers_allowed {
+            status = unsafe {
+              sys::napi_create_buffer_copy(
+                env,
+                len,
+                value.inner.as_ptr() as *mut c_void,
+                ptr::null_mut(),
+                &mut ret,
+              )
+            };
+          }
         }
         status
       },

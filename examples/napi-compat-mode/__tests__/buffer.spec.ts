@@ -53,3 +53,21 @@ test('should be able to mutate buffer', (t) => {
   bindings.mutateBuffer(fixture)
   t.is(fixture[1], 42)
 })
+
+for (const asArrayBuffer of [false, true]) {
+  const kind = asArrayBuffer ? 'ArrayBuffer' : 'Buffer'
+
+  for (const oversized of [false, true]) {
+    test.serial(
+      `should release ${oversized ? 'oversized ' : ''}borrowed bytes once when no ${kind} can be created`,
+      (t) => {
+        const before = bindings.borrowedBytesReleased()
+        t.throws(
+          () => bindings.refuseBorrowedBytes(asArrayBuffer, oversized),
+          oversized ? undefined : { message: 'already pending' },
+        )
+        t.is(bindings.borrowedBytesReleased(), before + 1)
+      },
+    )
+  }
+}

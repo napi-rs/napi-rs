@@ -2602,6 +2602,13 @@ export declare function refThenCopy(point: CopyPoint, delta: CopyPoint): number
  * exception pending when `callback_throws` is set.
  */
 export declare function rejectDeferredWithLongMessage(length: number, callbackThrows: boolean): Promise<void>
+ * Creates a `Buffer` or an `ArrayBuffer` over external bytes. The runtime refuses them, because
+ * an exception is pending or because the length is too long for any runtime.
+ */
+export declare function refuseBorrowedBytes(asArrayBuffer: boolean, oversized: boolean): void
+
+/** Converts a `Vec` to a JS `Buffer` while an exception is pending, so that it fails. */
+export declare function refuseOwnedBytes(length: number, asSlice: boolean): void
 
 export declare function releaseDisposableAsyncGate(gateId: number): void
 

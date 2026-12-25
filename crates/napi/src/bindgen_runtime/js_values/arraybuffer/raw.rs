@@ -142,7 +142,8 @@ pub(super) fn external_arraybuffer_from_vec<T>(
 /// Create an external `ArrayBuffer` over the `len` elements at `data`, and
 /// return it with its data pointer. Where the runtime does not support external
 /// buffers, the `ArrayBuffer` holds a copy instead, and `finalize_callback` has
-/// already run when this returns.
+/// already run when this returns. It also runs when this returns an error, except
+/// for a null `data`.
 ///
 /// # Safety
 ///
@@ -175,23 +176,25 @@ pub(super) unsafe fn external_arraybuffer_from_raw<T, Hint, F: FnOnce(Env, Hint)
       &mut arraybuffer_value,
     )
   };
-  if status != sys::Status::napi_no_external_buffers_allowed {
+  if external_data_taken(status) {
     check_status!(status, "Failed to create arraybuffer from data")?;
     return Ok((arraybuffer_value, data));
   }
   let (hint, finalize) = *unsafe { Box::from_raw(hint_ptr) };
   let mut underlying_data = ptr::null_mut();
-  status = unsafe {
-    sys::napi_create_arraybuffer(
-      env.0,
-      byte_length,
-      &mut underlying_data,
-      &mut arraybuffer_value,
-    )
-  };
-  // Copy data before calling finalize, since finalize may free the source data
-  if status == sys::Status::napi_ok && byte_length > 0 {
-    unsafe { ptr::copy_nonoverlapping(data.cast::<u8>(), underlying_data.cast(), byte_length) };
+  if status == sys::Status::napi_no_external_buffers_allowed {
+    status = unsafe {
+      sys::napi_create_arraybuffer(
+        env.0,
+        byte_length,
+        &mut underlying_data,
+        &mut arraybuffer_value,
+      )
+    };
+    // Copy data before calling finalize, since finalize may free the source data
+    if status == sys::Status::napi_ok && byte_length > 0 {
+      unsafe { ptr::copy_nonoverlapping(data.cast::<u8>(), underlying_data.cast(), byte_length) };
+    }
   }
   // Always call finalize to clean up caller's resources, even on error
   finalize(*env, hint);

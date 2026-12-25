@@ -6,6 +6,8 @@ import {
   convertU32Array,
   eitherUint16OrFloat64Array,
   externalTypedArraysReleased,
+  refuseBorrowedBytes,
+  refuseOwnedBytes,
 } from '../index.cjs'
 import { getGc } from './gc-helpers.js'
 
@@ -139,6 +141,42 @@ for (const byMutRef of [false, true]) {
         message: 'already pending',
       })
       t.is(externalTypedArraysReleased(), before + 1)
+    },
+  )
+}
+
+for (const asArrayBuffer of [false, true]) {
+  for (const oversized of [false, true]) {
+    test.serial(
+      `${oversized ? 'oversized ' : ''}external bytes refused for ${
+        asArrayBuffer ? 'an ArrayBuffer' : 'a BufferSlice'
+      } are released once`,
+      (t) => {
+        const before = externalTypedArraysReleased()
+        t.throws(
+          () => refuseBorrowedBytes(asArrayBuffer, oversized),
+          oversized ? undefined : { message: 'already pending' },
+        )
+        t.is(externalTypedArraysReleased(), before + 1)
+      },
+    )
+  }
+}
+
+// Nothing reports the release of a plain `Vec`, so this measures the process.
+for (const asSlice of [false, true]) {
+  test.serial(
+    `a Vec that fails to convert to a ${asSlice ? 'BufferSlice' : 'Buffer'} is freed`,
+    (t) => {
+      const size = 8 * 1024 * 1024
+      const before = process.memoryUsage().rss
+      for (let i = 0; i < 64; i++) {
+        t.throws(() => refuseOwnedBytes(size, asSlice), {
+          message: 'already pending',
+        })
+      }
+      // Far below the 512 MiB of a leak, above the 256 MiB that ASan keeps.
+      t.true(process.memoryUsage().rss - before < 384 * 1024 * 1024)
     },
   )
 }
