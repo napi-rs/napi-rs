@@ -1348,6 +1348,33 @@ test('class with a getter named constructor', (t) => {
   t.is(new ClassWithConstructorGetter(3).value, 3)
 })
 
+test.skipIf(noTokioAsync)(
+  'an async class factory that fails does not keep the class alive',
+  async (t) => {
+    const gc = await getGc()
+    if (!gc) {
+      t.fail('gc is not available')
+      return
+    }
+    for (const size of [0, 'not a number' as never]) {
+      const classes = await Promise.all(
+        Array.from({ length: 5 }, async () => {
+          class Square extends Rectangle {}
+          await t.throwsAsync(async () => Square.squareLater(size))
+          return new WeakRef(Square)
+        }),
+      )
+      const alive = () => classes.filter((ref) => ref.deref()).length
+      // A leak keeps all of them. The garbage collector may find one of them on the stack.
+      for (let i = 0; i < 20 && alive() > 1; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 10))
+        gc()
+      }
+      t.true(alive() <= 1, `${alive()} classes are alive`)
+    }
+  },
+)
+
 test('a factory of a subclass of a class with a constructor on the struct', (t) => {
   // The constructor of the struct is skipped for the object of the factory, and for no other.
   const create = () => [new Rectangle(1, 2), Rectangle.square(3)]

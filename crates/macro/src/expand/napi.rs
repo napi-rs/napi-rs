@@ -267,7 +267,7 @@ mod tests {
   #[test]
   fn only_an_async_factory_keeps_a_reference_to_the_class() {
     expand(quote! {}, quote! { pub struct AsyncStatic {} }).expect("struct must expand");
-    for (attribute, keeps_reference) in [(quote! {}, false), (quote! { (factory) }, true)] {
+    for (attribute, references) in [(quote! {}, 0), (quote! { (factory) }, 1)] {
       let expanded = expand(
         quote! {},
         quote! {
@@ -279,10 +279,13 @@ mod tests {
       )
       .expect("impl must expand")
       .to_string();
-      assert!(
-        expanded.contains(&format!("(env , cb , None , {keeps_reference})")),
-        "{expanded}"
-      );
+      for call in ["napi_create_reference", "napi_delete_reference"] {
+        assert_eq!(
+          expanded.matches(call).count(),
+          references,
+          "{call}: {expanded}"
+        );
+      }
     }
   }
 

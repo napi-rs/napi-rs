@@ -13,6 +13,20 @@ mod receiver;
 mod register;
 mod ret;
 
+/// Returns an error from the generated closure when the Node-API `call` fails. Not `check_status!`,
+/// which takes `Ok`, `Err`, `format!` and `c` from the module of the user.
+fn gen_checked_call(call: TokenStream, message: &str) -> TokenStream {
+  quote! {
+    let _napi_status = #call;
+    if _napi_status != napi::bindgen_prelude::sys::Status::napi_ok {
+      return std::result::Result::Err(napi::Error::new(
+        std::convert::Into::<napi::Status>::into(_napi_status),
+        #message,
+      ));
+    }
+  }
+}
+
 impl TryToTokens for NapiFn {
   fn try_to_tokens(&self, tokens: &mut TokenStream) -> BindgenResult<()> {
     let name_str = self.name.to_string();
@@ -247,6 +261,28 @@ impl TryToTokens for NapiFn {
         };
         quote! { Ok::<#ret_type, napi::Error>(#receiver(#(#arg_names),*).await) }
       };
+      // A factory creates its instance when the future has resolved, and needs the class then.
+      let (keep_class, get_class, release_class) = if self.kind == FnKind::Factory {
+        (
+          {
+            let create_reference = gen_checked_call(
+              quote! { napi::bindgen_prelude::sys::napi_create_reference(env, cb.this, 1, &mut _napi_class_ref) },
+              "Failed to create reference for `this` in async class factory",
+            );
+            quote! {
+              let mut _napi_class_ref = std::ptr::null_mut();
+              #create_reference
+            }
+          },
+          gen_checked_call(
+            quote! { napi::bindgen_prelude::sys::napi_get_reference_value(env, _napi_class_ref, &mut cb.this) },
+            "Failed to get reference value for `this` in async class factory",
+          ),
+          quote! { napi::bindgen_prelude::sys::napi_delete_reference(env, _napi_class_ref); },
+        )
+      } else {
+        Default::default()
+      };
       quote! {
         {
           // `NativeBorrowScopeRelease` — not the bare scope — travels in the settle slot so
@@ -255,20 +291,20 @@ impl TryToTokens for NapiFn {
           // alias guards released, roots leaked, no napi calls off the owner thread.
           let _napi_borrow_scope_release =
             napi::bindgen_prelude::NativeBorrowScopeRelease::new(_napi_native_borrow_scope);
+          #keep_class
           napi::bindgen_prelude::execute_tokio_future_with_finalize_callback(env, async move { #call }, move |env, #receiver_ret_name| {
+            #get_class
             #ret
           }, Some(Box::new(move |env| {
             _napi_borrow_scope_release.release(env);
+            #release_class
           })))
         }
       }
     };
 
-    // Only a factory uses the reference to the class. It deletes it when it creates the instance.
-    let use_after_async = self.is_async && self.kind == FnKind::Factory;
-
     let function_call_inner = quote! {
-      napi::bindgen_prelude::CallbackInfo::<#args_len>::new(env, cb, None, #use_after_async).and_then(|#[allow(unused_mut)] mut cb| {
+      napi::bindgen_prelude::CallbackInfo::<#args_len>::new(env, cb, None, false).and_then(|#[allow(unused_mut)] mut cb| {
           let __wrapped_env = napi::bindgen_prelude::Env::from(env);
           // Dropped at the end of this block, after the return-value conversion, for memory
           // safety: see the accessor path above. An async callback moves the scope into its
