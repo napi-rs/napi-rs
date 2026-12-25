@@ -1120,35 +1120,35 @@ fn current_thread_threadless_certain_check_ignores_unpolled_sleep() {
 fn current_thread_park_deadline_with_live_host_timer_does_not_panic() {
   // Waiting for a live host timer makes no progress but is legitimate, because
   // the wake is scheduled on the host loop. The deadline verdict must not fire
-  // for it.
+  // for it. The timer is an hour away and nothing wakes the future, so each
+  // poll after the first follows a verdict that the timer vetoed.
 
   run_within(Duration::from_secs(30), move || {
     let metrics = Arc::new(RuntimeMetrics::default());
-    // The park deadline is also the grace of `has_live_wait`: a host timer that
-    // is overdue by more than one deadline window no longer vetoes the verdict
-    // (the signature of a frozen JS loop). The window therefore has to outlast
-    // a stall of the stub's fresh fire thread on a starved runner, which 2 s
-    // does and 30 ms did not.
     let executor = Arc::new(CurrentThreadExecutor::with_detection(
       metrics,
       false,
-      Some(Duration::from_secs(2)),
+      Some(Duration::from_millis(10)),
     ));
     let backend =
       RuntimeBackend::from_executor(RuntimeExecutor::CurrentThread(Arc::clone(&executor)));
-    let driver: Arc<dyn TimerDriver> = Arc::new(StubHostTimerDriver::new());
 
-    let started = Instant::now();
-    let mut future = std::pin::pin!(async {
-      make_sleep(
-        &backend,
-        &registry_with(driver),
-        Instant::now() + Duration::from_millis(200),
-      )
-      .await;
-    });
+    let mut sleep = std::pin::pin!(make_sleep(
+      &backend,
+      &registry_with(ManualStubDriver::new()),
+      Instant::now() + Duration::from_secs(60 * 60),
+    ));
+    let mut polls = 0;
+    let mut future = std::pin::pin!(futures::future::poll_fn(move |cx| {
+      assert!(sleep.as_mut().poll(cx).is_pending());
+      polls += 1;
+      if polls == 4 {
+        Poll::Ready(())
+      } else {
+        Poll::Pending
+      }
+    }));
     executor.block_on(future.as_mut());
-    assert!(started.elapsed() >= Duration::from_millis(200));
   })
   .expect("a CT park waiting out a live host timer fired the armed deadline or hung");
 }
