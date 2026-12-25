@@ -13,6 +13,7 @@ import {
   AsyncDataSource,
   shutdownRuntime,
 } from '../index.cjs'
+import { getGc } from './gc-helpers.js'
 import { noTokioAsync } from './test-env.js'
 
 test.after(() => {
@@ -546,3 +547,36 @@ test.skipIf(noTokioAsync)(
     t.is(failing.returnCalls, 1)
   },
 )
+
+test('an async generator that fails to start does not keep its instance alive', async (t) => {
+  const gc = await getGc()
+  if (!gc) {
+    t.pass('gc not exposed; skipping')
+    return
+  }
+  let collected = false
+  const registry = new FinalizationRegistry(() => {
+    collected = true
+  })
+  ;(() => {
+    const counter = new DelayedCounter(1, 0)
+    registry.register(counter, undefined)
+    // The generator object gets `next` by assignment, which runs this setter.
+    Object.defineProperty(Object.prototype, 'next', {
+      configurable: true,
+      set() {
+        throw new Error('no next')
+      },
+    })
+    try {
+      t.throws(() => counter[Symbol.asyncIterator](), { message: 'no next' })
+    } finally {
+      delete (Object.prototype as { next?: unknown }).next
+    }
+  })()
+  for (let i = 0; i < 50 && !collected; i++) {
+    gc()
+    await new Promise((resolve) => setImmediate(resolve))
+  }
+  t.true(collected)
+})

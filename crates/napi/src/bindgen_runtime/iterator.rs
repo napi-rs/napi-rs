@@ -1,12 +1,9 @@
 use std::ffi::{c_void, CStr};
 use std::ptr;
 
-use crate::{
-  bindgen_runtime::Unknown, check_status, check_status_or_throw, raw::data_property, sys, Env,
-  JsError,
-};
+use crate::{bindgen_runtime::Unknown, check_status, raw::data_property, sys, Env};
 
-use super::{FromNapiValue, ToNapiValue};
+use super::{error::ok_or_throw, FromNapiValue, ToNapiValue};
 
 const GENERATOR_STATE_KEY: &CStr = c"[[GeneratorState]]";
 
@@ -93,34 +90,37 @@ pub trait ScopedGenerator<'env> {
 #[doc(hidden)]
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub unsafe fn setup_iterator_class(env: sys::napi_env, class_ctor: sys::napi_value) {
+  ok_or_throw(env, try_setup_iterator_class(env, class_ctor));
+}
+
+unsafe fn try_setup_iterator_class(
+  env: sys::napi_env,
+  class_ctor: sys::napi_value,
+) -> crate::Result<()> {
   let mut global = ptr::null_mut();
-  check_status_or_throw!(
-    env,
+  check_status!(
     sys::napi_get_global(env, &mut global),
     "Get global object failed",
-  );
+  )?;
 
   let mut iterator_ctor = ptr::null_mut();
-  check_status_or_throw!(
-    env,
+  check_status!(
     sys::napi_get_named_property(env, global, c"Iterator".as_ptr().cast(), &mut iterator_ctor,),
     "Get Global.Iterator failed",
-  );
+  )?;
 
   let mut iterator_ctor_type = 0;
-  check_status_or_throw!(
-    env,
+  check_status!(
     sys::napi_typeof(env, iterator_ctor, &mut iterator_ctor_type),
     "Get Global.Iterator type failed",
-  );
+  )?;
 
   if iterator_ctor_type != sys::ValueType::napi_function {
-    return;
+    return Ok(());
   }
 
   let mut class_proto = ptr::null_mut();
-  check_status_or_throw!(
-    env,
+  check_status!(
     sys::napi_get_named_property(
       env,
       class_ctor,
@@ -128,11 +128,10 @@ pub unsafe fn setup_iterator_class(env: sys::napi_env, class_ctor: sys::napi_val
       &mut class_proto,
     ),
     "Failed to get class prototype",
-  );
+  )?;
 
   let mut iterator_proto = ptr::null_mut();
-  check_status_or_throw!(
-    env,
+  check_status!(
     sys::napi_get_named_property(
       env,
       iterator_ctor,
@@ -140,18 +139,16 @@ pub unsafe fn setup_iterator_class(env: sys::napi_env, class_ctor: sys::napi_val
       &mut iterator_proto,
     ),
     "Failed to get Iterator.prototype",
-  );
+  )?;
 
   let mut class_proto_parent = ptr::null_mut();
-  check_status_or_throw!(
-    env,
+  check_status!(
     sys::napi_get_prototype(env, class_proto, &mut class_proto_parent),
     "Failed to get class prototype parent",
-  );
+  )?;
 
   let mut already_inherits_iterator = false;
-  check_status_or_throw!(
-    env,
+  check_status!(
     sys::napi_strict_equals(
       env,
       class_proto_parent,
@@ -159,22 +156,20 @@ pub unsafe fn setup_iterator_class(env: sys::napi_env, class_ctor: sys::napi_val
       &mut already_inherits_iterator,
     ),
     "Failed to compare class prototype parent",
-  );
+  )?;
 
   if already_inherits_iterator {
-    return;
+    return Ok(());
   }
 
   let mut object_ctor = ptr::null_mut();
-  check_status_or_throw!(
-    env,
+  check_status!(
     sys::napi_get_named_property(env, global, c"Object".as_ptr().cast(), &mut object_ctor),
     "Failed to get Object constructor"
-  );
+  )?;
 
   let mut set_prototype_function = ptr::null_mut();
-  check_status_or_throw!(
-    env,
+  check_status!(
     sys::napi_get_named_property(
       env,
       object_ctor,
@@ -182,11 +177,10 @@ pub unsafe fn setup_iterator_class(env: sys::napi_env, class_ctor: sys::napi_val
       &mut set_prototype_function,
     ),
     "Failed to get Object.setPrototypeOf"
-  );
+  )?;
 
   let mut argv = [class_proto, iterator_proto];
-  check_status_or_throw!(
-    env,
+  check_status!(
     sys::napi_call_function(
       env,
       object_ctor,
@@ -196,7 +190,7 @@ pub unsafe fn setup_iterator_class(env: sys::napi_env, class_ctor: sys::napi_val
       ptr::null_mut(),
     ),
     "Failed to set prototype on object"
-  );
+  )
 }
 
 #[doc(hidden)]
@@ -206,23 +200,28 @@ pub unsafe fn create_iterator<'a, T: ScopedGenerator<'a> + 'a>(
   instance: sys::napi_value,
   generator_ptr: *mut T,
 ) {
+  ok_or_throw(env, try_create_iterator(env, instance, generator_ptr));
+}
+
+unsafe fn try_create_iterator<'a, T: ScopedGenerator<'a> + 'a>(
+  env: sys::napi_env,
+  instance: sys::napi_value,
+  generator_ptr: *mut T,
+) -> crate::Result<()> {
   let mut global = ptr::null_mut();
-  check_status_or_throw!(
-    env,
+  check_status!(
     sys::napi_get_global(env, &mut global),
     "Get global object failed",
-  );
+  )?;
 
   let mut symbol_object = ptr::null_mut();
-  check_status_or_throw!(
-    env,
+  check_status!(
     sys::napi_get_named_property(env, global, c"Symbol".as_ptr().cast(), &mut symbol_object),
     "Get global object failed",
-  );
+  )?;
 
   let mut iterator_symbol = ptr::null_mut();
-  check_status_or_throw!(
-    env,
+  check_status!(
     sys::napi_get_named_property(
       env,
       symbol_object,
@@ -230,7 +229,7 @@ pub unsafe fn create_iterator<'a, T: ScopedGenerator<'a> + 'a>(
       &mut iterator_symbol,
     ),
     "Get Symbol.iterator failed",
-  );
+  )?;
 
   let next_function = create_generator_method(
     env,
@@ -238,7 +237,7 @@ pub unsafe fn create_iterator<'a, T: ScopedGenerator<'a> + 'a>(
     Some(generator_next::<T>),
     generator_ptr as *mut c_void,
     "Create next function failed",
-  );
+  )?;
 
   let return_function = create_generator_method(
     env,
@@ -246,7 +245,7 @@ pub unsafe fn create_iterator<'a, T: ScopedGenerator<'a> + 'a>(
     Some(generator_return::<T>),
     generator_ptr as *mut c_void,
     "Create return function failed",
-  );
+  )?;
 
   let throw_function = create_generator_method(
     env,
@@ -254,32 +253,28 @@ pub unsafe fn create_iterator<'a, T: ScopedGenerator<'a> + 'a>(
     Some(generator_throw::<T>),
     generator_ptr as *mut c_void,
     "Create throw function failed",
-  );
+  )?;
 
-  check_status_or_throw!(
-    env,
+  check_status!(
     sys::napi_set_named_property(env, instance, c"next".as_ptr().cast(), next_function,),
     "Set next function on Generator object failed"
-  );
+  )?;
 
-  check_status_or_throw!(
-    env,
+  check_status!(
     sys::napi_set_named_property(env, instance, c"return".as_ptr().cast(), return_function),
     "Set return function on Generator object failed"
-  );
+  )?;
 
-  check_status_or_throw!(
-    env,
+  check_status!(
     sys::napi_set_named_property(env, instance, c"throw".as_ptr().cast(), throw_function),
     "Set throw function on Generator object failed"
-  );
+  )?;
 
   let mut generator_state = ptr::null_mut();
-  check_status_or_throw!(
-    env,
+  check_status!(
     sys::napi_get_boolean(env, false, &mut generator_state),
     "Create generator state failed"
-  );
+  )?;
 
   let properties = [data_property(
     GENERATOR_STATE_KEY,
@@ -287,31 +282,23 @@ pub unsafe fn create_iterator<'a, T: ScopedGenerator<'a> + 'a>(
     sys::PropertyAttributes::writable,
   )];
 
-  check_status_or_throw!(
-    env,
+  check_status!(
     sys::napi_define_properties(env, instance, 1, properties.as_ptr()),
     "Define properties on Generator object failed"
-  );
+  )?;
 
-  let mut generator_function = ptr::null_mut();
-  check_status_or_throw!(
+  let generator_function = create_generator_method(
     env,
-    sys::napi_create_function(
-      env,
-      c"Iterator".as_ptr().cast(),
-      8,
-      Some(symbol_generator::<T>),
-      generator_ptr as *mut c_void,
-      &mut generator_function,
-    ),
+    c"Iterator",
+    Some(symbol_generator::<T>),
+    generator_ptr as *mut c_void,
     "Create iterator function failed",
-  );
+  )?;
 
-  check_status_or_throw!(
-    env,
+  check_status!(
     sys::napi_set_property(env, instance, iterator_symbol, generator_function),
     "Failed to set Symbol.iterator on class instance",
-  );
+  )
 }
 
 #[doc(hidden)]
@@ -319,29 +306,10 @@ pub unsafe extern "C" fn symbol_generator<'a, T: ScopedGenerator<'a> + 'a>(
   env: sys::napi_env,
   info: sys::napi_callback_info,
 ) -> sys::napi_value {
-  let mut this = ptr::null_mut();
-  let mut argv: [sys::napi_value; 1] = [ptr::null_mut()];
-  let mut argc = 0;
-  let mut generator_ptr = ptr::null_mut();
-  check_status_or_throw!(
-    env,
-    unsafe {
-      sys::napi_get_cb_info(
-        env,
-        info,
-        &mut argc,
-        argv.as_mut_ptr(),
-        &mut this,
-        &mut generator_ptr,
-      )
-    },
-    "Get callback info from generator function failed"
-  );
-
-  this
+  ok_or_throw(env, GeneratorCall::new(env, info)).map_or(ptr::null_mut(), |call| call.this)
 }
 
-/// What JavaScript passed to a `next`, `return` or `throw` callback.
+/// What JavaScript passed to a generator callback.
 pub(super) struct GeneratorCall {
   pub(super) this: sys::napi_value,
   /// The first argument, if there is one.
@@ -386,26 +354,19 @@ pub(super) fn run_generator_callback(
   callback: impl FnOnce(sys::napi_env, sys::napi_callback_info) -> crate::Result<sys::napi_value>,
 ) -> sys::napi_value {
   let _napi_native_borrow_barrier = crate::bindgen_runtime::NativeBorrowBarrier::new();
-  match callback(env, info) {
-    Ok(value) => value,
-    Err(err) => {
-      unsafe { JsError::from(err).throw_into(env) };
-      ptr::null_mut()
-    }
-  }
+  ok_or_throw(env, callback(env, info)).unwrap_or(ptr::null_mut())
 }
 
-/// Creates the generator method `name`, or throws `error` and returns null.
+/// Creates the generator method `name`. `error` is the message of a failure.
 pub(super) unsafe fn create_generator_method(
   env: sys::napi_env,
   name: &CStr,
   callback: sys::napi_callback,
   generator_ptr: *mut c_void,
   error: &str,
-) -> sys::napi_value {
+) -> crate::Result<sys::napi_value> {
   let mut method = ptr::null_mut();
-  check_status_or_throw!(
-    env,
+  check_status!(
     unsafe {
       sys::napi_create_function(
         env,
@@ -417,8 +378,8 @@ pub(super) unsafe fn create_generator_method(
       )
     },
     "{error}"
-  );
-  method
+  )?;
+  Ok(method)
 }
 
 extern "C" fn generator_next<'a, T: ScopedGenerator<'a> + 'a>(

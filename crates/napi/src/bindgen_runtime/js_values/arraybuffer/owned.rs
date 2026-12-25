@@ -74,58 +74,59 @@ macro_rules! impl_typed_array {
       /// the data of a TypedArray received from JS is a wasm-side copy of its buffer.
       #[cfg(target_family = "wasm")]
       pub fn sync(&mut self, env: &crate::Env) {
-        if let Some((reference, _)) = self.raw {
-          let mut value = ptr::null_mut();
-          crate::check_status_or_throw!(
-            env.raw(),
-            unsafe { crate::sys::napi_get_reference_value(env.raw(), reference, &mut value) },
-            "Failed to get reference value from TypedArray while syncing"
-          );
-          let mut view_length = 0;
-          crate::check_status_or_throw!(
-            env.raw(),
-            unsafe {
-              crate::sys::napi_get_typedarray_info(
-                env.raw(),
-                value,
-                &mut ($typed_array_type as i32) as *mut i32,
-                &mut view_length,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                &mut self.byte_offset as *mut usize,
-              )
-            },
-            "Failed to get TypedArray info while syncing"
-          );
-          // Never sync more than the `capacity` elements that `from_napi_value` saw. For a
-          // length-tracking view that JS has grown since, emnapi would copy unrelated wasm heap
-          // bytes into JS. This cannot help when emnapi had already copied the buffer before it
-          // grew: emnapi reuses that smaller copy, which is an emnapi bug. After
-          // `ToNapiValue for &mut Self` hands the data to JS, `capacity` is 0, so this is a no-op.
-          self.length = view_length.min(self.capacity);
-          // Nothing to copy, and emnapi throws "Unknown ArrayBuffer address" for an empty
-          // buffer before it checks the length.
-          if self.length == 0 {
-            return;
-          }
-          // Pass the view itself with offset 0: emnapi applies the view's byteOffset on
-          // both sides. The length is in bytes.
-          crate::check_status_or_throw!(
-            env.raw(),
-            unsafe {
-              emnapi_sync_memory(
-                env.raw(),
-                false,
-                &mut value,
-                0,
-                self.length * mem::size_of::<$rust_type>(),
-              )
-            },
-            "Failed to sync memory"
-          );
-        } else {
-          return;
+        crate::bindgen_runtime::error::ok_or_throw(env.raw(), self.try_sync(env.raw()));
+      }
+
+      #[cfg(target_family = "wasm")]
+      fn try_sync(&mut self, env: sys::napi_env) -> Result<()> {
+        let Some((reference, _)) = self.raw else {
+          return Ok(());
+        };
+        let mut value = ptr::null_mut();
+        check_status!(
+          unsafe { sys::napi_get_reference_value(env, reference, &mut value) },
+          "Failed to get reference value from TypedArray while syncing"
+        )?;
+        let mut view_length = 0;
+        check_status!(
+          unsafe {
+            sys::napi_get_typedarray_info(
+              env,
+              value,
+              &mut ($typed_array_type as i32) as *mut i32,
+              &mut view_length,
+              ptr::null_mut(),
+              ptr::null_mut(),
+              &mut self.byte_offset as *mut usize,
+            )
+          },
+          "Failed to get TypedArray info while syncing"
+        )?;
+        // Never sync more than the `capacity` elements that `from_napi_value` saw. For a
+        // length-tracking view that JS has grown since, emnapi would copy unrelated wasm heap
+        // bytes into JS. This cannot help when emnapi had already copied the buffer before it
+        // grew: emnapi reuses that smaller copy, which is an emnapi bug. After
+        // `ToNapiValue for &mut Self` hands the data to JS, `capacity` is 0, so this is a no-op.
+        self.length = view_length.min(self.capacity);
+        // Nothing to copy, and emnapi throws "Unknown ArrayBuffer address" for an empty
+        // buffer before it checks the length.
+        if self.length == 0 {
+          return Ok(());
         }
+        // Pass the view itself with offset 0: emnapi applies the view's byteOffset on
+        // both sides. The length is in bytes.
+        check_status!(
+          unsafe {
+            emnapi_sync_memory(
+              env,
+              false,
+              &mut value,
+              0,
+              self.length * mem::size_of::<$rust_type>(),
+            )
+          },
+          "Failed to sync memory"
+        )
       }
 
       pub fn new(mut data: Vec<$rust_type>) -> Self {
