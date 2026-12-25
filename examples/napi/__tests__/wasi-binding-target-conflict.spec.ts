@@ -112,8 +112,7 @@ for (let index = 0; index < ${attempts}; index += 1) {
   attempts.push({ code, exitListeners: process.listeners('exit').length, target, sum })
   delete require.cache[require.resolve(probe)]
 }
-console.log(JSON.stringify(attempts))
-process.exit(0)`,
+console.log(JSON.stringify(attempts))`,
     ])
     return {
       status: result.status,
@@ -238,8 +237,7 @@ try {
 } catch (error) {
   code = (error && error.code) || (error && error.message) || 'unknown'
 }
-console.log(JSON.stringify({ code, target }))
-process.exit(0)`,
+console.log(JSON.stringify({ code, target }))`,
       ],
       {
         encoding: 'utf8',
@@ -349,8 +347,7 @@ ${match}`,
         [
           '-e',
           `const binding = require(${JSON.stringify(rootPath)})
-console.log(JSON.stringify({ target: binding.__napiBindingTarget, aliased: binding === require(${JSON.stringify(loaderPath)}), sum: binding.add(1, 2) }))
-process.exit(0)`,
+console.log(JSON.stringify({ target: binding.__napiBindingTarget, aliased: binding === require(${JSON.stringify(loaderPath)}), sum: binding.add(1, 2) }))`,
         ],
         {
           encoding: 'utf8',
@@ -390,8 +387,7 @@ test.skipIf(!isWasiLane || !loaderPath)(
       `import { __napiBindingTarget } from ${JSON.stringify(
         pathToFileURL(loaderPath!).href,
       )}
-console.log(JSON.stringify(__napiBindingTarget))
-process.exit(0)`,
+console.log(JSON.stringify(__napiBindingTarget))`,
     ])
     const output = `${result.stdout}\n${result.stderr}`
     t.is(result.error, undefined, result.error?.stack)

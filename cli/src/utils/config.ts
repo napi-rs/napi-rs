@@ -17,9 +17,6 @@ export const SupportedTestFrameworks = ['ava'] as const
 export type SupportedPackageManager = ValueOfConstArray<
   typeof SupportedPackageManagers
 >
-export type SupportedTestFramework = ValueOfConstArray<
-  typeof SupportedTestFrameworks
->
 
 /**
  * Package managers that may publish the **root** package, distinguished by

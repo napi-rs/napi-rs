@@ -1,30 +1,16 @@
-import {
-  lstat,
-  mkdtemp,
-  readFile,
-  readdir,
-  realpath,
-  rm,
-  rmdir,
-  writeFile,
-} from 'node:fs/promises'
+import { readFile, readdir, rmdir } from 'node:fs/promises'
 import { createRequire } from 'node:module'
-import { tmpdir } from 'node:os'
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
-
-import { prerelease, satisfies } from 'semver'
-
-const require = createRequire(import.meta.url)
-const directBufferDependency = '^6.0.3'
+import { basename, isAbsolute, join, resolve } from 'node:path'
 
 import {
   applyDefaultCreateNpmDirsOptions,
   type CreateNpmDirsOptions,
 } from '../def/create-npm-dirs.js'
+import { lstatIfExists } from '../utils/fs.js'
 import {
-  commitFileSystemTransaction,
+  asRecord,
+  commitStagedFileSystemTransaction,
   createWasmModuleTypeDef,
-  debugFactory,
   emscriptenEnvironmentSupportsBrowser,
   emscriptenPackageLayout,
   MINIMUM_WASI_NODE_VERSION,
@@ -34,33 +20,38 @@ import {
   resolvePackageReconciliationPaths,
   restrictWasiNodeEngine,
   serializeJson,
+  targetPackageReadme,
+  WASI_BUFFER_DEPENDENCY,
   wasiLoaderSuffix,
   wasiPackageCpu,
+  wasiPackageLayout,
   wasiTargetHasThreads,
   withFileSystemReconciliation,
-  type FileSystemTransactionWrite,
+  type StagedFileSystemWrite,
   type Target,
   type CommonPackageJsonFields,
 } from '../utils/index.js'
 
-const debug = debugFactory('create-npm-dirs')
+import {
+  ASYNC_RUNTIME_PACKAGE_NAME,
+  formatWasmRuntimeDependencyVersion,
+  resolveRuntimePackageVersion,
+  WASM_RUNTIME_PACKAGE_NAME,
+} from './create-npm-dirs/runtime-versions.js'
+import { debug } from './create-npm-dirs/shared.js'
+
+export {
+  type ResolvedRuntimePackage,
+  formatWasmRuntimeDependencyVersion,
+} from './create-npm-dirs/runtime-versions.js'
+
+const require = createRequire(import.meta.url)
+
 const MANAGED_WASI_PACKAGE_TARGETS = new Map([
   ['wasm32-wasi', 'wasm32-wasip1-threads'],
   ['wasm32-wasip1', 'wasm32-wasip1'],
 ])
 const MANAGED_WASI_PACKAGE_DIRS = [...MANAGED_WASI_PACKAGE_TARGETS.keys()]
-
-export interface PackageMeta {
-  'dist-tags': { [index: string]: string }
-}
-
-const WASM_RUNTIME_PACKAGE_NAME = '@napi-rs/wasm-runtime'
-const ASYNC_RUNTIME_PACKAGE_NAME = '@napi-rs/async-runtime'
-
-interface PendingMetadataWrite {
-  content: string
-  destination: string
-}
 
 interface ManagedPackageDirectory {
   name: string
@@ -71,216 +62,6 @@ interface OwnedWasiPackage {
   binaryName: string
   packageName: string
   target: Target
-}
-
-async function getLatestPackageVersion(packageName: string) {
-  const npmRegistryBase =
-    process.env.npm_config_registry?.replace(/\/?$/, '/') ??
-    'https://registry.npmjs.org/'
-  const packageMetadataUrl = `${npmRegistryBase}${packageName}`
-  let response: Response
-
-  try {
-    response = await fetch(packageMetadataUrl)
-  } catch (error) {
-    throw new Error(
-      `Failed to fetch ${packageMetadataUrl} while resolving ${packageName}. Check your network connection and npm registry availability.`,
-      { cause: error },
-    )
-  }
-
-  if (!response.ok) {
-    throw new Error(
-      `Failed to fetch ${packageMetadataUrl} while resolving ${packageName}: npm registry responded with ${response.status} ${response.statusText || 'Unknown Status'}`,
-    )
-  }
-
-  let packageMeta: PackageMeta
-
-  try {
-    packageMeta = (await response.json()) as PackageMeta
-  } catch (error) {
-    throw new Error(
-      `Failed to parse npm registry metadata for ${packageName} from ${packageMetadataUrl}`,
-      { cause: error },
-    )
-  }
-
-  const latestVersion = packageMeta['dist-tags']?.latest
-
-  if (typeof latestVersion !== 'string' || latestVersion.trim().length === 0) {
-    throw new Error(
-      `npm registry metadata for ${packageName} from ${packageMetadataUrl} did not include a latest dist-tag`,
-    )
-  }
-
-  return latestVersion.trim()
-}
-
-export interface ResolvedRuntimePackage {
-  version: string
-  fromLocal: boolean
-}
-
-interface LocalPackageManifest {
-  manifestPath: string
-  version: string
-  peerDependencies?: Record<string, unknown>
-}
-
-async function readLocalPackageManifest(
-  manifestPath: string,
-  expectedPackageName: string,
-): Promise<LocalPackageManifest | undefined> {
-  try {
-    const manifest = asJsonRecord(
-      JSON.parse(await readFile(manifestPath, 'utf8')),
-    )
-    if (
-      manifest &&
-      manifest.name === expectedPackageName &&
-      typeof manifest.version === 'string' &&
-      manifest.version.trim().length > 0
-    ) {
-      return {
-        manifestPath: await realpath(manifestPath).catch(() =>
-          resolve(manifestPath),
-        ),
-        version: manifest.version.trim(),
-        peerDependencies: asJsonRecord(manifest.peerDependencies),
-      }
-    }
-  } catch {
-    return undefined
-  }
-  return undefined
-}
-
-async function resolveLocalPackageManifestFromAnchor(
-  packageName: string,
-  anchorPath: string,
-): Promise<LocalPackageManifest | undefined> {
-  const projectRequire = createRequire(anchorPath)
-  try {
-    const manifestPath = projectRequire.resolve(`${packageName}/package.json`)
-    return await readLocalPackageManifest(manifestPath, packageName)
-  } catch (error) {
-    if (
-      (error as NodeJS.ErrnoException).code === 'ERR_PACKAGE_PATH_NOT_EXPORTED'
-    ) {
-      try {
-        const entryPath = projectRequire.resolve(packageName)
-        let dir = dirname(entryPath)
-        while (true) {
-          const manifest = await readLocalPackageManifest(
-            join(dir, 'package.json'),
-            packageName,
-          )
-          if (manifest) {
-            return manifest
-          }
-          const parent = dirname(dir)
-          if (parent === dir) {
-            break
-          }
-          dir = parent
-        }
-      } catch {
-        // Package could not be resolved from this anchor; try next or fall back.
-      }
-    }
-  }
-  return undefined
-}
-
-async function resolveLocalPackageVersion(
-  packageName: string,
-  anchorPaths: string[],
-  requiredPeers?: Record<string, string>,
-): Promise<string | undefined> {
-  const seenAnchors = new Set<string>()
-  const seenManifestPaths = new Set<string>()
-  for (const anchorPath of anchorPaths) {
-    const normalizedAnchor = resolve(anchorPath)
-    if (seenAnchors.has(normalizedAnchor)) {
-      continue
-    }
-    seenAnchors.add(normalizedAnchor)
-    const manifest = await resolveLocalPackageManifestFromAnchor(
-      packageName,
-      normalizedAnchor,
-    )
-    if (!manifest || seenManifestPaths.has(manifest.manifestPath)) {
-      continue
-    }
-    seenManifestPaths.add(manifest.manifestPath)
-    if (requiredPeers) {
-      let incompatible = false
-      for (const [peerName, expectedVersion] of Object.entries(requiredPeers)) {
-        const peerRange = manifest.peerDependencies?.[peerName]
-        if (typeof peerRange !== 'string' || peerRange.trim().length === 0) {
-          debug.warn(
-            `Skipping local ${packageName}@${manifest.version}: missing peerDependencies[${JSON.stringify(peerName)}] (expected ${expectedVersion}); falling back to npm registry.`,
-          )
-          incompatible = true
-          break
-        }
-        if (!satisfies(expectedVersion, peerRange)) {
-          debug.warn(
-            `Skipping local ${packageName}@${manifest.version}: peerDependencies[${JSON.stringify(peerName)}] (${JSON.stringify(peerRange)}) does not satisfy ${expectedVersion}; falling back to npm registry.`,
-          )
-          incompatible = true
-          break
-        }
-      }
-      if (incompatible) {
-        continue
-      }
-    }
-    return manifest.version
-  }
-  return undefined
-}
-
-async function resolveRuntimePackageVersion(
-  packageName: string,
-  anchorPaths: string[],
-  requiredPeers?: Record<string, string>,
-): Promise<ResolvedRuntimePackage> {
-  const localVersion = await resolveLocalPackageVersion(
-    packageName,
-    anchorPaths,
-    requiredPeers,
-  )
-  if (localVersion) {
-    debug('Resolved %s@%s locally', packageName, localVersion)
-    return { version: localVersion, fromLocal: true }
-  }
-  const latestVersion = await getLatestPackageVersion(packageName)
-  return { version: latestVersion, fromLocal: false }
-}
-
-/**
- * Format the `@napi-rs/wasm-runtime` dependency range for generated WASI
- * packages.
- *
- * When resolved from the project's local dependencies alongside a prerelease
- * `emnapi` (or when `@napi-rs/wasm-runtime` itself is a prerelease), pin the
- * exact version so generated packages do not drift to a newer patch targeting
- * a different emnapi prerelease. Otherwise keep the resolved minor (`~x.y.z`).
- */
-export function formatWasmRuntimeDependencyVersion(
-  resolved: ResolvedRuntimePackage,
-  emnapiVersion: string,
-): string {
-  if (
-    resolved.fromLocal &&
-    (prerelease(emnapiVersion) !== null ||
-      prerelease(resolved.version) !== null)
-  ) {
-    return resolved.version
-  }
-  return `~${resolved.version}`
 }
 
 function assertSafeManagedPathSegment(value: string, label: string) {
@@ -297,17 +78,6 @@ function assertSafeManagedPathSegment(value: string, label: string) {
     throw new Error(
       `${label} must be a single filesystem path segment: ${value}`,
     )
-  }
-}
-
-async function lstatIfExists(path: string) {
-  try {
-    return await lstat(path)
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-      return
-    }
-    throw error
   }
 }
 
@@ -405,12 +175,6 @@ function managedWasiGeneratedFiles(binaryName: string, packageDir: string) {
   return files
 }
 
-function asJsonRecord(value: unknown): Record<string, unknown> | undefined {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined
-}
-
 async function inspectOwnedWasiPackage(
   directory: ManagedPackageDirectory,
 ): Promise<OwnedWasiPackage | undefined> {
@@ -426,7 +190,7 @@ async function inspectOwnedWasiPackage(
 
   let manifest: Record<string, unknown> | undefined
   try {
-    manifest = asJsonRecord(JSON.parse(await readFile(manifestPath, 'utf8')))
+    manifest = asRecord(JSON.parse(await readFile(manifestPath, 'utf8')))
   } catch {
     return
   }
@@ -447,8 +211,7 @@ async function inspectOwnedWasiPackage(
     return
   }
 
-  const loaderSuffix = wasiLoaderSuffix(directory.name)
-  const mainSuffix = `.${loaderSuffix}.cjs`
+  const mainSuffix = `.${wasiLoaderSuffix(directory.name)}.cjs`
   if (
     !manifest.main.endsWith(mainSuffix) ||
     manifest.main.length === mainSuffix.length
@@ -463,24 +226,16 @@ async function inspectOwnedWasiPackage(
   }
 
   const target = parseTriple(targetTriple)
-  const requiredFiles = [
-    `${binaryName}.${directory.name}.wasm`,
-    `${binaryName}.${loaderSuffix}.cjs`,
-    `${binaryName}.${loaderSuffix}.d.cts`,
-    `${binaryName}.${loaderSuffix}-browser.js`,
-    ...(wasiTargetHasThreads(target)
-      ? ['wasi-worker.mjs', 'wasi-worker-browser.mjs']
-      : [
-          `${binaryName}.${loaderSuffix}-deferred.js`,
-          `${binaryName}.${loaderSuffix}-deferred.d.ts`,
-          `${binaryName}.${directory.name}.wasm.d.ts`,
-        ]),
-  ]
+  const layout = wasiPackageLayout(
+    binaryName,
+    directory.name,
+    wasiTargetHasThreads(target),
+  )
   const files = new Set(manifest.files)
   if (
-    manifest.types !== `${binaryName}.${loaderSuffix}.d.cts` ||
-    manifest.browser !== `${binaryName}.${loaderSuffix}-browser.js` ||
-    !requiredFiles.every((file) => files.has(file))
+    manifest.types !== layout.loaderTypeDef ||
+    manifest.browser !== layout.browser ||
+    !layout.packageFiles.every((file) => files.has(file))
   ) {
     return
   }
@@ -537,38 +292,12 @@ async function collectStaleWasiPackageRemovals(
     if (
       entriesByName.get('README.md')?.isFile() &&
       (await readFile(readmePath, 'utf8')) ===
-        readme(owner.packageName, owner.target)
+        targetPackageReadme(owner.packageName, owner.target)
     ) {
       removals.push(readmePath)
     }
   }
   return removals
-}
-
-async function publishPackageMetadata(
-  reconciliationRoot: string,
-  pendingWrites: PendingMetadataWrite[],
-  removals: string[],
-) {
-  const stagingRoot = await mkdtemp(
-    join(tmpdir(), 'napi-rs-create-npm-dirs-stage-'),
-  )
-  try {
-    const writes: FileSystemTransactionWrite[] = []
-    for (const [index, pendingWrite] of pendingWrites.entries()) {
-      const source = join(stagingRoot, String(index))
-      await writeFile(source, pendingWrite.content)
-      writes.push({
-        destination: pendingWrite.destination,
-        source,
-      })
-    }
-    if (writes.length > 0 || removals.length > 0) {
-      await commitFileSystemTransaction(reconciliationRoot, writes, removals)
-    }
-  } finally {
-    await rm(stagingRoot, { force: true, recursive: true })
-  }
 }
 
 async function removeEmptyStalePackageDirectories(
@@ -646,7 +375,7 @@ async function createNpmDirsUnlocked(
         )
       : undefined,
   ])
-  const pendingWrites: PendingMetadataWrite[] = []
+  const pendingWrites: StagedFileSystemWrite[] = []
 
   for (const target of targets) {
     const targetDir = packageDirectories.get(target.platformArchABI)!.path
@@ -694,18 +423,25 @@ async function createNpmDirsUnlocked(
     }
     if (target.arch !== 'wasm32') {
       scopedPackageJson.os = [target.platform]
-    } else if (target.platform === 'emscripten') {
-      const layout = emscriptenPackageLayout(
-        binaryName,
-        target.platformArchABI,
-        emscriptenEnvironmentSupportsBrowser(wasm?.emscripten?.environment),
-      )
+    } else {
+      const layout =
+        target.platform === 'emscripten'
+          ? emscriptenPackageLayout(
+              binaryName,
+              target.platformArchABI,
+              emscriptenEnvironmentSupportsBrowser(
+                wasm?.emscripten?.environment,
+              ),
+            )
+          : wasiPackageLayout(
+              binaryName,
+              target.platformArchABI,
+              wasiTargetHasThreads(target),
+            )
       wasmModuleTypeDef = layout.wasmTypeDef
       scopedPackageJson.main = layout.loader
       scopedPackageJson.types = layout.loaderTypeDef
-      if (layout.browser) {
-        scopedPackageJson.browser = layout.browser
-      }
+      scopedPackageJson.browser = layout.browser
       scopedPackageJson.type = 'module'
       scopedPackageJson.files = layout.packageFiles
       scopedPackageJson.exports = layout.exports
@@ -715,90 +451,32 @@ async function createNpmDirsUnlocked(
           ? restrictWasiNodeEngine(scopedPackageJson.engines.node)
           : MINIMUM_WASI_NODE_VERSION,
       }
-      scopedPackageJson.dependencies = {
-        '@emnapi/runtime': emnapiVersion!,
-        ...(asyncRuntimeResolution
+      // The compatibility axis is the host contract version (4), which is
+      // stable across a semver major, so a caret range is correct here.
+      const asyncRuntimeDependency: Record<string, string> =
+        asyncRuntimeResolution
           ? { '@napi-rs/async-runtime': `^${asyncRuntimeResolution.version}` }
-          : {}),
-      }
-    } else {
-      const loaderSuffix = wasiLoaderSuffix(target.platformArchABI)
-      const entry = `${binaryName}.${loaderSuffix}.cjs`
-      const loaderTypeDef = `${binaryName}.${loaderSuffix}.d.cts`
-      scopedPackageJson.main = entry
-      scopedPackageJson.types = loaderTypeDef
-      scopedPackageJson.browser = `${binaryName}.${loaderSuffix}-browser.js`
-      scopedPackageJson.type = 'module'
-      scopedPackageJson.files?.push(
-        entry,
-        loaderTypeDef,
-        scopedPackageJson.browser,
-      )
-      if (wasiTargetHasThreads(target)) {
-        // worker scripts are only referenced by the threaded loaders
-        scopedPackageJson.files?.push(
-          `wasi-worker.mjs`,
-          `wasi-worker-browser.mjs`,
-        )
-      } else {
-        const deferredEntry = `${binaryName}.${loaderSuffix}-deferred.js`
-        const deferredTypeDef = `${binaryName}.${loaderSuffix}-deferred.d.ts`
-        wasmModuleTypeDef = `${binaryFileName}.d.ts`
-        // the deferred workerd-safe loader is only emitted for non-threaded
-        // WASI builds (mirrors `hasThreads` in `writeWasiBinding`)
-        scopedPackageJson.files?.push(
-          deferredEntry,
-          deferredTypeDef,
-          wasmModuleTypeDef,
-        )
-        scopedPackageJson.exports = {
-          '.': {
-            types: `./${loaderTypeDef}`,
-            browser: `./${scopedPackageJson.browser}`,
-            require: `./${entry}`,
-            default: `./${entry}`,
-          },
-          './workerd': {
-            types: `./${deferredTypeDef}`,
-            default: `./${deferredEntry}`,
-          },
-          './wasm': {
-            types: `./${wasmModuleTypeDef}`,
-            default: `./${binaryFileName}`,
-          },
-          './wasm.wasm': {
-            types: `./${wasmModuleTypeDef}`,
-            default: `./${binaryFileName}`,
-          },
-          './package.json': './package.json',
-        }
-      }
-      scopedPackageJson.engines = {
-        ...scopedPackageJson.engines,
-        node: scopedPackageJson.engines?.node
-          ? restrictWasiNodeEngine(scopedPackageJson.engines.node)
-          : MINIMUM_WASI_NODE_VERSION,
-      }
-      scopedPackageJson.dependencies = {
-        // Runtime minor releases can target a different emnapi generation.
-        // Keep generated packages on the resolved minor while allowing fixes,
-        // or pin exact when resolved locally alongside a prerelease emnapi.
-        '@napi-rs/wasm-runtime': formatWasmRuntimeDependencyVersion(
-          wasmRuntimeResolution!,
-          emnapiVersion!,
-        ),
-        '@emnapi/core': emnapiVersion!,
-        '@emnapi/runtime': emnapiVersion!,
-        // The compatibility axis is the host contract version (4), which is
-        // stable across a semver major, so a caret range is correct here.
-        ...(asyncRuntimeResolution
-          ? { '@napi-rs/async-runtime': `^${asyncRuntimeResolution.version}` }
-          : {}),
-        ...(wasm?.browser?.buffer === true &&
-        (wasm.browser.fs !== true || !wasiTargetHasThreads(target))
-          ? { buffer: directBufferDependency }
-          : {}),
-      }
+          : {}
+      scopedPackageJson.dependencies =
+        target.platform === 'emscripten'
+          ? { '@emnapi/runtime': emnapiVersion!, ...asyncRuntimeDependency }
+          : {
+              // Runtime minor releases can target a different emnapi
+              // generation. Keep generated packages on the resolved minor
+              // while allowing fixes, or pin exact when resolved locally
+              // alongside a prerelease emnapi.
+              '@napi-rs/wasm-runtime': formatWasmRuntimeDependencyVersion(
+                wasmRuntimeResolution!,
+                emnapiVersion!,
+              ),
+              '@emnapi/core': emnapiVersion!,
+              '@emnapi/runtime': emnapiVersion!,
+              ...asyncRuntimeDependency,
+              ...(wasm?.browser?.buffer === true &&
+              (wasm.browser.fs !== true || !wasiTargetHasThreads(target))
+                ? { buffer: WASI_BUFFER_DEPENDENCY }
+                : {}),
+            }
     }
 
     if (target.abi === 'gnu') {
@@ -820,7 +498,7 @@ async function createNpmDirsUnlocked(
     }
     const targetReadme = join(targetDir, 'README.md')
     pendingWrites.push({
-      content: readme(packageName, target),
+      content: targetPackageReadme(packageName, target),
       destination: targetReadme,
     })
 
@@ -840,8 +518,9 @@ async function createNpmDirsUnlocked(
     return
   }
 
-  await publishPackageMetadata(
+  await commitStagedFileSystemTransaction(
     initialPaths.boundary,
+    'napi-rs-create-npm-dirs-stage-',
     pendingWrites,
     staleWasiRemovals,
   )
@@ -861,11 +540,4 @@ export async function createNpmDirs(userOptions: CreateNpmDirsOptions) {
   return withFileSystemReconciliation(resolvedPaths.boundary, () =>
     createNpmDirsUnlocked(options, resolvedPaths),
   )
-}
-
-function readme(packageName: string, target: Target) {
-  return `# \`${packageName}-${target.platformArchABI}\`
-
-This is the **${target.triple}** binary for \`${packageName}\`
-`
 }

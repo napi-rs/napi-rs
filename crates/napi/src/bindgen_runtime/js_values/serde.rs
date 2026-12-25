@@ -95,21 +95,11 @@ unsafe fn map_to_napi_value(
   remaining_depth: u32,
   remaining_nodes: &mut usize,
 ) -> Result<sys::napi_value> {
-  let obj = Object::new(&Env::from(env))?;
+  let mut obj = Object::new(&Env::from(env))?;
 
   for (k, v) in val.iter() {
     let napi_val = unsafe { value_to_napi_value(env, v, remaining_depth - 1, remaining_nodes)? };
-    let mut property_key = ptr::null_mut();
-    check_status!(
-      unsafe {
-        sys::napi_create_string_utf8(env, k.as_ptr().cast(), k.len() as isize, &mut property_key)
-      },
-      "Failed to create property key with `{k}`"
-    )?;
-    check_status!(
-      unsafe { sys::napi_set_property(env, obj.0.value, property_key, napi_val) },
-      "Failed to set property with field `{k}`"
-    )?;
+    unsafe { obj.set_inner(k, napi_val)? };
   }
 
   Ok(obj.0.value)

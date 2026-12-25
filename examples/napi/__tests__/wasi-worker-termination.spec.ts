@@ -1,11 +1,6 @@
-import { spawnSync } from 'node:child_process'
-import { dirname, join } from 'node:path'
-import { fileURLToPath } from 'node:url'
-
 import test from 'ava'
 
-const __dirname = dirname(fileURLToPath(import.meta.url))
-const script = join(__dirname, 'wasi-worker-termination.js')
+import { assertExit, runChild } from './child-process-helpers.js'
 
 /**
  * Only the threaded flavor has an async-work worker pool, so only it can hit
@@ -16,11 +11,7 @@ const isThreadedWasi =
   process.env.NAPI_RS_WASI_FLAVOR !== 'wasm32-wasip1'
 
 function runMode(mode: string) {
-  return spawnSync(process.execPath, [script, mode], {
-    encoding: 'utf8',
-    env: process.env,
-    timeout: 60_000,
-  })
+  return runChild('wasi-worker-termination.js', [mode], { timeout: 60_000 })
 }
 
 /**
@@ -34,11 +25,8 @@ function runMode(mode: string) {
 test.skipIf(!isThreadedWasi)(
   'disposing after async work settles instead of failing the pool workers',
   (t) => {
-    const result = runMode('keep-alive')
-    const output = `${result.stdout}\n${result.stderr}`
-    t.is(result.error, undefined, result.error?.stack)
-    t.is(result.signal, null, output)
-    t.is(result.status, 0, output)
+    const { result, output } = runMode('keep-alive')
+    assertExit(t, { result, output })
     t.regex(result.stdout, /wasi dispose settled/)
     t.notRegex(result.stderr, /sent an error!/)
   },
@@ -53,11 +41,8 @@ test.skipIf(!isThreadedWasi)(
 test.skipIf(!isThreadedWasi)(
   'dispose() resolves even as the last statement of a script',
   (t) => {
-    const result = runMode('last-statement')
-    const output = `${result.stdout}\n${result.stderr}`
-    t.is(result.error, undefined, result.error?.stack)
-    t.is(result.signal, null, output)
-    t.is(result.status, 21, output)
+    const { result, output } = runMode('last-statement')
+    assertExit(t, { result, output }, 21)
     t.regex(result.stdout, /wasi dispose settled as the last statement/)
     t.notRegex(result.stderr, /sent an error!/)
   },
@@ -69,11 +54,8 @@ test.skipIf(!isThreadedWasi)(
 test.skipIf(!isThreadedWasi)(
   'an undisposed binding does not keep an idle process alive',
   (t) => {
-    const result = runMode('no-dispose')
-    const output = `${result.stdout}\n${result.stderr}`
-    t.is(result.error, undefined, result.error?.stack)
-    t.is(result.signal, null, output)
-    t.is(result.status, 0, output)
+    const { result, output } = runMode('no-dispose')
+    assertExit(t, { result, output })
     t.regex(result.stdout, /wasi binding left undisposed/)
   },
 )
@@ -90,15 +72,10 @@ test.skipIf(!isThreadedWasi)(
 test.skipIf(!isThreadedWasi)(
   'a failed initialization tears its pool workers down without going fatal',
   (t) => {
-    const result = spawnSync(
-      process.execPath,
-      [join(__dirname, 'wasi-init-rollback.js')],
-      { encoding: 'utf8', env: process.env, timeout: 60_000 },
-    )
-    const output = `${result.stdout}\n${result.stderr}`
-    t.is(result.error, undefined, result.error?.stack)
-    t.is(result.signal, null, output)
-    t.is(result.status, 0, output)
+    const { result, output } = runChild('wasi-init-rollback.js', [], {
+      timeout: 60_000,
+    })
+    assertExit(t, { result, output })
     t.regex(result.stdout, /caller survived the failed initialization/)
     t.notRegex(result.stderr, /sent an error!/)
     t.notRegex(result.stderr, /stopped with exit code/)

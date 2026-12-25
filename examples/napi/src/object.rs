@@ -1,4 +1,7 @@
-use napi::{bindgen_prelude::*, threadsafe_function::ThreadsafeFunction, JsGlobal, Result};
+use napi::{
+  bindgen_prelude::*, threadsafe_function::ThreadsafeFunction, JsGlobal, Result, SymbolRef,
+  UnknownRef,
+};
 
 #[napi]
 fn list_obj_keys(obj: Object) -> Vec<String> {
@@ -332,6 +335,10 @@ pub fn create_object_ref(env: &Env) -> Result<ObjectRef> {
   obj.set("test", 1)?;
   obj.create_ref()
 }
+
+/// Reports each reference on stderr, because `unref` was not called on it.
+#[napi]
+pub fn drop_refs_without_unref(_object: ObjectRef, _symbol: SymbolRef, _unknown: UnknownRef) {}
 
 #[napi]
 pub fn object_with_c_apis(env: &Env) -> Result<Object<'_>> {

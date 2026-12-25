@@ -1,6 +1,7 @@
 use std::cell::{Cell, LazyCell};
 use std::ffi::c_void;
 use std::hash::BuildHasherDefault;
+use std::num::NonZeroUsize;
 use std::ops::{Deref, DerefMut};
 use std::ptr;
 use std::sync::{Arc, Weak};
@@ -31,6 +32,8 @@ pub(crate) struct RefEntry {
   /// Set when `[Symbol.dispose]()` detaches the JS wrapper while active borrows,
   /// `ClassInstance` pins, or `Reference<T>` handles defer destruction.
   pub(crate) disposed: bool,
+  /// Set when the constructor of the object ran during a factory call, see `class_constructor.rs`.
+  pub(crate) replaceable: Option<NonZeroUsize>,
 }
 
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -39,6 +42,7 @@ pub(crate) fn add_ref(
   t: *mut c_void,
   value: RefInformation,
   class_id: ClassId,
+  replaceable: Option<NonZeroUsize>,
 ) {
   REFERENCE_MAP.with(|cell| {
     cell.borrow_mut(|map| {
@@ -46,6 +50,7 @@ pub(crate) fn add_ref(
         info: value,
         class_id,
         disposed: false,
+        replaceable,
       };
       if let Some(RefEntry {
         info: (_, previous_ref, previous_rc),
@@ -84,31 +89,42 @@ unsafe impl<T: Sync> Sync for Reference<T> {}
 
 impl<T> Drop for Reference<T> {
   fn drop(&mut self) {
-    let rc_strong_count = Arc::strong_count(&self.finalize_callbacks);
+    // At the end of an environment, the finalizer of the object can run before this. It removes the
+    // entry and deletes `napi_ref`, and another object can use the address then.
+    let is_alive = REFERENCE_MAP
+      .try_with(|cell| {
+        cell.borrow_mut(|map| {
+          map
+            .get(&self.raw.cast())
+            .is_some_and(|entry| ptr::addr_eq(entry.info.2, Arc::as_ptr(&self.finalize_callbacks)))
+        })
+      })
+      .unwrap_or(false);
+    if !is_alive {
+      return;
+    }
     let mut ref_count = 0;
-    // If Rc strong count == 1, then the referenced object is dropped on GC
-    // It would happen when the process is exiting
-    // In general, the `drop` of the `Reference` would happen first
-    if rc_strong_count > 1 {
-      let status = unsafe {
-        crate::sys::napi_reference_unref(
-          self.env as crate::sys::napi_env,
-          self.napi_ref,
-          &mut ref_count,
-        )
-      };
-      debug_assert!(
-        status == crate::sys::Status::napi_ok,
-        "Reference unref failed, status code: {}",
-        crate::Status::from(status)
-      );
-      if rc_strong_count == 2 && crate::bindgen_runtime::is_disposable_class::<T>() {
-        crate::bindgen_runtime::release_disposable_ref_count(
-          self.env as crate::sys::napi_env,
-          self.raw.cast(),
-        );
-      }
+    let status = unsafe {
+      crate::sys::napi_reference_unref(
+        self.env as crate::sys::napi_env,
+        self.napi_ref,
+        &mut ref_count,
+      )
     };
+    debug_assert!(
+      status == crate::sys::Status::napi_ok,
+      "Reference unref failed, status code: {}",
+      crate::Status::from(status)
+    );
+    // The entry has the other one.
+    if Arc::strong_count(&self.finalize_callbacks) == 2
+      && crate::bindgen_runtime::is_disposable_class::<T>()
+    {
+      crate::bindgen_runtime::release_disposable_ref_count(
+        self.env as crate::sys::napi_env,
+        self.raw.cast(),
+      );
+    }
   }
 }
 
@@ -117,8 +133,8 @@ impl<T: 'static> Reference<T> {
   #[allow(clippy::not_unsafe_ptr_arg_deref)]
   pub fn add_ref(env: crate::sys::napi_env, t: *mut c_void, value: RefInformation) {
     // Callers outside the runtime may not pass the wrapped class as `T`, so no
-    // class is recorded and the class check accepts the entry as before.
-    add_ref(env, t, value, Default::default());
+    // class is recorded and the class check accepts the entry.
+    add_ref(env, t, value, Default::default(), None);
   }
 
   #[doc(hidden)]

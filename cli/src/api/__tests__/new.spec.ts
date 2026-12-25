@@ -1,38 +1,46 @@
 import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { readFile, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 import { parse as parseToml } from '@std/toml'
 import ava, { type TestFn } from 'ava'
 import { load as yamlLoad } from 'js-yaml'
+import { subset } from 'semver'
 
+import { NEW_PROJECT_TARGETS } from '../../utils/target.js'
 import { GENERATED_WASI_BINDING, newProject } from '../new.js'
+
+import { createTempDir } from './_helpers.js'
 
 const test = ava as TestFn<{
   tmpDir: string
 }>
 
 test.beforeEach(async (t) => {
-  // Create a unique temp directory for tests
-  const timestamp = Date.now()
-  const random = Math.random().toString(36).substring(7)
-  const tmpDir = join(
-    tmpdir(),
-    'napi-rs-test',
-    `new-project-${timestamp}-${random}`,
-  )
-  t.context = { tmpDir }
+  t.context = { tmpDir: await createTempDir('new-project') }
 })
 
 test.afterEach.always(async (t) => {
-  // Clean up any created directories
-  if (existsSync(t.context.tmpDir)) {
-    await rm(t.context.tmpDir, { recursive: true, force: true })
-  }
+  await rm(t.context.tmpDir, { recursive: true, force: true })
 })
+
+/** Creates a project and returns its parsed CI workflow. */
+async function generateCi(
+  tmpDir: string,
+  name: string,
+  options: Parameters<typeof newProject>[0],
+) {
+  const projectPath = join(tmpDir, name)
+  await newProject({ ...options, path: projectPath })
+  return yamlLoad(
+    await readFile(
+      join(projectPath, '.github', 'workflows', 'CI.yml'),
+      'utf-8',
+    ),
+  ) as any
+}
 
 test('create a new project with default options', async (t) => {
   const projectPath = join(t.context.tmpDir, 'default-project')
@@ -292,6 +300,212 @@ test('should remove test-linux-binding job if no Linux targets are enabled', asy
   t.falsy(yamlObject.jobs.publish.needs.includes('test-linux-binding'))
 })
 
+test('the pnpm template keeps its FreeBSD test only with the FreeBSD target', async (t) => {
+  const withoutFreeBsd = await generateCi(t.context.tmpDir, 'no-freebsd', {
+    packageManager: 'pnpm',
+    enableDefaultTargets: true,
+  })
+  t.falsy(withoutFreeBsd.jobs['test-freebsd'])
+  t.false(withoutFreeBsd.jobs.publish.needs.includes('test-freebsd'))
+
+  const withFreeBsd = await generateCi(t.context.tmpDir, 'freebsd', {
+    packageManager: 'pnpm',
+    targets: ['x86_64-unknown-freebsd'],
+  })
+  t.truthy(withFreeBsd.jobs['test-freebsd'])
+  t.true(withFreeBsd.jobs.publish.needs.includes('test-freebsd'))
+})
+
+test('targets that the template does not test leave no empty test matrix', async (t) => {
+  const { jobs } = await generateCi(t.context.tmpDir, 'untested-targets', {
+    targets: ['aarch64-linux-android', 'i686-pc-windows-msvc'],
+  })
+  for (const [name, job] of Object.entries<any>(jobs)) {
+    for (const [key, values] of Object.entries(job.strategy?.matrix ?? {})) {
+      t.notDeepEqual(values, [], `${name}: matrix.${key}`)
+    }
+  }
+  // No test job is left to wait for, so publishing needs the build itself.
+  t.deepEqual(jobs.publish.needs, ['lint', 'build'])
+})
+
+test('the Yarn template with only the FreeBSD target has no empty build job', async (t) => {
+  const { jobs } = await generateCi(t.context.tmpDir, 'only-freebsd', {
+    targets: ['x86_64-unknown-freebsd'],
+  })
+  t.falsy(jobs.build)
+  t.truthy(jobs['build-freebsd'])
+  t.deepEqual(jobs.publish.needs, ['lint', 'build-freebsd'])
+})
+
+for (const packageManager of ['yarn', 'pnpm'] as const) {
+  test(`the CI builds targets that the ${packageManager} template lacks`, async (t) => {
+    const build = `${packageManager} build --target`
+    const aptInstall = 'sudo apt-get update && sudo apt-get install -y'
+    const added = [
+      {
+        host: 'ubuntu-latest',
+        target: 'aarch64-unknown-freebsd',
+        build: `${build} aarch64-unknown-freebsd -x`,
+      },
+      {
+        host: 'ubuntu-latest',
+        target: 'armv7-unknown-linux-musleabihf',
+        build: `${build} armv7-unknown-linux-musleabihf -x`,
+      },
+      {
+        host: 'ubuntu-latest',
+        target: 'powerpc64le-unknown-linux-gnu',
+        build: `${build} powerpc64le-unknown-linux-gnu --use-napi-cross`,
+      },
+      {
+        host: 'ubuntu-latest',
+        target: 's390x-unknown-linux-gnu',
+        build: `${build} s390x-unknown-linux-gnu --use-napi-cross`,
+      },
+      {
+        host: 'ubuntu-latest',
+        target: 'riscv64gc-unknown-linux-gnu',
+        build: `${build} riscv64gc-unknown-linux-gnu`,
+        setup: `${aptInstall} gcc-riscv64-linux-gnu`,
+      },
+      {
+        host: 'ubuntu-latest',
+        target: 'loongarch64-unknown-linux-gnu',
+        build: `${build} loongarch64-unknown-linux-gnu`,
+        setup: `${aptInstall} gcc-13-loongarch64-linux-gnu`,
+      },
+      {
+        host: 'ubuntu-24.04',
+        target: 'aarch64-unknown-linux-ohos',
+        build: `${build} aarch64-unknown-linux-ohos`,
+      },
+      {
+        host: 'ubuntu-24.04',
+        target: 'x86_64-unknown-linux-ohos',
+        build: `${build} x86_64-unknown-linux-ohos`,
+      },
+      {
+        host: 'macos-latest',
+        target: 'universal-apple-darwin',
+        build: `${build} x86_64-apple-darwin && ${build} aarch64-apple-darwin && ${packageManager} napi universalize && rm *.darwin-x64.node *.darwin-arm64.node`,
+      },
+    ]
+
+    const { jobs } = await generateCi(t.context.tmpDir, 'added-targets', {
+      packageManager,
+      targets: [
+        'x86_64-unknown-linux-gnu',
+        ...added.map(({ target }) => target),
+      ],
+    })
+    const [templateEntry, ...addedEntries] = jobs.build.strategy.matrix.settings
+    t.is(templateEntry.target, 'x86_64-unknown-linux-gnu')
+    t.deepEqual(addedEntries, added)
+
+    // The toolchain steps cover the added targets.
+    const { steps } = jobs.build
+    const findStep = (uses: string) =>
+      steps.find((step: any) => step.uses?.startsWith(uses))
+    t.true(findStep('mlugg/setup-zig@').if.includes("'freebsd'"))
+    t.true(findStep('taiki-e/install-action@').if.includes("'freebsd'"))
+    t.true(findStep('openharmony-rs/setup-ohos-sdk@').if.includes("'ohos'"))
+    t.true(
+      findStep('dtolnay/rust-toolchain@').with.targets.includes(
+        "'x86_64-apple-darwin,aarch64-apple-darwin'",
+      ),
+    )
+
+    // The template has no test for them.
+    t.deepEqual(jobs['test-linux-binding'].strategy.matrix.target, [
+      'x86_64-unknown-linux-gnu',
+    ])
+    t.falsy(jobs['test-macOS-windows-binding'])
+  })
+}
+
+for (const packageManager of ['yarn', 'pnpm'] as const) {
+  test(`the CLI of a ${packageManager} project signs OpenHarmony binaries`, async (t) => {
+    const path = join(t.context.tmpDir, `ohos-${packageManager}`)
+    await newProject({
+      path,
+      packageManager,
+      targets: ['aarch64-unknown-linux-ohos'],
+    })
+    const { devDependencies } = JSON.parse(
+      await readFile(join(path, 'package.json'), 'utf-8'),
+    )
+    t.true(
+      subset(devDependencies['@napi-rs/cli'], '>=3.10.5', {
+        includePrerelease: true,
+      }),
+    )
+    if (packageManager === 'pnpm') {
+      // The CLI in this template is new enough.
+      t.true(existsSync(join(path, 'pnpm-lock.yaml')))
+    }
+  })
+}
+
+test('publishing waits for the build of targets that no job tests', async (t) => {
+  const { jobs } = await generateCi(t.context.tmpDir, 'added-only', {
+    targets: ['x86_64-unknown-freebsd', 'aarch64-unknown-linux-ohos'],
+  })
+  t.deepEqual(jobs.publish.needs, ['lint', 'build-freebsd', 'build'])
+})
+
+// Serial, because it replaces `console.error`.
+test.serial(
+  'every target has a CI build or is reported as missing one',
+  async (t) => {
+    const consoleError = console.error
+    const warnings: string[] = []
+    // Ignores other output: a host whose identity probes fail (ARM Windows
+    // runners) also warns about the lock it skips.
+    console.error = (...args) => {
+      const line = args.join(' ')
+      if (line.includes('The generated CI')) {
+        warnings.push(line)
+      }
+    }
+    try {
+      await generateCi(t.context.tmpDir, 'default-targets', {
+        enableDefaultTargets: true,
+      })
+      t.deepEqual(warnings, [])
+
+      const { jobs } = await generateCi(t.context.tmpDir, 'all-targets', {
+        enableAllTargets: true,
+        enableDefaultTargets: false,
+      })
+      const unbuilt = ['x86_64-pc-windows-gnu', 'powerpc64le-unknown-freebsd']
+      t.is(warnings.length, 1)
+      t.true(warnings[0].includes(`has no build for ${unbuilt.join(', ')}.`))
+      t.truthy(jobs['build-freebsd'])
+      t.deepEqual(
+        [
+          ...jobs.build.strategy.matrix.settings.map(
+            (setting: any) => setting.target,
+          ),
+          'x86_64-unknown-freebsd',
+          ...unbuilt,
+        ].sort(),
+        [...NEW_PROJECT_TARGETS].sort(),
+      )
+    } finally {
+      console.error = consoleError
+    }
+  },
+)
+
+test('only targets without a CI build leave no build job', async (t) => {
+  const { jobs } = await generateCi(t.context.tmpDir, 'no-ci-build', {
+    targets: ['x86_64-pc-windows-gnu', 'powerpc64le-unknown-freebsd'],
+  })
+  t.deepEqual(Object.keys(jobs), ['lint', 'publish'])
+  t.deepEqual(jobs.publish.needs, ['lint'])
+})
+
 test('should fail when no path is provided', async (t) => {
   await t.throwsAsync(
     async () => {
@@ -454,32 +668,6 @@ test('create a new project with pnpm package manager', async (t) => {
   // Verify that the Cargo.toml has the correct sanitized name
   const cargoToml = await readFile(join(projectPath, 'Cargo.toml'), 'utf-8')
   t.true(cargoToml.includes('name = "pnpm_test_project"'))
-
-  // Check for pnpm-specific files or configurations if any
-  // The template might have different structure for pnpm
-})
-
-test('create a new project with pnpm and custom name', async (t) => {
-  const projectPath = join(t.context.tmpDir, 'pnpm-custom-name')
-
-  await newProject({
-    path: projectPath,
-    name: '@my-org/custom-pnpm-package',
-    packageManager: 'pnpm',
-    enableDefaultTargets: true,
-  })
-
-  t.true(existsSync(projectPath))
-  t.true(existsSync(join(projectPath, 'package.json')))
-
-  const pkgJson = JSON.parse(
-    await readFile(join(projectPath, 'package.json'), 'utf-8'),
-  )
-  t.is(pkgJson.name, '@my-org/custom-pnpm-package')
-  t.is(pkgJson.napi.binaryName, 'custom-pnpm-package')
-
-  const cargoToml = await readFile(join(projectPath, 'Cargo.toml'), 'utf-8')
-  t.true(cargoToml.includes('name = "custom_pnpm_package"'))
 })
 
 test('create a new project with pnpm and custom path/name combination', async (t) => {

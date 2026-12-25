@@ -1,17 +1,13 @@
 import test from 'ava'
 
 import { ClosableStreamRead } from '../index.cjs'
+import { noTokioAsync } from './test-env.js'
 
 // These tests replace a `Promise.prototype` method, which every Promise in the process sees,
 // so they live in their own file (ava runs each file in its own process) and run serially:
 // while a method is replaced, no other test is reading a stream. Node.js runs microtasks
 // right after each threadsafe-function call, but emnapi (WebAssembly) can run other queued
 // calls first, and there the reads of tests running at the same time saw the replacement.
-
-// wasm32-unknown-emscripten: a built-in Tokio `async fn` rejects without the
-// hosted event loop.
-const noTokioAsync =
-  Boolean(process.env.EMSCRIPTEN_TEST) && !process.env.EMSCRIPTEN_HOSTED_TOKIO
 
 // A stream whose custom reader's `read()` never settles; `cancel` becomes `reader.cancel`.
 function neverSettlingReader(cancel: (reason: unknown) => unknown) {

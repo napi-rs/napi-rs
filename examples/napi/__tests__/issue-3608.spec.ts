@@ -11,8 +11,8 @@ import {
 
 // Regression coverage for napi-rs/napi-rs#3608: JS can get an object of one
 // `#[napi]` class that holds the Rust value of another class (a factory called
-// with a foreign `this`, a subclass constructor that returns another object, or
-// a constructor called without `new` on an object made during a factory call).
+// with a foreign `this`, or a constructor called without `new` on an object made
+// during a factory call).
 // Every use of such an object as the wrong class must throw before the Rust
 // value is read. Native builds of this example use `napi8`, where the object
 // type tag rejects it. WASI builds have no type tag and check the class that the
@@ -60,41 +60,41 @@ test('subclass constructor that returns an object of another class', (t) => {
     }
   }
 
-  const fake = Evil.create() as unknown as Issue3608Other
-  t.true(fake instanceof Issue3608Other)
-
-  t.throws(() => fake.read(), notOther)
-  t.throws(() => fake.a, notOther)
-  t.throws(() => issue3608ReadOther(fake), notOther)
+  // The returned object already has its own Rust value.
+  t.throws(() => Evil.create(), {
+    message: 'Failed to initialize class `create`',
+  })
 })
 
 test('constructor called without `new` on an object made during a factory call', (t) => {
-  let stash: Issue3608Other | undefined
+  let empty: Issue3608Holder | undefined
+  let other: Issue3608Other | undefined
   class Sneaky extends Issue3608Holder {
     constructor() {
+      // A subclass that is a function creates its object like this, so it holds no Rust value.
+      empty = new Issue3608Holder()
       super()
-      // Constructors return early while a factory runs, so this object holds
-      // no Rust value.
-      stash = new Issue3608Other()
+      other = new Issue3608Other()
     }
   }
 
   const sneaky = Sneaky.create()
   t.true(sneaky instanceof Sneaky)
   t.is(sneaky.len(), 3)
+  t.deepEqual(other!.read(), [11, 22, 3.5])
 
-  const other = stash!
-  t.true(other instanceof Issue3608Other)
-  t.throws(() => other.read(), { message: /^Failed to unwrap/ })
+  t.throws(() => empty!.len(), { message: /^Failed to unwrap/ })
 
-  // Wrap an `Issue3608Wide` value onto the `Issue3608Other` object.
+  // Wrap an `Issue3608Wide` value onto the `Issue3608Holder` object.
   const callWithoutNew = Issue3608Wide as unknown as (this: object) => void
-  callWithoutNew.call(other)
+  callWithoutNew.call(empty!)
+  t.throws(() => empty!.len(), {
+    message: 'Value is not an instance of class `Issue3608Holder`',
+  })
 
-  t.throws(() => other.read(), notOther)
-  t.throws(() => other.bump(), notOther)
-  t.throws(() => other.a, notOther)
-  t.throws(() => issue3608ReadOther(other), notOther)
+  // The other object keeps its own value.
+  t.throws(() => callWithoutNew.call(other!))
+  t.deepEqual(other!.read(), [11, 22, 3.5])
 })
 
 test('object of another class as `&T`, `&mut T`, `ClassInstance<T>` and `Reference<T>` argument', (t) => {

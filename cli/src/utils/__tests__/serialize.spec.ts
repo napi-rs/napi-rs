@@ -15,12 +15,6 @@ test('serializeJson uses 2-space indent and a trailing newline', (t) => {
   )
 })
 
-test('serializeJson always ends with exactly one newline', (t) => {
-  const serialized = serializeJson({ ok: true })
-  t.true(serialized.endsWith('\n'))
-  t.false(serialized.endsWith('\n\n'))
-})
-
 test('serializeToml strips the leading blank line @std/toml inserts', (t) => {
   const serialized = serializeToml({
     package: { name: 'demo', version: '0.1.0' },

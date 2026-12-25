@@ -19,7 +19,9 @@ use napi::{bindgen_prelude::*, AsyncWorkPromise};
 //   threadsafe function: a worker terminated with them in flight or queued must free every
 //   promise's settle state too;
 // * an exception thrown while a `#[napi] async fn` result is converted used to stay pending, so
-//   its promise never settled.
+//   its promise never settled;
+// * a `JsDeferred` or an `AsyncTask` whose value converts to an empty handle, or whose rejection
+//   napi cannot build, must reject, in a release build too, and must not crash a worker.
 
 static RESOLVE_CALLS: AtomicU32 = AtomicU32::new(0);
 static FINALLY_CALLS: AtomicU32 = AtomicU32::new(0);
@@ -129,6 +131,92 @@ impl ToNapiValue for ThrowInConversion {
 #[napi(ts_return_type = "Promise<void>")]
 pub async fn async_fn_throw_in_conversion(error: bool) -> ThrowInConversion {
   ThrowInConversion { error }
+}
+
+/// A result whose conversion reports success and gives an empty handle.
+pub struct EmptyHandle;
+
+impl TypeName for EmptyHandle {
+  fn type_name() -> &'static str {
+    "undefined"
+  }
+
+  fn value_type() -> ValueType {
+    ValueType::Undefined
+  }
+}
+
+impl ToNapiValue for EmptyHandle {
+  unsafe fn to_napi_value(_env: sys::napi_env, _val: Self) -> Result<sys::napi_value> {
+    Ok(std::ptr::null_mut())
+  }
+}
+
+/// Resolves a deferred with a value that has no JavaScript handle: the promise must reject.
+#[napi(ts_return_type = "Promise<void>")]
+pub fn resolve_deferred_with_empty_handle(env: &Env) -> Result<Object<'_>> {
+  let (deferred, promise) = env.create_deferred::<EmptyHandle, fn(Env) -> Result<EmptyHandle>>()?;
+  deferred.resolve(|_| Ok(EmptyHandle));
+  Ok(promise)
+}
+
+/// Rejects a deferred with a message of `length` NUL characters. napi cannot build the rejection
+/// when that is longer than a JavaScript string can be. The settle-time callback leaves an
+/// exception pending when `callback_throws` is set.
+#[napi(ts_return_type = "Promise<void>")]
+pub fn reject_deferred_with_long_message(
+  env: &Env,
+  length: u32,
+  callback_throws: bool,
+) -> Result<Object<'_>> {
+  let (mut deferred, promise) = env.create_deferred::<(), fn(Env) -> Result<()>>()?;
+  if callback_throws {
+    deferred.set_finalize_callback(Some(Box::new(|env| {
+      let _ = Env::from_raw(env).throw_error("thrown by the settle-time callback", None);
+    })));
+  }
+  deferred.reject(error_with_long_message(length));
+  Ok(promise)
+}
+
+fn error_with_long_message(length: u32) -> Error {
+  let mut error = Error::from_status(Status::GenericFailure);
+  // Zeroed memory that is only read takes no RAM. `Error::new` would copy it.
+  error.reason = String::from_utf8(vec![0; length as usize]).expect("NUL is valid UTF-8");
+  error
+}
+
+pub struct AsyncTaskUnbuildable {
+  message_length: Option<u32>,
+}
+
+impl Task for AsyncTaskUnbuildable {
+  type Output = ();
+  type JsValue = EmptyHandle;
+
+  fn compute(&mut self) -> Result<Self::Output> {
+    match self.message_length {
+      Some(length) => Err(error_with_long_message(length)),
+      None => Ok(()),
+    }
+  }
+
+  fn resolve(&mut self, _env: Env, _output: Self::Output) -> Result<Self::JsValue> {
+    Ok(EmptyHandle)
+  }
+
+  fn finally(self, _env: Env) -> Result<()> {
+    FINALLY_CALLS.fetch_add(1, Ordering::Relaxed);
+    Ok(())
+  }
+}
+
+/// A task that fails with a message of `message_length` NUL characters (see
+/// `rejectDeferredWithLongMessage`), or else resolves with a value that has no JavaScript handle.
+/// Its promise must reject.
+#[napi(ts_return_type = "Promise<void>")]
+pub fn async_task_unbuildable(message_length: Option<u32>) -> AsyncTask<AsyncTaskUnbuildable> {
+  AsyncTask::new(AsyncTaskUnbuildable { message_length })
 }
 
 /// How this env settles `AsyncTask` promises: `deferred` (main thread, WASI) or `thenable`

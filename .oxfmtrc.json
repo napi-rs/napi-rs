@@ -30,7 +30,6 @@
     "examples/napi/example.wasip1-deferred.d.ts",
     "examples/napi/wasi-worker.mjs",
     "examples/napi/wasi-worker-browser.mjs",
-    "examples/napi-compat-mode/index.wasi.cjs",
     ".script-jail.lock.yml"
   ]
 }

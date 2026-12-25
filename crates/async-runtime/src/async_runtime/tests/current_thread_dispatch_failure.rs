@@ -1,0 +1,477 @@
+use super::*;
+
+#[test]
+fn current_thread_cancelled_host_dispatch_recovers_without_a_later_wake() {
+  reset_current_thread_recovery_host_dispatches();
+  let (executor, metrics) = current_thread_executor(count_current_thread_recovery_host_dispatch);
+
+  let task = spawn_on(&executor, async { 1usize });
+  assert_eq!(current_thread_recovery_host_dispatches(), 1);
+  let failed_dispatch = current_thread_dispatch(&executor);
+
+  // Model the host scheduler throwing after Rust accepted the callback but
+  // before JavaScript could queue a fresh turn.
+  executor.cancel_host_dispatch_for_test(failed_dispatch);
+  assert_eq!(
+    current_thread_recovery_host_dispatches(),
+    2,
+    "cancellation must request one replacement without another submission"
+  );
+  let replacement_dispatch = current_thread_dispatch(&executor);
+  assert_ne!(replacement_dispatch, failed_dispatch);
+  assert_eq!(
+    executor.recovery_dispatch.load(Ordering::Acquire),
+    replacement_dispatch
+  );
+
+  executor.drive_host_turn_for_dispatch(replacement_dispatch);
+  assert_eq!(futures::executor::block_on(task), 1);
+  assert_eq!(metrics.queued_runnables.load(Ordering::Relaxed), 0);
+  assert_eq!(executor.recovery_dispatch.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn current_thread_second_host_dispatch_failure_cancels_work_and_reopens() {
+  reset_current_thread_recovery_host_dispatches();
+  let (executor, metrics) = current_thread_executor(count_current_thread_recovery_host_dispatch);
+  let backend =
+    RuntimeBackend::from_executor(RuntimeExecutor::CurrentThread(Arc::clone(&executor)));
+
+  let task = spawn_accepted(&backend, &metrics, std::future::pending::<()>());
+  let failed_dispatch = current_thread_dispatch(&executor);
+  executor.cancel_host_dispatch_for_test(failed_dispatch);
+  let replacement_dispatch = current_thread_dispatch(&executor);
+
+  executor.cancel_host_dispatch_for_test(replacement_dispatch);
+
+  assert_eq!(
+    current_thread_recovery_host_dispatches(),
+    2,
+    "a second scheduler failure must not create an unbounded retry loop"
+  );
+  assert_eq!(executor.dispatch_pending.load(Ordering::Acquire), 0);
+  assert_eq!(executor.recovery_dispatch.load(Ordering::Acquire), 0);
+  assert_eq!(metrics.queued_runnables.load(Ordering::Relaxed), 0);
+  assert_eq!(
+    futures::executor::block_on(task).unwrap_err().to_string(),
+    "async runtime stopped before the task completed",
+    "terminal host failure must settle the original operation as cancelled"
+  );
+  assert_eq!(backend.work.state.lock().unwrap().active, 0);
+
+  let later_registration = backend
+    .work
+    .try_register_async()
+    .expect("terminal cancellation must reopen acceptance");
+  let later_task = spawn_registered(
+    &backend,
+    Arc::clone(&metrics),
+    async { 2usize },
+    later_registration,
+  );
+  assert_eq!(
+    current_thread_recovery_host_dispatches(),
+    3,
+    "terminal cancellation must not permanently close the executor"
+  );
+  executor.drive_host_turn();
+  assert_eq!(futures::executor::block_on(later_task).unwrap(), 2);
+}
+
+/// Seen when a `worker_threads` Worker on the CurrentThread flavor is torn
+/// down: the failed dispatch cancels a queued runnable whose JoinHandle is in a
+/// `futures::Shared`. The notifier of `Shared` wakes its awaiters under its
+/// `wakers` mutex, and the cancellation sweep rejects the schedule of a parked
+/// awaiter. Dropping that runnable inline destroys the awaiter's `Shared`
+/// clone, whose destructor locks `wakers` again on the same thread.
+#[cfg(napi_runtime_os_threads)]
+#[test]
+fn current_thread_failed_dispatch_cancellation_does_not_drop_rejected_runnable_inline() {
+  use std::{sync::mpsc, time::Duration};
+
+  let (done_tx, done_rx) = mpsc::channel();
+  std::thread::spawn(move || {
+    let (executor, metrics) = current_thread_executor(accept_current_thread_host_dispatch);
+
+    // Task A: its JoinHandle is shared.
+    let (runnable_a, task_a) = task_on(&executor, std::future::pending::<()>());
+    let shared = async move { task_a.fallible().await }.boxed().shared();
+    let shared_for_b = shared.clone();
+
+    // Task B: awaits a clone of that Shared and parks after one poll.
+    let task_b = spawn_on(&executor, async move {
+      shared_for_b.await;
+    });
+    executor.drive_host_turn();
+    assert_eq!(
+      metrics.queued_runnables.load(Ordering::Relaxed),
+      0,
+      "B must be parked and unscheduled after its first poll"
+    );
+
+    // A's runnable is queued (woken, not yet polled) when the host dispatch
+    // fails twice, so the terminal cancellation sweep drops it.
+    executor.schedule(runnable_a);
+    let failed_dispatch = current_thread_dispatch(&executor);
+    executor.cancel_host_dispatch_for_test(failed_dispatch);
+    let replacement_dispatch = current_thread_dispatch(&executor);
+    executor.cancel_host_dispatch_for_test(replacement_dispatch);
+
+    assert!(
+      !executor.cancelling_failed_dispatch.load(Ordering::Acquire),
+      "the cancellation sweep must reopen the executor"
+    );
+    assert_eq!(metrics.queued_runnables.load(Ordering::Relaxed), 0);
+    assert!(
+      futures::executor::block_on(task_b.fallible()).is_none(),
+      "B's rejected wake must still cancel B"
+    );
+    drop(shared);
+    done_tx.send(()).unwrap();
+  });
+  done_rx
+    .recv_timeout(Duration::from_secs(5))
+    .expect("teardown deadlocked: inline runnable drop re-entered a waker lock");
+}
+
+/// The closed-queue twin of the test above. `async-task` marks a task
+/// `SCHEDULED` before it calls the schedule closure, so a wake can be in flight
+/// on any thread when shutdown starts: the abort from `close_and_abort`
+/// coalesces with it and returns, `begin_shutdown` closes the queue without
+/// waiting for it, and the closed queue rejects the late runnable. That
+/// rejection must not drop the runnable inline either: the waker is still
+/// inside the `futures::Shared` notifier, under `wakers`, and the rejected
+/// future owns a clone of that `Shared`.
+#[cfg(napi_runtime_os_threads)]
+#[test]
+fn current_thread_shutdown_does_not_drop_in_flight_rejected_runnable_inline() {
+  use std::{
+    sync::{Barrier, mpsc},
+    time::Duration,
+  };
+
+  let (done_tx, done_rx) = mpsc::channel();
+  std::thread::spawn(move || {
+    let (executor, metrics) = current_thread_executor(accept_current_thread_host_dispatch);
+    let backend =
+      RuntimeBackend::from_executor(RuntimeExecutor::CurrentThread(Arc::clone(&executor)));
+    let generation = backend.generation();
+
+    // Task A: registered like production work; its JoinHandle is shared.
+    let (abort_a, guard_a) = backend
+      .work
+      .try_register_async()
+      .expect("the backend must accept work");
+    let (runnable_a, task_a) = task_on(
+      &executor,
+      RegisteredTaskFuture::new(
+        Abortable::new(std::future::pending::<()>(), abort_a),
+        guard_a,
+        generation,
+      ),
+    );
+    let shared = async move { task_a.fallible().await.is_some() }
+      .boxed()
+      .shared();
+    let shared_for_b = shared.clone();
+
+    // Task B: registered and abortable too, awaiting a clone of that Shared.
+    // Its schedule closure pauses before it reaches the executor, exactly
+    // where a waker thread may be descheduled while shutdown runs.
+    let (abort_b, guard_b) = backend
+      .work
+      .try_register_async()
+      .expect("the backend must accept work");
+    let wake_in_flight = Arc::new(Barrier::new(2));
+    let wake_release = Arc::new(Barrier::new(2));
+    let scheduler_b = Arc::clone(&executor);
+    let (runnable_b, task_b) = async_task::spawn(
+      RegisteredTaskFuture::new(
+        Abortable::new(
+          async move {
+            shared_for_b.await;
+          },
+          abort_b,
+        ),
+        guard_b,
+        generation,
+      ),
+      {
+        let wake_in_flight = Arc::clone(&wake_in_flight);
+        let wake_release = Arc::clone(&wake_release);
+        move |runnable| {
+          wake_in_flight.wait();
+          wake_release.wait();
+          scheduler_b.schedule(runnable);
+        }
+      },
+    );
+    executor.schedule(runnable_b);
+    executor.drive_host_turn();
+    assert_eq!(
+      metrics.queued_runnables.load(Ordering::Relaxed),
+      0,
+      "B must be parked and unscheduled after its first poll"
+    );
+
+    // Cancel A on another thread: closing A notifies its awaiter, and the
+    // Shared notifier wakes B while holding `wakers`. B's schedule closure
+    // then parks at the barrier with that lock still held.
+    let waker_thread = std::thread::spawn(move || drop(runnable_a));
+    wake_in_flight.wait();
+
+    // Shutdown: `close_and_abort` aborts B, which is already SCHEDULED, so
+    // the abort wake is a no-op; the queue then closes.
+    backend.begin_shutdown();
+    wake_release.wait();
+    backend.wait_until_idle();
+
+    waker_thread
+      .join()
+      .expect("the waker thread must not panic");
+    assert_eq!(metrics.queued_runnables.load(Ordering::Relaxed), 0);
+    assert!(
+      futures::executor::block_on(task_b.fallible()).is_none(),
+      "B's rejected wake must still cancel B"
+    );
+    assert_eq!(backend.work.state.lock().unwrap().active, 0);
+    drop(shared);
+    done_tx.send(()).unwrap();
+  });
+  done_rx
+    .recv_timeout(Duration::from_secs(5))
+    .expect("shutdown deadlocked: inline runnable drop re-entered a waker lock");
+}
+
+#[cfg(napi_runtime_os_threads)]
+#[test]
+fn current_thread_recovery_reservation_blocks_new_host_publication() {
+  use std::sync::mpsc;
+
+  static HOST_DISPATCHES: AtomicUsize = AtomicUsize::new(0);
+
+  let (executor, metrics) = current_thread_executor(|_dispatch| {
+    HOST_DISPATCHES.fetch_add(1, Ordering::SeqCst);
+    CurrentThreadHostDispatchResult::Accepted
+  });
+  let backend =
+    RuntimeBackend::from_executor(RuntimeExecutor::CurrentThread(Arc::clone(&executor)));
+
+  let task = spawn_accepted(&backend, &metrics, std::future::pending::<()>());
+  let failed_dispatch = current_thread_dispatch(&executor);
+  assert_eq!(HOST_DISPATCHES.load(Ordering::SeqCst), 1);
+
+  let (recovery_cleared_tx, recovery_cleared_rx) = mpsc::channel();
+  let (release_recovery_tx, release_recovery_rx) = mpsc::channel();
+  let cancelling_executor = Arc::clone(&executor);
+  let cancellation = std::thread::spawn(move || {
+    pause_at(
+      &CURRENT_THREAD_DISPATCH_RECOVERY_TEST_HOOK,
+      recovery_cleared_tx,
+      release_recovery_rx,
+    );
+    cancelling_executor.cancel_host_dispatch_for_test(failed_dispatch);
+  });
+  recovery_cleared_rx
+    .recv_timeout(Duration::from_secs(2))
+    .expect("failed dispatch cancellation must pause after consuming the old capability");
+
+  let (publication_blocked_tx, publication_blocked_rx) = mpsc::channel();
+  let (publication_done_tx, publication_done_rx) = mpsc::channel();
+  let publishing_executor = Arc::clone(&executor);
+  let publication = std::thread::spawn(move || {
+    CURRENT_THREAD_DISPATCH_PUBLICATION_BLOCKED_TEST_HOOK.set(Some(Box::new(move || {
+      publication_blocked_tx.send(()).unwrap();
+    })));
+    publishing_executor.request_drain_if_queued();
+    publication_done_tx.send(()).unwrap();
+  });
+
+  if let Err(error) = publication_blocked_rx.recv_timeout(Duration::from_secs(2)) {
+    release_recovery_tx.send(()).unwrap();
+    cancellation.join().unwrap();
+    publication.join().unwrap();
+    panic!("a newly registered host must wait for recovery reservation: {error}");
+  }
+  assert!(
+    matches!(
+      publication_done_rx.try_recv(),
+      Err(mpsc::TryRecvError::Empty)
+    ),
+    "the new host must not publish in the consumed-to-recovery gap"
+  );
+  release_recovery_tx.send(()).unwrap();
+
+  cancellation.join().unwrap();
+  publication_done_rx
+    .recv_timeout(Duration::from_secs(2))
+    .unwrap();
+  publication.join().unwrap();
+
+  let replacement_dispatch = current_thread_dispatch(&executor);
+  assert_ne!(replacement_dispatch, failed_dispatch);
+  assert_eq!(
+    executor.recovery_dispatch.load(Ordering::Acquire),
+    replacement_dispatch
+  );
+  assert_eq!(
+    HOST_DISPATCHES.load(Ordering::SeqCst),
+    3,
+    "the original publication and two host attempts for its one replacement must run"
+  );
+
+  executor.cancel_host_dispatch_for_test(replacement_dispatch);
+
+  assert_eq!(
+    HOST_DISPATCHES.load(Ordering::SeqCst),
+    3,
+    "failure of the tagged replacement must cancel work without a second replacement"
+  );
+  assert_eq!(executor.dispatch_pending.load(Ordering::Acquire), 0);
+  assert_eq!(executor.recovery_dispatch.load(Ordering::Acquire), 0);
+  assert_eq!(metrics.queued_runnables.load(Ordering::Relaxed), 0);
+  assert_eq!(
+    futures::executor::block_on(task).unwrap_err().to_string(),
+    "async runtime stopped before the task completed"
+  );
+
+  let later_registration = backend
+    .work
+    .try_register_async()
+    .expect("terminal cancellation must reopen acceptance");
+  let later_task = spawn_registered(
+    &backend,
+    Arc::clone(&metrics),
+    async { 2usize },
+    later_registration,
+  );
+  assert_eq!(HOST_DISPATCHES.load(Ordering::SeqCst), 4);
+  executor.drive_host_turn();
+  assert_eq!(futures::executor::block_on(later_task).unwrap(), 2);
+}
+
+#[cfg(napi_runtime_os_threads)]
+#[test]
+fn current_thread_terminal_dispatch_failure_keeps_blocking_capture_registered_until_drop() {
+  use std::sync::mpsc;
+
+  reset_current_thread_recovery_host_dispatches();
+  let (executor, metrics) = current_thread_executor(count_current_thread_recovery_host_dispatch);
+  let backend =
+    RuntimeBackend::from_executor(RuntimeExecutor::CurrentThread(Arc::clone(&executor)));
+
+  let holder_registration = backend
+    .work
+    .try_register_work()
+    .expect("the backend must accept the blocking holder");
+  let (holder_started_tx, holder_started_rx) = mpsc::channel();
+  let (release_holder_tx, release_holder_rx) = mpsc::channel();
+  let holder_executor = Arc::clone(&executor);
+  let holder = std::thread::spawn(move || {
+    let handle = holder_executor.schedule_blocking(
+      move || {
+        holder_started_tx.send(()).unwrap();
+        release_holder_rx.recv().unwrap();
+      },
+      holder_registration,
+    );
+    futures::executor::block_on(handle).unwrap();
+  });
+  holder_started_rx
+    .recv_timeout(Duration::from_secs(2))
+    .expect("the first blocking call must hold the CurrentThread lane");
+
+  let cancelled_registration = backend
+    .work
+    .try_register_work()
+    .expect("the backend must accept queued blocking work");
+  let (drop_entered_tx, drop_entered_rx) = mpsc::channel();
+  let (release_drop_tx, release_drop_rx) = mpsc::channel();
+  let blocking_drop = BlockingDrop {
+    entered: drop_entered_tx,
+    release: release_drop_rx,
+  };
+  let cancelled = executor.schedule_blocking(
+    move || {
+      let _blocking_drop = blocking_drop;
+    },
+    cancelled_registration,
+  );
+
+  let async_registration = backend
+    .work
+    .try_register_async()
+    .expect("the backend must accept queued async work");
+  let pending = spawn_registered(
+    &backend,
+    Arc::clone(&metrics),
+    std::future::pending::<()>(),
+    async_registration,
+  );
+  let failed_dispatch = current_thread_dispatch(&executor);
+  executor.cancel_host_dispatch_for_test(failed_dispatch);
+  let replacement_dispatch = current_thread_dispatch(&executor);
+
+  let (cancel_done_tx, cancel_done_rx) = mpsc::channel();
+  let cancelling_executor = Arc::clone(&executor);
+  let cancellation = std::thread::spawn(move || {
+    cancelling_executor.cancel_host_dispatch_for_test(replacement_dispatch);
+    cancel_done_tx.send(()).unwrap();
+  });
+  drop_entered_rx
+    .recv_timeout(Duration::from_secs(2))
+    .expect("terminal dispatch cancellation must destroy the queued blocking capture");
+  let active_during_drop = backend.work.state.lock().unwrap().active;
+  let cancellation_blocked = cancel_done_rx.try_recv().is_err();
+
+  release_drop_tx.send(()).unwrap();
+  cancel_done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+  cancellation.join().unwrap();
+
+  assert_eq!(
+    active_during_drop, 2,
+    "the blocking capture's work registration must remain active until its destructor returns"
+  );
+  assert!(
+    cancellation_blocked,
+    "terminal cancellation must wait for capture destruction"
+  );
+  assert!(futures::executor::block_on(cancelled).is_err());
+  assert!(futures::executor::block_on(pending).is_err());
+  assert_eq!(backend.work.state.lock().unwrap().active, 1);
+
+  release_holder_tx.send(()).unwrap();
+  holder.join().unwrap();
+  assert_eq!(backend.work.state.lock().unwrap().active, 0);
+}
+
+#[test]
+fn current_thread_unavailable_recovery_dispatch_cancels_original_work() {
+  static HOST_DISPATCHES: AtomicUsize = AtomicUsize::new(0);
+
+  let (executor, metrics) =
+    current_thread_executor(
+      |_dispatch| match HOST_DISPATCHES.fetch_add(1, Ordering::SeqCst) {
+        0 => CurrentThreadHostDispatchResult::Accepted,
+        _ => CurrentThreadHostDispatchResult::Unavailable,
+      },
+    );
+
+  let task = spawn_on(&executor, std::future::pending::<()>());
+  let failed_dispatch = current_thread_dispatch(&executor);
+
+  executor.cancel_host_dispatch_for_test(failed_dispatch);
+
+  assert_eq!(
+    HOST_DISPATCHES.load(Ordering::SeqCst),
+    2,
+    "the original and its one bounded replacement must be attempted"
+  );
+  assert_eq!(executor.dispatch_pending.load(Ordering::Acquire), 0);
+  assert_eq!(executor.recovery_dispatch.load(Ordering::Acquire), 0);
+  assert_eq!(metrics.queued_runnables.load(Ordering::Relaxed), 0);
+  assert!(
+    futures::executor::block_on(task.fallible()).is_none(),
+    "an unavailable replacement host must settle the original task as cancelled"
+  );
+}

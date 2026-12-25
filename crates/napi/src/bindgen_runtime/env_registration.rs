@@ -31,6 +31,7 @@
 //! neither a hook nor a finalizer and instead clears earlier records without
 //! deleting their references; see [`begin`].)
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 #[cfg(not(feature = "noop"))]
@@ -57,9 +58,41 @@ pub(crate) type RegistrationId = usize;
 #[cfg(not(feature = "noop"))]
 static NEXT_REGISTRATION_ID: AtomicUsize = AtomicUsize::new(1);
 
-/// One load's class constructor references, keyed by the class's JS name with its
-/// trailing NUL (the key generated code passes).
-pub(crate) type ClassConstructors = HashMap<&'static str, sys::napi_ref, FxBuildHasher>;
+/// One load's class constructor references.
+#[derive(Default)]
+pub(crate) struct ClassConstructors {
+  /// Every reference once.
+  #[cfg(not(feature = "noop"))]
+  references: Vec<sys::napi_ref>,
+  /// By `"namespace\0JsName\0"`, where the namespace is empty for a class at the root, and by
+  /// `"JsName\0"`, which the code of older napi-derive versions looks up. Classes of different
+  /// namespaces can share the second key, and the last one wins it.
+  by_key: HashMap<Cow<'static, str>, sys::napi_ref, FxBuildHasher>,
+}
+
+#[cfg(not(feature = "noop"))]
+impl ClassConstructors {
+  /// Adds a class whose Rust type was registered with `js_name` in each of `js_mods`. All of them
+  /// have their trailing NUL. A type has two classes when the struct and its `impl` are in different
+  /// namespaces, and every lookup for the type finds the last one.
+  pub(crate) fn add(
+    &mut self,
+    reference: sys::napi_ref,
+    js_name: &'static str,
+    js_mods: impl Iterator<Item = Option<&'static str>>,
+  ) {
+    self.references.push(reference);
+    self.by_key.insert(js_name.into(), reference);
+    for js_mod in js_mods {
+      let key = format!("{}{js_name}", js_mod.unwrap_or("\0"));
+      self.by_key.insert(key.into(), reference);
+    }
+  }
+
+  pub(crate) fn into_references(self) -> impl Iterator<Item = sys::napi_ref> {
+    self.references.into_iter()
+  }
+}
 
 /// How many cached `Reflect` holder references env teardown has deleted, across
 /// every env of this process.
@@ -94,7 +127,7 @@ pub(crate) struct EnvRegistration {
   /// `crate::async_work::promise`. Compiled at the first thenable-mode promise.
   promise_wrapper: PromiseWrapper,
   /// This env's custom-GC threadsafe function, see
-  /// `crate::bindgen_runtime::module_register::create_custom_gc`. The record
+  /// `crate::bindgen_runtime::module_register::custom_gc::create_custom_gc`. The record
   /// holds a strong `Arc`, so teardown can always reach the function to release
   /// it, even when no value captured the handle.
   #[cfg(all(feature = "napi4", not(feature = "noop")))]
@@ -311,7 +344,7 @@ fn new_registration(id: RegistrationId, env: sys::napi_env) -> EnvRegistration {
 
 /// The end of `env`'s teardown cancel budget: `budget` from the first call for `env`, kept in
 /// its registration record on this thread, so every env teardown hook of `env` shares it (see
-/// `TEARDOWN_CANCEL_BUDGET` in `tokio_runtime.rs`). The record is removed at the end of the
+/// `TEARDOWN_CANCEL_BUDGET` in `tokio_runtime/task_slot.rs`). The record is removed at the end of the
 /// env's teardown, so a new env at the same address starts a new budget. Without a record (it
 /// cannot be reached), `budget` from now: that hook waits on its own budget.
 #[cfg(all(
@@ -403,6 +436,48 @@ mod teardown_cancel_deadline_tests {
     std::thread::sleep(Duration::from_millis(5));
     assert!(teardown_cancel_deadline(env, budget) > a);
   }
+}
+
+/// Reads `env`'s newest live record. `None` when there is none, or the thread-local is gone
+/// or busy.
+#[inline]
+fn read_record<R>(
+  env: sys::napi_env,
+  read: impl FnOnce(&EnvRegistration) -> Option<R>,
+) -> Option<R> {
+  ENV_REGISTRATIONS
+    .try_with(|registrations| {
+      let registrations = registrations.try_borrow().ok()?;
+      read(
+        registrations
+          .iter()
+          .rev()
+          .find(|registration| registration.env == env)?,
+      )
+    })
+    .ok()
+    .flatten()
+}
+
+/// Runs `update` on the newest record that `matches`, and returns what it returns. `false`
+/// when there is none, or the thread-local is gone or busy.
+#[inline]
+fn update_record(
+  matches: impl Fn(&EnvRegistration) -> bool,
+  update: impl FnOnce(&mut EnvRegistration) -> bool,
+) -> bool {
+  ENV_REGISTRATIONS
+    .try_with(|registrations| {
+      let Ok(mut registrations) = registrations.try_borrow_mut() else {
+        return false;
+      };
+      registrations
+        .iter_mut()
+        .rev()
+        .find(|registration| matches(registration))
+        .is_some_and(update)
+    })
+    .unwrap_or(false)
 }
 
 /// Appends `registration` as the newest record. `false` when the thread-local is
@@ -524,7 +599,7 @@ unsafe fn release_registration(registration: EnvRegistration) {
   }
   // `napi_delete_reference` does not throw, on Node or on emnapi, so there is no
   // pending exception to clear.
-  for reference in registration.classes.into_values() {
+  for reference in registration.classes.into_references() {
     if unsafe { sys::napi_delete_reference(registration.env, reference) } == sys::Status::napi_ok {
       CLASS_REFS_DELETED.fetch_add(1, Ordering::Relaxed);
     }
@@ -563,24 +638,16 @@ pub(crate) fn set_reflect_intrinsics(id: RegistrationId, reference: sys::napi_re
   if cfg!(all(not(feature = "napi3"), target_family = "wasm")) {
     return false;
   }
-  ENV_REGISTRATIONS
-    .try_with(|registrations| {
-      let Ok(mut registrations) = registrations.try_borrow_mut() else {
-        return false;
-      };
-      match registrations
-        .iter_mut()
-        .rev()
-        .find(|registration| registration.id == id)
-      {
-        Some(registration) if registration.reflect_intrinsics.is_none() => {
-          registration.reflect_intrinsics = Some(reference);
-          true
-        }
-        _ => false,
+  update_record(
+    |registration| registration.id == id,
+    |registration| {
+      let vacant = registration.reflect_intrinsics.is_none();
+      if vacant {
+        registration.reflect_intrinsics = Some(reference);
       }
-    })
-    .unwrap_or(false)
+      vacant
+    },
+  )
 }
 
 /// Stores the shared `then` of `AsyncTask` thenables in `env`'s newest live record.
@@ -593,24 +660,16 @@ pub(crate) fn set_promise_then(env: sys::napi_env, reference: sys::napi_ref) -> 
   if cfg!(all(not(feature = "napi3"), target_family = "wasm")) {
     return false;
   }
-  ENV_REGISTRATIONS
-    .try_with(|registrations| {
-      let Ok(mut registrations) = registrations.try_borrow_mut() else {
-        return false;
-      };
-      match registrations
-        .iter_mut()
-        .rev()
-        .find(|registration| registration.env == env)
-      {
-        Some(registration) if registration.promise_then.is_none() => {
-          registration.promise_then = Some(reference);
-          true
-        }
-        _ => false,
+  update_record(
+    |registration| registration.env == env,
+    |registration| {
+      let vacant = registration.promise_then.is_none();
+      if vacant {
+        registration.promise_then = Some(reference);
       }
-    })
-    .unwrap_or(false)
+      vacant
+    },
+  )
 }
 
 /// Stores the compiled promise wrapper (or that it is unavailable) in `env`'s newest live
@@ -622,24 +681,16 @@ pub(crate) fn set_promise_wrapper(env: sys::napi_env, wrapper: PromiseWrapper) -
   if cfg!(all(not(feature = "napi3"), target_family = "wasm")) {
     return false;
   }
-  ENV_REGISTRATIONS
-    .try_with(|registrations| {
-      let Ok(mut registrations) = registrations.try_borrow_mut() else {
-        return false;
-      };
-      match registrations
-        .iter_mut()
-        .rev()
-        .find(|registration| registration.env == env)
-      {
-        Some(registration) if registration.promise_wrapper == PromiseWrapper::Unset => {
-          registration.promise_wrapper = wrapper;
-          true
-        }
-        _ => false,
+  update_record(
+    |registration| registration.env == env,
+    |registration| {
+      let vacant = registration.promise_wrapper == PromiseWrapper::Unset;
+      if vacant {
+        registration.promise_wrapper = wrapper;
       }
-    })
-    .unwrap_or(false)
+      vacant
+    },
+  )
 }
 
 /// The id, the settle mode and the cached functions of `env`'s `AsyncTask` promises, from its
@@ -647,47 +698,31 @@ pub(crate) fn set_promise_wrapper(env: sys::napi_env, wrapper: PromiseWrapper) -
 pub(crate) fn promise_settle(
   env: sys::napi_env,
 ) -> Option<(RegistrationId, PromiseSettle, PromiseCache)> {
-  ENV_REGISTRATIONS
-    .try_with(|registrations| {
-      let registrations = registrations.try_borrow().ok()?;
-      let registration = registrations
-        .iter()
-        .rev()
-        .find(|registration| registration.env == env)?;
-      Some((
-        registration.id,
-        registration.promise_settle,
-        PromiseCache {
-          then: registration.promise_then,
-          wrapper: registration.promise_wrapper,
-        },
-      ))
-    })
-    .ok()
-    .flatten()
+  read_record(env, |registration| {
+    Some((
+      registration.id,
+      registration.promise_settle,
+      PromiseCache {
+        then: registration.promise_then,
+        wrapper: registration.promise_wrapper,
+      },
+    ))
+  })
 }
 
 /// Moves the settle mode of the record with `id` from `from` to `to`. `false` when the
 /// record is gone, busy, or not in `from`.
 fn move_promise_settle(id: RegistrationId, from: PromiseSettle, to: PromiseSettle) -> bool {
-  ENV_REGISTRATIONS
-    .try_with(|registrations| {
-      let Ok(mut registrations) = registrations.try_borrow_mut() else {
-        return false;
-      };
-      match registrations
-        .iter_mut()
-        .rev()
-        .find(|registration| registration.id == id)
-      {
-        Some(registration) if registration.promise_settle == from => {
-          registration.promise_settle = to;
-          true
-        }
-        _ => false,
+  update_record(
+    |registration| registration.id == id,
+    |registration| {
+      let moves = registration.promise_settle == from;
+      if moves {
+        registration.promise_settle = to;
       }
-    })
-    .unwrap_or(false)
+      moves
+    },
+  )
 }
 
 /// Claims the settle decision of the record with `id`: `Undecided` becomes `Deciding`.
@@ -742,7 +777,7 @@ pub(crate) fn set_classes(
         .rev()
         .find(|registration| registration.id == id)
       {
-        Some(registration) if registration.classes.is_empty() => {
+        Some(registration) if registration.classes.references.is_empty() => {
           registration.classes = classes;
           Ok(())
         }
@@ -792,7 +827,7 @@ pub(crate) fn set_custom_gc(
 /// and an env that never registered with `napi-rs` on this thread (`Unregistered`).
 #[cfg(not(feature = "noop"))]
 pub(crate) fn env_state(env: sys::napi_env) -> EnvState {
-  let live = match ENV_REGISTRATIONS.try_with(|registrations| {
+  match ENV_REGISTRATIONS.try_with(|registrations| {
     let Ok(registrations) = registrations.try_borrow() else {
       return None;
     };
@@ -805,11 +840,10 @@ pub(crate) fn env_state(env: sys::napi_env) -> EnvState {
     )
   }) {
     Ok(Some(Some(id))) => return EnvState::Live(id),
-    Ok(Some(None)) => false,
+    Ok(Some(None)) => {}
     // TLS is tearing down or re-entrantly borrowed: never assume live/unregistered.
     Ok(None) | Err(_) => return EnvState::TornDown,
-  };
-  debug_assert!(!live);
+  }
   match TORN_DOWN_ENVS.try_with(|torn_down| {
     let Ok(torn_down) = torn_down.try_borrow() else {
       return true;
@@ -846,18 +880,7 @@ pub(crate) fn is_registration_alive(id: RegistrationId, env: sys::napi_env) -> b
 /// or no handle.
 #[cfg(all(feature = "napi4", not(feature = "noop")))]
 pub(crate) fn custom_gc(env: sys::napi_env) -> Option<Arc<CustomGcHandle>> {
-  ENV_REGISTRATIONS
-    .try_with(|registrations| {
-      let registrations = registrations.try_borrow().ok()?;
-      registrations
-        .iter()
-        .rev()
-        .find(|registration| registration.env == env)?
-        .custom_gc
-        .clone()
-    })
-    .ok()
-    .flatten()
+  read_record(env, |registration| registration.custom_gc.clone())
 }
 
 /// Whether a live record on this thread holds exactly `handle`, that is, whether
@@ -885,53 +908,33 @@ pub(crate) fn holds_custom_gc(handle: &Arc<CustomGcHandle>) -> bool {
 /// `None` when `env` has no live record (never registered, already torn down,
 /// or a build that cannot observe teardown) or no cache.
 pub(crate) fn reflect_intrinsics(env: sys::napi_env) -> Option<sys::napi_ref> {
-  ENV_REGISTRATIONS
-    .try_with(|registrations| {
-      let registrations = registrations.try_borrow().ok()?;
-      registrations
-        .iter()
-        .rev()
-        .find(|registration| registration.env == env)?
-        .reflect_intrinsics
-    })
-    .ok()
-    .flatten()
+  read_record(env, |registration| registration.reflect_intrinsics)
 }
 
-/// The constructor reference of class `js_name` in `env`, from `env`'s newest
-/// live record.
+/// The constructor reference of the class with `key` (see [`ClassConstructors`]) in `env`, from
+/// `env`'s newest live record.
 ///
 /// `None` when `env` has no live record (never registered, already torn down) or
 /// that load defined no such class. Never falls back to another env's classes.
 pub(crate) fn class_constructor_in_env(
   env: sys::napi_env,
-  js_name: &'static str,
+  key: &'static str,
 ) -> Option<sys::napi_ref> {
-  ENV_REGISTRATIONS
-    .try_with(|registrations| {
-      let registrations = registrations.try_borrow().ok()?;
-      registrations
-        .iter()
-        .rev()
-        .find(|registration| registration.env == env)?
-        .classes
-        .get(js_name)
-        .copied()
-    })
-    .ok()
-    .flatten()
+  read_record(env, |registration| {
+    registration.classes.by_key.get(key).copied()
+  })
 }
 
-/// The constructor reference of class `js_name` from the newest live record on
+/// The constructor reference of the class with `key` from the newest live record on
 /// this thread that has one, whatever its env.
-pub(crate) fn class_constructor_on_thread(js_name: &'static str) -> Option<sys::napi_ref> {
+pub(crate) fn class_constructor_on_thread(key: &'static str) -> Option<sys::napi_ref> {
   ENV_REGISTRATIONS
     .try_with(|registrations| {
       let registrations = registrations.try_borrow().ok()?;
       registrations
         .iter()
         .rev()
-        .find_map(|registration| registration.classes.get(js_name).copied())
+        .find_map(|registration| registration.classes.by_key.get(key).copied())
     })
     .ok()
     .flatten()
@@ -964,7 +967,7 @@ pub fn env_teardown_class_refs_deleted() -> usize {
   CLASS_REFS_DELETED.load(Ordering::Relaxed)
 }
 
-#[cfg(all(test, not(feature = "noop")))]
+#[cfg(all(test, feature = "napi9", not(feature = "noop")))]
 pub(crate) mod test_helpers {
   use super::*;
 

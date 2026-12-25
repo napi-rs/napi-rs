@@ -15,6 +15,14 @@ impl<'env> Ser<'env> {
   pub fn new(env: &'env Env) -> Self {
     Self(env)
   }
+
+  fn value<V: ToNapiValue>(&self, v: V, value_type: ValueType) -> Result<Value> {
+    Ok(Value {
+      env: self.0.raw(),
+      value: unsafe { ToNapiValue::to_napi_value(self.0.raw(), v)? },
+      value_type,
+    })
+  }
 }
 
 impl<'env> Serializer for Ser<'env> {
@@ -30,11 +38,7 @@ impl<'env> Serializer for Ser<'env> {
   type SerializeStructVariant = StructSerializer<'env>;
 
   fn serialize_bool(self, v: bool) -> Result<Self::Ok> {
-    Ok(Value {
-      env: self.0 .0,
-      value: unsafe { ToNapiValue::to_napi_value(self.0 .0, v)? },
-      value_type: ValueType::Boolean,
-    })
+    self.value(v, ValueType::Boolean)
   }
 
   fn serialize_bytes(self, v: &[u8]) -> Result<Self::Ok> {
@@ -52,86 +56,42 @@ impl<'env> Serializer for Ser<'env> {
   }
 
   fn serialize_f32(self, v: f32) -> Result<Self::Ok> {
-    Ok(Value {
-      env: self.0.raw(),
-      value: unsafe { ToNapiValue::to_napi_value(self.0 .0, v)? },
-      value_type: ValueType::Number,
-    })
+    self.value(v, ValueType::Number)
   }
 
   fn serialize_f64(self, v: f64) -> Result<Self::Ok> {
-    Ok(Value {
-      env: self.0.raw(),
-      value: unsafe { ToNapiValue::to_napi_value(self.0 .0, v)? },
-      value_type: ValueType::Number,
-    })
+    self.value(v, ValueType::Number)
   }
 
   fn serialize_i16(self, v: i16) -> Result<Self::Ok> {
-    Ok(Value {
-      env: self.0.raw(),
-      value: unsafe { ToNapiValue::to_napi_value(self.0 .0, v as i32)? },
-      value_type: ValueType::Number,
-    })
+    self.value(v as i32, ValueType::Number)
   }
 
   fn serialize_i32(self, v: i32) -> Result<Self::Ok> {
-    Ok(Value {
-      env: self.0.raw(),
-      value: unsafe { ToNapiValue::to_napi_value(self.0 .0, v)? },
-      value_type: ValueType::Number,
-    })
+    self.value(v, ValueType::Number)
   }
 
   fn serialize_i64(self, v: i64) -> Result<Self::Ok> {
-    Ok(Value {
-      env: self.0.raw(),
-      value: unsafe { ToNapiValue::to_napi_value(self.0 .0, v)? },
-      value_type: ValueType::Number,
-    })
+    self.value(v, ValueType::Number)
   }
 
   fn serialize_i8(self, v: i8) -> Result<Self::Ok> {
-    Ok(Value {
-      env: self.0.raw(),
-      value: unsafe { ToNapiValue::to_napi_value(self.0 .0, v as i32)? },
-      value_type: ValueType::Number,
-    })
+    self.value(v as i32, ValueType::Number)
   }
 
   fn serialize_u8(self, v: u8) -> Result<Self::Ok> {
-    Ok(Value {
-      env: self.0.raw(),
-      value: unsafe { ToNapiValue::to_napi_value(self.0 .0, v as u32)? },
-      value_type: ValueType::Number,
-    })
+    self.value(v as u32, ValueType::Number)
   }
 
   fn serialize_u16(self, v: u16) -> Result<Self::Ok> {
-    Ok(Value {
-      env: self.0.raw(),
-      value: unsafe { ToNapiValue::to_napi_value(self.0 .0, v as u32)? },
-      value_type: ValueType::Number,
-    })
+    self.value(v as u32, ValueType::Number)
   }
 
   fn serialize_u32(self, v: u32) -> Result<Self::Ok> {
-    Ok(Value {
-      env: self.0.raw(),
-      value: unsafe { ToNapiValue::to_napi_value(self.0 .0, v)? },
-      value_type: ValueType::Number,
-    })
+    self.value(v, ValueType::Number)
   }
 
-  #[cfg(all(
-    any(
-      feature = "napi2",
-      feature = "napi3",
-      feature = "napi4",
-      feature = "napi5"
-    ),
-    not(feature = "napi6")
-  ))]
+  #[cfg(not(feature = "napi6"))]
   fn serialize_u64(self, v: u64) -> Result<Self::Ok> {
     if v <= u32::MAX.into() {
       self.serialize_u32(v as u32)
@@ -155,80 +115,36 @@ impl<'env> Serializer for Ser<'env> {
     } else if v <= MAX_SAFE_INT as u64 {
       self.serialize_i64(v as i64)
     } else {
-      Ok(Value {
-        env: self.0.raw(),
-        value: unsafe { ToNapiValue::to_napi_value(self.0 .0, v)? },
-        value_type: ValueType::BigInt,
-      })
+      self.value(v, ValueType::BigInt)
     }
   }
 
-  #[cfg(all(
-    any(
-      feature = "napi2",
-      feature = "napi3",
-      feature = "napi4",
-      feature = "napi5"
-    ),
-    not(feature = "napi6")
-  ))]
+  #[cfg(not(feature = "napi6"))]
   fn serialize_u128(self, v: u128) -> Result<Self::Ok> {
-    Ok(Value {
-      env: self.0.raw(),
-      value: unsafe { ToNapiValue::to_napi_value(self.0 .0, v.to_string())? },
-      value_type: ValueType::Number,
-    })
+    self.value(v.to_string(), ValueType::Number)
   }
 
   #[cfg(feature = "napi6")]
   fn serialize_u128(self, v: u128) -> Result<Self::Ok> {
-    Ok(Value {
-      env: self.0.raw(),
-      value: unsafe { ToNapiValue::to_napi_value(self.0 .0, v)? },
-      value_type: ValueType::Number,
-    })
+    self.value(v, ValueType::Number)
   }
 
-  #[cfg(all(
-    any(
-      feature = "napi2",
-      feature = "napi3",
-      feature = "napi4",
-      feature = "napi5"
-    ),
-    not(feature = "napi6")
-  ))]
+  #[cfg(not(feature = "napi6"))]
   fn serialize_i128(self, v: i128) -> Result<Self::Ok> {
-    Ok(Value {
-      env: self.0.raw(),
-      value: unsafe { ToNapiValue::to_napi_value(self.0 .0, v.to_string())? },
-      value_type: ValueType::Number,
-    })
+    self.value(v.to_string(), ValueType::Number)
   }
 
   #[cfg(feature = "napi6")]
   fn serialize_i128(self, v: i128) -> Result<Self::Ok> {
-    Ok(Value {
-      env: self.0.raw(),
-      value: unsafe { ToNapiValue::to_napi_value(self.0 .0, v)? },
-      value_type: ValueType::Number,
-    })
+    self.value(v, ValueType::Number)
   }
 
   fn serialize_unit(self) -> Result<Self::Ok> {
-    Ok(Value {
-      env: self.0.raw(),
-      value: unsafe { ToNapiValue::to_napi_value(self.0 .0, Null) }?,
-      value_type: ValueType::Null,
-    })
+    self.value(Null, ValueType::Null)
   }
 
   fn serialize_none(self) -> Result<Self::Ok> {
-    Ok(Value {
-      env: self.0.raw(),
-      value: unsafe { ToNapiValue::to_napi_value(self.0 .0, Null) }?,
-      value_type: ValueType::Null,
-    })
+    self.value(Null, ValueType::Null)
   }
 
   fn serialize_str(self, v: &str) -> Result<Self::Ok> {
@@ -285,11 +201,7 @@ impl<'env> Serializer for Ser<'env> {
   }
 
   fn serialize_unit_struct(self, _name: &'static str) -> Result<Self::Ok> {
-    Ok(Value {
-      env: self.0.raw(),
-      value: unsafe { ToNapiValue::to_napi_value(self.0 .0, Null) }?,
-      value_type: ValueType::Null,
-    })
+    self.value(Null, ValueType::Null)
   }
 
   fn serialize_unit_variant(
@@ -381,6 +293,18 @@ pub struct SeqSerializer<'env> {
   current_index: usize,
 }
 
+impl SeqSerializer<'_> {
+  fn push<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<()> {
+    let env = Env::from_raw(self.array.env);
+    self.array.set_element(
+      self.current_index as _,
+      Unknown(value.serialize(Ser::new(&env))?, std::marker::PhantomData),
+    )?;
+    self.current_index += 1;
+    Ok(())
+  }
+}
+
 impl ser::SerializeSeq for SeqSerializer<'_> {
   type Ok = Value;
   type Error = Error;
@@ -389,13 +313,7 @@ impl ser::SerializeSeq for SeqSerializer<'_> {
   where
     T: ?Sized + Serialize,
   {
-    let env = Env::from_raw(self.array.env);
-    self.array.set_element(
-      self.current_index as _,
-      Unknown(value.serialize(Ser::new(&env))?, std::marker::PhantomData),
-    )?;
-    self.current_index += 1;
-    Ok(())
+    self.push(value)
   }
 
   fn end(self) -> Result<Self::Ok> {
@@ -412,13 +330,7 @@ impl ser::SerializeTuple for SeqSerializer<'_> {
   where
     T: ?Sized + Serialize,
   {
-    let env = Env::from_raw(self.array.env);
-    self.array.set_element(
-      self.current_index as _,
-      Unknown(value.serialize(Ser::new(&env))?, std::marker::PhantomData),
-    )?;
-    self.current_index += 1;
-    Ok(())
+    self.push(value)
   }
 
   fn end(self) -> StdResult<Self::Ok, Self::Error> {
@@ -435,13 +347,7 @@ impl ser::SerializeTupleStruct for SeqSerializer<'_> {
   where
     T: ?Sized + Serialize,
   {
-    let env = Env::from_raw(self.array.env);
-    self.array.set_element(
-      self.current_index as _,
-      Unknown(value.serialize(Ser::new(&env))?, std::marker::PhantomData),
-    )?;
-    self.current_index += 1;
-    Ok(())
+    self.push(value)
   }
 
   fn end(self) -> StdResult<Self::Ok, Self::Error> {
@@ -458,13 +364,7 @@ impl ser::SerializeTupleVariant for SeqSerializer<'_> {
   where
     T: ?Sized + Serialize,
   {
-    let env = Env::from_raw(self.array.env);
-    self.array.set_element(
-      self.current_index as _,
-      Unknown(value.serialize(Ser::new(&env))?, std::marker::PhantomData),
-    )?;
-    self.current_index += 1;
-    Ok(())
+    self.push(value)
   }
 
   fn end(self) -> Result<Self::Ok> {
@@ -525,6 +425,17 @@ pub struct StructSerializer<'env> {
   obj: Object<'env>,
 }
 
+impl StructSerializer<'_> {
+  fn set_field<T: ?Sized + Serialize>(&mut self, key: &'static str, value: &T) -> Result<()> {
+    let env = Env::from_raw(self.obj.0.env);
+    self.obj.set_named_property(
+      key,
+      Unknown(value.serialize(Ser::new(&env))?, std::marker::PhantomData),
+    )?;
+    Ok(())
+  }
+}
+
 #[doc(hidden)]
 impl ser::SerializeStruct for StructSerializer<'_> {
   type Ok = Value;
@@ -534,12 +445,7 @@ impl ser::SerializeStruct for StructSerializer<'_> {
   where
     T: ?Sized + Serialize,
   {
-    let env = Env::from_raw(self.obj.0.env);
-    self.obj.set_named_property(
-      key,
-      Unknown(value.serialize(Ser::new(&env))?, std::marker::PhantomData),
-    )?;
-    Ok(())
+    self.set_field(key, value)
   }
 
   fn end(self) -> Result<Self::Ok> {
@@ -556,12 +462,7 @@ impl ser::SerializeStructVariant for StructSerializer<'_> {
   where
     T: ?Sized + Serialize,
   {
-    let env = Env::from_raw(self.obj.0.env);
-    self.obj.set_named_property(
-      key,
-      Unknown(value.serialize(Ser::new(&env))?, std::marker::PhantomData),
-    )?;
-    Ok(())
+    self.set_field(key, value)
   }
 
   fn end(self) -> Result<Self::Ok> {

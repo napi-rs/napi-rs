@@ -2,6 +2,11 @@ import assert from 'node:assert/strict'
 import { afterEach, test } from 'node:test'
 
 import {
+  createBindingHarness,
+  createFakeTimerHost,
+  stubGlobalTimers,
+} from './host-harness.js'
+import {
   BINDING_MISMATCH_CODE,
   CURRENT_THREAD_TASK_HOST_CONTRACT_VERSION,
   MAX_HOST_TIMEOUT_MS,
@@ -12,109 +17,19 @@ const HOST_INSTALLATIONS_KEY = Symbol.for(
   '@napi-rs/async-runtime/current-thread-hosts/v4',
 )
 
-function createBindingHarness() {
-  const state = {
-    activeRegistrations: new Set(),
-    reservedRegistrations: new Set(),
-    nextRegistrationLow: 1,
-    version: CURRENT_THREAD_TASK_HOST_CONTRACT_VERSION,
-  }
-  const calls = {
-    getVersion: 0,
-    isActive: [],
-    registerTaskHost: [],
-    registerTimerHost: [],
-    reserve: 0,
-    unregisterTaskHost: [],
-    unregisterTimerHost: [],
-  }
-  const callbacks = {
-    schedule: undefined,
-    cancel: undefined,
-  }
-  const binding = {
-    getCurrentThreadTaskHostContractVersion: () => {
-      calls.getVersion += 1
-      return state.version
+// Timers whose clearTimeout throws, so that cancelling falls back to what the
+// handle offers. `createHandle` builds that handle from the fake host's own.
+function stubUncancellableTimers(t, createHandle) {
+  const host = createFakeTimerHost()
+  const clearError = new Error('clearTimeout failed')
+  stubGlobalTimers(
+    t,
+    (callback, delay) => createHandle(host.setTimeout(callback, delay)),
+    () => {
+      throw clearError
     },
-    isCurrentThreadHostRegistrationActive: (high, low) => {
-      calls.isActive.push([high, low])
-      return state.activeRegistrations.has(`${high}:${low}`)
-    },
-    reserveCurrentThreadHostRegistration: () => {
-      calls.reserve += 1
-      const registration = { high: 0, low: state.nextRegistrationLow++ }
-      state.reservedRegistrations.add(
-        `${registration.high}:${registration.low}`,
-      )
-      return registration
-    },
-    registerCurrentThreadTaskHost: (high, low) => {
-      calls.registerTaskHost.push([high, low])
-      if (!state.reservedRegistrations.delete(`${high}:${low}`)) {
-        throw new TypeError('task-host registration was not reserved')
-      }
-      state.activeRegistrations.add(`${high}:${low}`)
-    },
-    registerTimerHost: (high, low, schedule, cancel) => {
-      calls.registerTimerHost.push([high, low])
-      if (!state.reservedRegistrations.delete(`${high}:${low}`)) {
-        throw new TypeError('timer-host registration was not reserved')
-      }
-      callbacks.schedule = schedule
-      callbacks.cancel = cancel
-      state.activeRegistrations.add(`${high}:${low}`)
-    },
-    unregisterCurrentThreadTaskHost: (high, low) => {
-      calls.unregisterTaskHost.push([high, low])
-      state.reservedRegistrations.delete(`${high}:${low}`)
-      state.activeRegistrations.delete(`${high}:${low}`)
-    },
-    unregisterTimerHost: (high, low) => {
-      calls.unregisterTimerHost.push([high, low])
-      state.reservedRegistrations.delete(`${high}:${low}`)
-      state.activeRegistrations.delete(`${high}:${low}`)
-    },
-  }
-  return { binding, callbacks, calls, state }
-}
-
-function createFakeTimerHost() {
-  let nextHandle = 1
-  const pending = new Map()
-  const host = {
-    pending,
-    setTimeout: (callback, delay) => {
-      const handle = nextHandle++
-      pending.set(handle, { callback, delay })
-      return handle
-    },
-    clearTimeout: (handle) => {
-      pending.delete(handle)
-    },
-    fireNext: () => {
-      const [handle] = pending.keys()
-      const entry = pending.get(handle)
-      pending.delete(handle)
-      entry.callback()
-    },
-    nextDelay: () => {
-      const [entry] = pending.values()
-      return entry?.delay
-    },
-  }
-  return host
-}
-
-function stubGlobalTimers(t, setTimeoutImpl, clearTimeoutImpl) {
-  const realSetTimeout = globalThis.setTimeout
-  const realClearTimeout = globalThis.clearTimeout
-  globalThis.setTimeout = setTimeoutImpl
-  globalThis.clearTimeout = clearTimeoutImpl
-  t.after(() => {
-    globalThis.setTimeout = realSetTimeout
-    globalThis.clearTimeout = realClearTimeout
-  })
+  )
+  return { clearError, host }
 }
 
 function captureConsoleErrors(t) {
@@ -164,6 +79,7 @@ test('rejects a binding with an incomplete host contract before registering', ()
 })
 
 test('rejects a contract-version mismatch before reserving', () => {
+  assert.equal(CURRENT_THREAD_TASK_HOST_CONTRACT_VERSION, 4)
   const { binding, calls, state } = createBindingHarness()
   state.version = 3
 
@@ -514,25 +430,14 @@ test('rejects its relay when global timer functions are missing at schedule time
 
 test('falls back to the captured close method when clearTimeout throws', async (t) => {
   const { binding, callbacks } = createBindingHarness()
-  const host = createFakeTimerHost()
-  const clearError = new Error('clearTimeout failed')
   const closeCalls = []
-  stubGlobalTimers(
-    t,
-    (callback, delay) => {
-      const inner = host.setTimeout(callback, delay)
-      return {
-        close: () => {
-          closeCalls.push(inner)
-          host.clearTimeout(inner)
-        },
-        unref: () => {},
-      }
+  const { clearError, host } = stubUncancellableTimers(t, (inner) => ({
+    close: () => {
+      closeCalls.push(inner)
+      host.clearTimeout(inner)
     },
-    () => {
-      throw clearError
-    },
-  )
+    unref: () => {},
+  }))
   const reported = captureConsoleErrors(t)
   installCurrentThreadHosts(binding)
 
@@ -550,27 +455,16 @@ test('falls back to the captured close method when clearTimeout throws', async (
 
 test('unrefs the handle and resolves when no cancellation mechanism works', async (t) => {
   const { binding, callbacks } = createBindingHarness()
-  const host = createFakeTimerHost()
-  const clearError = new Error('clearTimeout failed')
   const closeError = new Error('timeout.close failed')
   let unrefCalls = 0
-  stubGlobalTimers(
-    t,
-    (callback, delay) => {
-      host.setTimeout(callback, delay)
-      return {
-        close: () => {
-          throw closeError
-        },
-        unref: () => {
-          unrefCalls += 1
-        },
-      }
+  const { clearError } = stubUncancellableTimers(t, () => ({
+    close: () => {
+      throw closeError
     },
-    () => {
-      throw clearError
+    unref: () => {
+      unrefCalls += 1
     },
-  )
+  }))
   const reported = captureConsoleErrors(t)
   installCurrentThreadHosts(binding)
 
@@ -587,23 +481,12 @@ test('unrefs the handle and resolves when no cancellation mechanism works', asyn
 
 test('rethrows and rejects the relay when cancellation cannot cancel or unreference', async (t) => {
   const { binding, callbacks } = createBindingHarness()
-  const host = createFakeTimerHost()
-  const clearError = new Error('clearTimeout failed')
   const closeError = new Error('timeout.close failed')
-  stubGlobalTimers(
-    t,
-    (callback, delay) => {
-      host.setTimeout(callback, delay)
-      return {
-        close: () => {
-          throw closeError
-        },
-      }
+  const { clearError } = stubUncancellableTimers(t, () => ({
+    close: () => {
+      throw closeError
     },
-    () => {
-      throw clearError
-    },
-  )
+  }))
   const reported = captureConsoleErrors(t)
   installCurrentThreadHosts(binding)
 
@@ -656,25 +539,14 @@ test("the disposer unregisters this call's hosts and settles outstanding relays"
 
 test('disposal falls back to the captured dispose method when clearTimeout throws', async (t) => {
   const { binding, callbacks } = createBindingHarness()
-  const host = createFakeTimerHost()
-  const clearError = new Error('clearTimeout failed')
   const disposeCalls = []
-  stubGlobalTimers(
-    t,
-    (callback, delay) => {
-      const inner = host.setTimeout(callback, delay)
-      return {
-        [Symbol.dispose]: () => {
-          disposeCalls.push(inner)
-          host.clearTimeout(inner)
-        },
-        unref: () => {},
-      }
+  const { clearError, host } = stubUncancellableTimers(t, (inner) => ({
+    [Symbol.dispose]: () => {
+      disposeCalls.push(inner)
+      host.clearTimeout(inner)
     },
-    () => {
-      throw clearError
-    },
-  )
+    unref: () => {},
+  }))
   const reported = captureConsoleErrors(t)
   const dispose = installCurrentThreadHosts(binding)
 
@@ -693,27 +565,16 @@ test('disposal falls back to the captured dispose method when clearTimeout throw
 
 test('disposal unrefs the handle when no cancellation mechanism works', async (t) => {
   const { binding, callbacks } = createBindingHarness()
-  const host = createFakeTimerHost()
-  const clearError = new Error('clearTimeout failed')
   const closeError = new Error('timeout.close failed')
   let unrefCalls = 0
-  stubGlobalTimers(
-    t,
-    (callback, delay) => {
-      host.setTimeout(callback, delay)
-      return {
-        close: () => {
-          throw closeError
-        },
-        unref: () => {
-          unrefCalls += 1
-        },
-      }
+  const { clearError } = stubUncancellableTimers(t, () => ({
+    close: () => {
+      throw closeError
     },
-    () => {
-      throw clearError
+    unref: () => {
+      unrefCalls += 1
     },
-  )
+  }))
   const reported = captureConsoleErrors(t)
   const dispose = installCurrentThreadHosts(binding)
 
@@ -730,23 +591,12 @@ test('disposal unrefs the handle when no cancellation mechanism works', async (t
 
 test('disposal rejects relays it can neither cancel nor unreference and still settles the rest', async (t) => {
   const { binding, callbacks } = createBindingHarness()
-  const host = createFakeTimerHost()
-  const clearError = new Error('clearTimeout failed')
   const closeError = new Error('timeout.close failed')
-  stubGlobalTimers(
-    t,
-    (callback, delay) => {
-      host.setTimeout(callback, delay)
-      return {
-        close: () => {
-          throw closeError
-        },
-      }
+  const { clearError } = stubUncancellableTimers(t, () => ({
+    close: () => {
+      throw closeError
     },
-    () => {
-      throw clearError
-    },
-  )
+  }))
   const reported = captureConsoleErrors(t)
   const dispose = installCurrentThreadHosts(binding)
 
@@ -800,23 +650,12 @@ test('disposal still releases referenced timers when unregisterTimerHost throws'
 
 test('disposal accumulates both a throwing unregister and a timer it cannot release', async (t) => {
   const { binding, callbacks, calls } = createBindingHarness()
-  const host = createFakeTimerHost()
-  const clearError = new Error('clearTimeout failed')
   const closeError = new Error('timeout.close failed')
-  stubGlobalTimers(
-    t,
-    (callback, delay) => {
-      host.setTimeout(callback, delay)
-      return {
-        close: () => {
-          throw closeError
-        },
-      }
+  stubUncancellableTimers(t, () => ({
+    close: () => {
+      throw closeError
     },
-    () => {
-      throw clearError
-    },
-  )
+  }))
   const reported = captureConsoleErrors(t)
 
   const unregisterError = new Error('unregisterTimerHost failed')

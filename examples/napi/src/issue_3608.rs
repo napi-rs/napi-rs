@@ -1,9 +1,8 @@
 use napi::bindgen_prelude::*;
 
 // Repro coverage for napi-rs#3608: a `#[napi(factory)]` creates its object with
-// `napi_new_instance` on the JS `this` of the call, and generated constructors
-// return early while a factory runs. So JS can get an object of one class that
-// holds the Rust value of another class. Without the object type tag (builds
+// `napi_new_instance` on the JS `this` of the call. So JS can get an object of one
+// class that holds the Rust value of another class. Without the object type tag (builds
 // without `napi8`, and every wasm build) the methods, accessors and `&T`
 // arguments of the first class then cast the value to the wrong Rust type.
 

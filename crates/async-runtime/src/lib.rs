@@ -46,6 +46,8 @@ pub use async_runtime::*;
 mod env_config;
 pub use env_config::*;
 mod sync;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod test_support;
 
 #[cfg(feature = "napi-backend")]
 mod adapter;

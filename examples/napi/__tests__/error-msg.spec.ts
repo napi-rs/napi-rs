@@ -1,6 +1,15 @@
+import { spawnSync } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
+
 import test from 'ava'
 
-import { receiveString, shutdownRuntime } from '../index.cjs'
+import {
+  acceptSlice,
+  acceptUint8ArraySlice,
+  acceptUint8ClampedSlice,
+  receiveString,
+  shutdownRuntime,
+} from '../index.cjs'
 
 test.after(() => {
   shutdownRuntime()
@@ -60,4 +69,38 @@ test('Function message', (t) => {
     message:
       'Failed to convert JavaScript value `BigInt 100 ` into rust type `String`',
   })
+})
+
+test('TypedArray slice message', (t) => {
+  // @ts-expect-error
+  t.throws(() => acceptSlice(new Uint16Array(1)), {
+    message: 'Expected Uint8Array, got Uint16Array',
+  })
+  // @ts-expect-error
+  t.throws(() => acceptUint8ArraySlice(new Float64Array(1)), {
+    message: 'Expected Uint8Array, got Float64Array',
+  })
+  // @ts-expect-error
+  t.throws(() => acceptUint8ClampedSlice(new Uint8Array(1)), {
+    message: 'Expected Uint8ClampedArray, got Uint8Array',
+  })
+})
+
+test('Message for a reference dropped without unref', (t) => {
+  const { stderr, status } = spawnSync(
+    process.execPath,
+    [
+      '-e',
+      `require(process.argv[1]).dropRefsWithoutUnref({}, Symbol(), {})
+       process.exit(0)`,
+      fileURLToPath(new URL('../index.cjs', import.meta.url)),
+    ],
+    { encoding: 'utf8' },
+  )
+  t.is(status, 0, stderr)
+  t.deepEqual(stderr.match(/^\w+(?= is not unref)/gm)?.sort(), [
+    'ObjectRef',
+    'SymbolRef',
+    'UnknownRef',
+  ])
 })

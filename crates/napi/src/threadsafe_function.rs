@@ -115,26 +115,19 @@ impl Drop for ThreadsafeFunctionHandle {
         let raw = self.get_raw();
         // if ThreadsafeFunction::create failed, the raw will be null and we don't need to release it
         if !raw.is_null() {
-          let release_status = unsafe {
+          // Never asserted on: Node closes the threadsafe function during environment
+          // teardown and reports `napi_closing` to a handle that drops afterwards. This
+          // destructor can be reached from a Node callback or from a thread being torn
+          // down, where a panic would unwind across an FFI boundary and abort the process.
+          //
+          // Native code that can still reach the threadsafe function may then outlive the
+          // environment, which is safe: `ThreadsafeFunctionHandle::new` pinned the image.
+          let _ = unsafe {
             sys::napi_release_threadsafe_function(
               self.get_raw(),
               sys::ThreadsafeFunctionReleaseMode::release,
             )
           };
-          if release_status != sys::Status::napi_ok {
-            // This runs in a destructor, which can be reached from a Node
-            // callback or from a thread being torn down, so panicking here
-            // would unwind across an FFI boundary and abort the process. That
-            // is exactly what a worker exit used to do: Node closes the
-            // threadsafe function during environment teardown and reports
-            // `napi_closing` to whichever handle drops afterwards.
-            //
-            // The release did not happen, so native code that can still reach
-            // this threadsafe function may outlive the environment. The addon
-            // image is already pinned — `ThreadsafeFunctionHandle::new` pins at
-            // construction for every handle, including this one — so nothing
-            // more is needed here; the failure is simply not asserted on.
-          }
         }
       }
     })
@@ -162,26 +155,21 @@ pub struct ThreadsafeFunctionCallJsBackData<T, Return = Unknown<'static>> {
 /// use std::thread;
 /// use std::sync::Arc;
 ///
-/// use napi::{
-///     threadsafe_function::{
-///         ThreadSafeCallContext, ThreadsafeFunctionCallMode, ThreadsafeFunctionReleaseMode,
-///     },
-/// };
+/// use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
 /// use napi_derive::napi;
 ///
 /// #[napi]
-/// pub fn call_threadsafe_function(callback: Arc<ThreadsafeFunction<(u32, bool, String), ()>>) {
+/// pub fn call_threadsafe_function(tsfn: Arc<ThreadsafeFunction<(u32, bool, String), ()>>) {
 ///   let tsfn_cloned = tsfn.clone();
 ///
 ///   thread::spawn(move || {
-///       let output: Vec<u32> = vec![0, 1, 2, 3];
 ///       // It's okay to call a threadsafe function multiple times.
 ///       tsfn.call(Ok((1, false, "NAPI-RS".into())), ThreadsafeFunctionCallMode::Blocking);
 ///       tsfn.call(Ok((2, true, "NAPI-RS".into())), ThreadsafeFunctionCallMode::NonBlocking);
 ///   });
 ///
 ///   thread::spawn(move || {
-///       tsfn_cloned.call((3, false, "NAPI-RS".into())), ThreadsafeFunctionCallMode::NonBlocking);
+///       tsfn_cloned.call(Ok((3, false, "NAPI-RS".into())), ThreadsafeFunctionCallMode::NonBlocking);
 ///   });
 /// }
 /// ```
@@ -833,26 +821,21 @@ fn call_js_cb_raw(
           status = sys::Status::napi_ok;
 
           // JavaScript can throw *anything*, so capture the exception the same
-          // way a promise rejection is captured. The previous code did two things
-          // that broke on a non-`Error`:
+          // way a promise rejection is captured. `from_unknown_without_coercion`:
           //
-          // * `napi_create_reference` rejects every non-object below Node-API 10
-          //   — and a module without `node_api_module_get_api_version_v1` is
-          //   version 8 — so `throw 'oops'` lost the thrown value outright.
-          // * building `reason` from `napi_coerce_to_string` plus a `[[Get]]` of
-          //   `stack` runs `toString`/`Symbol.toPrimitive` and V8's lazy stack
-          //   formatter while the error is unwinding, and *throws* on a symbol,
-          //   leaving that second exception pending in an env Node has already
-          //   been told is clean.
+          // * retains the value behind a private holder object, because
+          //   `napi_create_reference` rejects every non-object below Node-API 10
+          //   (a module without `node_api_module_get_api_version_v1` is version 8);
+          // * reads `reason`/`cause` as data properties only, because
+          //   `napi_coerce_to_string` and a `[[Get]]` run user code while the
+          //   error is unwinding. One that throws (coercing a symbol does) would
+          //   leave a second exception pending in an env Node has already been
+          //   told is clean.
           //
-          // `from_unknown_without_coercion` does neither: the value is retained
-          // behind a private holder object every type can be referenced through,
-          // and `reason`/`cause` are read as data properties only.
-          //
-          // The cost is that `reason` no longer carries the stack trace: `stack`
-          // is an own *accessor* on every V8 error, so there is no way to read it
-          // without running a getter. JavaScript is unaffected — it now receives
-          // the original exception object, stack and all.
+          // The cost is that `reason` carries no stack trace: `stack` is an own
+          // *accessor* on every V8 error, so there is no way to read it without
+          // running a getter. JavaScript receives the original exception object,
+          // stack and all.
           //
           // `call_js_cb_raw` runs on the env's JS thread, so the `ErrorRef` inside
           // captures the owning env, its thread and its custom-GC handle; the

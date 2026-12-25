@@ -1,4 +1,4 @@
-use super::{add_alias, ToTypeDef, TypeDef};
+use super::{add_type, ToTypeDef, TypeDef};
 use crate::{typegen::JSDoc, NapiEnum, NapiEnumValue};
 
 impl ToTypeDef for NapiEnum {
@@ -7,11 +7,7 @@ impl ToTypeDef for NapiEnum {
       return None;
     }
 
-    add_alias(
-      self.name.to_string(),
-      self.js_name.to_string(),
-      self.js_mod.as_deref(),
-    );
+    add_type(&self.name, &self.js_name, self.js_mod.as_deref(), false);
 
     Some(TypeDef {
       kind: if self.is_string_enum {

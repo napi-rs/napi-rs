@@ -1,17 +1,13 @@
 /**
- * The `__napiBindingTarget` contract, shared by every generated loader.
- *
- * This module deliberately imports nothing: both `js-binding.ts` and
- * `load-wasi-template.ts` depend on it, and `load-wasi-template.ts` otherwise
- * has no top-level imports at all. Keeping the contract at the bottom of the
- * graph is what lets both templates emit the same runtime helper without
- * duplicating its source.
+ * The `__napiBindingTarget` contract, shared by every generated loader. Keep
+ * this module free of imports: all the loader templates import it.
  */
 
 /**
  * Named export every generated loader uses to report which binding artifact
  * actually loaded: `'native'` for a `.node` addon, otherwise the
- * `platformArchABI` of the WASI flavor (`'wasm32-wasi'`, `'wasm32-wasip1'`).
+ * `platformArchABI` of the WebAssembly flavor (`'wasm32-wasi'`,
+ * `'wasm32-wasip1'`, `'wasm32-emscripten'`).
  */
 export const NAPI_BINDING_TARGET_EXPORT = '__napiBindingTarget'
 
@@ -58,6 +54,7 @@ export function assertBindingTargetIdentFree(idents: string[]): void {
 /**
  * Runtime helper emitted into every loader that stamps
  * {@link NAPI_BINDING_TARGET_EXPORT} onto an exports object it does not own.
+ * The target is metadata: only a conflicting export fails a load.
  *
  * Five outcomes, in order:
  *
@@ -69,62 +66,31 @@ export function assertBindingTargetIdentFree(idents: string[]): void {
  * | refuses the definition          | skip, returns `target`                    |
  * | otherwise                       | stamp, returns `target`                   |
  *
- * The stamp is `Object.defineProperty`, not an assignment. `hasOwnProperty`
- * above sees own properties only and `Object.isExtensible` only own
- * extensibility, so an ordinary assignment would still walk the prototype chain
- * into an inherited accessor on a user-controlled object: its setter can throw,
- * failing an otherwise successful load, or absorb the write and create nothing,
- * leaving the named export the generated declaration promises resolving to
- * `undefined`. `[[Define]]` consults no prototype, and the descriptor is the one
- * a successful assignment would have produced. The `try` around it covers the
- * one shape that can still refuse — an exotic object such as a `Proxy` whose
- * `defineProperty` trap returns `false` — under the same rule as the
- * non-extensible skip: metadata never fails a load.
- *
- * Every branch that does not throw returns `target`, because the CommonJS emit
- * sites assign the return value —
- * `module.exports.__napiBindingTarget = __napiStampBindingTarget(...)` — rather
- * than calling it as a statement. Node's CJS -> ESM named export detection is
- * `cjs-module-lexer`, a static scanner: it reports `__napiBindingTarget` as a
- * named export only when it can see a `module.exports.<name> =` assignment, and
- * a bare call is invisible to it, so `import { __napiBindingTarget }` from a
- * generated CJS loader stops linking entirely.
- *
- * That assignment always succeeds, and it is never what a consumer reads: its
- * target is the loader's own `module.exports`, an ordinary extensible object,
- * and the alias on the next line replaces it with the binding itself. The value
- * an import resolves to is therefore the one the stamp put on the binding, so
- * when the guard skips — a sealed or frozen exports object — the CommonJS
- * entries report `undefined`. `build.spec.ts` pins exactly that, in `a frozen
- * addon keeps __napiBindingTarget importable, just undefined`. The ESM loaders
- * are unaffected: theirs is a module-level `export const`, not a property of
- * the object they hand out.
- * (`Object.defineProperty` is not an alternative shape for the lexer, whatever
- * it is inside the guard: the lexer matches a literal `module.exports.<name> =`
- * and reports nothing for a data-descriptor `defineProperty` call, so the named
- * import stops linking entirely — measured against Node's own detection.)
- *
- * The assignment target is never the object being stamped. Both CommonJS
- * loaders stamp the addon's exports object but assign onto their own
- * `module.exports`, which they replace with that object afterwards: an addon
- * accessor can report the expected value from a getter and still throw from its
- * setter, and only the guard's `hasOwnProperty`-and-read path is safe to run
- * against it.
- *
- * Placement is the same rule in every loader that stamps a binding object:
- * exactly one stamp, after the async runtime host installation — which hands
- * that object to addon-provided registration functions that may reshape it —
- * and inside the initialization guard that can undo a failed load: the `try`
- * that rolls the WASI environment back, or the one that marks a deferred
- * instance failed.
- *
- * The equal-value short circuit is required, not cosmetic: the root CJS loader
- * aliases the object it loaded, so a `NAPI_RS_NATIVE_LIBRARY_PATH` override
- * that is itself a generated WASI loader — and every WASI fallback candidate —
- * hands back an object already carrying the value about to be stamped.
- *
- * Node 12 compatible (no optional chaining, no nullish coalescing) and valid in
- * both sloppy CJS and strict ESM, because all four loaders emit it verbatim.
+ * - The first outcome is required: the root CJS loader aliases the object it
+ *   loaded, so a WASI fallback, or a `NAPI_RS_NATIVE_LIBRARY_PATH` that is
+ *   itself a generated loader, arrives with the value already on it.
+ * - The stamp is `Object.defineProperty` because an assignment walks the
+ *   prototype chain of a user-controlled object, where an inherited setter can
+ *   throw or absorb the value. Only an exotic object, such as a `Proxy` with a
+ *   `defineProperty` trap, can still refuse.
+ * - The CommonJS loaders assign the return value,
+ *   `module.exports.__napiBindingTarget = __napiStampBindingTarget(...)`.
+ *   Node finds the named exports of a CommonJS module with `cjs-module-lexer`,
+ *   which matches that literal form only. After a bare call or a
+ *   `defineProperty`, `import { __napiBindingTarget }` does not link.
+ * - That assignment goes to the loader's own `module.exports`, never to the
+ *   stamped object: an addon accessor can return the expected value and still
+ *   throw from its setter. The binding then replaces `module.exports`, so
+ *   after a skip a CommonJS entry reports `undefined`. The ESM loaders export
+ *   a module-level `const` and are unaffected. See `a frozen addon keeps
+ *   __napiBindingTarget importable, just undefined` in
+ *   `build-binding-target-loader.spec.ts`.
+ * - A WASI or Emscripten loader stamps once, after the async runtime host
+ *   installation, which hands the object to addon functions that may reshape
+ *   it, and inside the `try` that undoes a failed load. The root CommonJS
+ *   loader has neither and stamps at top level, before the alias.
+ * - Node 12 syntax, valid in sloppy CJS and in strict ESM: every loader that
+ *   stamps emits it verbatim. The root ESM loader only exports the value.
  */
 export const BINDING_TARGET_STAMP_HELPER = `function ${NAPI_BINDING_TARGET_STAMP_FN}(exportsObject, target) {
   if (

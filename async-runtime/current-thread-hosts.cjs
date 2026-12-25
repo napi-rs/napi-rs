@@ -85,7 +85,7 @@ function getCurrentThreadHostInstallations() {
   return LOCAL_CURRENT_THREAD_HOST_INSTALLATIONS
 }
 
-function readHostRegistration(registration, hostLabel, contractVersion) {
+function readHostRegistration(registration, hostLabel) {
   let high
   let low
   let readFailed = false
@@ -116,7 +116,8 @@ function readHostRegistration(registration, hostLabel, contractVersion) {
   ) {
     throw new BindingMismatchError(
       `The provided binding returned an invalid CurrentThread ${hostLabel} ` +
-        `registration for contract version ${contractVersion}.`,
+        `registration for contract version ` +
+        `${CURRENT_THREAD_TASK_HOST_CONTRACT_VERSION}.`,
       readFailed ? { cause: readError } : undefined,
     )
   }
@@ -127,7 +128,6 @@ function isHostRegistrationActive(
   registration,
   isRegistrationActive,
   hostLabel,
-  contractVersion,
 ) {
   let active
   let readFailed = false
@@ -141,11 +141,28 @@ function isHostRegistrationActive(
   if (typeof active !== 'boolean') {
     throw new BindingMismatchError(
       `The provided binding returned an invalid CurrentThread ${hostLabel} ` +
-        `liveness result for contract version ${contractVersion}.`,
+        `liveness result for contract version ` +
+        `${CURRENT_THREAD_TASK_HOST_CONTRACT_VERSION}.`,
       readFailed ? { cause: readError } : undefined,
     )
   }
   return active
+}
+
+function assertHostRegistrationActive(
+  registration,
+  isRegistrationActive,
+  hostLabel,
+) {
+  if (
+    !isHostRegistrationActive(registration, isRegistrationActive, hostLabel)
+  ) {
+    throw new BindingMismatchError(
+      `The provided binding returned an inactive CurrentThread ${hostLabel} ` +
+        `registration for contract version ` +
+        `${CURRENT_THREAD_TASK_HOST_CONTRACT_VERSION}.`,
+    )
+  }
 }
 
 function readAsyncRuntimeHostExport(binding, exportName) {
@@ -309,6 +326,242 @@ function createAggregateError(errors, message, cause) {
   return fallback
 }
 
+// In the order they are read.
+const HOST_CONTRACT_EXPORTS = [
+  'getCurrentThreadTaskHostContractVersion',
+  'isCurrentThreadHostRegistrationActive',
+  'registerCurrentThreadTaskHost',
+  'registerTimerHost',
+  'reserveCurrentThreadHostRegistration',
+  'unregisterCurrentThreadTaskHost',
+  'unregisterTimerHost',
+]
+
+function readHostContract(binding) {
+  const entries = HOST_CONTRACT_EXPORTS.map((name) => [
+    name,
+    readAsyncRuntimeHostExport(binding, name),
+  ])
+  // The error names the version reporter last.
+  const [versionReporter, ...hostFunctions] = entries
+  const invalidExports = [...hostFunctions, versionReporter]
+    .filter(([, value]) => typeof value !== 'function')
+    .map(([name]) => name)
+  if (invalidExports.length > 0) {
+    throw new BindingMismatchError(
+      `The provided binding exposes an incomplete async-runtime host ` +
+        `contract. Missing or invalid exports: ${invalidExports.join(', ')}. ` +
+        `Ensure the binding and @napi-rs/async-runtime host contract ` +
+        `versions match.`,
+    )
+  }
+  return Object.fromEntries(entries)
+}
+
+function assertContractVersion(getContractVersion) {
+  const actualVersion = invokeAsyncRuntimeHostReporter(
+    'getCurrentThreadTaskHostContractVersion',
+    getContractVersion,
+  )
+  if (actualVersion !== CURRENT_THREAD_TASK_HOST_CONTRACT_VERSION) {
+    const actualVersionDescription =
+      typeof actualVersion === 'number'
+        ? String(actualVersion)
+        : `a value of type ${actualVersion === null ? 'null' : typeof actualVersion}`
+    throw new BindingMismatchError(
+      `The provided binding uses async-runtime task-host contract version ` +
+        `${actualVersionDescription}, but this package requires version ` +
+        `${CURRENT_THREAD_TASK_HOST_CONTRACT_VERSION}. Ensure the binding ` +
+        `and @napi-rs/async-runtime host contract versions match.`,
+    )
+  }
+}
+
+// Returns the realm-wide record of the hosts installed for one binding, which
+// is identified by its `registerCurrentThreadTaskHost` function.
+function getHostInstallation(hostIdentity) {
+  const hostInstallations = getCurrentThreadHostInstallations()
+  let hostInstallation = WeakMap.prototype.get.call(
+    hostInstallations,
+    hostIdentity,
+  )
+  if (!hostInstallation) {
+    hostInstallation = {}
+    WeakMap.prototype.set.call(
+      hostInstallations,
+      hostIdentity,
+      hostInstallation,
+    )
+  }
+  return hostInstallation
+}
+
+// The timers of one timer-host registration: `schedule` and `cancel` go to the
+// binding, `dispose` releases what is still armed.
+function createTimerRelay() {
+  const active = new Map()
+
+  const armTimer = (id, timer) => {
+    const delay = Math.min(timer.remainingMs, MAX_HOST_TIMEOUT_MS)
+    const handle = Reflect.apply(timer.setTimeoutHost, globalThis, [
+      () => {
+        if (active.get(id) !== timer) return
+        timer.remainingMs -= delay
+        if (timer.remainingMs > 0) {
+          try {
+            armTimer(id, timer)
+          } catch (error) {
+            active.delete(id)
+            timer.reject(error)
+          }
+          return
+        }
+        active.delete(id)
+        timer.resolve()
+      },
+      delay,
+    ])
+    timer.handle = handle
+    const fallbacks = captureTimerHandleFallbacks(handle)
+    timer.cancelHandleFallbacks = fallbacks.cancel
+    timer.unrefHandle = fallbacks.unref
+  }
+
+  return {
+    schedule: (id, ms) =>
+      new Promise((resolve, reject) => {
+        const setTimeoutHost = Reflect.get(globalThis, 'setTimeout', globalThis)
+        const clearTimeoutHost = Reflect.get(
+          globalThis,
+          'clearTimeout',
+          globalThis,
+        )
+        if (
+          typeof setTimeoutHost !== 'function' ||
+          typeof clearTimeoutHost !== 'function'
+        ) {
+          throw new TypeError(
+            'The CurrentThread timer host requires callable global ' +
+              'setTimeout and clearTimeout functions.',
+          )
+        }
+        const timer = {
+          cancelHandleFallbacks: [],
+          clearTimeoutHost,
+          handle: undefined,
+          remainingMs: Math.max(ms, 0),
+          reject,
+          resolve,
+          setTimeoutHost,
+          unrefHandle: undefined,
+        }
+        active.set(id, timer)
+        try {
+          armTimer(id, timer)
+        } catch (error) {
+          active.delete(id)
+          reject(error)
+        }
+      }),
+    cancel: (id) => {
+      let timer
+      try {
+        timer = active.get(id)
+        if (!timer) return
+        active.delete(id)
+        if (timer.handle === undefined) {
+          timer.resolve()
+          return
+        }
+
+        const failure = cancelTimerHandle(id, timer)
+        if (failure === undefined) {
+          timer.resolve()
+          return
+        }
+        if (failure.unreferenced) {
+          reportTimerCancellationError(failure.error)
+          // The callback may still run, but the active identity check
+          // makes it a no-op and unref prevents it from retaining the
+          // Node process.
+          timer.resolve()
+        } else {
+          // Settle the abandoned schedule Promise for local resource
+          // release, then throw through napi-rs's catching
+          // cancellation TSFN so Rust can apply the host's bounded
+          // strike policy.
+          timer.reject(failure.error)
+          throw failure.error
+        }
+      } catch (error) {
+        try {
+          active.delete(id)
+        } catch {
+          // The active-timer map is module-owned; deletion cannot
+          // realistically fail, but cancellation must keep its own
+          // containment boundary.
+        }
+        reportTimerCancellationError(error)
+        if (timer) {
+          try {
+            timer.reject(error)
+          } catch (settlementError) {
+            reportTimerCancellationError(settlementError)
+          }
+        }
+        throw error
+      }
+    },
+    dispose: () => {
+      const timers = [...active.entries()]
+      active.clear()
+      for (const [id, timer] of timers) {
+        if (timer.handle === undefined) {
+          timer.resolve()
+          continue
+        }
+        const failure = cancelTimerHandle(id, timer)
+        if (failure === undefined) {
+          timer.resolve()
+          continue
+        }
+        reportTimerCancellationError(failure.error)
+        if (failure.unreferenced) {
+          // The unregistered native host already ignores this relay; the
+          // callback may still fire as a no-op and unref keeps it from
+          // retaining the Node process.
+          timer.resolve()
+        } else {
+          // Nothing could release the host timeout. Reject so the relay
+          // still settles for local resource release without aborting
+          // the disposal of the remaining timers.
+          timer.reject(failure.error)
+        }
+      }
+    },
+  }
+}
+
+// Unregister a host, if this install registered it, and forget its registration
+// unless a later install has replaced it. A failure is added to `errors`.
+function unregisterHost(
+  unregister,
+  registration,
+  hostInstallation,
+  registrationKey,
+  errors,
+) {
+  if (!registration) return
+  try {
+    unregister(...registration)
+    if (hostInstallation[registrationKey] === registration) {
+      hostInstallation[registrationKey] = undefined
+    }
+  } catch (error) {
+    errors.push(error)
+  }
+}
+
 /**
  * Install the CurrentThread task host and timer host against the provided
  * async-runtime binding exports.
@@ -331,104 +584,24 @@ function installCurrentThreadHosts(binding, options) {
   }
   const installTimerHost = options?.installTimerHost !== false
 
-  const getCurrentThreadTaskHostContractVersion = readAsyncRuntimeHostExport(
-    binding,
-    'getCurrentThreadTaskHostContractVersion',
-  )
-  const isCurrentThreadHostRegistrationActive = readAsyncRuntimeHostExport(
-    binding,
-    'isCurrentThreadHostRegistrationActive',
-  )
-  const registerCurrentThreadTaskHost = readAsyncRuntimeHostExport(
-    binding,
-    'registerCurrentThreadTaskHost',
-  )
-  const registerTimerHost = readAsyncRuntimeHostExport(
-    binding,
-    'registerTimerHost',
-  )
-  const reserveCurrentThreadHostRegistration = readAsyncRuntimeHostExport(
-    binding,
-    'reserveCurrentThreadHostRegistration',
-  )
-  const unregisterCurrentThreadTaskHost = readAsyncRuntimeHostExport(
-    binding,
-    'unregisterCurrentThreadTaskHost',
-  )
-  const unregisterTimerHost = readAsyncRuntimeHostExport(
-    binding,
-    'unregisterTimerHost',
-  )
-
-  const hostFunctions = {
+  const {
+    getCurrentThreadTaskHostContractVersion,
     isCurrentThreadHostRegistrationActive,
     registerCurrentThreadTaskHost,
     registerTimerHost,
     reserveCurrentThreadHostRegistration,
     unregisterCurrentThreadTaskHost,
     unregisterTimerHost,
-  }
-  const hostFunctionEntries = Object.entries(hostFunctions)
-  const completeHostContract = hostFunctionEntries.every(
-    ([, value]) => typeof value === 'function',
-  )
-
-  if (
-    !completeHostContract ||
-    typeof getCurrentThreadTaskHostContractVersion !== 'function'
-  ) {
-    const invalidExports = hostFunctionEntries
-      .filter(([, value]) => typeof value !== 'function')
-      .map(([name]) => name)
-      .concat(
-        typeof getCurrentThreadTaskHostContractVersion === 'function'
-          ? []
-          : ['getCurrentThreadTaskHostContractVersion'],
-      )
-      .join(', ')
-    throw new BindingMismatchError(
-      `The provided binding exposes an incomplete async-runtime host ` +
-        `contract. Missing or invalid exports: ${invalidExports}. Ensure ` +
-        `the binding and @napi-rs/async-runtime host contract versions ` +
-        `match.`,
-    )
-  }
+  } = readHostContract(binding)
 
   let hostInstallation
   let taskHostRegistration
   let timerHostRegistration
-  let disposeActiveTimers
+  let timerRelay
   try {
-    const actualVersion = invokeAsyncRuntimeHostReporter(
-      'getCurrentThreadTaskHostContractVersion',
-      getCurrentThreadTaskHostContractVersion,
-    )
-    if (actualVersion !== CURRENT_THREAD_TASK_HOST_CONTRACT_VERSION) {
-      const actualVersionDescription =
-        typeof actualVersion === 'number'
-          ? String(actualVersion)
-          : `a value of type ${actualVersion === null ? 'null' : typeof actualVersion}`
-      throw new BindingMismatchError(
-        `The provided binding uses async-runtime task-host contract version ` +
-          `${actualVersionDescription}, but this package requires version ` +
-          `${CURRENT_THREAD_TASK_HOST_CONTRACT_VERSION}. Ensure the binding ` +
-          `and @napi-rs/async-runtime host contract versions match.`,
-      )
-    }
-    const hostInstallations = getCurrentThreadHostInstallations()
-    const hostIdentity = registerCurrentThreadTaskHost
-    hostInstallation = WeakMap.prototype.get.call(
-      hostInstallations,
-      hostIdentity,
-    )
-    if (!hostInstallation) {
-      hostInstallation = {}
-      WeakMap.prototype.set.call(
-        hostInstallations,
-        hostIdentity,
-        hostInstallation,
-      )
-    }
+    assertContractVersion(getCurrentThreadTaskHostContractVersion)
+    hostInstallation = getHostInstallation(registerCurrentThreadTaskHost)
+
     const storedTaskHostRegistration = hostInstallation.taskHostRegistration
     if (
       !storedTaskHostRegistration ||
@@ -436,245 +609,67 @@ function installCurrentThreadHosts(binding, options) {
         storedTaskHostRegistration,
         isCurrentThreadHostRegistrationActive,
         'task-host',
-        CURRENT_THREAD_TASK_HOST_CONTRACT_VERSION,
       )
     ) {
       hostInstallation.taskHostRegistration = undefined
       taskHostRegistration = readHostRegistration(
         reserveCurrentThreadHostRegistration(),
         'task-host',
-        CURRENT_THREAD_TASK_HOST_CONTRACT_VERSION,
       )
       registerCurrentThreadTaskHost(...taskHostRegistration)
-      if (
-        !isHostRegistrationActive(
-          taskHostRegistration,
-          isCurrentThreadHostRegistrationActive,
-          'task-host',
-          CURRENT_THREAD_TASK_HOST_CONTRACT_VERSION,
-        )
-      ) {
-        throw new BindingMismatchError(
-          `The provided binding returned an inactive CurrentThread ` +
-            `task-host registration for contract version ` +
-            `${CURRENT_THREAD_TASK_HOST_CONTRACT_VERSION}.`,
-        )
-      }
+      assertHostRegistrationActive(
+        taskHostRegistration,
+        isCurrentThreadHostRegistrationActive,
+        'task-host',
+      )
       hostInstallation.taskHostRegistration = taskHostRegistration
     }
 
     if (installTimerHost) {
-      timerHostInstallation: {
-        const storedTimerHostRegistration =
-          hostInstallation.timerHostRegistration
-        if (
-          storedTimerHostRegistration &&
-          isHostRegistrationActive(
-            storedTimerHostRegistration,
-            isCurrentThreadHostRegistrationActive,
-            'timer-host',
-            CURRENT_THREAD_TASK_HOST_CONTRACT_VERSION,
-          )
-        ) {
-          break timerHostInstallation
-        }
+      const storedTimerHostRegistration = hostInstallation.timerHostRegistration
+      if (
+        !storedTimerHostRegistration ||
+        !isHostRegistrationActive(
+          storedTimerHostRegistration,
+          isCurrentThreadHostRegistrationActive,
+          'timer-host',
+        )
+      ) {
         hostInstallation.timerHostRegistration = undefined
         timerHostRegistration = readHostRegistration(
           reserveCurrentThreadHostRegistration(),
           'timer-host',
-          CURRENT_THREAD_TASK_HOST_CONTRACT_VERSION,
         )
-
-        const active = new Map()
-
-        const armTimer = (id, timer) => {
-          const delay = Math.min(timer.remainingMs, MAX_HOST_TIMEOUT_MS)
-          const handle = Reflect.apply(timer.setTimeoutHost, globalThis, [
-            () => {
-              if (active.get(id) !== timer) return
-              timer.remainingMs -= delay
-              if (timer.remainingMs > 0) {
-                try {
-                  armTimer(id, timer)
-                } catch (error) {
-                  active.delete(id)
-                  timer.reject(error)
-                }
-                return
-              }
-              active.delete(id)
-              timer.resolve()
-            },
-            delay,
-          ])
-          timer.handle = handle
-          const fallbacks = captureTimerHandleFallbacks(handle)
-          timer.cancelHandleFallbacks = fallbacks.cancel
-          timer.unrefHandle = fallbacks.unref
-        }
-
+        timerRelay = createTimerRelay()
         registerTimerHost(
           ...timerHostRegistration,
-          (id, ms) =>
-            new Promise((resolve, reject) => {
-              if (!timerHostRegistration) {
-                throw new TypeError(
-                  'The CurrentThread timer host registration is unavailable.',
-                )
-              }
-              const setTimeoutHost = Reflect.get(
-                globalThis,
-                'setTimeout',
-                globalThis,
-              )
-              const clearTimeoutHost = Reflect.get(
-                globalThis,
-                'clearTimeout',
-                globalThis,
-              )
-              if (
-                typeof setTimeoutHost !== 'function' ||
-                typeof clearTimeoutHost !== 'function'
-              ) {
-                throw new TypeError(
-                  'The CurrentThread timer host requires callable global ' +
-                    'setTimeout and clearTimeout functions.',
-                )
-              }
-              const timer = {
-                cancelHandleFallbacks: [],
-                clearTimeoutHost,
-                handle: undefined,
-                remainingMs: Math.max(ms, 0),
-                reject,
-                resolve,
-                setTimeoutHost,
-                unrefHandle: undefined,
-              }
-              active.set(id, timer)
-              try {
-                armTimer(id, timer)
-              } catch (error) {
-                active.delete(id)
-                reject(error)
-              }
-            }),
-          (id) => {
-            let timer
-            try {
-              timer = active.get(id)
-              if (!timer) return
-              active.delete(id)
-              if (timer.handle === undefined) {
-                timer.resolve()
-                return
-              }
-
-              const failure = cancelTimerHandle(id, timer)
-              if (failure === undefined) {
-                timer.resolve()
-                return
-              }
-              if (failure.unreferenced) {
-                reportTimerCancellationError(failure.error)
-                // The callback may still run, but the active identity check
-                // makes it a no-op and unref prevents it from retaining the
-                // Node process.
-                timer.resolve()
-              } else {
-                // Settle the abandoned schedule Promise for local resource
-                // release, then throw through napi-rs's catching
-                // cancellation TSFN so Rust can apply the host's bounded
-                // strike policy.
-                timer.reject(failure.error)
-                throw failure.error
-              }
-            } catch (error) {
-              try {
-                active.delete(id)
-              } catch {
-                // The active-timer map is module-owned; deletion cannot
-                // realistically fail, but cancellation must keep its own
-                // containment boundary.
-              }
-              reportTimerCancellationError(error)
-              if (timer) {
-                try {
-                  timer.reject(error)
-                } catch (settlementError) {
-                  reportTimerCancellationError(settlementError)
-                }
-              }
-              throw error
-            }
-          },
+          timerRelay.schedule,
+          timerRelay.cancel,
         )
-        if (
-          !isHostRegistrationActive(
-            timerHostRegistration,
-            isCurrentThreadHostRegistrationActive,
-            'timer-host',
-            CURRENT_THREAD_TASK_HOST_CONTRACT_VERSION,
-          )
-        ) {
-          throw new BindingMismatchError(
-            `The provided binding returned an inactive CurrentThread ` +
-              `timer-host registration for contract version ` +
-              `${CURRENT_THREAD_TASK_HOST_CONTRACT_VERSION}.`,
-          )
-        }
+        assertHostRegistrationActive(
+          timerHostRegistration,
+          isCurrentThreadHostRegistrationActive,
+          'timer-host',
+        )
         hostInstallation.timerHostRegistration = timerHostRegistration
-        disposeActiveTimers = () => {
-          const timers = [...active.entries()]
-          active.clear()
-          for (const [id, timer] of timers) {
-            if (timer.handle === undefined) {
-              timer.resolve()
-              continue
-            }
-            const failure = cancelTimerHandle(id, timer)
-            if (failure === undefined) {
-              timer.resolve()
-              continue
-            }
-            reportTimerCancellationError(failure.error)
-            if (failure.unreferenced) {
-              // The unregistered native host already ignores this relay; the
-              // callback may still fire as a no-op and unref keeps it from
-              // retaining the Node process.
-              timer.resolve()
-            } else {
-              // Nothing could release the host timeout. Reject so the relay
-              // still settles for local resource release without aborting
-              // the disposal of the remaining timers.
-              timer.reject(failure.error)
-            }
-          }
-        }
       }
     }
   } catch (error) {
     const cleanupErrors = []
-    if (timerHostRegistration) {
-      try {
-        unregisterTimerHost(...timerHostRegistration)
-        if (hostInstallation?.timerHostRegistration === timerHostRegistration) {
-          hostInstallation.timerHostRegistration = undefined
-        }
-      } catch (cleanupError) {
-        cleanupErrors.push(cleanupError)
-      }
-    }
-    if (taskHostRegistration) {
-      try {
-        unregisterCurrentThreadTaskHost(...taskHostRegistration)
-        if (hostInstallation?.taskHostRegistration === taskHostRegistration) {
-          hostInstallation.taskHostRegistration = undefined
-        }
-      } catch (cleanupError) {
-        cleanupErrors.push(cleanupError)
-      }
-    }
+    unregisterHost(
+      unregisterTimerHost,
+      timerHostRegistration,
+      hostInstallation,
+      'timerHostRegistration',
+      cleanupErrors,
+    )
+    unregisterHost(
+      unregisterCurrentThreadTaskHost,
+      taskHostRegistration,
+      hostInstallation,
+      'taskHostRegistration',
+      cleanupErrors,
+    )
     if (cleanupErrors.length > 0) {
       const aggregate = createAggregateError(
         [error, ...cleanupErrors],
@@ -693,37 +688,29 @@ function installCurrentThreadHosts(binding, options) {
     if (disposed) return
     disposed = true
     const disposalErrors = []
-    if (timerHostRegistration) {
-      try {
-        unregisterTimerHost(...timerHostRegistration)
-        if (hostInstallation.timerHostRegistration === timerHostRegistration) {
-          hostInstallation.timerHostRegistration = undefined
-        }
-      } catch (disposalError) {
-        disposalErrors.push(disposalError)
-      }
-      // Release the outstanding host timers even when unregisterTimerHost
-      // threw above: skipping this would leave a referenced long timeout armed
-      // and keep the Node process alive to its original deadline. Accumulate
-      // its own failure so neither error masks the other.
-      if (disposeActiveTimers) {
-        try {
-          disposeActiveTimers()
-        } catch (disposalError) {
-          disposalErrors.push(disposalError)
-        }
-      }
+    unregisterHost(
+      unregisterTimerHost,
+      timerHostRegistration,
+      hostInstallation,
+      'timerHostRegistration',
+      disposalErrors,
+    )
+    // Release the outstanding host timers even when unregisterTimerHost
+    // threw above: skipping this would leave a referenced long timeout armed
+    // and keep the Node process alive to its original deadline. Accumulate
+    // its own failure so neither error masks the other.
+    try {
+      timerRelay?.dispose()
+    } catch (disposalError) {
+      disposalErrors.push(disposalError)
     }
-    if (taskHostRegistration) {
-      try {
-        unregisterCurrentThreadTaskHost(...taskHostRegistration)
-        if (hostInstallation.taskHostRegistration === taskHostRegistration) {
-          hostInstallation.taskHostRegistration = undefined
-        }
-      } catch (disposalError) {
-        disposalErrors.push(disposalError)
-      }
-    }
+    unregisterHost(
+      unregisterCurrentThreadTaskHost,
+      taskHostRegistration,
+      hostInstallation,
+      'taskHostRegistration',
+      disposalErrors,
+    )
     if (disposalErrors.length === 1) {
       throw disposalErrors[0]
     }

@@ -30,15 +30,11 @@ import {
   validateOptional,
   shutdownRuntime,
 } from '../index.cjs'
+import { noTokioAsync } from './test-env.js'
 
 test.after(() => {
   shutdownRuntime()
 })
-
-// wasm32-unknown-emscripten: a built-in Tokio `async fn` rejects without the
-// hosted event loop.
-const noTokioAsync =
-  Boolean(process.env.EMSCRIPTEN_TEST) && !process.env.EMSCRIPTEN_HOSTED_TOKIO
 
 test('should validate array', (t) => {
   t.is(validateArray([1, 2, 3]), 3)
@@ -74,17 +70,13 @@ test('should validate arraybuffer', (t) => {
 })
 
 test('should validate BigInt', (t) => {
-  if (typeof BigInt === 'undefined') {
-    t.pass('BigInt is not supported')
-  } else {
-    const fx = BigInt(1024 * 1024 * 1024 * 1024)
-    t.is(validateBigint(fx), fx)
-    // @ts-expect-error
-    t.throws(() => validateBigint(1), {
-      code: 'InvalidArg',
-      message: 'Expect value to be BigInt, but received Number',
-    })
-  }
+  const fx = BigInt(1024 * 1024 * 1024 * 1024)
+  t.is(validateBigint(fx), fx)
+  // @ts-expect-error
+  t.throws(() => validateBigint(1), {
+    code: 'InvalidArg',
+    message: 'Expect value to be BigInt, but received Number',
+  })
 })
 
 test('should validate buffer', (t) => {
@@ -107,9 +99,6 @@ test('should validate boolean value', (t) => {
 })
 
 test('should validate date', (t) => {
-  if (Number(process.versions.napi) < 5) {
-    return t.pass()
-  }
   const fx = new Date('2016-12-24')
   t.is(validateDate(fx), fx.valueOf())
   t.is(validateDateTime(fx), 1)
@@ -156,11 +145,7 @@ test('should validate Map', (t) => {
   })
 })
 
-test('should validate promise', async (t) => {
-  if (noTokioAsync) {
-    t.pass()
-    return
-  }
+test.skipIf(noTokioAsync)('should validate promise', async (t) => {
   t.is(
     await validatePromise(
       new Promise((resolve) => {
@@ -239,15 +224,14 @@ test('should return undefined if arg is invalid', (t) => {
   t.is(returnUndefinedIfInvalid(1), undefined)
 })
 
-test('should return Promise.reject() if arg is not Promise', async (t) => {
-  if (noTokioAsync) {
-    t.pass()
-    return
-  }
-  t.is(await returnUndefinedIfInvalidPromise(Promise.resolve(true)), false)
-  // @ts-expect-error
-  await t.throwsAsync(() => returnUndefinedIfInvalidPromise(1))
-})
+test.skipIf(noTokioAsync)(
+  'should return Promise.reject() if arg is not Promise',
+  async (t) => {
+    t.is(await returnUndefinedIfInvalidPromise(Promise.resolve(true)), false)
+    // @ts-expect-error
+    await t.throwsAsync(() => returnUndefinedIfInvalidPromise(1))
+  },
+)
 
 test('should validate Option<T>', (t) => {
   t.is(validateOptional(null, null), false)

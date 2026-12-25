@@ -1,7 +1,5 @@
 #[cfg(target_family = "wasm")]
 use std::cell::Cell;
-#[cfg(all(debug_assertions, not(windows), not(target_family = "wasm")))]
-use std::collections::HashSet;
 use std::ffi::c_void;
 #[cfg(target_family = "wasm")]
 use std::marker::PhantomData;
@@ -9,19 +7,13 @@ use std::mem;
 use std::ops::{Deref, DerefMut};
 use std::ptr::{self, NonNull};
 use std::slice;
-#[cfg(all(debug_assertions, not(windows), not(target_family = "wasm")))]
-use std::sync::Mutex;
 
 #[cfg(all(feature = "napi4", not(feature = "noop")))]
 use crate::bindgen_prelude::{custom_gc_handle_for_env, CustomGcHandle};
 use crate::{
-  bindgen_prelude::*, check_status, env::EMPTY_VEC, sys, JsValue, Result, Value, ValueType,
+  bindgen_prelude::*, check_status, env::EMPTY_VEC, raw::external_data_taken, sys, JsValue, Result,
+  Value, ValueType,
 };
-
-#[cfg(all(debug_assertions, not(windows), not(target_family = "wasm")))]
-thread_local! {
-  pub (crate) static BUFFER_DATA: Mutex<HashSet<*mut u8>> = Default::default();
-}
 
 /// Zero copy buffer slice shared between Rust and Node.js.
 ///
@@ -51,31 +43,18 @@ pub struct BufferSlice<'env> {
 /// `napi_create_external_buffer` wrapper for the three `Buffer` creation paths
 /// below.
 ///
-/// emnapi implements `napi_create_external_buffer` as a *view* over wasm linear
-/// memory (`emnapi_create_memory_view`), unlike `napi_create_external_arraybuffer`
-/// which copies into a JS-owned `ArrayBuffer`. On a non-shared wasm memory every
-/// `memory.grow` detaches the previous `ArrayBuffer`, so a `Buffer` that JS is
-/// still holding silently turns into a zero-length view (`toString()` becomes
-/// `""`). Whether a grow lands between the call that returned the `Buffer` and
-/// the read is a layout lottery (data-segment size modulo 64 KiB), which is how
-/// a dependency bump flipped `examples/napi` `getBuffer()` red on
-/// wasm32-wasip1. A *shared* wasm memory grows in place and its already
-/// handed-out views stay valid, so those targets keep the zero-copy path.
-/// Only where the memory is not shared do we report
-/// `napi_no_external_buffers_allowed`, so every caller takes its existing
-/// `napi_create_buffer_copy` fallback (the same path Electron uses), which
-/// yields a JS-owned, growth-immune `Buffer`.
+/// Under emnapi such a `Buffer` is a view over the wasm memory (an external
+/// `ArrayBuffer` is a copy). If the memory is not shared, any later `memory.grow`
+/// detaches the view, and the `Buffer` JS still holds silently becomes empty. There
+/// this function reports `napi_no_external_buffers_allowed`, and every caller takes
+/// the `napi_create_buffer_copy` fallback that Electron needs too. A shared memory
+/// grows in place, so it keeps the zero-copy path, and with it the `BufferSlice`
+/// writes that reach JS: emnapi mirrors a copied `Buffer` from JS into wasm, not back.
 ///
-/// "Shared memory" here is `target_feature = "atomics"` -- which covers
-/// wasm32-unknown-unknown built with the atomics RUSTFLAGS -- OR
-/// `napi_wasi_threads`, emitted by this crate's build.rs for the exact cargo
-/// TARGET `wasm32-wasip1-threads`. The second half is load-bearing: rustc
-/// prints an *identical* cfg set for wasm32-wasip1 and wasm32-wasip1-threads,
-/// `atomics` among neither, so gating on `not(target_feature = "atomics")`
-/// alone silently put the threaded lane on the copy path too -- an extra copy
-/// per `Buffer`, and a `BufferSlice` whose `DerefMut` writes stopped reaching
-/// JS because emnapi mirrors a `napi_create_buffer_copy` result into wasm
-/// one-way (JS to wasm) instead of storing it in linear memory.
+/// The memory is shared with `target_feature = "atomics"` (wasm32-unknown-unknown
+/// built with it) and with `napi_wasi_threads`, which build.rs sets for
+/// `wasm32-wasip1-threads`. That target needs a cfg of its own: rustc reports the same
+/// cfg set for it as for `wasm32-wasip1`, without `atomics`.
 #[inline]
 unsafe fn create_external_buffer(
   env: sys::napi_env,
@@ -187,16 +166,6 @@ impl<'env> BufferSlice<'env> {
     let mut buf = ptr::null_mut();
     let mut data = data.into();
     let inner_ptr = data.as_mut_ptr();
-    #[cfg(all(debug_assertions, not(windows), not(target_family = "wasm")))]
-    {
-      let is_existed = BUFFER_DATA.with(|buffer_data| {
-        let buffer = buffer_data.lock().expect("Unlock buffer data failed");
-        buffer.contains(&inner_ptr)
-      });
-      if is_existed {
-        panic!("Share the same data between different buffers is not allowed, see: https://github.com/nodejs/node/issues/32463#issuecomment-631974747");
-      }
-    }
     let len = data.len();
     let cap = data.capacity();
     let finalize_hint = Box::into_raw(Box::new((len, cap)));
@@ -211,23 +180,23 @@ impl<'env> BufferSlice<'env> {
       )
     };
     let mut copied = false;
-    if status == sys::Status::napi_no_external_buffers_allowed {
-      unsafe {
-        let _ = Box::from_raw(finalize_hint);
-      }
-      status = unsafe {
-        sys::napi_create_buffer_copy(
-          env.0,
-          len,
-          data.as_mut_ptr().cast(),
-          ptr::null_mut(),
-          &mut buf,
-        )
-      };
-      // The engine owns the copy; `data` is dropped when this function returns.
-      copied = true;
-    } else {
+    if external_data_taken(status) {
       mem::forget(data);
+    } else {
+      // `data` is dropped when this function returns.
+      drop(unsafe { Box::from_raw(finalize_hint) });
+      if status == sys::Status::napi_no_external_buffers_allowed {
+        status = unsafe {
+          sys::napi_create_buffer_copy(
+            env.0,
+            len,
+            data.as_mut_ptr().cast(),
+            ptr::null_mut(),
+            &mut buf,
+          )
+        };
+        copied = true;
+      }
     }
     check_status!(status, "Failed to create buffer slice from data")?;
 
@@ -254,6 +223,8 @@ impl<'env> BufferSlice<'env> {
   /// Mostly the same with `from_data`
   ///
   /// Provided `finalize_callback` will be called when `BufferSlice` got dropped.
+  /// It is also called when this returns an error, so do not release the data again then.
+  /// The one exception is the error "Borrowed data should not be null".
   /// You can pass in `noop_finalize` if you have nothing to do in finalize phase.
   ///
   /// ## Safety
@@ -284,16 +255,6 @@ impl<'env> BufferSlice<'env> {
         "Borrowed data should not be null".to_owned(),
       ));
     }
-    #[cfg(all(debug_assertions, not(windows), not(target_family = "wasm")))]
-    {
-      let is_existed = BUFFER_DATA.with(|buffer_data| {
-        let buffer = buffer_data.lock().expect("Unlock buffer data failed");
-        buffer.contains(&data)
-      });
-      if is_existed {
-        panic!("Share the same data between different buffers is not allowed, see: https://github.com/nodejs/node/issues/32463#issuecomment-631974747");
-      }
-    }
     let hint_ptr = Box::into_raw(Box::new((finalize_hint, finalize_callback)));
     let mut status = unsafe {
       create_external_buffer(
@@ -306,17 +267,17 @@ impl<'env> BufferSlice<'env> {
       )
     };
     let mut copied = false;
-    status = if status == sys::Status::napi_no_external_buffers_allowed {
+    if !external_data_taken(status) {
       let (hint, finalize) = *Box::from_raw(hint_ptr);
-      let status =
-        unsafe { sys::napi_create_buffer_copy(env.0, len, data.cast(), ptr::null_mut(), &mut buf) };
+      if status == sys::Status::napi_no_external_buffers_allowed {
+        status = unsafe {
+          sys::napi_create_buffer_copy(env.0, len, data.cast(), ptr::null_mut(), &mut buf)
+        };
+        copied = true;
+      }
       // `finalize` reclaims `data`, so from here on only the copy is live.
       finalize(*env, hint);
-      copied = true;
-      status
-    } else {
-      status
-    };
+    }
     check_status!(status, "Failed to create buffer slice from data")?;
 
     // `inner` must point at the bytes, not at `buf` (the `napi_value`): the
@@ -394,13 +355,7 @@ impl FromNapiValue for BufferSlice<'_> {
       unsafe { sys::napi_get_buffer_info(env, napi_val, &mut buf, &mut len) },
       "Failed to get Buffer pointer and length"
     )?;
-    // From the docs of `napi_get_buffer_info`:
-    // > [out] data: The underlying data buffer of the node::Buffer. If length is 0, this may be
-    // > NULL or any other pointer value.
-    //
-    // In order to guarantee that `slice::from_raw_parts` is sound, the pointer must be non-null, so
-    // let's make sure it always is, even in the case of `napi_get_buffer_info` returning a null
-    // ptr. A non-empty Buffer with a null pointer is an error, see `view_data_ptr`.
+    // `slice::from_raw_parts` needs a non-null pointer, also for an empty Buffer.
     let data = view_data_ptr::<u8>(buf, len, "Buffer")?;
     #[cfg(not(target_family = "wasm"))]
     return Ok(unsafe { Self::from_raw(env, napi_val, data.as_ptr(), len) });
@@ -501,60 +456,47 @@ pub struct Buffer {
   custom_gc_handle: Option<std::sync::Arc<CustomGcHandle>>,
 }
 
+/// Unrefs and deletes `ref_`, which a dropped `Buffer` or typed array held. Must run on the
+/// JS thread of `env`.
+///
+/// Under napi4 the callers get here through `CustomGcHandle::release_ref`. Their other path, for
+/// a value without a handle, is practically unreachable then: `create_custom_gc` installs the
+/// env's handle before any module-init callback runs (#3357).
+#[inline]
+pub(super) fn delete_held_ref(env: sys::napi_env, ref_: sys::napi_ref, kind: &str) {
+  let mut ref_count = 0;
+  check_status_or_throw!(
+    env,
+    unsafe { sys::napi_reference_unref(env, ref_, &mut ref_count) },
+    "Failed to unref {kind} reference in drop"
+  );
+  debug_assert!(
+    ref_count == 0,
+    "{kind} reference count in {kind}::drop is not zero"
+  );
+  check_status_or_throw!(
+    env,
+    unsafe { sys::napi_delete_reference(env, ref_) },
+    "Failed to delete {kind} reference in drop"
+  );
+}
+
 impl Drop for Buffer {
   fn drop(&mut self) {
     if let Some((ref_, env)) = self.raw {
       if ref_.is_null() {
         return;
       }
-      // Buffer is sent to the other thread which is not the JavaScript thread
-      // This only happens with `napi4` feature enabled
-      // We send back the Buffer reference value into the `CustomGC` ThreadsafeFunction callback
-      // and destroy the reference in the thread where registered the `napi_register_module_v1`
       #[cfg(all(feature = "napi4", not(feature = "noop")))]
       {
         if let Some(handle) = self.custom_gc_handle.as_ref() {
           // On the env's JS thread while the env runs: delete now. Anywhere else, the handle
           // keeps the reference for the JS thread to delete.
-          CustomGcHandle::release_ref(handle, ref_, || {
-            let mut ref_count = 0;
-            check_status_or_throw!(
-              env,
-              unsafe { sys::napi_reference_unref(env, ref_, &mut ref_count) },
-              "Failed to unref Buffer reference in drop"
-            );
-            debug_assert!(
-              ref_count == 0,
-              "Buffer reference count in Buffer::drop is not zero"
-            );
-            check_status_or_throw!(
-              env,
-              unsafe { sys::napi_delete_reference(env, ref_) },
-              "Failed to delete Buffer reference in drop"
-            );
-          });
+          CustomGcHandle::release_ref(handle, ref_, || delete_held_ref(env, ref_, "Buffer"));
           return;
         }
-        // handle == None -> fall through (under napi4 this is practically unreachable
-        // for a ref-carrying value: since #3357 `create_custom_gc` installs the per-env
-        // handle BEFORE any module-init callback runs, so any value captured via
-        // FromNapiValue on a registered JS thread records a real handle, not None).
       }
-      let mut ref_count = 0;
-      check_status_or_throw!(
-        env,
-        unsafe { sys::napi_reference_unref(env, ref_, &mut ref_count) },
-        "Failed to unref Buffer reference in drop"
-      );
-      debug_assert!(
-        ref_count == 0,
-        "Buffer reference count in Buffer::drop is not zero"
-      );
-      check_status_or_throw!(
-        env,
-        unsafe { sys::napi_delete_reference(env, ref_) },
-        "Failed to delete Buffer reference in drop"
-      );
+      delete_held_ref(env, ref_, "Buffer");
     } else {
       unsafe { Vec::from_raw_parts(self.inner.as_ptr(), self.len, self.capacity) };
     }
@@ -575,16 +517,6 @@ impl Default for Buffer {
 impl From<Vec<u8>> for Buffer {
   fn from(mut data: Vec<u8>) -> Self {
     let inner_ptr = data.as_mut_ptr();
-    #[cfg(all(debug_assertions, not(windows), not(target_family = "wasm")))]
-    {
-      let is_existed = BUFFER_DATA.with(|buffer_data| {
-        let buffer = buffer_data.lock().expect("Unlock buffer data failed");
-        buffer.contains(&inner_ptr)
-      });
-      if is_existed {
-        panic!("Share the same data between different buffers is not allowed, see: https://github.com/nodejs/node/issues/32463#issuecomment-631974747");
-      }
-    }
     let len = data.len();
     let capacity = data.capacity();
     mem::forget(data);
@@ -674,13 +606,7 @@ impl FromNapiValue for Buffer {
       "Failed to get Buffer pointer and length"
     )?;
 
-    // From the docs of `napi_get_buffer_info`:
-    // > [out] data: The underlying data buffer of the node::Buffer. If length is 0, this may be
-    // > NULL or any other pointer value.
-    //
-    // In order to guarantee that `slice::from_raw_parts` is sound, the pointer must be non-null, so
-    // let's make sure it always is, even in the case of `napi_get_buffer_info` returning a null
-    // ptr. A non-empty Buffer with a null pointer is an error, see `view_data_ptr`.
+    // `slice::from_raw_parts` needs a non-null pointer, also for an empty Buffer.
     let inner = match view_data_ptr(buf, len, "Buffer") {
       Ok(inner) => inner,
       Err(err) => {
@@ -739,17 +665,19 @@ impl ToNapiValue for Buffer {
             &mut ret,
           )
         };
-        if status == napi_sys::Status::napi_no_external_buffers_allowed {
+        if !external_data_taken(status) {
           let value = unsafe { Box::from_raw(val_box_ptr) };
-          status = unsafe {
-            sys::napi_create_buffer_copy(
-              env,
-              len,
-              value.inner.as_ptr() as *mut c_void,
-              ptr::null_mut(),
-              &mut ret,
-            )
-          };
+          if status == sys::Status::napi_no_external_buffers_allowed {
+            status = unsafe {
+              sys::napi_create_buffer_copy(
+                env,
+                len,
+                value.inner.as_ptr() as *mut c_void,
+                ptr::null_mut(),
+                &mut ret,
+              )
+            };
+          }
         }
         status
       },
@@ -762,17 +690,6 @@ impl ToNapiValue for Buffer {
 
 impl ValidateNapiValue for Buffer {
   unsafe fn validate(env: sys::napi_env, napi_val: sys::napi_value) -> Result<sys::napi_value> {
-    let mut is_buffer = false;
-    check_status!(
-      unsafe { sys::napi_is_buffer(env, napi_val, &mut is_buffer) },
-      "Failed to validate napi buffer"
-    )?;
-    if !is_buffer {
-      return Err(Error::new(
-        Status::InvalidArg,
-        "Expected a Buffer value".to_owned(),
-      ));
-    }
-    Ok(ptr::null_mut())
+    unsafe { BufferSlice::validate(env, napi_val) }
   }
 }

@@ -23,13 +23,13 @@
 //! ends if a pool thread took the lock meanwhile and then trapped.
 //!
 //! Before each slice this thread reads the crash flag
-//! (`napi_sys::wasi_thread_crash`), a word in the shared linear memory that
-//! the cli's worker raises with `Atomics.store` when its wasm thread dies
-//! (napi's `napi_wasm_thread_crash_flag_address` export gives the loader its
-//! address), and once that is up the wait traps with `unreachable`. The
-//! worker raises the loader's own crash flag first, so the loader reports
-//! that trap as the crash. emnapi's `wasi_wait.c` does the same for waits in C; std's `Mutex` and `Condvar`
-//! call `memory.atomic.wait32` directly, so they never reach it.
+//! (`napi_sys::wasi_thread_crash`), a word in the shared linear memory that the
+//! cli's worker raises with `Atomics.store` when its wasm thread dies (napi's
+//! `napi_wasm_thread_crash_flag_address` export gives the loader its address),
+//! and once that is up the wait traps with `unreachable`. The worker raises the
+//! loader's own crash flag first, so the loader reports that trap as the crash.
+//! emnapi's `wasi_wait.c` does the same for waits in C; std's `Mutex` and
+//! `Condvar` call `memory.atomic.wait32` directly, so they never reach it.
 //!
 //! Outside a scope the waits are std's own, so pool threads never wait in
 //! slices. `lock` only tries the lock first, before it reads the scope flag,
@@ -42,6 +42,21 @@ pub(crate) use std::sync::{Condvar, Condvar as UnboundedCondvar, Mutex, MutexGua
 pub(crate) use bounded::{Condvar, Mutex, MutexGuard, UnboundedCondvar};
 #[cfg(all(test, panic = "unwind"))]
 pub(crate) use bounded::{GaveUpAfterThreadCrash, watch_crash_flag_for_test};
+
+/// Locks and ignores poison: a panic in contained user code must not wedge the
+/// scheduler.
+pub(crate) trait MutexExt<T: ?Sized> {
+  fn lock_unpoisoned(&self) -> MutexGuard<'_, T>;
+}
+
+impl<T: ?Sized> MutexExt<T> for Mutex<T> {
+  #[inline]
+  fn lock_unpoisoned(&self) -> MutexGuard<'_, T> {
+    self
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+  }
+}
 
 /// The longest a wait inside [`BoundedWaits`] sleeps before it checks the
 /// crash flag again: 1 ms, like emnapi's waits on the runtime thread.
@@ -245,9 +260,8 @@ mod bounded {
     }
   }
 
-  /// `std::sync::Condvar` for a [`Mutex`]'s guards, whose waits stay std's
-  /// own in a scope too: the driver parker's, as before this module had a
-  /// guard type of its own.
+  /// `std::sync::Condvar` for a [`Mutex`]'s guards, whose waits stay std's own
+  /// in a scope too. For the driver parker.
   #[derive(Debug, Default)]
   pub(crate) struct UnboundedCondvar(std::sync::Condvar);
 

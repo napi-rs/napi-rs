@@ -6,6 +6,7 @@ import { promises as fs } from 'node:fs'
 
 import { parse as parseToml } from '@std/toml'
 import { load as yamlLoad } from 'js-yaml'
+import { subset, validRange } from 'semver'
 
 import {
   applyDefaultNewOptions,
@@ -24,6 +25,7 @@ import {
   parseTriple,
   readdirAsync,
   statAsync,
+  wasiPackageLayout,
   wasiTargetHasThreads,
   type SupportedPackageManager,
 } from '../utils/index.js'
@@ -32,10 +34,10 @@ import {
   SUPPORTED_NAPI_VERSIONS,
   restrictWasiNodeEngine,
 } from '../utils/version.js'
+import { createWasiBrowserEntry } from './build/wasi-outputs.js'
+import { adaptCiBuildSteps, ciBuildFor } from './new/ci-builds.js'
 import { renameProject } from './rename.js'
 import { createCjsBinding } from './templates/index.js'
-
-// Template imports removed as we're now using external templates
 
 const debug = debugFactory('new')
 
@@ -65,18 +67,6 @@ export const GENERATED_WASI_BINDING =
   /(?:\.(?:wasi|wasip\d+)(?:-browser|-deferred)?\.(?:cjs|js|d\.[cm]?ts)|wasi-worker(?:-browser)?\.mjs)/
 const TYPE_DEF_FILE = /\.d\.[cm]?ts$/
 const GLOB_PATTERN = /[*?[\]{}]/
-
-function createWasiBrowserEntry(
-  packageName: string,
-  platformArchABI: string,
-  enableTypeDef: boolean,
-) {
-  const packageSpecifier = `${packageName}-${platformArchABI}`
-  return (
-    `export * from '${packageSpecifier}'\n` +
-    (enableTypeDef ? '' : `export { default } from '${packageSpecifier}'\n`)
-  )
-}
 
 function stripTypeConditions(
   value: unknown,
@@ -278,10 +268,19 @@ async function filterTargetsInPackageJson(
   packageJson.napi ??= {}
   packageJson.napi.targets = enabledTargets
 
-  if (includeThreadlessWasi) {
+  // Older CLIs leave OpenHarmony binaries unsigned, and devices can refuse to
+  // load those.
+  const templateCli = validRange(packageJson.devDependencies?.['@napi-rs/cli'])
+  const signsOpenHarmony =
+    templateCli !== null && subset(templateCli, '>=3.10.5')
+  const includeOpenHarmony = enabledTargets.some((target) =>
+    target.endsWith('-ohos'),
+  )
+
+  if (includeThreadlessWasi || (includeOpenHarmony && !signsOpenHarmony)) {
     packageJson.devDependencies ??= {}
     packageJson.devDependencies['@napi-rs/cli'] = `^${CLI_VERSION}`
-    // Template lockfiles can pin an older CLI that predates this target even
+    // Template lockfiles can pin an older CLI that predates the target even
     // when package.json's range is updated. The first install must resolve a
     // lockfile from the generated manifest.
     await fs.rm(
@@ -309,7 +308,7 @@ async function filterTargetsInPackageJson(
       createWasiBrowserEntry(
         packageJson.name,
         browserTarget.platformArchABI,
-        enableTypeDef,
+        !enableTypeDef,
       ),
     )
     if (!enableTypeDef) {
@@ -372,16 +371,13 @@ async function updateGeneratedWasiAttributes(
     .filter((line) => !GENERATED_WASI_BINDING.test(line))
   const generatedFiles = new Set<string>()
   for (const target of wasiTargets) {
-    const suffix = target.platformArchABI.replace(/^wasm32-/, '')
-    generatedFiles.add(`${binaryName}.${suffix}.cjs`)
-    generatedFiles.add(`${binaryName}.${suffix}.d.cts`)
-    generatedFiles.add(`${binaryName}.${suffix}-browser.js`)
-    if (getWasiTarget(target)?.flavor === 'threads') {
-      generatedFiles.add('wasi-worker.mjs')
-      generatedFiles.add('wasi-worker-browser.mjs')
-    } else {
-      generatedFiles.add(`${binaryName}.${suffix}-deferred.js`)
-      generatedFiles.add(`${binaryName}.${suffix}-deferred.d.ts`)
+    const { loaderFiles } = wasiPackageLayout(
+      binaryName,
+      target.platformArchABI,
+      wasiTargetHasThreads(target),
+    )
+    for (const file of loaderFiles) {
+      generatedFiles.add(file)
     }
   }
   while (lines[lines.length - 1] === '') {
@@ -394,6 +390,21 @@ async function updateGeneratedWasiAttributes(
     )
   }
   await fs.writeFile(filePath, `${lines.join('\n')}\n`)
+}
+
+/** A copy of the dependency as a table, and its string features. */
+function normalizeCargoDependency(dependency: any): {
+  config: Record<string, any>
+  features: string[]
+} {
+  const config =
+    typeof dependency === 'string' ? { version: dependency } : { ...dependency }
+  const features = Array.isArray(config.features)
+    ? config.features.filter(
+        (feature: unknown): feature is string => typeof feature === 'string',
+      )
+    : []
+  return { config, features }
 }
 
 async function updateCargoTomlTypeDef(
@@ -412,25 +423,17 @@ async function updateCargoTomlTypeDef(
     return
   }
 
-  const napiDeriveDependency = dependencies['napi-derive']
-  const dependencyConfig =
-    typeof napiDeriveDependency === 'string'
-      ? { version: napiDeriveDependency }
-      : { ...napiDeriveDependency }
+  const { config, features } = normalizeCargoDependency(
+    dependencies['napi-derive'],
+  )
 
-  const existingFeatures: string[] = Array.isArray(dependencyConfig.features)
-    ? dependencyConfig.features.filter(
-        (feature: unknown): feature is string => typeof feature === 'string',
-      )
-    : []
-
-  dependencyConfig['default-features'] = false
-  dependencyConfig.features = [
+  config['default-features'] = false
+  config.features = [
     'strict',
-    ...existingFeatures.filter((feature) => feature !== 'strict'),
+    ...features.filter((feature) => feature !== 'strict'),
   ].filter((feature) => feature !== 'type-def')
 
-  dependencies['napi-derive'] = dependencyConfig
+  dependencies['napi-derive'] = config
 
   await fs.writeFile(filePath, serializeToml(cargoToml))
 }
@@ -447,36 +450,24 @@ export async function updateCargoTomlNodeApiVersion(
     return
   }
 
-  const napiDependency = dependencies.napi
-  const dependencyConfig =
-    typeof napiDependency === 'string'
-      ? { version: napiDependency }
-      : { ...napiDependency }
-  const usedDefaultFeatures = dependencyConfig['default-features'] !== false
-  const existingFeatures: string[] = Array.isArray(dependencyConfig.features)
-    ? dependencyConfig.features.filter(
-        (feature: unknown): feature is string => typeof feature === 'string',
-      )
-    : []
+  const { config, features } = normalizeCargoDependency(dependencies.napi)
+  const usedDefaultFeatures = config['default-features'] !== false
 
-  dependencyConfig.features = [
+  config.features = [
     `napi${minNodeApiVersion}`,
-    ...existingFeatures.filter((feature) => !/^napi\d+$/.test(feature)),
+    ...features.filter((feature) => !/^napi\d+$/.test(feature)),
   ]
 
   // napi's default features include napi4. Disable them for lower requested
   // levels, while retaining the default dynamic Node-API symbol loading mode.
   if (minNodeApiVersion < 4) {
-    dependencyConfig['default-features'] = false
-    if (
-      usedDefaultFeatures &&
-      !dependencyConfig.features.includes('dyn-symbols')
-    ) {
-      dependencyConfig.features.push('dyn-symbols')
+    config['default-features'] = false
+    if (usedDefaultFeatures && !config.features.includes('dyn-symbols')) {
+      config.features.push('dyn-symbols')
     }
   }
 
-  dependencies.napi = dependencyConfig
+  dependencies.napi = config
 
   await fs.writeFile(filePath, serializeToml(cargoToml))
 }
@@ -484,6 +475,7 @@ export async function updateCargoTomlNodeApiVersion(
 async function filterTargetsInGithubActions(
   filePath: string,
   enabledTargets: string[],
+  packageManager: SupportedPackageManager,
 ): Promise<void> {
   const content = await fs.readFile(filePath, 'utf-8')
   const yaml = yamlLoad(content) as any
@@ -547,6 +539,35 @@ async function filterTargetsInGithubActions(
       }
       filteredSettings.push(setting)
     }
+
+    // The template's own builds win over ours. The Yarn template builds x86_64
+    // FreeBSD outside the matrix.
+    const builtTargets = new Set<string>(
+      filteredSettings.map((setting: any) => setting.target),
+    )
+    if (yaml.jobs['build-freebsd']) {
+      builtTargets.add('x86_64-unknown-freebsd')
+    }
+    const addedTargets: string[] = []
+    const unbuiltTargets: string[] = []
+    for (const target of enabledTargets) {
+      if (builtTargets.has(target)) {
+        continue
+      }
+      const setting = ciBuildFor(target, packageManager)
+      if (setting) {
+        filteredSettings.push(setting)
+        addedTargets.push(target)
+      } else {
+        unbuiltTargets.push(target)
+      }
+    }
+    adaptCiBuildSteps(yaml.jobs.build.steps ?? [], addedTargets)
+    if (unbuiltTargets.length > 0) {
+      debug.warn(
+        `The generated CI has no build for ${unbuiltTargets.join(', ')}. Add one to .github/workflows/CI.yml before you publish: \`napi artifacts\` fails when a configured target has no binary.`,
+      )
+    }
     yaml.jobs.build.strategy.matrix.settings = filteredSettings
 
     for (const step of yaml.jobs.build.steps ?? []) {
@@ -605,7 +626,7 @@ async function filterTargetsInGithubActions(
       jobsToRemove.push('test-linux-binding')
     }
   } else {
-    // Filter the matrix configurations in the test-linux-x64-gnu-binding job
+    // Filter the matrix configurations in the test-linux-binding job
     if (yaml?.jobs?.['test-linux-binding']?.strategy?.matrix?.target) {
       yaml.jobs['test-linux-binding'].strategy.matrix.target = yaml.jobs[
         'test-linux-binding'
@@ -617,6 +638,19 @@ async function filterTargetsInGithubActions(
       })
     }
   }
+
+  // GitHub rejects a workflow with an empty matrix, so a test job that has no
+  // enabled target left is removed.
+  const untestedJobs = [
+    ['test-macOS-windows-binding', 'settings'],
+    ['test-linux-binding', 'target'],
+  ]
+    .filter(
+      ([jobName, key]) =>
+        yaml?.jobs?.[jobName]?.strategy?.matrix?.[key]?.length === 0,
+    )
+    .map(([jobName]) => jobName)
+  jobsToRemove.push(...untestedJobs)
 
   if (wasiTargets.length === 0) {
     jobsToRemove.push('test-wasi')
@@ -653,7 +687,13 @@ async function filterTargetsInGithubActions(
   }
 
   if (!enabledTargets.includes('x86_64-unknown-freebsd')) {
-    jobsToRemove.push('build-freebsd')
+    // The Yarn template builds FreeBSD in its own job. The pnpm template builds
+    // it in the matrix and has a job that tests it.
+    jobsToRemove.push('build-freebsd', 'test-freebsd')
+  }
+  if (yaml.jobs?.build?.strategy?.matrix?.settings?.length === 0) {
+    // The enabled targets build in a job of their own, or have no CI build.
+    jobsToRemove.push('build')
   }
 
   // Filter other test jobs based on target
@@ -661,7 +701,7 @@ async function filterTargetsInGithubActions(
     if (
       jobName.startsWith('test-') &&
       jobName !== 'test-macOS-windows-binding' &&
-      jobName !== 'test-linux-x64-gnu-binding'
+      jobName !== 'test-linux-binding'
     ) {
       // Extract target from job name or config
       const job = jobConfig as any
@@ -680,9 +720,21 @@ async function filterTargetsInGithubActions(
   }
 
   if (Array.isArray(yaml.jobs?.publish?.needs)) {
-    yaml.jobs.publish.needs = yaml.jobs.publish.needs.filter(
+    const needs = yaml.jobs.publish.needs.filter(
       (need: string) => !jobsToRemove.includes(need),
     )
+    // The template's publish job waits for the build only through its test
+    // jobs, and not every enabled target has one.
+    if (
+      yaml.jobs.build &&
+      (untestedJobs.length > 0 ||
+        !needs.some((need: string) =>
+          yaml.jobs[need]?.needs?.includes('build'),
+        ))
+    ) {
+      needs.push('build')
+    }
+    yaml.jobs.publish.needs = needs
   }
 
   // Write back the filtered YAML
@@ -809,7 +861,11 @@ export async function newProject(userOptions: RawNewOptions) {
       // Filter targets in GitHub Actions CI
       const ciPath = path.join(options.path, '.github', 'workflows', 'CI.yml')
       if (existsSync(ciPath) && options.enableGithubActions) {
-        await filterTargetsInGithubActions(ciPath, options.targets)
+        await filterTargetsInGithubActions(
+          ciPath,
+          options.targets,
+          packageManager,
+        )
       } else if (
         !options.enableGithubActions &&
         existsSync(path.join(options.path, '.github'))
@@ -882,9 +938,7 @@ async function ensurePath(path: string, dryRun = false) {
   if (!dryRun) {
     try {
       debug(`Try to create target directory: ${path}`)
-      if (!dryRun) {
-        await mkdirAsync(path, { recursive: true })
-      }
+      await mkdirAsync(path, { recursive: true })
     } catch (e) {
       throw new Error(`Failed to create target directory: ${path}`, {
         cause: e,
@@ -896,5 +950,3 @@ async function ensurePath(path: string, dryRun = false) {
 function getBinaryName(name: string): string {
   return name.split('/').pop()!
 }
-
-export type { NewOptions }

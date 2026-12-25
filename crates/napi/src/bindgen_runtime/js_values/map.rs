@@ -25,39 +25,7 @@ where
 {
   #[cfg(not(feature = "noop"))]
   unsafe fn to_napi_value(raw_env: sys::napi_env, val: Self) -> Result<sys::napi_value> {
-    let env = Env::from(raw_env);
-    #[cfg_attr(feature = "napi10", allow(unused_mut))]
-    let mut obj = Object::new(&env)?;
-    #[cfg(all(
-      feature = "napi10",
-      feature = "node_version_detect",
-      feature = "dyn-symbols",
-      not(feature = "noop"),
-    ))]
-    let node_version = NODE_VERSION.get().unwrap();
-    for (k, v) in val.into_iter() {
-      #[cfg(all(
-        feature = "napi10",
-        feature = "node_version_detect",
-        feature = "dyn-symbols",
-        not(feature = "noop"),
-      ))]
-      {
-        if node_version.major >= 20 && node_version.minor >= 18 {
-          fast_set_property(raw_env, obj.0.value, k, v)?;
-        } else {
-          obj.set(k.as_ref(), v)?;
-        }
-      }
-      #[cfg(not(all(
-        feature = "napi10",
-        feature = "node_version_detect",
-        feature = "dyn-symbols"
-      )))]
-      obj.set(k.as_ref(), v)?;
-    }
-
-    unsafe { Object::to_napi_value(raw_env, obj) }
+    entries_to_object(raw_env, val)
   }
 
   #[cfg(feature = "noop")]
@@ -76,12 +44,9 @@ where
     let obj = unsafe { Object::from_napi_value(env, napi_val)? };
     let (names, len) = obj.property_names_raw()?;
     let mut map: HashMap<K, V, S> = HashMap::with_capacity_and_hasher(len as usize, S::default());
-    for index in 0..len {
-      if let Some((key, val)) = obj.property_at(names, index)? {
-        let val = unsafe { V::from_napi_value(env, val)? };
-        map.insert(K::from(key), val);
-      }
-    }
+    for_each_entry(&obj, names, len, |key, val| {
+      map.insert(K::from(key), val);
+    })?;
 
     Ok(map)
   }
@@ -106,39 +71,7 @@ where
 {
   #[cfg(not(feature = "noop"))]
   unsafe fn to_napi_value(raw_env: sys::napi_env, val: Self) -> Result<sys::napi_value> {
-    let env = Env::from(raw_env);
-    #[cfg_attr(feature = "napi10", allow(unused_mut))]
-    let mut obj = Object::new(&env)?;
-    #[cfg(all(
-      feature = "napi10",
-      feature = "node_version_detect",
-      feature = "dyn-symbols",
-      not(feature = "noop"),
-    ))]
-    let node_version = NODE_VERSION.get().unwrap();
-    for (k, v) in val.into_iter() {
-      #[cfg(all(
-        feature = "napi10",
-        feature = "node_version_detect",
-        feature = "dyn-symbols",
-        not(feature = "noop"),
-      ))]
-      {
-        if node_version.major >= 20 && node_version.minor >= 18 {
-          fast_set_property(raw_env, obj.0.value, k, v)?;
-        } else {
-          obj.set(k.as_ref(), v)?;
-        }
-      }
-      #[cfg(not(all(
-        feature = "napi10",
-        feature = "node_version_detect",
-        feature = "dyn-symbols"
-      )))]
-      obj.set(k.as_ref(), v)?;
-    }
-
-    unsafe { Object::to_napi_value(raw_env, obj) }
+    entries_to_object(raw_env, val)
   }
 
   #[cfg(feature = "noop")]
@@ -156,12 +89,9 @@ where
     let obj = unsafe { Object::from_napi_value(env, napi_val)? };
     let mut map = BTreeMap::default();
     let (names, len) = obj.property_names_raw()?;
-    for index in 0..len {
-      if let Some((key, val)) = obj.property_at(names, index)? {
-        let val = unsafe { V::from_napi_value(env, val)? };
-        map.insert(K::from(key), val);
-      }
-    }
+    for_each_entry(&obj, names, len, |key, val| {
+      map.insert(K::from(key), val);
+    })?;
 
     Ok(map)
   }
@@ -190,39 +120,7 @@ where
 {
   #[cfg(not(feature = "noop"))]
   unsafe fn to_napi_value(raw_env: sys::napi_env, val: Self) -> Result<sys::napi_value> {
-    let env = Env::from(raw_env);
-    #[cfg_attr(feature = "napi10", allow(unused_mut))]
-    let mut obj = Object::new(&env)?;
-    #[cfg(all(
-      feature = "napi10",
-      feature = "node_version_detect",
-      feature = "dyn-symbols",
-      not(feature = "noop"),
-    ))]
-    let node_version = NODE_VERSION.get().unwrap();
-    for (k, v) in val.into_iter() {
-      #[cfg(all(
-        feature = "napi10",
-        feature = "node_version_detect",
-        feature = "dyn-symbols",
-        not(feature = "noop"),
-      ))]
-      {
-        if node_version.major >= 20 && node_version.minor >= 18 {
-          fast_set_property(raw_env, obj.0.value, k, v)?;
-        } else {
-          obj.set(k.as_ref(), v)?;
-        }
-      }
-      #[cfg(not(all(
-        feature = "experimental",
-        feature = "node_version_detect",
-        feature = "dyn-symbols"
-      )))]
-      obj.set(k.as_ref(), v)?;
-    }
-
-    unsafe { Object::to_napi_value(raw_env, obj) }
+    entries_to_object(raw_env, val)
   }
 
   #[cfg(feature = "noop")]
@@ -242,15 +140,69 @@ where
     let obj = unsafe { Object::from_napi_value(env, napi_val)? };
     let mut map = IndexMap::default();
     let (names, len) = obj.property_names_raw()?;
-    for index in 0..len {
-      if let Some((key, val)) = obj.property_at(names, index)? {
-        let val = unsafe { V::from_napi_value(env, val)? };
-        map.insert(K::from(key), val);
-      }
-    }
+    for_each_entry(&obj, names, len, |key, val| {
+      map.insert(K::from(key), val);
+    })?;
 
     Ok(map)
   }
+}
+
+#[cfg(not(feature = "noop"))]
+#[inline]
+fn entries_to_object<K: AsRef<str>, V: ToNapiValue>(
+  raw_env: sys::napi_env,
+  entries: impl IntoIterator<Item = (K, V)>,
+) -> Result<sys::napi_value> {
+  let env = Env::from(raw_env);
+  #[cfg_attr(feature = "napi10", allow(unused_mut))]
+  let mut obj = Object::new(&env)?;
+  #[cfg(all(
+    feature = "napi10",
+    feature = "node_version_detect",
+    feature = "dyn-symbols"
+  ))]
+  let node_version = NODE_VERSION.get().unwrap();
+  for (k, v) in entries {
+    #[cfg(all(
+      feature = "napi10",
+      feature = "node_version_detect",
+      feature = "dyn-symbols"
+    ))]
+    {
+      if node_version.major >= 20 && node_version.minor >= 18 {
+        fast_set_property(raw_env, obj.0.value, k, v)?;
+      } else {
+        obj.set(k.as_ref(), v)?;
+      }
+    }
+    #[cfg(not(all(
+      feature = "napi10",
+      feature = "node_version_detect",
+      feature = "dyn-symbols"
+    )))]
+    obj.set(k.as_ref(), v)?;
+  }
+
+  unsafe { Object::to_napi_value(raw_env, obj) }
+}
+
+/// Passes the entries of `obj` whose value is not `undefined` to `insert`. `names` and
+/// `len` come from `obj.property_names_raw()`.
+#[inline]
+fn for_each_entry<V: FromNapiValue>(
+  obj: &Object,
+  names: sys::napi_value,
+  len: u32,
+  mut insert: impl FnMut(String, V),
+) -> Result<()> {
+  for index in 0..len {
+    if let Some((key, val)) = obj.property_at(names, index)? {
+      let val = unsafe { V::from_napi_value(obj.0.env, val)? };
+      insert(key, val);
+    }
+  }
+  Ok(())
 }
 
 #[cfg(all(

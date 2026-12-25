@@ -136,6 +136,7 @@ mod cleanup_env;
 mod env;
 mod error;
 mod js_values;
+mod raw;
 mod status;
 mod task;
 #[cfg(all(
@@ -273,7 +274,7 @@ pub mod bindgen_prelude {
     ::tracing::debug!(target: "napi", "{}", name);
   }
 
-  // This function's signature must be kept in sync with the one in tokio_runtime.rs, otherwise napi
+  // This function's signature must be kept in sync with the ones under tokio_runtime/, otherwise napi
   // will fail to compile without the `tokio_rt` feature.
 
   /// If the feature `tokio_rt` has been enabled this will enter the runtime context and

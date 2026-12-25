@@ -94,6 +94,9 @@ import {
   acceptCopyPointAsync,
   NinjaTurtle,
   ClassWithFactory,
+  ClassWithFactoryPair,
+  Rectangle,
+  ClassWithConstructorGetter,
   CustomNumEnum,
   Context,
   GetterSetterWithClosures,
@@ -178,6 +181,9 @@ import {
   createExternalRef,
   xxh2,
   xxh3,
+  imperial,
+  Temperature,
+  TypeTagB,
   xxh64Alias,
   deep,
   tsRename,
@@ -286,6 +292,7 @@ import {
   getOptionalExternal,
   mutateOptionalExternal,
   panicInAsync,
+  panicInAsyncWithFormattedMessage,
   CustomStruct,
   ClassWithLifetime,
   uInit8ArrayFromString,
@@ -393,16 +400,12 @@ import {
 // import other stuff in `#[napi(module_exports)]`
 import nativeAddon from '../index.cjs'
 
+import { getGc } from './gc-helpers.js'
+import { isEmscripten, noTokioAsync } from './test-env.js'
 import { test } from './test.framework.js'
 
 const __dirname = join(fileURLToPath(import.meta.url), '..')
 
-const Napi4Test = Number(process.versions.napi) >= 4 ? test : test.skip
-
-// wasm32-unknown-emscripten has no threads, and a built-in Tokio `async fn`
-// rejects there without the hosted event loop.
-const isEmscripten = Boolean(process.env.EMSCRIPTEN_TEST)
-const noTokioAsync = isEmscripten && !process.env.EMSCRIPTEN_HOSTED_TOKIO
 // The Emscripten lanes set WASI_TEST too, but they unwind panics and reach
 // the host file system.
 const isWasi = Boolean(process.env.WASI_TEST) && !isEmscripten
@@ -1322,13 +1325,307 @@ test('define class', (t) => {
   t.is(instance.rustMethod(), 42)
 })
 
-test('async self in class', async (t) => {
-  if (noTokioAsync) {
-    t.pass()
-    return
-  }
+test.skipIf(noTokioAsync)('async self in class', async (t) => {
   const b = new Bird('foo')
   t.is(await b.getNameAsync(), 'foo')
+})
+
+test('class with a constructor on the struct and factories', async (t) => {
+  t.is(new Rectangle(2, 3).area(), 6)
+  t.throws(() => new Rectangle(undefined as never, 1))
+
+  const square = Rectangle.square(4)
+  t.true(square instanceof Rectangle)
+  t.is(square.area(), 16)
+
+  if (!noTokioAsync) {
+    t.is((await Rectangle.squareLater(5)).area(), 25)
+    t.is((await Rectangle.unitLater()).area(), 1)
+    await t.throwsAsync(() => Rectangle.squareLater(0), {
+      message: 'size is zero',
+    })
+  }
+})
+
+test('class with a getter named constructor', (t) => {
+  t.is(new ClassWithConstructorGetter(3).value, 3)
+})
+
+test.skipIf(noTokioAsync)(
+  'an async class factory that fails does not keep the class alive',
+  async (t) => {
+    const gc = await getGc()
+    if (!gc) {
+      t.fail('gc is not available')
+      return
+    }
+    for (const size of [0, 'not a number' as never]) {
+      const classes = await Promise.all(
+        Array.from({ length: 5 }, async () => {
+          class Square extends Rectangle {}
+          await t.throwsAsync(async () => Square.squareLater(size))
+          return new WeakRef(Square)
+        }),
+      )
+      const alive = () => classes.filter((ref) => ref.deref()).length
+      // A leak keeps all of them. The garbage collector may find one of them on the stack.
+      for (let i = 0; i < 20 && alive() > 1; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 10))
+        gc()
+      }
+      t.true(alive() <= 1, `${alive()} classes are alive`)
+    }
+  },
+)
+
+test('a factory of a subclass of a class with a constructor on the struct', (t) => {
+  // The constructor of the struct is skipped for the object of the factory, and for no other.
+  const create = () => [new Rectangle(1, 2), Rectangle.square(3)]
+  for (const beforeSuper of [true, false]) {
+    class Framed extends Rectangle {
+      inner: Rectangle[]
+      constructor(width: number, height: number, isInner = false) {
+        const early = beforeSuper && create()
+        super(width, height)
+        this.inner = early || create()
+        if (!isInner) {
+          this.inner.push(new Framed(2, 5, true))
+        }
+      }
+    }
+    for (const framed of [Framed.square(5) as Framed, new Framed(5, 5)]) {
+      t.true(framed instanceof Framed)
+      t.is(framed.area(), 25)
+      t.deepEqual(
+        framed.inner.map((rectangle) => rectangle.area()),
+        [2, 9, 10],
+      )
+    }
+  }
+})
+
+test('a factory of a subclass gives every object its own value', (t) => {
+  class Stray extends Animal {}
+  const create = () => [
+    new Rectangle(1, 2).area(),
+    new TypeTagB(3).getValue(),
+    ClassWithFactory.withName('Goose').name,
+    Animal.withKind(Kind.Cat).name,
+    new Animal(Kind.Cat, 'Tom').name,
+    new Stray(Kind.Cat, 'Stray').name,
+  ]
+  for (const beforeSuper of [true, false]) {
+    class Pet extends Animal {
+      others: unknown[]
+      constructor(kind: Kind, name: string, isOther = false) {
+        const early = beforeSuper && create()
+        super(kind, name)
+        this.others = early || create()
+        if (!isOther) {
+          this.others.push(new Pet(Kind.Cat, 'Kitty', true).name)
+        }
+      }
+    }
+    for (const pet of [
+      Pet.withKind(Kind.Dog) as Pet,
+      new Pet(Kind.Dog, 'Default'),
+    ]) {
+      t.true(pet instanceof Pet)
+      t.is(pet.name, 'Default')
+      t.deepEqual(pet.others, [
+        2,
+        3,
+        'Goose',
+        'Default',
+        'Tom',
+        'Stray',
+        'Kitty',
+      ])
+    }
+  }
+})
+
+test('a factory of a function that creates an object of the class', (t) => {
+  const { withKind } = Animal
+  function Pet(kind: Kind) {
+    const pet = new Animal(kind, 'Tom')
+    return Object.setPrototypeOf(pet, Pet.prototype)
+  }
+  Object.setPrototypeOf(Pet.prototype, Animal.prototype)
+  Pet.withKind = withKind
+  const Wrapper = (create: (kind: Kind, name: string) => Animal) =>
+    Object.assign(
+      function (kind: Kind) {
+        return create(kind, 'Tom')
+      },
+      { withKind },
+    )
+  const proxy = new Proxy(Animal, {
+    construct: (target, args: [Kind, string]) => new target(...args),
+  })
+  class Extended extends proxy {}
+
+  const pet = Pet.withKind(Kind.Cat)
+  t.true(pet instanceof Pet)
+  t.is(pet.name, 'Default')
+  Object.setPrototypeOf(Pet, Animal)
+  t.is(Pet.withKind(Kind.Cat).name, 'Default')
+  const wrapper = Wrapper((...args) => new Animal(...args))
+  t.is(wrapper.withKind(Kind.Cat).name, 'Default')
+  t.is(proxy.withKind(Kind.Cat).name, 'Default')
+  t.is(Extended.withKind(Kind.Cat).name, 'Default')
+  t.is(new Animal(Kind.Cat, 'Tom').name, 'Tom')
+
+  // Other objects do not change which one the factory gets.
+  let first: Animal
+  const withSpare = new Proxy(Animal, {
+    construct(target, args: [Kind, string], newTarget) {
+      first = new target(Kind.Cat, 'Spare')
+      return Reflect.construct(target, args, newTarget)
+    },
+  })
+  t.is(withSpare.withKind(Kind.Cat).name, 'Default')
+  const bound = function (this: unknown, ...args: [Kind, string]) {
+    t.is(new Rectangle(1, 2).area(), 2)
+    return new Animal(...args)
+  }.bind(null)
+  t.is(
+    withKind.call(bound as unknown as typeof Animal, Kind.Cat).name,
+    'Default',
+  )
+  const withOthers = Wrapper((...args) => {
+    first = new Animal(...args)
+    t.is(ClassWithFactory.withName('Goose').name, 'Goose')
+    t.is(new Animal(Kind.Cat, 'Tom').name, 'Tom')
+    return first
+  })
+  t.is(withOthers.withKind(Kind.Cat).name, 'Default')
+  const traced = new Proxy(Animal, {
+    get(target, key, receiver) {
+      t.is(new TypeTagB(1).getValue() + new TypeTagB(2).getValue(), 3)
+      return Reflect.get(target, key, receiver)
+    },
+    construct: (target, args: [Kind, string]) => new target(...args),
+  })
+  t.is(traced.withKind(Kind.Cat).name, 'Default')
+})
+
+test('a factory of a subclass whose constructor does more than `super()`', (t) => {
+  class Stray extends Animal {}
+  class Returning extends Animal {
+    constructor(kind: Kind, name: string) {
+      super(kind, name)
+      return new Stray(Kind.Cat, 'Stray')
+    }
+  }
+  t.is(Returning.withKind(Kind.Dog).name, 'Default')
+  t.is(new Returning(Kind.Dog, 'Rex').name, 'Stray')
+
+  class Parent extends Animal {
+    child?: Parent
+    constructor(kind: Kind, name = 'Child', hasChild = true) {
+      const child = hasChild ? new Parent(kind, name, false) : undefined
+      super(kind, name)
+      this.child = child
+    }
+  }
+  t.is(Parent.withKind(Kind.Cat).name, 'Default')
+  t.is(new Parent(Kind.Cat, 'Rex').child!.name, 'Rex')
+
+  class Mixed extends Animal {
+    constructor(kind: Kind, name: string) {
+      super(kind, name)
+      Reflect.apply(TypeTagB, this, [1])
+    }
+  }
+  t.is(Mixed.withKind(Kind.Cat).name, 'Default')
+  class MixedStruct extends Animal {
+    constructor(kind: Kind, name: string) {
+      super(kind, name)
+      Reflect.apply(Rectangle, this, [1, 2])
+    }
+  }
+  t.is(MixedStruct.withKind(Kind.Cat).name, 'Default')
+  function Tile(this: Rectangle, width: number, height: number) {
+    Reflect.apply(Rectangle, this, [width, height])
+  }
+  Tile.square = Rectangle.square
+  Tile.prototype = Object.create(Rectangle.prototype)
+  t.is(Tile.square(3).width, 3)
+
+  const pool: Animal[] = []
+  class Pooled extends Animal {
+    constructor(kind: Kind, name: string) {
+      if (pool.length) {
+        return pool.pop()!
+      }
+      super(kind, name)
+    }
+  }
+  class Keeper extends Animal {
+    constructor(kind: Kind, name: string) {
+      super(kind, name)
+      const direct = new Pooled(Kind.Cat, 'Tom')
+      // The argument of another constructor creates this one.
+      const rules = Object.defineProperty([''], 0, {
+        get: () => `${pool.push(new Pooled(Kind.Cat, 'Tim'))}`,
+      })
+      t.is(new CssStyleSheet('sheet', rules).rules.getRules().length, 1)
+      pool.push(direct)
+    }
+  }
+  t.is(Keeper.withKind(Kind.Dog).name, 'Default')
+  const [tim, tom] = pool
+  t.is(tim.name, 'Tim')
+  t.is(tom.name, 'Tom')
+  t.is(Pooled.withKind(Kind.Cat), tom)
+  t.is(Pooled.withKind(Kind.Cat), tim)
+  t.is(tom.name, 'Default')
+  t.is(tim.name, 'Default')
+
+  // The same for a class whose constructor is on the struct.
+  class ReturningStruct extends Rectangle {
+    constructor(width: number, height: number) {
+      super(width, height)
+      return new Rectangle(1, 2)
+    }
+  }
+  t.is(ReturningStruct.square(3).area(), 9)
+  t.is(new ReturningStruct(3, 3).area(), 2)
+  const tiles: Rectangle[] = []
+  class PooledStruct extends Rectangle {
+    constructor(width: number, height: number) {
+      if (tiles.length) {
+        return tiles.pop()!
+      }
+      super(width, height)
+    }
+  }
+  class KeeperStruct extends Rectangle {
+    constructor(width: number, height: number) {
+      super(width, height)
+      tiles.push(new PooledStruct(1, 2))
+    }
+  }
+  t.is(KeeperStruct.square(3).area(), 9)
+  const [tile] = tiles
+  t.is(tile.area(), 2)
+  t.is(PooledStruct.square(4), tile)
+  t.is(tile.area(), 16)
+
+  // A factory passes no arguments to the constructor.
+  class Labelled extends Animal {
+    label: TypeTagB
+    constructor(kind: Kind, name: string, size: number) {
+      super(kind, name)
+      this.label = new TypeTagB(size)
+    }
+  }
+  t.is(Labelled.withKind(Kind.Cat).name, 'Default')
+  t.is(new Labelled(Kind.Cat, 'Tom', 4).label.getValue(), 4)
+  t.throws(() => new Labelled(Kind.Cat, 'Tom', undefined!), {
+    code: 'NumberExpected',
+  })
 })
 
 test('class factory', (t) => {
@@ -1356,11 +1653,82 @@ test('class factory', (t) => {
   )
 })
 
-test('async class factory', async (t) => {
-  if (noTokioAsync) {
-    t.pass()
-    return
+test('class method returning &mut Self', (t) => {
+  const duck = ClassWithFactory.withName('Default')
+
+  t.is(
+    duck.appendName('-a').appendName('-b').setName('D').appendName('-c'),
+    duck,
+  )
+  t.is(duck.name, 'D-c')
+
+  t.is(duck.appendNonEmptyName('-d').appendNonEmptyName('-e'), duck)
+  t.throws(() => duck.appendNonEmptyName(''), { message: 'suffix is empty' })
+  t.is(duck.appendShortName('-f'), duck)
+  t.throws(() => duck.appendShortName('long'), {
+    code: 'Panic',
+    message: 'suffix is too long',
+  })
+  t.is(duck.name, 'D-c-d-e-f')
+})
+
+test('static class method returning &Self', (t) => {
+  const duck = ClassWithFactory.withName('Duck')
+  const goose = ClassWithFactory.withName('Goose')
+
+  t.is(ClassWithFactory.pick(duck), duck)
+  t.is(ClassWithFactory.rename(duck, 'D'), duck)
+  t.is(duck.name, 'D')
+  t.is(ClassWithFactory.pickLast([duck, goose]), goose)
+  t.throws(() => ClassWithFactory.pickLast([]), {
+    code: 'Panic',
+    message: 'values is empty',
+  })
+
+  const pair = new ClassWithFactoryPair('a', 'b')
+  for (const second of [false, true]) {
+    t.throws(() => ClassWithFactory.pickFromPair(pair, second), {
+      code: 'InvalidArg',
+      message:
+        'The value returned by `ClassWithFactory.pickFromPair` does not belong to a live JavaScript object',
+    })
   }
+})
+
+test.skipIf(noTokioAsync)('async class method returning &Self', async (t) => {
+  const duck = ClassWithFactory.withName('Duck')
+
+  t.is(await duck.flush(), duck)
+  t.is(await (await duck.appendNameLater('-a')).appendNameLater('-b'), duck)
+  t.is(duck.name, 'Duck-a-b')
+  await t.throwsAsync(duck.appendNameLater(''), { message: 'suffix is empty' })
+  // The borrow of a settled call is released.
+  t.is(duck.appendName('-c'), duck)
+  t.is(await ClassWithFactory.pickLater(duck), duck)
+})
+
+test.skipIf(noTokioAsync)(
+  'an object is alive until its async method resolves with it',
+  async (t) => {
+    const gc = await getGc()
+    const pending = Array.from({ length: 100 }, (_, i) =>
+      i % 2
+        ? ClassWithFactory.withName(`${i}`).appendNameLater('!')
+        : ClassWithFactory.pickLater(ClassWithFactory.withName(`${i}!`)),
+    )
+    for (let i = 0; i < 5; i++) {
+      gc?.()
+      await new Promise((resolve) => setImmediate(resolve))
+    }
+    const names = (await Promise.all(pending)).map(({ name }) => name)
+    t.deepEqual(
+      names,
+      Array.from({ length: 100 }, (_, i) => `${i}!`),
+    )
+  },
+)
+
+test.skipIf(noTokioAsync)('async class factory', async (t) => {
   const instance = await ClassWithFactory.with4Name('foo')
   t.is(instance.name, 'foo-4')
   const instance2 = await ClassWithFactory.with4NameResult('foo')
@@ -1441,11 +1809,7 @@ test('callback', (t) => {
   )
 })
 
-Napi4Test('callback function return Promise', async (t) => {
-  if (noTokioAsync) {
-    t.pass()
-    return
-  }
+test.skipIf(noTokioAsync)('callback function return Promise', async (t) => {
   const cbSpy = spy()
   await callbackReturnPromise<string>(() => '1', spy)
   t.is(cbSpy.callCount, 0)
@@ -1460,16 +1824,15 @@ Napi4Test('callback function return Promise', async (t) => {
   t.deepEqual(cbSpy.args, [['42']])
 })
 
-Napi4Test('callback function return Promise and spawn', async (t) => {
-  if (noTokioAsync) {
-    t.pass()
-    return
-  }
-  const finalReturn = await callbackReturnPromiseAndSpawn((input) =>
-    Promise.resolve(`${input} world`),
-  )
-  t.is(finalReturn, 'Hello world 😼')
-})
+test.skipIf(noTokioAsync)(
+  'callback function return Promise and spawn',
+  async (t) => {
+    const finalReturn = await callbackReturnPromiseAndSpawn((input) =>
+      Promise.resolve(`${input} world`),
+    )
+    t.is(finalReturn, 'Hello world 😼')
+  },
+)
 
 test('promise', async (t) => {
   const res = await callThenOnPromise(Promise.resolve(1))
@@ -1533,12 +1896,7 @@ test('PromiseRaw callbacks survive a double-invoking thenable', (t) => {
 // from `then` has been garbage collected. The boxed callback must live as
 // long as the callback function itself is reachable.
 test('PromiseRaw callback survives GC of the thenable return value', async (t) => {
-  const { setFlagsFromString } = await import('node:v8')
-  const { runInNewContext } = await import('node:vm')
-  // setFlagsFromString does not update the current context's global; the
-  // exposed gc must be pulled out of a freshly created context.
-  setFlagsFromString('--expose-gc')
-  const gc = runInNewContext('gc') as undefined | (() => void)
+  const gc = await getGc()
   if (!gc) {
     t.pass('gc not exposed; skipping')
     return
@@ -1848,11 +2206,7 @@ test('Result', (t) => {
   }
 })
 
-test('Async error with stack trace', async (t) => {
-  if (noTokioAsync) {
-    t.pass()
-    return
-  }
+test.skipIf(noTokioAsync)('Async error with stack trace', async (t) => {
   const err = await t.throwsAsync(() => throwAsyncError())
   t.not(err?.stack, undefined)
   t.deepEqual(err!.message, 'Async Error')
@@ -2450,21 +2804,13 @@ test('typed array creation', (t) => {
   )
 })
 
-test('mutate TypedArray', (t) => {
-  if (process.env.WASI_TEST) {
-    t.pass()
-    return
-  }
+test.skipIf(Boolean(process.env.WASI_TEST))('mutate TypedArray', (t) => {
   const input = new Float32Array([1, 2, 3, 4, 5])
   mutateTypedArray(input)
   t.deepEqual(input, new Float32Array([2.0, 4.0, 6.0, 8.0, 10.0]))
 })
 
-test('mutate ArrayBuffer', (t) => {
-  if (process.env.WASI_TEST) {
-    t.pass()
-    return
-  }
+test.skipIf(Boolean(process.env.WASI_TEST))('mutate ArrayBuffer', (t) => {
   const input = new ArrayBuffer(5)
   const view = new Uint8Array(input)
   view[0] = 1
@@ -2512,11 +2858,7 @@ test('accept untyped typed array bytes start at the view', (t) => {
   )
 })
 
-test('async', async (t) => {
-  if (process.env.WASI_TEST) {
-    t.pass()
-    return
-  }
+test.skipIf(Boolean(process.env.WASI_TEST))('async', async (t) => {
   const bufPromise = readFileAsync(join(__dirname, '../package.json'))
   await t.notThrowsAsync(bufPromise)
   const buf = await bufPromise
@@ -2535,34 +2877,25 @@ test('panic in async fn', async (t) => {
     await t.throwsAsync(() => panicInAsync(), {
       message: 'panic in async function',
     })
+    await t.throwsAsync(() => panicInAsyncWithFormattedMessage(42), {
+      message: 'panic in async function: 42',
+    })
   } else {
     t.pass('no unwind runtime')
   }
 })
 
-test('async move', async (t) => {
-  if (noTokioAsync) {
-    t.pass()
-    return
-  }
+test.skipIf(noTokioAsync)('async move', async (t) => {
   t.is(await asyncMultiTwo(2), 4)
 })
 
-test('buffer passthrough', async (t) => {
-  if (noTokioAsync) {
-    t.pass()
-    return
-  }
+test.skipIf(noTokioAsync)('buffer passthrough', async (t) => {
   const fixture = Buffer.from('hello world')
   const ret = await bufferPassThrough(fixture)
   t.deepEqual(ret, fixture)
 })
 
-test('arraybuffer passthrough', async (t) => {
-  if (noTokioAsync) {
-    t.pass()
-    return
-  }
+test.skipIf(noTokioAsync)('arraybuffer passthrough', async (t) => {
   const fixture = new Uint8Array([1, 2, 3, 4, 5])
   const ret = await arrayBufferPassThrough(fixture)
   t.deepEqual(ret, fixture)
@@ -2589,11 +2922,7 @@ test('create arraybuffer with native', (t) => {
   t.deepEqual(ret, buf)
 })
 
-test('Uint8Array from String', async (t) => {
-  if (noTokioAsync) {
-    t.pass()
-    return
-  }
+test.skipIf(noTokioAsync)('Uint8Array from String', async (t) => {
   t.is(
     Buffer.from(await uInit8ArrayFromString()).toString('utf8'),
     'Hello world',
@@ -2657,11 +2986,7 @@ test('either4', (t) => {
   t.is(either4({ v: 'world' }), 'world'.length)
 })
 
-test('either promise in either a', async (t) => {
-  if (noTokioAsync) {
-    t.pass()
-    return
-  }
+test.skipIf(noTokioAsync)('either promise in either a', async (t) => {
   t.is(await eitherPromiseInEitherA(1), false)
   t.is(await eitherPromiseInEitherA(20), true)
   t.is(await eitherPromiseInEitherA(Promise.resolve(1)), false)
@@ -2713,16 +3038,13 @@ test('should be able to return object from shared crate', (t) => {
   })
 })
 
-const AbortSignalTest =
-  typeof AbortController !== 'undefined' ? test : test.skip
-
 test('async task without abort controller', async (t) => {
   t.is(await withoutAbortController(1, 2), 3)
 })
 
 // GHSA-qr54-xrr9-7575: a #[napi] class instance must be rejected as the
 // signal, not type-confused with the AbortSignal stack.
-AbortSignalTest('class instance is rejected as AbortSignal', (t) => {
+test('class instance is rejected as AbortSignal', (t) => {
   const notASignal = new Animal(Kind.Dog, 'rex')
   t.throws(() => withAbortController(1, 2, notASignal as any), {
     message: 'Value is not an AbortSignal',
@@ -2734,21 +3056,16 @@ AbortSignalTest('class instance is rejected as AbortSignal', (t) => {
 // The abort listener is an extractable function value; calling it with a
 // foreign receiver must be rejected instead of casting the receiver's wrap
 // payload to the AbortSignal stack.
-AbortSignalTest(
-  'stolen abort listener rejects a foreign receiver',
-  async (t) => {
-    const ctrl = new AbortController()
-    await withAbortController(1, 2, ctrl.signal)
-    const [stolen] = getEventListeners(ctrl.signal, 'abort') as Array<
-      () => void
-    >
-    t.throws(() => stolen.call(new Animal(Kind.Cat, 'felix')), {
-      message: 'Value is not an AbortSignal',
-    })
-  },
-)
+test('stolen abort listener rejects a foreign receiver', async (t) => {
+  const ctrl = new AbortController()
+  await withAbortController(1, 2, ctrl.signal)
+  const [stolen] = getEventListeners(ctrl.signal, 'abort') as Array<() => void>
+  t.throws(() => stolen.call(new Animal(Kind.Cat, 'felix')), {
+    message: 'Value is not an AbortSignal',
+  })
+})
 
-AbortSignalTest('two tasks can share one AbortSignal', async (t) => {
+test('two tasks can share one AbortSignal', async (t) => {
   const ctrl = new AbortController()
   const [a, b] = await Promise.all([
     withAbortController(1, 2, ctrl.signal),
@@ -2758,20 +3075,7 @@ AbortSignalTest('two tasks can share one AbortSignal', async (t) => {
   t.is(b, 7)
 })
 
-// schedule async task always start immediately, hard to create a case that async task is scheduled but not started
-test.skip('async task with abort controller', async (t) => {
-  const ctrl = new AbortController()
-  const promise = withAbortController(1, 2, ctrl.signal)
-  try {
-    ctrl.abort()
-    await promise
-    t.fail('Should throw AbortError')
-  } catch (err: unknown) {
-    t.is((err as Error).message, 'AbortError')
-  }
-})
-
-AbortSignalTest('async task with an already aborted signal', async (t) => {
+test('async task with an already aborted signal', async (t) => {
   const ctrl = new AbortController()
   ctrl.abort()
   await t.throwsAsync(withAbortController(1, 2, ctrl.signal), {
@@ -2815,7 +3119,7 @@ test('async task with ArrayBuffer', async (t) => {
   t.is(largeView[999], 42)
 })
 
-AbortSignalTest('with abort signal handle', async (t) => {
+test('with abort signal handle', async (t) => {
   const ctrl = new AbortController()
   const promise = withAbortSignalHandle(ctrl.signal)
   try {
@@ -2829,7 +3133,7 @@ AbortSignalTest('with abort signal handle', async (t) => {
   }
 })
 
-AbortSignalTest('abort resolved task', async (t) => {
+test('abort resolved task', async (t) => {
   const ctrl = new AbortController()
   await withAbortController(1, 2, ctrl.signal).then(() => ctrl.abort())
   t.pass('should not throw')
@@ -2864,25 +3168,23 @@ test('async task finally must be called', async (t) => {
   t.is(obj.resolve, true)
 })
 
-const BigIntTest = typeof BigInt !== 'undefined' ? test : test.skip
-
-BigIntTest('BigInt add', (t) => {
+test('BigInt add', (t) => {
   t.is(bigintAdd(BigInt(1), BigInt(2)), BigInt(3))
 })
 
-BigIntTest('create BigInt', (t) => {
+test('create BigInt', (t) => {
   t.is(createBigInt(), BigInt('-3689348814741910323300'))
 })
 
-BigIntTest('create BigInt i64', (t) => {
+test('create BigInt i64', (t) => {
   t.is(createBigIntI64(), BigInt(100))
 })
 
-BigIntTest('BigInt get_u64', (t) => {
+test('BigInt get_u64', (t) => {
   t.is(bigintGetU64AsString(BigInt(0)), '0')
 })
 
-BigIntTest('js mod test', (t) => {
+test('js mod test', (t) => {
   t.is(xxh64Alias(Buffer.from('hello world')), BigInt('1116'))
   t.is(xxh3.xxh3_64(Buffer.from('hello world')), BigInt('1116'))
   t.is(xxh3.xxh128(Buffer.from('hello world')), BigInt('1116'))
@@ -2892,6 +3194,31 @@ BigIntTest('js mod test', (t) => {
   const xx3 = new xxh3.Xxh3()
   xx3.update(Buffer.from('hello world'))
   t.is(xx3.digest(), BigInt('1116'))
+})
+
+test('classes of the same name in two namespaces', (t) => {
+  const celsius = new Temperature(100)
+  const fahrenheit: imperial.Temperature = celsius.toFahrenheit()
+  t.true(fahrenheit instanceof imperial.Temperature)
+  t.false(fahrenheit instanceof Temperature)
+  t.is(fahrenheit.degrees, 212)
+
+  const converted: Temperature = fahrenheit.toCelsius()
+  t.true(converted instanceof Temperature)
+  t.false(converted instanceof imperial.Temperature)
+  t.is(converted.toFahrenheit().degrees, 212)
+
+  t.true(Temperature.isCelsius(celsius))
+  t.false(Temperature.isCelsius(fahrenheit))
+  t.is(Temperature.first([celsius, converted]), celsius)
+  t.throws(() => Temperature.first([fahrenheit as unknown as Temperature]), {
+    code: 'InvalidArg',
+  })
+
+  celsius[Symbol.dispose]()
+  t.is(celsius.degrees, NaN)
+  fahrenheit[Symbol.dispose]()
+  t.throws(() => fahrenheit.degrees)
 })
 
 test('nested namespaces', (t) => {
@@ -2908,16 +3235,12 @@ test('nested namespaces', (t) => {
   t.is(deep.right.DeepRight.describe(), 'DeepRight')
 })
 
-BigIntTest('from i128 i64', (t) => {
+test('from i128 i64', (t) => {
   t.is(bigintFromI64(), BigInt('100'))
   t.is(bigintFromI128(), BigInt('-100'))
 })
 
-Napi4Test('call ThreadsafeFunction', (t) => {
-  if (process.env.WASI_TEST) {
-    t.pass()
-    return
-  }
+test.skipIf(Boolean(process.env.WASI_TEST))('call ThreadsafeFunction', (t) => {
   let i = 0
   let value = 0
   return new Promise((resolve) => {
@@ -2936,11 +3259,7 @@ Napi4Test('call ThreadsafeFunction', (t) => {
   })
 })
 
-Napi4Test('throw error from ThreadsafeFunction', async (t) => {
-  if (isEmscripten) {
-    t.pass()
-    return
-  }
+test.skipIf(isEmscripten)('throw error from ThreadsafeFunction', async (t) => {
   const throwPromise = new Promise((_, reject) => {
     threadsafeFunctionThrowError(reject)
   })
@@ -2948,25 +3267,20 @@ Napi4Test('throw error from ThreadsafeFunction', async (t) => {
   t.is(err?.message, 'ThrowFromNative')
 })
 
-Napi4Test('throw error from ThreadsafeFunction with status', async (t) => {
-  if (isEmscripten) {
-    t.pass()
-    return
-  }
-  const throwPromise = new Promise((_, reject) => {
-    threadsafeFunctionThrowErrorWithStatus(reject)
-  })
-  const err = await t.throwsAsync(throwPromise)
-  t.is((err as Error & { code?: string })?.code, 'CustomErrorStatus')
-})
+test.skipIf(isEmscripten)(
+  'throw error from ThreadsafeFunction with status',
+  async (t) => {
+    const throwPromise = new Promise((_, reject) => {
+      threadsafeFunctionThrowErrorWithStatus(reject)
+    })
+    const err = await t.throwsAsync(throwPromise)
+    t.is((err as Error & { code?: string })?.code, 'CustomErrorStatus')
+  },
+)
 
-Napi4Test(
+test.skipIf(isEmscripten)(
   'throw error from ThreadsafeFunction with builder and status',
   async (t) => {
-    if (isEmscripten) {
-      t.pass()
-      return
-    }
     const throwPromise = new Promise((_, reject) => {
       threadsafeFunctionBuildThrowErrorWithStatus(reject)
     })
@@ -2975,7 +3289,7 @@ Napi4Test(
   },
 )
 
-Napi4Test('ThreadsafeFunction closure capture data', (t) => {
+test('ThreadsafeFunction closure capture data', (t) => {
   return new Promise((resolve) => {
     const defaultValue = new Animal(Kind.Dog, '旺财')
     threadsafeFunctionClosureCapture(defaultValue, (value) => {
@@ -2985,45 +3299,39 @@ Napi4Test('ThreadsafeFunction closure capture data', (t) => {
   })
 })
 
-Napi4Test('resolve value from thread safe function fatal mode', async (t) => {
-  if (isEmscripten) {
-    t.pass()
-    return
-  }
-  const tsfnFatalMode = new Promise<boolean>((resolve) => {
-    threadsafeFunctionFatalMode(resolve)
-  })
-  t.true(await tsfnFatalMode)
-})
-
-Napi4Test('throw error from thread safe function fatal mode', (t) => {
-  if (isEmscripten) {
-    t.pass()
-    return
-  }
-  const p = exec('node ./tsfn-error.cjs', {
-    cwd: __dirname,
-  })
-  let stderr = Buffer.from([])
-  p.stderr?.on('data', (data) => {
-    stderr = Buffer.concat([stderr, Buffer.from(data)])
-  })
-  return new Promise<void>((resolve) => {
-    p.on('exit', (code) => {
-      t.is(code, 1)
-      const stderrMsg = stderr.toString('utf8')
-      console.info(stderrMsg)
-      t.true(stderrMsg.includes(`Error: Failed to convert JavaScript value`))
-      resolve()
+test.skipIf(isEmscripten)(
+  'resolve value from thread safe function fatal mode',
+  async (t) => {
+    const tsfnFatalMode = new Promise<boolean>((resolve) => {
+      threadsafeFunctionFatalMode(resolve)
     })
-  })
-})
+    t.true(await tsfnFatalMode)
+  },
+)
 
-Napi4Test('await Promise in rust', async (t) => {
-  if (noTokioAsync) {
-    t.pass()
-    return
-  }
+test.skipIf(isEmscripten)(
+  'throw error from thread safe function fatal mode',
+  (t) => {
+    const p = exec('node ./tsfn-error.cjs', {
+      cwd: __dirname,
+    })
+    let stderr = Buffer.from([])
+    p.stderr?.on('data', (data) => {
+      stderr = Buffer.concat([stderr, Buffer.from(data)])
+    })
+    return new Promise<void>((resolve) => {
+      p.on('exit', (code) => {
+        t.is(code, 1)
+        const stderrMsg = stderr.toString('utf8')
+        console.info(stderrMsg)
+        t.true(stderrMsg.includes(`Error: Failed to convert JavaScript value`))
+        resolve()
+      })
+    })
+  },
+)
+
+test.skipIf(noTokioAsync)('await Promise in rust', async (t) => {
   const fx = 20
   const result = await asyncPlus100(
     new Promise((resolve) => {
@@ -3033,187 +3341,188 @@ Napi4Test('await Promise in rust', async (t) => {
   t.is(result, fx + 100)
 })
 
-Napi4Test('Promise should reject raw error in rust', async (t) => {
-  if (noTokioAsync) {
-    t.pass()
-    return
-  }
-  const fxError = new Error('What is Happy Planet')
-  await t.throwsAsync(() => asyncPlus100(Promise.reject(fxError)), {
-    message: fxError.message,
-  })
-})
+test.skipIf(noTokioAsync)(
+  'Promise should reject raw error in rust',
+  async (t) => {
+    const fxError = new Error('What is Happy Planet')
+    await t.throwsAsync(() => asyncPlus100(Promise.reject(fxError)), {
+      message: fxError.message,
+    })
+  },
+)
 
-Napi4Test('Promise rejection is captured without coercion', async (t) => {
-  if (noTokioAsync) {
-    t.pass()
-    return
-  }
-  // `describePromiseRejection` reports `"<status>|<reason>|<cause chain>"`, with
-  // `-` for "no cause".
-  //
-  // A rejection value that N-API cannot reference directly. This used to fail
-  // `napi_create_reference` and surface as `InvalidArg|Create Error reference
-  // failed`, destroying the thrown value.
-  t.is(
-    await describePromiseRejection(Promise.reject('boom')),
-    'GenericFailure|boom|-',
-  )
-  t.is(await describePromiseRejection(Promise.reject(42)), 'GenericFailure||-')
-  t.is(
-    await describePromiseRejection(Promise.reject(null)),
-    'GenericFailure||-',
-  )
-  t.is(
-    await describePromiseRejection(Promise.reject(undefined)),
-    'GenericFailure||-',
-  )
-  // Real errors keep their own message; it is read, never coerced.
-  t.is(
-    await describePromiseRejection(Promise.reject(new TypeError('nope'))),
-    'GenericFailure|nope|-',
-  )
-  t.is(
-    await describePromiseRejection(Promise.resolve(undefined)),
-    'resolved||-',
-  )
-})
+test.skipIf(noTokioAsync)(
+  'Promise rejection is captured without coercion',
+  async (t) => {
+    // `describePromiseRejection` reports `"<status>|<reason>|<cause chain>"`, with
+    // `-` for "no cause".
+    //
+    // A rejection value that N-API cannot reference directly. This used to fail
+    // `napi_create_reference` and surface as `InvalidArg|Create Error reference
+    // failed`, destroying the thrown value.
+    t.is(
+      await describePromiseRejection(Promise.reject('boom')),
+      'GenericFailure|boom|-',
+    )
+    t.is(
+      await describePromiseRejection(Promise.reject(42)),
+      'GenericFailure||-',
+    )
+    t.is(
+      await describePromiseRejection(Promise.reject(null)),
+      'GenericFailure||-',
+    )
+    t.is(
+      await describePromiseRejection(Promise.reject(undefined)),
+      'GenericFailure||-',
+    )
+    // Real errors keep their own message; it is read, never coerced.
+    t.is(
+      await describePromiseRejection(Promise.reject(new TypeError('nope'))),
+      'GenericFailure|nope|-',
+    )
+    t.is(
+      await describePromiseRejection(Promise.resolve(undefined)),
+      'resolved||-',
+    )
+  },
+)
 
-Napi4Test('a `message` accessor is never invoked', async (t) => {
-  if (noTokioAsync) {
-    t.pass()
-    return
-  }
-  // The central claim of the non-coercing capture: `reason` is built only from
-  // data readable *without running JavaScript*. `message` is looked up with
-  // `Reflect.getOwnPropertyDescriptor` walking the prototype chain, so a data
-  // property is read and an accessor is detected and left alone — where a plain
-  // `napi_get_named_property` would have called it.
-  let invocations = 0
-  const observable = new Error('own message')
-  Object.defineProperty(observable, 'message', {
-    configurable: true,
-    get() {
-      invocations += 1
-      return 'from the accessor'
-    },
-  })
-  t.is(
-    await describePromiseRejection(Promise.reject(observable)),
-    'GenericFailure|JavaScript Error|-',
-  )
-  t.is(invocations, 0)
+test.skipIf(noTokioAsync)(
+  'a `message` accessor is never invoked',
+  async (t) => {
+    // The central claim of the non-coercing capture: `reason` is built only from
+    // data readable *without running JavaScript*. `message` is looked up with
+    // `Reflect.getOwnPropertyDescriptor` walking the prototype chain, so a data
+    // property is read and an accessor is detected and left alone — where a plain
+    // `napi_get_named_property` would have called it.
+    let invocations = 0
+    const observable = new Error('own message')
+    Object.defineProperty(observable, 'message', {
+      configurable: true,
+      get() {
+        invocations += 1
+        return 'from the accessor'
+      },
+    })
+    t.is(
+      await describePromiseRejection(Promise.reject(observable)),
+      'GenericFailure|JavaScript Error|-',
+    )
+    t.is(invocations, 0)
 
-  // Same for an accessor inherited from a subclass prototype.
-  let protoInvocations = 0
-  class AccessorError extends Error {
-    override get message() {
-      protoInvocations += 1
-      return 'from the prototype accessor'
+    // Same for an accessor inherited from a subclass prototype.
+    let protoInvocations = 0
+    class AccessorError extends Error {
+      override get message() {
+        protoInvocations += 1
+        return 'from the prototype accessor'
+      }
     }
-  }
-  t.is(
-    await describePromiseRejection(Promise.reject(new AccessorError())),
-    'GenericFailure|JavaScript Error|-',
-  )
-  t.is(protoInvocations, 0)
+    t.is(
+      await describePromiseRejection(Promise.reject(new AccessorError())),
+      'GenericFailure|JavaScript Error|-',
+    )
+    t.is(protoInvocations, 0)
 
-  // A throwing accessor cannot even be reached, so nothing has to be contained —
-  // but assert the environment is still clean afterwards.
-  let throwingInvocations = 0
-  const hostile = new Error('ignored')
-  Object.defineProperty(hostile, 'message', {
-    configurable: true,
-    get() {
-      throwingInvocations += 1
-      throw new Error('thrown by the message accessor')
-    },
-  })
-  t.is(
-    await describePromiseRejection(Promise.reject(hostile)),
-    'GenericFailure|JavaScript Error|-',
-  )
-  t.is(throwingInvocations, 0)
-  t.is(
-    await describePromiseRejection(Promise.resolve(undefined)),
-    'resolved||-',
-  )
+    // A throwing accessor cannot even be reached, so nothing has to be contained —
+    // but assert the environment is still clean afterwards.
+    let throwingInvocations = 0
+    const hostile = new Error('ignored')
+    Object.defineProperty(hostile, 'message', {
+      configurable: true,
+      get() {
+        throwingInvocations += 1
+        throw new Error('thrown by the message accessor')
+      },
+    })
+    t.is(
+      await describePromiseRejection(Promise.reject(hostile)),
+      'GenericFailure|JavaScript Error|-',
+    )
+    t.is(throwingInvocations, 0)
+    t.is(
+      await describePromiseRejection(Promise.resolve(undefined)),
+      'resolved||-',
+    )
 
-  // A `message` data property up the prototype chain is still found: the walk
-  // exists so this keeps working.
-  class DataError extends Error {}
-  DataError.prototype.message = 'from the prototype data property'
-  t.is(
-    await describePromiseRejection(Promise.reject(new DataError())),
-    'GenericFailure|from the prototype data property|-',
-  )
-  // `new Error()` has no own `message`; `Error.prototype.message` is `''`.
-  t.is(
-    await describePromiseRejection(Promise.reject(new Error())),
-    'GenericFailure||-',
-  )
-})
+    // A `message` data property up the prototype chain is still found: the walk
+    // exists so this keeps working.
+    class DataError extends Error {}
+    DataError.prototype.message = 'from the prototype data property'
+    t.is(
+      await describePromiseRejection(Promise.reject(new DataError())),
+      'GenericFailure|from the prototype data property|-',
+    )
+    // `new Error()` has no own `message`; `Error.prototype.message` is `''`.
+    t.is(
+      await describePromiseRejection(Promise.reject(new Error())),
+      'GenericFailure||-',
+    )
+  },
+)
 
-Napi4Test('the `cause` chain survives the capture', async (t) => {
-  if (noTokioAsync) {
-    t.pass()
-    return
-  }
-  // `Error::cause` used to be hardcoded to `None` here, which lost the cause on
-  // the fallback path — off-thread or a foreign env, exactly where the retained
-  // value is gone and `JsError::into_value` has to rebuild the error from
-  // `reason`/`cause`.
-  t.is(
-    await describePromiseRejection(
-      Promise.reject(
-        new TypeError('the message', { cause: new RangeError('the cause') }),
+test.skipIf(noTokioAsync)(
+  'the `cause` chain survives the capture',
+  async (t) => {
+    // `Error::cause` used to be hardcoded to `None` here, which lost the cause on
+    // the fallback path — off-thread or a foreign env, exactly where the retained
+    // value is gone and `JsError::into_value` has to rebuild the error from
+    // `reason`/`cause`.
+    t.is(
+      await describePromiseRejection(
+        Promise.reject(
+          new TypeError('the message', { cause: new RangeError('the cause') }),
+        ),
       ),
-    ),
-    'GenericFailure|the message|the cause',
-  )
-  // The chain is followed, not just the first link.
-  t.is(
-    await describePromiseRejection(
-      Promise.reject(
-        new Error('L1', { cause: new Error('L2', { cause: new Error('L3') }) }),
+      'GenericFailure|the message|the cause',
+    )
+    // The chain is followed, not just the first link.
+    t.is(
+      await describePromiseRejection(
+        Promise.reject(
+          new Error('L1', {
+            cause: new Error('L2', { cause: new Error('L3') }),
+          }),
+        ),
       ),
-    ),
-    'GenericFailure|L1|L2<L3',
-  )
-  // A primitive cause is copied verbatim rather than coerced or dropped.
-  t.is(
-    await describePromiseRejection(
-      Promise.reject(new Error('outer', { cause: 'just a string' })),
-    ),
-    'GenericFailure|outer|just a string',
-  )
-  // ...and a `get cause()` accessor is no more welcome than a `get message()`.
-  let invocations = 0
-  const hostile = new Error('accessor cause')
-  Object.defineProperty(hostile, 'cause', {
-    configurable: true,
-    get() {
-      invocations += 1
-      return new Error('should never be read')
-    },
-  })
-  t.is(
-    await describePromiseRejection(Promise.reject(hostile)),
-    'GenericFailure|accessor cause|-',
-  )
-  t.is(invocations, 0)
+      'GenericFailure|L1|L2<L3',
+    )
+    // A primitive cause is copied verbatim rather than coerced or dropped.
+    t.is(
+      await describePromiseRejection(
+        Promise.reject(new Error('outer', { cause: 'just a string' })),
+      ),
+      'GenericFailure|outer|just a string',
+    )
+    // ...and a `get cause()` accessor is no more welcome than a `get message()`.
+    let invocations = 0
+    const hostile = new Error('accessor cause')
+    Object.defineProperty(hostile, 'cause', {
+      configurable: true,
+      get() {
+        invocations += 1
+        return new Error('should never be read')
+      },
+    })
+    t.is(
+      await describePromiseRejection(Promise.reject(hostile)),
+      'GenericFailure|accessor cause|-',
+    )
+    t.is(invocations, 0)
 
-  // A cyclic chain terminates at the depth limit instead of recursing until the
-  // stack runs out, which is what `From<Unknown>` does on this input.
-  const a = new Error('A')
-  const b = new Error('B')
-  a.cause = b
-  b.cause = a
-  t.is(
-    await describePromiseRejection(Promise.reject(a)),
-    'GenericFailure|A|B<A<B<A<B<A<B<A',
-  )
-})
+    // A cyclic chain terminates at the depth limit instead of recursing until the
+    // stack runs out, which is what `From<Unknown>` does on this input.
+    const a = new Error('A')
+    const b = new Error('B')
+    a.cause = b
+    b.cause = a
+    t.is(
+      await describePromiseRejection(Promise.reject(a)),
+      'GenericFailure|A|B<A<B<A<B<A<B<A',
+    )
+  },
+)
 
 test('capture never performs a [[Get]] on the global Reflect', (t) => {
   // napi-rs#3423. `globalThis.Reflect` is configurable, so user code can
@@ -3310,34 +3619,38 @@ test('capture reads lone surrogates without re-validating UTF-8', (t) => {
   }
 })
 
-Napi4Test(
+const RETAINED_VALUES: [string, unknown][] = [
+  ['string', 'a primitive string'],
+  ['number', 42],
+  ['null', null],
+  ['undefined', undefined],
+  ['boolean', false],
+  ['bigint', 7n],
+  ['symbol', Symbol('marker')],
+  ['plain object', { tag: 'marker' }],
+  ['array', [1, 2, 3]],
+  ['function', function marker() {}],
+]
+const ANY_THROWN: [string, unknown][] = [
+  ...RETAINED_VALUES,
+  ['Error', new TypeError('a real error')],
+]
+
+function settle(promise: Promise<unknown>) {
+  return promise.then(
+    (value) => ({ rejected: false, value }),
+    (value: unknown) => ({ rejected: true, value }),
+  )
+}
+
+test.skipIf(noTokioAsync)(
   'a rejected promise settles JavaScript with the identical value',
   async (t) => {
-    if (noTokioAsync) {
-      t.pass()
-      return
-    }
     // The central claim: the value is retained, not coerced, so it comes back as
     // *itself*. Asserting the message is not enough — a synthesized `Error`
     // carrying the same message would pass that and fail this.
-    const rejections: [string, unknown][] = [
-      ['string', 'boom'],
-      ['number', 42],
-      ['null', null],
-      ['undefined', undefined],
-      ['boolean', false],
-      ['bigint', 7n],
-      ['symbol', Symbol('marker')],
-      ['plain object', { tag: 'marker' }],
-      ['array', [1, 2, 3]],
-      ['function', function marker() {}],
-      ['Error', new TypeError('a real error')],
-    ]
-    for (const [label, value] of rejections) {
-      const settled = await asyncPlus100(Promise.reject(value)).then(
-        (resolved) => ({ rejected: false, value: resolved as unknown }),
-        (reason: unknown) => ({ rejected: true, value: reason }),
-      )
+    for (const [label, value] of ANY_THROWN) {
+      const settled = await settle(asyncPlus100(Promise.reject(value)))
       t.true(settled.rejected, `${label} should reject`)
       t.is(settled.value, value, `${label} should reject with the same value`)
     }
@@ -3353,30 +3666,14 @@ test('an AsyncTask rejecting with a captured value settles with the identical va
   // Asserting the message is not enough — the bug this guards against
   // (`JsError::into_value`'s `napi_is_error` gate on the completion path)
   // produced a synthesized `Error` carrying the same reason.
-  const rejections: [string, unknown][] = [
-    ['string', 'boom'],
-    ['number', 42],
-    ['null', null],
-    ['undefined', undefined],
-    ['boolean', false],
-    ['bigint', 7n],
-    ['symbol', Symbol('marker')],
-    ['plain object', { tag: 'marker' }],
-    ['array', [1, 2, 3]],
-    ['function', function marker() {}],
-    ['Error', new TypeError('a real error')],
-  ]
-  for (const [label, value] of rejections) {
-    const settled = await asyncTaskRejectWithCapturedValue(value).then(
-      (resolved) => ({ rejected: false, value: resolved as unknown }),
-      (reason: unknown) => ({ rejected: true, value: reason }),
-    )
+  for (const [label, value] of ANY_THROWN) {
+    const settled = await settle(asyncTaskRejectWithCapturedValue(value))
     t.true(settled.rejected, `${label} should reject`)
     t.is(settled.value, value, `${label} should reject with the same value`)
   }
 })
 
-Napi4Test('call ThreadsafeFunction with callback', async (t) => {
+test('call ThreadsafeFunction with callback', async (t) => {
   await t.notThrowsAsync(
     () =>
       new Promise<void>((resolve) => {
@@ -3388,11 +3685,7 @@ Napi4Test('call ThreadsafeFunction with callback', async (t) => {
   )
 })
 
-Napi4Test('async call ThreadsafeFunction', async (t) => {
-  if (noTokioAsync) {
-    t.pass()
-    return
-  }
+test.skipIf(noTokioAsync)('async call ThreadsafeFunction', async (t) => {
   await t.notThrowsAsync(() =>
     tsfnAsyncCall((arg1, arg2, arg3) => {
       t.is(arg1, 0)
@@ -3411,116 +3704,85 @@ test('provide undefined to tsfn', async (t) => {
   })
 })
 
-test('Throw from ThreadsafeFunction JavaScript callback', async (t) => {
-  if (noTokioAsync) {
-    t.pass()
-    return
-  }
-  const errMsg = 'ThrowFromJavaScriptRawCallback'
-  await t.throwsAsync(
-    () =>
-      tsfnThrowFromJs(() => {
-        throw new Error(errMsg)
-      }),
-    {
-      message: errMsg,
-    },
-  )
-
-  await t.throwsAsync(
-    async () => {
-      await tsfnThrowFromJs(() => {
-        const a = {}
-        // @ts-expect-error
-        a.c.d = 2
-        return Promise.resolve(1)
-      })
-      await tsfnThrowFromJsCallbackContainsTsfn(() => {
-        const a = {}
-        // @ts-expect-error
-        a.b.c = 1
+test.skipIf(noTokioAsync)(
+  'Throw from ThreadsafeFunction JavaScript callback',
+  async (t) => {
+    const errMsg = 'ThrowFromJavaScriptRawCallback'
+    await t.throwsAsync(
+      () =>
         tsfnThrowFromJs(() => {
+          throw new Error(errMsg)
+        }),
+      {
+        message: errMsg,
+      },
+    )
+
+    await t.throwsAsync(
+      async () => {
+        await tsfnThrowFromJs(() => {
+          const a = {}
           // @ts-expect-error
           a.c.d = 2
           return Promise.resolve(1)
         })
-        return Promise.resolve(1)
-      })
-    },
-    {
-      instanceOf: TypeError,
-      message: "Cannot set properties of undefined (setting 'd')",
-    },
-  )
-})
-
-test('a primitive thrown from a ThreadsafeFunction callback is delivered, not fatal', async (t) => {
-  if (noTokioAsync) {
-    t.pass()
-    return
-  }
-  // `napi_create_reference` rejects every non-object below Node-API 10, so
-  // retaining the thrown value used to fail here and take the process down:
-  // reporting the failure as the callback's own status raised a fatal exception
-  // for an error that had already been delivered.
-  const thrown = 'a primitive string'
-  const settled = await tsfnThrowFromJs(() => {
-    throw thrown
-  }).then(
-    (resolved) => ({ rejected: false, value: resolved as unknown }),
-    (reason: unknown) => ({ rejected: true, value: reason }),
-  )
-  t.true(settled.rejected)
-  t.is(settled.value, thrown)
-})
-
-test('a value thrown from a ThreadsafeFunction callback keeps its identity', async (t) => {
-  if (noTokioAsync) {
-    t.pass()
-    return
-  }
-  // Same contract as a promise rejection: JavaScript may throw *anything* and
-  // the value has to come back as itself. Asserting the message is not enough —
-  // a synthesized `Error` carrying the same message would pass that and fail
-  // this. `throw null` and `throw Symbol()` additionally used to leave a second
-  // exception pending in the env (`napi_coerce_to_string` throws on a symbol).
-  const thrown: [string, unknown][] = [
-    ['string', 'a primitive string'],
-    ['number', 42],
-    ['null', null],
-    ['undefined', undefined],
-    ['boolean', false],
-    ['bigint', 7n],
-    ['symbol', Symbol('marker')],
-    ['plain object', { tag: 'marker' }],
-    ['array', [1, 2, 3]],
-    ['function', function marker() {}],
-    ['Error', new TypeError('a real error')],
-  ]
-  for (const [label, value] of thrown) {
-    const settled = await tsfnThrowFromJsCatchRecover(() => {
-      throw value
-    }).then(
-      (resolved) => ({ rejected: false, value: resolved as unknown }),
-      (reason: unknown) => ({ rejected: true, value: reason }),
+        await tsfnThrowFromJsCallbackContainsTsfn(() => {
+          const a = {}
+          // @ts-expect-error
+          a.b.c = 1
+          tsfnThrowFromJs(() => {
+            // @ts-expect-error
+            a.c.d = 2
+            return Promise.resolve(1)
+          })
+          return Promise.resolve(1)
+        })
+      },
+      {
+        instanceOf: TypeError,
+        message: "Cannot set properties of undefined (setting 'd')",
+      },
     )
-    t.true(settled.rejected, `${label} should reject`)
-    t.is(settled.value, value, `${label} should reject with itself`)
-  }
-})
+  },
+)
 
-const RETAINED_VALUES: [string, unknown][] = [
-  ['string', 'a primitive string'],
-  ['number', 42],
-  ['null', null],
-  ['undefined', undefined],
-  ['boolean', false],
-  ['bigint', 7n],
-  ['symbol', Symbol('marker')],
-  ['plain object', { tag: 'marker' }],
-  ['array', [1, 2, 3]],
-  ['function', function marker() {}],
-]
+test.skipIf(noTokioAsync)(
+  'a primitive thrown from a ThreadsafeFunction callback is delivered, not fatal',
+  async (t) => {
+    // `napi_create_reference` rejects every non-object below Node-API 10, so
+    // retaining the thrown value used to fail here and take the process down:
+    // reporting the failure as the callback's own status raised a fatal exception
+    // for an error that had already been delivered.
+    const thrown = 'a primitive string'
+    const settled = await settle(
+      tsfnThrowFromJs(() => {
+        throw thrown
+      }),
+    )
+    t.true(settled.rejected)
+    t.is(settled.value, thrown)
+  },
+)
+
+test.skipIf(noTokioAsync)(
+  'a value thrown from a ThreadsafeFunction callback keeps its identity',
+  async (t) => {
+    // Same contract as a promise rejection: JavaScript may throw *anything* and
+    // the value has to come back as itself. Asserting the message is not enough —
+    // a synthesized `Error` carrying the same message would pass that and fail
+    // this. `throw null` and `throw Symbol()` additionally used to leave a second
+    // exception pending in the env (`napi_coerce_to_string` throws on a symbol).
+    for (const [label, value] of ANY_THROWN) {
+      const settled = await settle(
+        tsfnThrowFromJsCatchRecover(() => {
+          throw value
+        }),
+      )
+      t.true(settled.rejected, `${label} should reject`)
+      t.is(settled.value, value, `${label} should reject with itself`)
+    }
+  },
+)
 
 test('Env::create_error never hands back a retained non-error value', (t) => {
   // `from_unknown_without_coercion` retains whatever JavaScript handed over,
@@ -3605,97 +3867,89 @@ test('the JsError wrappers keep their subclass when there is nothing to reuse', 
   t.is(range.message, 'ranged')
 })
 
-test('call_async_catch catches throw from CalleeHandled=false ThreadsafeFunction', async (t) => {
-  if (noTokioAsync) {
-    t.pass()
-    return
-  }
-  await t.throwsAsync(
-    () =>
-      tsfnThrowFromJsCatch((arg) => {
-        throw new Error(arg)
+test.skipIf(noTokioAsync)(
+  'call_async_catch catches throw from CalleeHandled=false ThreadsafeFunction',
+  async (t) => {
+    await t.throwsAsync(
+      () =>
+        tsfnThrowFromJsCatch((arg) => {
+          throw new Error(arg)
+        }),
+      {
+        message: 'foo',
+      },
+    )
+  },
+)
+
+test.skipIf(noTokioAsync)(
+  'call_async_catch on CalleeHandled=true ThreadsafeFunction propagates throw',
+  async (t) => {
+    await t.throwsAsync(
+      () =>
+        tsfnThrowFromJsCatchHandled((_err, arg) => {
+          throw new Error(arg)
+        }),
+      {
+        message: 'foo',
+      },
+    )
+  },
+)
+
+test.skipIf(noTokioAsync)(
+  'call_async_catch preserves original JS exception object',
+  async (t) => {
+    const thrown = new Error('foo')
+    // @ts-expect-error custom property on Error
+    thrown.code = 'E_FOO'
+    const err = await t.throwsAsync(() =>
+      tsfnThrowFromJsCatchRecover(() => {
+        throw thrown
       }),
-    {
-      message: 'foo',
-    },
-  )
-})
+    )
+    // The Rust side propagates the original napi::Error; its maybe_ref reference
+    // round-trips back through ToNapiValue for Error, so JS receives the exact
+    // same Error instance that was thrown, with custom properties intact.
+    // @ts-expect-error reading custom property on Error
+    t.is(err?.code, 'E_FOO')
+    t.is(err?.message, 'foo')
+    t.is(err, thrown)
+  },
+)
 
-test('call_async_catch on CalleeHandled=true ThreadsafeFunction propagates throw', async (t) => {
-  if (noTokioAsync) {
-    t.pass()
-    return
-  }
-  await t.throwsAsync(
-    () =>
-      tsfnThrowFromJsCatchHandled((_err, arg) => {
-        throw new Error(arg)
+test.skipIf(noTokioAsync)(
+  'a JS exception keeps its subclass, cause and own properties',
+  async (t) => {
+    // The shape a real addon sees: user code throws an `Error` subclass carrying
+    // `cause` and custom fields. Everything but the message used to be erased on
+    // wasm, where the exception object was not referenced at all.
+    const cause = new RangeError('the cause')
+    const thrown = new TypeError('the message', { cause })
+    // @ts-expect-error custom property on Error
+    thrown.code = 'E_CUSTOM'
+    // @ts-expect-error custom property on Error
+    thrown.detail = { nested: [1, 2, 3] }
+
+    const err = await t.throwsAsync(() =>
+      tsfnThrowFromJsCatchRecover(() => {
+        throw thrown
       }),
-    {
-      message: 'foo',
-    },
-  )
-})
+    )
+    t.is(err, thrown)
+    t.true(err instanceof TypeError)
+    t.is(err?.message, 'the message')
+    t.is(err?.cause, cause)
+    // @ts-expect-error reading custom property on Error
+    t.is(err?.code, 'E_CUSTOM')
+    // @ts-expect-error reading custom property on Error
+    t.deepEqual(err?.detail, { nested: [1, 2, 3] })
+  },
+)
 
-test('call_async_catch preserves original JS exception object', async (t) => {
-  if (noTokioAsync) {
-    t.pass()
-    return
-  }
-  const thrown = new Error('foo')
-  // @ts-expect-error custom property on Error
-  thrown.code = 'E_FOO'
-  const err = await t.throwsAsync(() =>
-    tsfnThrowFromJsCatchRecover(() => {
-      throw thrown
-    }),
-  )
-  // The Rust side propagates the original napi::Error; its maybe_ref reference
-  // round-trips back through ToNapiValue for Error, so JS receives the exact
-  // same Error instance that was thrown, with custom properties intact.
-  // @ts-expect-error reading custom property on Error
-  t.is(err?.code, 'E_FOO')
-  t.is(err?.message, 'foo')
-  t.is(err, thrown)
-})
-
-test('a JS exception keeps its subclass, cause and own properties', async (t) => {
-  if (noTokioAsync) {
-    t.pass()
-    return
-  }
-  // The shape a real addon sees: user code throws an `Error` subclass carrying
-  // `cause` and custom fields. Everything but the message used to be erased on
-  // wasm, where the exception object was not referenced at all.
-  const cause = new RangeError('the cause')
-  const thrown = new TypeError('the message', { cause })
-  // @ts-expect-error custom property on Error
-  thrown.code = 'E_CUSTOM'
-  // @ts-expect-error custom property on Error
-  thrown.detail = { nested: [1, 2, 3] }
-
-  const err = await t.throwsAsync(() =>
-    tsfnThrowFromJsCatchRecover(() => {
-      throw thrown
-    }),
-  )
-  t.is(err, thrown)
-  t.true(err instanceof TypeError)
-  t.is(err?.message, 'the message')
-  t.is(err?.cause, cause)
-  // @ts-expect-error reading custom property on Error
-  t.is(err?.code, 'E_CUSTOM')
-  // @ts-expect-error reading custom property on Error
-  t.deepEqual(err?.detail, { nested: [1, 2, 3] })
-})
-
-Napi4Test(
+test.skipIf(noTokioAsync)(
   'a rejected promise keeps its subclass, cause and own properties',
   async (t) => {
-    if (noTokioAsync) {
-      t.pass()
-      return
-    }
     // Same identity requirement on the other capture path: `Promise` rejection,
     // which reaches Rust through `Error::from_unknown_without_coercion`.
     const cause = new RangeError('the cause')
@@ -3714,25 +3968,20 @@ Napi4Test(
   },
 )
 
-test('napi::Error from a JS sync throw can be dropped on another thread', async (t) => {
-  if (isEmscripten) {
-    t.pass()
-    return
-  }
-  // https://github.com/rolldown/rolldown/issues/10075
-  // On wasm targets this used to crash the wasi worker with
-  // `Cannot read properties of undefined (reading 'checkGCAccess')`.
-  const reason = await tsfnThrowFromJsCatchDropInThread(() => {
-    throw new Error('foo')
-  })
-  t.true(reason.includes('foo'))
-})
+test.skipIf(isEmscripten)(
+  'napi::Error from a JS sync throw can be dropped on another thread',
+  async (t) => {
+    // https://github.com/rolldown/rolldown/issues/10075
+    // On wasm targets this used to crash the wasi worker with
+    // `Cannot read properties of undefined (reading 'checkGCAccess')`.
+    const reason = await tsfnThrowFromJsCatchDropInThread(() => {
+      throw new Error('foo')
+    })
+    t.true(reason.includes('foo'))
+  },
+)
 
-Napi4Test('accept ThreadsafeFunction', async (t) => {
-  if (isEmscripten) {
-    t.pass()
-    return
-  }
+test.skipIf(isEmscripten)('accept ThreadsafeFunction', async (t) => {
   await new Promise<void>((resolve, reject) => {
     acceptThreadsafeFunction((err, value) => {
       if (err) {
@@ -3745,66 +3994,60 @@ Napi4Test('accept ThreadsafeFunction', async (t) => {
   })
 })
 
-Napi4Test('ThreadsafeFunction creation pins the addon image', (t) => {
-  // napi-rs#3423. Node unloads an addon once the environment that loaded it
-  // goes away and no other environment holds it; on Windows that unmaps the
-  // image. A ThreadsafeFunction handle's destructor is code in that image and
-  // runs on whichever thread drops it last, which can be a foreign thread that
-  // outlives the environment.
-  //
-  // Retention therefore has to happen at creation, on the environment's own
-  // thread. Doing it only after a failed release misses the case that matters:
-  // environment teardown finalizes the threadsafe function first, which marks
-  // the handle aborted, and Drop then takes its no-op branch and never reaches
-  // the release-failure path at all.
-  //
-  // wasm has no loader to pin and no image to unmap, so the counter is always
-  // 0 there and there is nothing to assert.
-  if (process.env.WASI_TEST) {
-    t.pass()
-    return
-  }
-  const before = moduleRetentionRequests()
-  acceptThreadsafeFunction(() => {})
-  const after = moduleRetentionRequests()
-  t.true(
-    after > before,
-    `creating a ThreadsafeFunction must request module retention (${before} -> ${after})`,
-  )
-})
+test.skipIf(Boolean(process.env.WASI_TEST))(
+  'ThreadsafeFunction creation pins the addon image',
+  (t) => {
+    // napi-rs#3423. Node unloads an addon once the environment that loaded it
+    // goes away and no other environment holds it; on Windows that unmaps the
+    // image. A ThreadsafeFunction handle's destructor is code in that image and
+    // runs on whichever thread drops it last, which can be a foreign thread that
+    // outlives the environment.
+    //
+    // Retention therefore has to happen at creation, on the environment's own
+    // thread. Doing it only after a failed release misses the case that matters:
+    // environment teardown finalizes the threadsafe function first, which marks
+    // the handle aborted, and Drop then takes its no-op branch and never reaches
+    // the release-failure path at all.
+    //
+    // wasm has no loader to pin and no image to unmap, so the counter is always
+    // 0 there and there is nothing to assert.
+    const before = moduleRetentionRequests()
+    acceptThreadsafeFunction(() => {})
+    const after = moduleRetentionRequests()
+    t.true(
+      after > before,
+      `creating a ThreadsafeFunction must request module retention (${before} -> ${after})`,
+    )
+  },
+)
 
-test('capturing a JS value into an Error pins the addon image', (t) => {
-  // napi-rs#3423, same hazard as the ThreadsafeFunction pin above: an `Error`
-  // is `Send`, so the `Arc<ErrorRef>` created by
-  // `Error::from_unknown_without_coercion` (and by `From<Unknown>`) can make
-  // its last drop on a detached thread after the worker that created it — and
-  // with it the only environment holding a worker-only addon — is gone.
-  // `ErrorRef::drop` is code in the unloaded image and crashes on entry, before
-  // it could observe the aborted custom-GC handle. Retention must therefore be
-  // requested when the `ErrorRef` is created, on the env's thread, before the
-  // value can escape.
-  //
-  // wasm has no loader to pin and no image to unmap, so the counter is always
-  // 0 there and there is nothing to assert.
-  if (process.env.WASI_TEST) {
-    t.pass()
-    return
-  }
-  const before = moduleRetentionRequests()
-  const captured = jsErrorFromRetainedValue({ tag: 'pin me' })
-  const after = moduleRetentionRequests()
-  t.true(
-    after > before,
-    `capturing a JS value into an Error must request module retention (${before} -> ${after})`,
-  )
-  t.truthy(captured)
-})
+test.skipIf(Boolean(process.env.WASI_TEST))(
+  'capturing a JS value into an Error pins the addon image',
+  (t) => {
+    // napi-rs#3423, same hazard as the ThreadsafeFunction pin above: an `Error`
+    // is `Send`, so the `Arc<ErrorRef>` created by
+    // `Error::from_unknown_without_coercion` (and by `From<Unknown>`) can make
+    // its last drop on a detached thread after the worker that created it — and
+    // with it the only environment holding a worker-only addon — is gone.
+    // `ErrorRef::drop` is code in the unloaded image and crashes on entry, before
+    // it could observe the aborted custom-GC handle. Retention must therefore be
+    // requested when the `ErrorRef` is created, on the env's thread, before the
+    // value can escape.
+    //
+    // wasm has no loader to pin and no image to unmap, so the counter is always
+    // 0 there and there is nothing to assert.
+    const before = moduleRetentionRequests()
+    const captured = jsErrorFromRetainedValue({ tag: 'pin me' })
+    const after = moduleRetentionRequests()
+    t.true(
+      after > before,
+      `capturing a JS value into an Error must request module retention (${before} -> ${after})`,
+    )
+    t.truthy(captured)
+  },
+)
 
-Napi4Test('accept ThreadsafeFunction Fatal', async (t) => {
-  if (isEmscripten) {
-    t.pass()
-    return
-  }
+test.skipIf(isEmscripten)('accept ThreadsafeFunction Fatal', async (t) => {
   await new Promise<void>((resolve) => {
     acceptThreadsafeFunctionFatal((value) => {
       t.is(value, 1)
@@ -3813,11 +4056,7 @@ Napi4Test('accept ThreadsafeFunction Fatal', async (t) => {
   })
 })
 
-Napi4Test('accept ThreadsafeFunction tuple args', async (t) => {
-  if (isEmscripten) {
-    t.pass()
-    return
-  }
+test.skipIf(isEmscripten)('accept ThreadsafeFunction tuple args', async (t) => {
   await new Promise<void>((resolve, reject) => {
     acceptThreadsafeFunctionTupleArgs((err, num, bool, str) => {
       if (err) {
@@ -3831,43 +4070,38 @@ Napi4Test('accept ThreadsafeFunction tuple args', async (t) => {
   })
 })
 
-Napi4Test('threadsafe function return Promise and await in Rust', async (t) => {
-  if (noTokioAsync) {
-    t.pass()
-    return
-  }
-  const value = await tsfnReturnPromise((err, value) => {
-    if (err) {
-      throw err
-    }
-    return Promise.resolve(value + 2)
-  })
-  t.is(value, 5)
-  await t.throwsAsync(
-    () =>
-      tsfnReturnPromiseTimeout((err, value) => {
-        if (err) {
-          throw err
-        }
-        return new Promise((resolve) => {
-          setTimeout(() => {
-            resolve(value + 2)
-          }, 300)
-        })
-      }),
-    {
-      message: 'Timeout',
-    },
-  )
-  // trigger Promise.then in Rust after `Promise` is dropped
-  await new Promise((resolve) => setTimeout(resolve, 400))
-})
+test.skipIf(noTokioAsync)(
+  'threadsafe function return Promise and await in Rust',
+  async (t) => {
+    const value = await tsfnReturnPromise((err, value) => {
+      if (err) {
+        throw err
+      }
+      return Promise.resolve(value + 2)
+    })
+    t.is(value, 5)
+    await t.throwsAsync(
+      () =>
+        tsfnReturnPromiseTimeout((err, value) => {
+          if (err) {
+            throw err
+          }
+          return new Promise((resolve) => {
+            setTimeout(() => {
+              resolve(value + 2)
+            }, 300)
+          })
+        }),
+      {
+        message: 'Timeout',
+      },
+    )
+    // trigger Promise.then in Rust after `Promise` is dropped
+    await new Promise((resolve) => setTimeout(resolve, 400))
+  },
+)
 
-Napi4Test('call async with unknown return value', async (t) => {
-  if (noTokioAsync) {
-    t.pass()
-    return
-  }
+test.skipIf(noTokioAsync)('call async with unknown return value', async (t) => {
   await new Promise<number>((resolve, reject) => {
     return callAsyncWithUnknownReturnValue((err, value) => {
       if (err) {
@@ -3883,11 +4117,7 @@ Napi4Test('call async with unknown return value', async (t) => {
   })
 })
 
-Napi4Test('object only from js', (t) => {
-  if (isEmscripten) {
-    t.pass()
-    return
-  }
+test.skipIf(isEmscripten)('object only from js', (t) => {
   return new Promise((resolve, reject) => {
     receiveObjectOnlyFromJs({
       count: 100,
@@ -3903,11 +4133,7 @@ Napi4Test('object only from js', (t) => {
   })
 })
 
-Napi4Test('build ThreadsafeFunction from Function', (t) => {
-  if (isEmscripten) {
-    t.pass()
-    return
-  }
+test.skipIf(isEmscripten)('build ThreadsafeFunction from Function', (t) => {
   const subject = new Subject<void>()
   const fn = (a: number, b: number) => {
     t.is(a, 1)
@@ -3925,11 +4151,7 @@ Napi4Test('build ThreadsafeFunction from Function', (t) => {
   return subject.pipe(take(3))
 })
 
-Napi4Test('promise in either', async (t) => {
-  if (noTokioAsync) {
-    t.pass()
-    return
-  }
+test.skipIf(noTokioAsync)('promise in either', async (t) => {
   t.is(await promiseInEither(1), false)
   t.is(await promiseInEither(20), true)
   t.is(await promiseInEither(Promise.resolve(1)), false)
@@ -3938,14 +4160,12 @@ Napi4Test('promise in either', async (t) => {
   t.throws(() => promiseInEither('1'))
 })
 
-const Napi5Test = Number(process.versions.napi) >= 5 ? test : test.skip
-
-Napi5Test('Date test', (t) => {
+test('Date test', (t) => {
   const fixture = new Date('2016-12-24')
   t.is(dateToNumber(fixture), fixture.valueOf())
 })
 
-Napi5Test('Date to chrono test', (t) => {
+test('Date to chrono test', (t) => {
   const fixture = new Date('2022-02-09T19:31:55.396Z')
   t.is(chronoUtcDateToMillis(fixture), fixture.getTime())
   t.is(chronoLocalDateToMillis(fixture), fixture.getTime())
@@ -3956,14 +4176,14 @@ Napi5Test('Date to chrono test', (t) => {
   )
 })
 
-Napi5Test('Get date', (t) => {
+test('Get date', (t) => {
   const fixture1 = new Date('2024-02-07T18:28:18-0800')
   t.deepEqual(chronoDateFixtureReturn1(), fixture1)
   const fixture2 = new Date('2024-02-07T18:28:18+0530')
   t.deepEqual(chronoDateFixtureReturn2(), fixture2)
 })
 
-Napi5Test('Class with getter setter closures', (t) => {
+test('Class with getter setter closures', (t) => {
   const instance = new GetterSetterWithClosures()
   // @ts-expect-error
   instance.name = 'Allie'
@@ -3976,28 +4196,32 @@ Napi5Test('Class with getter setter closures', (t) => {
   t.is(instance[instance.ageSymbol], 0.3)
 })
 
-Napi5Test('Date to chrono::NativeDateTime test', (t) => {
+test('Setter closure called with a different number of arguments', (t) => {
+  const instance = new GetterSetterWithClosures() as { name?: string }
+  const { set } = Object.getOwnPropertyDescriptor(instance, 'name')!
+  Reflect.apply(set!, instance, ['Allie', 'Bob', 'Carol'])
+  t.is(instance.name, `I'm Allie`)
+  t.throws(() => Reflect.apply(set!, instance, []), {
+    message: 'Missing argument in property setter',
+  })
+})
+
+test('Date to chrono::NativeDateTime test', (t) => {
   const fixture = new Date()
   t.is(chronoNativeDateTime(fixture), fixture.valueOf())
 })
 
-Napi5Test('Date from chrono::NativeDateTime test', (t) => {
+test('Date from chrono::NativeDateTime test', (t) => {
   const fixture = chronoNativeDateTimeReturn()
   t.true(fixture instanceof Date)
   t.is(fixture?.toISOString(), '2016-12-23T15:25:59.325Z')
 })
 
-const Napi9Test = Number(process.versions.napi) >= 9 ? test : test.skip
-
-Napi9Test('create symbol for', (t) => {
+test('create symbol for', (t) => {
   t.is(createSymbolFor('foo'), Symbol.for('foo'))
 })
 
-Napi9Test('get module file name', (t) => {
-  if (process.env.WASI_TEST) {
-    t.pass()
-    return
-  }
+test.skipIf(Boolean(process.env.WASI_TEST))('get module file name', (t) => {
   console.info(getModuleFileName())
   t.regex(
     getModuleFileName(),
@@ -4043,11 +4267,7 @@ test('get class from array', (t) => {
   t.is(getClassFromArray([classInArray]), 42)
 })
 
-test('acceptStream', async (t) => {
-  if (noTokioAsync) {
-    t.pass()
-    return
-  }
+test.skipIf(noTokioAsync)('acceptStream', async (t) => {
   if (process.version.startsWith('v18')) {
     // https://github.com/nodejs/node/issues/56432
     t.pass('Skip when Node.js is 18 and WASI due to bug')
@@ -4059,213 +4279,209 @@ test('acceptStream', async (t) => {
   t.is(buffer.toString('utf-8'), await nodeReadFile(selfPath, 'utf-8'))
 })
 
-test('reading a stream that errors does not abort the process', async (t) => {
-  if (noTokioAsync) {
-    t.pass()
-    return
-  }
-  if (process.version.startsWith('v18')) {
-    t.pass('Skip when Node.js is 18 and WASI due to bug')
-    return
-  }
-  // The consumer drops the read error on the Tokio thread. Before the owned-error
-  // conversion this released a JS napi_ref off the JS thread and aborted the process;
-  // now it resolves cleanly with the count of chunks read before the error.
-  // Error on the second pull so the first chunk is actually delivered (calling
-  // error() synchronously after enqueue would discard the queued chunk).
-  let pulls = 0
-  const stream = new ReadableStream<Uint8Array>({
-    pull(controller) {
-      if (pulls++ === 0) {
+test.skipIf(noTokioAsync)(
+  'reading a stream that errors does not abort the process',
+  async (t) => {
+    if (process.version.startsWith('v18')) {
+      t.pass('Skip when Node.js is 18 and WASI due to bug')
+      return
+    }
+    // The consumer drops the read error on the Tokio thread. Before the owned-error
+    // conversion this released a JS napi_ref off the JS thread and aborted the process;
+    // now it resolves cleanly with the count of chunks read before the error.
+    // Error on the second pull so the first chunk is actually delivered (calling
+    // error() synchronously after enqueue would discard the queued chunk).
+    let pulls = 0
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (pulls++ === 0) {
+          controller.enqueue(new Uint8Array([1, 2, 3]))
+        } else {
+          controller.error(new Error('boom'))
+        }
+      },
+    })
+    t.is(await drainStreamCount(stream), 1)
+  },
+)
+
+test.skipIf(noTokioAsync)(
+  'reading a stream whose read() throws synchronously does not abort the process',
+  async (t) => {
+    if (process.version.startsWith('v18')) {
+      t.pass('Skip when Node.js is 18 and WASI due to bug')
+      return
+    }
+    // Regression: a synchronous throw from read() makes the threadsafe call wrap the
+    // JS exception in a Rust Error that owns a napi_ref. That error must be rebuilt as
+    // an owned, reference-free error on the JS thread before it is surfaced/dropped on
+    // the Tokio runtime thread; otherwise releasing the napi_ref off the JS thread
+    // aborts the process. drainStreamCount swallows the error, so a clean run resolves
+    // with 0 chunks read.
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
         controller.enqueue(new Uint8Array([1, 2, 3]))
-      } else {
-        controller.error(new Error('boom'))
+      },
+    })
+    // Shadow getReader on this instance so napi binds a read() that throws synchronously.
+    ;(stream as unknown as { getReader: () => unknown }).getReader = () => ({
+      read() {
+        throw new Error('synchronous read throw')
+      },
+      releaseLock() {},
+    })
+    t.is(await drainStreamCount(stream), 0)
+  },
+)
+
+test.skipIf(noTokioAsync)(
+  'reading a stream that rejects with a throwing message getter does not abort or hang',
+  async (t) => {
+    if (process.version.startsWith('v18')) {
+      t.pass('Skip when Node.js is 18 and WASI due to bug')
+      return
+    }
+    // The rejection value's `message` getter throws, so napi's message probe leaves a
+    // pending JS exception. It must be cleared on the JS thread before the read error is
+    // surfaced; otherwise the consumer is left with an independently pending exception.
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        const evil = {}
+        Object.defineProperty(evil, 'message', {
+          get() {
+            throw new Error('message getter throw')
+          },
+        })
+        controller.error(evil)
+      },
+    })
+    t.is(await drainStreamCount(stream), 0)
+  },
+)
+
+test.skipIf(noTokioAsync)(
+  'Reader::cancel cancels the source once and keeps the stream locked',
+  async (t) => {
+    for (const type of [undefined, 'bytes'] as const) {
+      for (const reason of [undefined, 'why']) {
+        const label = `type=${type}, reason=${reason}`
+        const pulls: number[] = []
+        const cancels: unknown[][] = []
+        const source = {
+          pull(controller: { enqueue(chunk: Uint8Array<ArrayBuffer>): void }) {
+            pulls.push(pulls.length + 1)
+            controller.enqueue(new Uint8Array([pulls.length]))
+          },
+          cancel(...args: unknown[]) {
+            cancels.push(args)
+          },
+        }
+        // highWaterMark 0: `pull` runs only for a read that is waiting, so the number of
+        // pulls is the number of reads the Reader sent.
+        const stream =
+          type === 'bytes'
+            ? new ReadableStream({ ...source, type }, { highWaterMark: 0 })
+            : new ReadableStream<Uint8Array>(source, { highWaterMark: 0 })
+        const outcome = await readThenCancel(stream, 2, reason)
+        t.is(outcome.chunks, 2, label)
+        t.is(outcome.cancelError, undefined, label)
+        t.is(outcome.secondCancelError, undefined, label)
+        t.true(outcome.ended, label)
+        t.true(outcome.staysEnded, label)
+        // The source's cancel ran once, with `undefined` for no reason (as
+        // `reader.cancel()` passes), and nothing was read after it.
+        t.deepEqual(cancels, [[reason]], label)
+        t.deepEqual(pulls, [1, 2], label)
+        // The Reader never releases its lock.
+        t.true(stream.locked, label)
+        t.throws(() => stream.getReader(), { instanceOf: TypeError }, label)
       }
-    },
-  })
-  t.is(await drainStreamCount(stream), 1)
-})
+    }
+  },
+)
 
-test('reading a stream whose read() throws synchronously does not abort the process', async (t) => {
-  if (noTokioAsync) {
-    t.pass()
-    return
-  }
-  if (process.version.startsWith('v18')) {
-    t.pass('Skip when Node.js is 18 and WASI due to bug')
-    return
-  }
-  // Regression: a synchronous throw from read() makes the threadsafe call wrap the
-  // JS exception in a Rust Error that owns a napi_ref. That error must be rebuilt as
-  // an owned, reference-free error on the JS thread before it is surfaced/dropped on
-  // the Tokio runtime thread; otherwise releasing the napi_ref off the JS thread
-  // aborts the process. drainStreamCount swallows the error, so a clean run resolves
-  // with 0 chunks read.
-  const stream = new ReadableStream<Uint8Array>({
-    pull(controller) {
-      controller.enqueue(new Uint8Array([1, 2, 3]))
-    },
-  })
-  // Shadow getReader on this instance so napi binds a read() that throws synchronously.
-  ;(stream as unknown as { getReader: () => unknown }).getReader = () => ({
-    read() {
-      throw new Error('synchronous read throw')
-    },
-    releaseLock() {},
-  })
-  t.is(await drainStreamCount(stream), 0)
-})
-
-test('reading a stream that rejects with a throwing message getter does not abort or hang', async (t) => {
-  if (noTokioAsync) {
-    t.pass()
-    return
-  }
-  if (process.version.startsWith('v18')) {
-    t.pass('Skip when Node.js is 18 and WASI due to bug')
-    return
-  }
-  // The rejection value's `message` getter throws, so napi's message probe leaves a
-  // pending JS exception. It must be cleared on the JS thread before the read error is
-  // surfaced; otherwise the consumer is left with an independently pending exception.
-  const stream = new ReadableStream<Uint8Array>({
-    pull(controller) {
-      const evil = {}
-      Object.defineProperty(evil, 'message', {
-        get() {
-          throw new Error('message getter throw')
-        },
-      })
-      controller.error(evil)
-    },
-  })
-  t.is(await drainStreamCount(stream), 0)
-})
-
-test('Reader::cancel cancels the source once and keeps the stream locked', async (t) => {
-  if (noTokioAsync) {
-    t.pass()
-    return
-  }
-  for (const type of [undefined, 'bytes'] as const) {
-    for (const reason of [undefined, 'why']) {
-      const label = `type=${type}, reason=${reason}`
-      const pulls: number[] = []
-      const cancels: unknown[][] = []
-      const source = {
-        pull(controller: { enqueue(chunk: Uint8Array<ArrayBuffer>): void }) {
-          pulls.push(pulls.length + 1)
-          controller.enqueue(new Uint8Array([pulls.length]))
+test.skipIf(noTokioAsync)(
+  'Reader cancel handle settles a pending read and ends the reader',
+  async (t) => {
+    let markPulled!: () => void
+    const pulled = new Promise<undefined>((resolve) => {
+      markPulled = () => resolve(undefined)
+    })
+    let pulls = 0
+    const cancels: unknown[][] = []
+    const stream = new ReadableStream<Uint8Array>(
+      {
+        // Never enqueues, so the Reader's read stays pending until the cancel.
+        pull() {
+          pulls++
+          markPulled()
         },
         cancel(...args: unknown[]) {
           cancels.push(args)
         },
-      }
-      // highWaterMark 0: `pull` runs only for a read that is waiting, so the number of
-      // pulls is the number of reads the Reader sent.
-      const stream =
-        type === 'bytes'
-          ? new ReadableStream({ ...source, type }, { highWaterMark: 0 })
-          : new ReadableStream<Uint8Array>(source, { highWaterMark: 0 })
-      const outcome = await readThenCancel(stream, 2, reason)
-      t.is(outcome.chunks, 2, label)
-      t.is(outcome.cancelError, undefined, label)
-      t.is(outcome.secondCancelError, undefined, label)
-      t.true(outcome.ended, label)
-      t.true(outcome.staysEnded, label)
-      // The source's cancel ran once, with `undefined` for no reason (as
-      // `reader.cancel()` passes), and nothing was read after it.
-      t.deepEqual(cancels, [[reason]], label)
-      t.deepEqual(pulls, [1, 2], label)
-      // The Reader never releases its lock.
-      t.true(stream.locked, label)
-      t.throws(() => stream.getReader(), { instanceOf: TypeError }, label)
-    }
-  }
-})
+      },
+      { highWaterMark: 0 },
+    )
+    const outcome = await cancelPendingRead(stream, pulled, 'stop')
+    t.is(outcome.cancelError, undefined)
+    t.is(outcome.secondCancelError, undefined)
+    // `next()` was waiting on the pending read; the cancel settled it and the reader ended.
+    t.true(outcome.ended)
+    t.true(outcome.staysEnded)
+    t.deepEqual(cancels, [['stop']])
+    t.is(pulls, 1)
+    t.true(stream.locked)
+  },
+)
 
-test('Reader cancel handle settles a pending read and ends the reader', async (t) => {
-  if (noTokioAsync) {
-    t.pass()
-    return
-  }
-  let markPulled!: () => void
-  const pulled = new Promise<undefined>((resolve) => {
-    markPulled = () => resolve(undefined)
-  })
-  let pulls = 0
-  const cancels: unknown[][] = []
-  const stream = new ReadableStream<Uint8Array>(
-    {
-      // Never enqueues, so the Reader's read stays pending until the cancel.
-      pull() {
-        pulls++
-        markPulled()
+test.skipIf(noTokioAsync)(
+  'Reader::cancel returns an error when the cancel fails',
+  async (t) => {
+    const stream = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          controller.enqueue(new Uint8Array([1]))
+        },
+        cancel() {
+          throw new Error('cancel threw')
+        },
       },
-      cancel(...args: unknown[]) {
-        cancels.push(args)
-      },
-    },
-    { highWaterMark: 0 },
-  )
-  const outcome = await cancelPendingRead(stream, pulled, 'stop')
-  t.is(outcome.cancelError, undefined)
-  t.is(outcome.secondCancelError, undefined)
-  // `next()` was waiting on the pending read; the cancel settled it and the reader ended.
-  t.true(outcome.ended)
-  t.true(outcome.staysEnded)
-  t.deepEqual(cancels, [['stop']])
-  t.is(pulls, 1)
-  t.true(stream.locked)
-})
+      { highWaterMark: 0 },
+    )
+    // A rejected reader.cancel() comes back as Err, not as an unhandled rejection (ava
+    // fails the run on those).
+    const outcome = await readThenCancel(stream, 1)
+    t.is(outcome.chunks, 1)
+    t.is(outcome.cancelError, 'cancel threw')
+    // The stream is closed by then, so the second cancel resolves.
+    t.is(outcome.secondCancelError, undefined)
+    t.true(outcome.ended)
+    t.true(outcome.staysEnded)
+  },
+)
 
-test('Reader::cancel returns an error when the cancel fails', async (t) => {
-  if (noTokioAsync) {
-    t.pass()
-    return
-  }
-  const stream = new ReadableStream<Uint8Array>(
-    {
-      pull(controller) {
-        controller.enqueue(new Uint8Array([1]))
+test.skipIf(noTokioAsync)(
+  'Reader::cancel on a reader without cancel() fails and read() still works',
+  async (t) => {
+    const stream = new ReadableStream<Uint8Array>()
+    // A custom reader with no cancel method: read() must work as before.
+    ;(stream as unknown as { getReader: () => unknown }).getReader = () => ({
+      read() {
+        return Promise.resolve({ done: false, value: new Uint8Array([1]) })
       },
-      cancel() {
-        throw new Error('cancel threw')
-      },
-    },
-    { highWaterMark: 0 },
-  )
-  // A rejected reader.cancel() comes back as Err, not as an unhandled rejection (ava
-  // fails the run on those).
-  const outcome = await readThenCancel(stream, 1)
-  t.is(outcome.chunks, 1)
-  t.is(outcome.cancelError, 'cancel threw')
-  // The stream is closed by then, so the second cancel resolves.
-  t.is(outcome.secondCancelError, undefined)
-  t.true(outcome.ended)
-  t.true(outcome.staysEnded)
-})
-
-test('Reader::cancel on a reader without cancel() fails and read() still works', async (t) => {
-  if (noTokioAsync) {
-    t.pass()
-    return
-  }
-  const stream = new ReadableStream<Uint8Array>()
-  // A custom reader with no cancel method: read() must work as before.
-  ;(stream as unknown as { getReader: () => unknown }).getReader = () => ({
-    read() {
-      return Promise.resolve({ done: false, value: new Uint8Array([1]) })
-    },
-    releaseLock() {},
-  })
-  const outcome = await readThenCancel(stream, 2)
-  t.is(outcome.chunks, 2)
-  t.is(outcome.cancelError, 'ReadableStream reader has no cancel method')
-  t.is(outcome.secondCancelError, 'ReadableStream reader has no cancel method')
-  t.true(outcome.ended)
-  t.true(outcome.staysEnded)
-})
+      releaseLock() {},
+    })
+    const outcome = await readThenCancel(stream, 2)
+    t.is(outcome.chunks, 2)
+    t.is(outcome.cancelError, 'ReadableStream reader has no cancel method')
+    t.is(
+      outcome.secondCancelError,
+      'ReadableStream reader has no cancel method',
+    )
+    t.true(outcome.ended)
+    t.true(outcome.staysEnded)
+  },
+)
 
 // A stream whose custom reader's `read()` never settles, so only the cancel itself can
 // end the Reader. `pulled` resolves once the Reader has a read in flight.
@@ -4283,198 +4499,238 @@ function neverSettlingReader(cancel?: (reason: unknown) => unknown) {
   return { stream, pulled }
 }
 
-test('Reader cancel wakes a pending next() even when the read never settles', async (t) => {
-  if (noTokioAsync) {
-    t.pass()
-    return
-  }
-  const cases: [
-    string,
-    ((reason: unknown) => unknown) | undefined,
-    string | undefined,
-  ][] = [
-    [
-      'no cancel method',
-      undefined,
-      'ReadableStream reader has no cancel method',
-    ],
-    [
-      'cancel throws',
-      () => {
-        throw new Error('cancel threw')
-      },
-      'cancel threw',
-    ],
-    ['cancel resolves', () => Promise.resolve(), undefined],
-  ]
-  for (const [label, cancel, error] of cases) {
-    const { stream, pulled } = neverSettlingReader(cancel)
-    const outcome = await cancelPendingRead(stream, pulled, 'stop')
-    t.is(outcome.cancelError, error, label)
-    t.is(outcome.secondCancelError, error, label)
-    // The JS read is still pending, but the cancel woke the task and the reader ended.
-    t.true(outcome.ended, label)
-    t.true(outcome.staysEnded, label)
-  }
-})
+test.skipIf(noTokioAsync)(
+  'Reader cancel wakes a pending next() even when the read never settles',
+  async (t) => {
+    const cases: [
+      string,
+      ((reason: unknown) => unknown) | undefined,
+      string | undefined,
+    ][] = [
+      [
+        'no cancel method',
+        undefined,
+        'ReadableStream reader has no cancel method',
+      ],
+      [
+        'cancel throws',
+        () => {
+          throw new Error('cancel threw')
+        },
+        'cancel threw',
+      ],
+      ['cancel resolves', () => Promise.resolve(), undefined],
+    ]
+    for (const [label, cancel, error] of cases) {
+      const { stream, pulled } = neverSettlingReader(cancel)
+      const outcome = await cancelPendingRead(stream, pulled, 'stop')
+      t.is(outcome.cancelError, error, label)
+      t.is(outcome.secondCancelError, error, label)
+      // The JS read is still pending, but the cancel woke the task and the reader ended.
+      t.true(outcome.ended, label)
+      t.true(outcome.staysEnded, label)
+    }
+  },
+)
 
-test('a kept cancel handle does not keep the waker of a finished reader', async (t) => {
-  if (noTokioAsync) {
-    t.pass()
-    return
-  }
-  const cases: [string, () => ReadableStream<Uint8Array>, string][] = [
-    [
-      'end',
-      () =>
-        new ReadableStream({
-          start(controller) {
-            controller.enqueue(new Uint8Array([1]))
-            controller.enqueue(new Uint8Array([2]))
-            controller.close()
-          },
-        }),
-      'end',
-    ],
-    [
-      'error',
-      () =>
-        new ReadableStream({
-          pull(controller) {
-            controller.error(new Error('boom'))
-          },
-        }),
-      'end',
-    ],
-    [
-      'cancel',
-      () => neverSettlingReader(() => Promise.resolve()).stream,
-      'cancel',
-    ],
-    [
-      'drop',
-      () =>
-        new ReadableStream({
-          start(controller) {
-            controller.enqueue(new Uint8Array([1]))
-          },
-        }),
-      'drop',
-    ],
-    [
-      'drop while a read is pending',
-      () => neverSettlingReader().stream,
-      'drop-pending',
-    ],
-  ]
-  for (const [label, makeStream, mode] of cases) {
-    // The cancel handle is still alive when the clones are counted.
-    t.is(await readerWakerClonesAfterRead(makeStream(), mode), 0, label)
-  }
-})
+test.skipIf(noTokioAsync)(
+  'a kept cancel handle does not keep the waker of a finished reader',
+  async (t) => {
+    const cases: [string, () => ReadableStream<Uint8Array>, string][] = [
+      [
+        'end',
+        () =>
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(new Uint8Array([1]))
+              controller.enqueue(new Uint8Array([2]))
+              controller.close()
+            },
+          }),
+        'end',
+      ],
+      [
+        'error',
+        () =>
+          new ReadableStream({
+            pull(controller) {
+              controller.error(new Error('boom'))
+            },
+          }),
+        'end',
+      ],
+      [
+        'cancel',
+        () => neverSettlingReader(() => Promise.resolve()).stream,
+        'cancel',
+      ],
+      [
+        'drop',
+        () =>
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(new Uint8Array([1]))
+            },
+          }),
+        'drop',
+      ],
+      [
+        'drop while a read is pending',
+        () => neverSettlingReader().stream,
+        'drop-pending',
+      ],
+    ]
+    for (const [label, makeStream, mode] of cases) {
+      // The cancel handle is still alive when the clones are counted.
+      t.is(await readerWakerClonesAfterRead(makeStream(), mode), 0, label)
+    }
+  },
+)
 
-test('what reader.cancel() returns is followed like await', async (t) => {
-  if (noTokioAsync) {
-    t.pass()
-    return
-  }
-  const cases: [string, () => unknown, string | undefined][] = [
-    ['undefined', () => undefined, undefined],
-    ['a number', () => 42, undefined],
-    ['an object without then', () => ({}), undefined],
-    [
-      'a thenable that fulfills',
-      () => ({
-        // oxlint-disable-next-line unicorn/no-thenable
-        then(resolve: (value: unknown) => void) {
-          resolve(undefined)
-        },
-      }),
-      undefined,
-    ],
-    [
-      'a thenable that rejects',
-      () => ({
-        // oxlint-disable-next-line unicorn/no-thenable
-        then(_: unknown, reject: (error: unknown) => void) {
-          reject(new Error('thenable rejected'))
-        },
-      }),
-      'thenable rejected',
-    ],
-    [
-      'a thenable whose then throws',
-      () => ({
-        // oxlint-disable-next-line unicorn/no-thenable
-        then() {
-          throw new Error('then threw')
-        },
-      }),
-      'then threw',
-    ],
-    [
-      'a then getter that throws',
-      () => ({
-        // oxlint-disable-next-line unicorn/no-thenable
-        get then() {
-          throw new Error('then getter threw')
-        },
-      }),
-      'then getter threw',
-    ],
-    // `await` follows a native Promise without looking up `then`, so its own `then`
-    // being removed changes nothing.
-    [
-      'a rejected Promise whose own then is undefined',
-      () =>
-        Object.assign(Promise.reject(new Error('failed')), {
+test.skipIf(noTokioAsync)(
+  'what reader.cancel() returns is followed like await',
+  async (t) => {
+    const cases: [string, () => unknown, string | undefined][] = [
+      ['undefined', () => undefined, undefined],
+      ['a number', () => 42, undefined],
+      ['an object without then', () => ({}), undefined],
+      [
+        'a thenable that fulfills',
+        () => ({
           // oxlint-disable-next-line unicorn/no-thenable
-          then: undefined,
+          then(resolve: (value: unknown) => void) {
+            resolve(undefined)
+          },
         }),
-      'failed',
-    ],
-    [
-      'a fulfilled Promise whose own then is undefined',
-      // oxlint-disable-next-line unicorn/no-thenable
-      () => Object.assign(Promise.resolve(), { then: undefined }),
-      undefined,
-    ],
-  ]
-  for (const [label, cancel, error] of cases) {
-    const queued = neverSettlingReader(cancel)
-    const outcome = await cancelPendingRead(queued.stream, queued.pulled)
-    t.is(outcome.cancelError, error, `queued: ${label}`)
-    t.true(outcome.ended, `queued: ${label}`)
+        undefined,
+      ],
+      [
+        'a thenable that rejects',
+        () => ({
+          // oxlint-disable-next-line unicorn/no-thenable
+          then(_: unknown, reject: (error: unknown) => void) {
+            reject(new Error('thenable rejected'))
+          },
+        }),
+        'thenable rejected',
+      ],
+      [
+        'a thenable whose then throws',
+        () => ({
+          // oxlint-disable-next-line unicorn/no-thenable
+          then() {
+            throw new Error('then threw')
+          },
+        }),
+        'then threw',
+      ],
+      [
+        'a then getter that throws',
+        () => ({
+          // oxlint-disable-next-line unicorn/no-thenable
+          get then() {
+            throw new Error('then getter threw')
+          },
+        }),
+        'then getter threw',
+      ],
+      // `await` follows a native Promise without looking up `then`, so its own `then`
+      // being removed changes nothing.
+      [
+        'a rejected Promise whose own then is undefined',
+        () =>
+          Object.assign(Promise.reject(new Error('failed')), {
+            // oxlint-disable-next-line unicorn/no-thenable
+            then: undefined,
+          }),
+        'failed',
+      ],
+      [
+        'a fulfilled Promise whose own then is undefined',
+        // oxlint-disable-next-line unicorn/no-thenable
+        () => Object.assign(Promise.resolve(), { then: undefined }),
+        undefined,
+      ],
+    ]
+    for (const [label, cancel, error] of cases) {
+      const queued = neverSettlingReader(cancel)
+      const outcome = await cancelPendingRead(queued.stream, queued.pulled)
+      t.is(outcome.cancelError, error, `queued: ${label}`)
+      t.true(outcome.ended, `queued: ${label}`)
 
-    const now = neverSettlingReader(cancel)
-    const read = new ClosableStreamRead(now.stream)
-    const done = read.readToEnd()
-    await now.pulled
-    t.is(await read.close(), error ?? null, `on the JS thread: ${label}`)
-    t.is(await done, 0, `on the JS thread: ${label}`)
-  }
-})
+      const now = neverSettlingReader(cancel)
+      const read = new ClosableStreamRead(now.stream)
+      const done = read.readToEnd()
+      await now.pulled
+      t.is(await read.close(), error ?? null, `on the JS thread: ${label}`)
+      t.is(await done, 0, `on the JS thread: ${label}`)
+    }
+  },
+)
 
-test('ReaderCancelHandle::cancel_on_js_thread runs the source cancel before it returns', async (t) => {
-  if (noTokioAsync) {
-    t.pass()
-    return
-  }
-  for (const reason of [undefined, 'why']) {
+test.skipIf(noTokioAsync)(
+  'ReaderCancelHandle::cancel_on_js_thread runs the source cancel before it returns',
+  async (t) => {
+    for (const reason of [undefined, 'why']) {
+      const log: string[] = []
+      const cancels: unknown[][] = []
+      const { promise: pulled, resolve: markPulled } =
+        Promise.withResolvers<undefined>()
+      const stream = new ReadableStream<Uint8Array>(
+        {
+          // Never enqueues, so the Reader's read stays in flight until the cancel.
+          pull() {
+            log.push('pull')
+            markPulled(undefined)
+          },
+          cancel(...args: unknown[]) {
+            log.push('cancel')
+            cancels.push(args)
+          },
+        },
+        { highWaterMark: 0 },
+      )
+      const read = new ClosableStreamRead(stream)
+      const done = read.readToEnd()
+      await pulled
+      const first = read.close(reason)
+      log.push('close returned')
+      const second = read.close(reason)
+      log.push('close returned')
+      t.deepEqual(
+        log,
+        ['pull', 'cancel', 'close returned', 'close returned'],
+        `${reason}`,
+      )
+      t.deepEqual(cancels, [[reason]], `${reason}`)
+      t.is(await first, null, `${reason}`)
+      t.is(await second, null, `${reason}`)
+      // The read in flight was settled as done and the reader ended.
+      t.is(await done, 0, `${reason}`)
+      t.deepEqual(
+        log,
+        ['pull', 'cancel', 'close returned', 'close returned'],
+        `${reason}`,
+      )
+      t.true(stream.locked, `${reason}`)
+    }
+  },
+)
+
+test.skipIf(noTokioAsync)(
+  'ReaderCancelHandle::cancel runs the source cancel later, even from the JS thread',
+  async (t) => {
     const log: string[] = []
-    const cancels: unknown[][] = []
     const { promise: pulled, resolve: markPulled } =
       Promise.withResolvers<undefined>()
     const stream = new ReadableStream<Uint8Array>(
       {
-        // Never enqueues, so the Reader's read stays in flight until the cancel.
         pull() {
           log.push('pull')
           markPulled(undefined)
         },
-        cancel(...args: unknown[]) {
+        cancel() {
           log.push('cancel')
-          cancels.push(args)
         },
       },
       { highWaterMark: 0 },
@@ -4482,125 +4738,83 @@ test('ReaderCancelHandle::cancel_on_js_thread runs the source cancel before it r
     const read = new ClosableStreamRead(stream)
     const done = read.readToEnd()
     await pulled
-    const first = read.close(reason)
+    const settled = read.closeQueued()
     log.push('close returned')
-    const second = read.close(reason)
+    t.deepEqual(log, ['pull', 'close returned'])
+    t.is(await settled, null)
+    t.deepEqual(log, ['pull', 'close returned', 'cancel'])
+    t.is(await done, 0)
+  },
+)
+
+test.skipIf(noTokioAsync)(
+  'cancel_on_js_thread can be called again from inside the source cancel',
+  async (t) => {
+    const log: string[] = []
+    let nested: Promise<string | null | undefined> | undefined
+    const stream = new ReadableStream<Uint8Array>({
+      cancel(reason) {
+        log.push(`cancel ${reason}`)
+        // The stream is closed by now: this resolves and does not call here again.
+        nested = read.close('nested')
+        log.push('nested close returned')
+      },
+    })
+    const read = new ClosableStreamRead(stream)
+    const outer = read.close('outer')
     log.push('close returned')
-    t.deepEqual(
-      log,
-      ['pull', 'cancel', 'close returned', 'close returned'],
-      `${reason}`,
-    )
-    t.deepEqual(cancels, [[reason]], `${reason}`)
-    t.is(await first, null, `${reason}`)
-    t.is(await second, null, `${reason}`)
-    // The read in flight was settled as done and the reader ended.
-    t.is(await done, 0, `${reason}`)
-    t.deepEqual(
-      log,
-      ['pull', 'cancel', 'close returned', 'close returned'],
-      `${reason}`,
-    )
-    t.true(stream.locked, `${reason}`)
-  }
-})
+    t.deepEqual(log, [
+      'cancel outer',
+      'nested close returned',
+      'close returned',
+    ])
+    t.is(await outer, null)
+    t.is(await nested, null)
+  },
+)
 
-test('ReaderCancelHandle::cancel runs the source cancel later, even from the JS thread', async (t) => {
-  if (noTokioAsync) {
-    t.pass()
-    return
-  }
-  const log: string[] = []
-  const { promise: pulled, resolve: markPulled } =
-    Promise.withResolvers<undefined>()
-  const stream = new ReadableStream<Uint8Array>(
-    {
-      pull() {
-        log.push('pull')
-        markPulled(undefined)
+test.skipIf(noTokioAsync)(
+  'cancel_on_js_thread after the stream ended or errored',
+  async (t) => {
+    const cancels: unknown[] = []
+    const ended = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.close()
       },
-      cancel() {
-        log.push('cancel')
+      cancel(reason) {
+        cancels.push(reason)
       },
-    },
-    { highWaterMark: 0 },
-  )
-  const read = new ClosableStreamRead(stream)
-  const done = read.readToEnd()
-  await pulled
-  const settled = read.closeQueued()
-  log.push('close returned')
-  t.deepEqual(log, ['pull', 'close returned'])
-  t.is(await settled, null)
-  t.deepEqual(log, ['pull', 'close returned', 'cancel'])
-  t.is(await done, 0)
-})
+    })
+    const endedRead = new ClosableStreamRead(ended)
+    t.is(await endedRead.readToEnd(), 0)
+    t.is(await endedRead.close(), null)
+    t.is(await endedRead.close(), null)
 
-test('cancel_on_js_thread can be called again from inside the source cancel', async (t) => {
-  if (noTokioAsync) {
-    t.pass()
-    return
-  }
-  const log: string[] = []
-  let nested: Promise<string | null | undefined> | undefined
-  const stream = new ReadableStream<Uint8Array>({
-    cancel(reason) {
-      log.push(`cancel ${reason}`)
-      // The stream is closed by now: this resolves and does not call here again.
-      nested = read.close('nested')
-      log.push('nested close returned')
-    },
-  })
-  const read = new ClosableStreamRead(stream)
-  const outer = read.close('outer')
-  log.push('close returned')
-  t.deepEqual(log, ['cancel outer', 'nested close returned', 'close returned'])
-  t.is(await outer, null)
-  t.is(await nested, null)
-})
+    const errored = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.error(new Error('boom'))
+      },
+      cancel(reason) {
+        cancels.push(reason)
+      },
+    })
+    const erroredRead = new ClosableStreamRead(errored)
+    await t.throwsAsync(() => erroredRead.readToEnd(), { message: 'boom' })
+    // reader.cancel() rejects with the stored error. It comes back as the outcome, not as an
+    // unhandled rejection (ava fails the run on those).
+    t.is(await erroredRead.close(), 'boom')
+    t.deepEqual(cancels, [])
+  },
+)
 
-test('cancel_on_js_thread after the stream ended or errored', async (t) => {
-  if (noTokioAsync) {
-    t.pass()
-    return
-  }
-  const cancels: unknown[] = []
-  const ended = new ReadableStream<Uint8Array>({
-    start(controller) {
-      controller.close()
-    },
-    cancel(reason) {
-      cancels.push(reason)
-    },
-  })
-  const endedRead = new ClosableStreamRead(ended)
-  t.is(await endedRead.readToEnd(), 0)
-  t.is(await endedRead.close(), null)
-  t.is(await endedRead.close(), null)
-
-  const errored = new ReadableStream<Uint8Array>({
-    start(controller) {
-      controller.error(new Error('boom'))
-    },
-    cancel(reason) {
-      cancels.push(reason)
-    },
-  })
-  const erroredRead = new ClosableStreamRead(errored)
-  await t.throwsAsync(() => erroredRead.readToEnd(), { message: 'boom' })
-  // reader.cancel() rejects with the stored error. It comes back as the outcome, not as an
-  // unhandled rejection (ava fails the run on those).
-  t.is(await erroredRead.close(), 'boom')
-  t.deepEqual(cancels, [])
-})
-
-test('cancel_on_js_thread on a custom reader throws at once and still ends the reader', async (t) => {
-  if (noTokioAsync) {
-    t.pass()
-    return
-  }
-  const cases: [string, ((reason: unknown) => unknown) | undefined, string][] =
-    [
+test.skipIf(noTokioAsync)(
+  'cancel_on_js_thread on a custom reader throws at once and still ends the reader',
+  async (t) => {
+    const cases: [
+      string,
+      ((reason: unknown) => unknown) | undefined,
+      string,
+    ][] = [
       [
         'no cancel method',
         undefined,
@@ -4614,16 +4828,17 @@ test('cancel_on_js_thread on a custom reader throws at once and still ends the r
         'cancel threw',
       ],
     ]
-  for (const [label, cancel, message] of cases) {
-    const { stream, pulled } = neverSettlingReader(cancel)
-    const read = new ClosableStreamRead(stream)
-    const done = read.readToEnd()
-    await pulled
-    t.throws(() => read.close(), { message }, label)
-    // The read never settles, but the cancel woke the task and the reader ended.
-    t.is(await done, 0, label)
-  }
-})
+    for (const [label, cancel, message] of cases) {
+      const { stream, pulled } = neverSettlingReader(cancel)
+      const read = new ClosableStreamRead(stream)
+      const done = read.readToEnd()
+      await pulled
+      t.throws(() => read.close(), { message }, label)
+      // The read never settles, but the cancel woke the task and the reader ended.
+      t.is(await done, 0, label)
+    }
+  },
+)
 
 // Runs one message of `worker.js` in a new worker and ends the worker. `execArgv: []`
 // keeps ava's `--import` out of it, as in worker-thread.spec.ts.
@@ -4641,225 +4856,219 @@ function inWorker(type: string): Promise<unknown> {
   })
 }
 
-test('cancel_on_js_thread from another env returns an error and does nothing else', async (t) => {
-  if (process.env.WASI_TEST) {
-    // Each worker gets its own wasm memory, so a worker cannot see the stashed handle.
-    t.pass()
-    return
-  }
-  const envError =
-    /must be called on the stream's JavaScript thread, with its env/
+// Each worker gets its own wasm memory, so a worker cannot see the stashed handle.
+test.skipIf(Boolean(process.env.WASI_TEST))(
+  'cancel_on_js_thread from another env returns an error and does nothing else',
+  async (t) => {
+    const envError =
+      /must be called on the stream's JavaScript thread, with its env/
 
-  // A handle made here, used in a worker.
-  const cancels: unknown[] = []
-  let controller!: ReadableStreamDefaultController<Uint8Array>
-  const stream = new ReadableStream<Uint8Array>({
-    start(c) {
-      controller = c
-    },
-    cancel(reason) {
-      cancels.push(reason)
-    },
-  })
-  const read = new ClosableStreamRead(stream)
-  read.stashCancelHandle()
-  const done = read.readToEnd()
-  t.regex(String(await inWorker('stream:cancel-stashed')), envError)
-  dropStashedCancelHandle()
-  // Nothing happened: the source's cancel did not run and the reader still reads.
-  controller.enqueue(new Uint8Array([1]))
-  controller.close()
-  t.is(await done, 1)
-  t.deepEqual(cancels, [])
-
-  // The same with a custom reader that has no cancel method: the env is checked first.
-  const { promise: chunkReady, resolve: releaseChunk } =
-    Promise.withResolvers<undefined>()
-  const noCancel = new ReadableStream<Uint8Array>()
-  let reads = 0
-  ;(noCancel as unknown as { getReader: () => unknown }).getReader = () => ({
-    read: () =>
-      reads++ === 0
-        ? chunkReady.then(() => ({ done: false, value: new Uint8Array([1]) }))
-        : Promise.resolve({ done: true, value: undefined }),
-    releaseLock() {},
-  })
-  const noCancelRead = new ClosableStreamRead(noCancel)
-  noCancelRead.stashCancelHandle()
-  const noCancelDone = noCancelRead.readToEnd()
-  t.regex(String(await inWorker('stream:cancel-stashed')), envError)
-  dropStashedCancelHandle()
-  releaseChunk(undefined)
-  // Not ended by the failed call: the chunk still arrives.
-  t.is(await noCancelDone, 1)
-
-  // A handle from a worker that is gone, used here and in new workers. A new worker's env
-  // often gets the address of the one that is gone.
-  t.is(await inWorker('stream:stash'), 'stashed')
-  t.regex(String(cancelStashedOnJsThread()), envError)
-  for (let i = 0; i < 3; i++) {
-    t.regex(String(await inWorker('stream:cancel-stashed')), envError)
-  }
-  dropStashedCancelHandle()
-})
-
-test('a queued cancel settles when its env is torn down before the call runs', async (t) => {
-  if (process.env.WASI_TEST) {
-    // Each worker gets its own wasm memory, so the kept future is not visible here.
-    t.pass()
-    return
-  }
-  // The worker queues a cancel while its environment is torn down, after the last call
-  // that can still run; the future must not stay pending.
-  t.is(await inWorker('stream:cancel-at-teardown'), 'armed')
-  t.is(
-    await queuedCancelAtTeardownOutcome(5000),
-    'ReadableStream cancel was dropped before it settled',
-  )
-})
-
-test('ReadableStream::cancel cancels an unlocked stream and rejects on a locked one', async (t) => {
-  if (noTokioAsync) {
-    t.pass()
-    return
-  }
-  const cancels: unknown[][] = []
-  const makeStream = () =>
-    new ReadableStream<Uint8Array>({
-      cancel(...args: unknown[]) {
-        cancels.push(args)
+    // A handle made here, used in a worker.
+    const cancels: unknown[] = []
+    let controller!: ReadableStreamDefaultController<Uint8Array>
+    const stream = new ReadableStream<Uint8Array>({
+      start(c) {
+        controller = c
+      },
+      cancel(reason) {
+        cancels.push(reason)
       },
     })
-  await cancelReadableStream(makeStream())
-  await cancelReadableStream(makeStream(), 'bye')
-  t.deepEqual(cancels, [[undefined], ['bye']])
+    const read = new ClosableStreamRead(stream)
+    read.stashCancelHandle()
+    const done = read.readToEnd()
+    t.regex(String(await inWorker('stream:cancel-stashed')), envError)
+    dropStashedCancelHandle()
+    // Nothing happened: the source's cancel did not run and the reader still reads.
+    controller.enqueue(new Uint8Array([1]))
+    controller.close()
+    t.is(await done, 1)
+    t.deepEqual(cancels, [])
 
-  const locked = makeStream()
-  locked.getReader()
-  await t.throwsAsync(() => cancelReadableStream(locked), {
-    message: /locked/,
-  })
-  t.is(cancels.length, 2)
-})
+    // The same with a custom reader that has no cancel method: the env is checked first.
+    const { promise: chunkReady, resolve: releaseChunk } =
+      Promise.withResolvers<undefined>()
+    const noCancel = new ReadableStream<Uint8Array>()
+    let reads = 0
+    ;(noCancel as unknown as { getReader: () => unknown }).getReader = () => ({
+      read: () =>
+        reads++ === 0
+          ? chunkReady.then(() => ({ done: false, value: new Uint8Array([1]) }))
+          : Promise.resolve({ done: true, value: undefined }),
+      releaseLock() {},
+    })
+    const noCancelRead = new ClosableStreamRead(noCancel)
+    noCancelRead.stashCancelHandle()
+    const noCancelDone = noCancelRead.readToEnd()
+    t.regex(String(await inWorker('stream:cancel-stashed')), envError)
+    dropStashedCancelHandle()
+    releaseChunk(undefined)
+    // Not ended by the failed call: the chunk still arrives.
+    t.is(await noCancelDone, 1)
 
-test('create readable stream from channel', async (t) => {
-  if (process.env.WASI_TEST) {
-    t.pass(
-      'Skip when WASI because ReadableStream controller.enqueue does not accept SharedArrayBuffer',
-    )
-    return
-  }
-  const stream = await createReadableStream()
-  const chunks = []
-  for await (const chunk of stream) {
-    chunks.push(chunk)
-  }
-  t.is(Buffer.concat(chunks).toString('utf-8'), 'hello'.repeat(100))
-  const { ReadableStream } = await import('web-streams-polyfill')
-  // @ts-expect-error ReadableStream polyfill types conflict
-  const streamFromClass = await createReadableStreamFromClass(ReadableStream)
-  const chunksFromClass = []
-  for await (const chunk of streamFromClass) {
-    chunksFromClass.push(chunk)
-  }
-  t.is(Buffer.concat(chunksFromClass).toString('utf-8'), 'hello'.repeat(100))
-})
-
-test('an erroring output ReadableStream rejects without corrupting the heap', async (t) => {
-  if (process.env.WASI_TEST) {
-    t.pass('Skip when WASI: create_with_stream_bytes is native (tokio) only')
-    return
-  }
-  // Regression guard for the off-thread `FunctionRef` drop. When a
-  // `create_with_stream_bytes` output rejects, napi drops the pull resolver — which
-  // owns the controller's `enqueue`/`close` `FunctionRef`s — on a Tokio worker
-  // thread. Before the fix, `FunctionRef::drop` deleted those thread-affine
-  // `napi_ref`s off the JS thread, corrupting V8's handle table; the process then
-  // crashed (SIGSEGV/SIGBUS) once the JS thread next touched the damaged heap.
-  // Rejects are fanned out concurrently and interleaved with allocation churn so the
-  // corruption reliably surfaces; a clean run survives every round and each stream
-  // rejects.
-  const drain = async () => {
-    const reader = createErroringReadableStream().getReader()
-    for (;;) {
-      const { done } = await reader.read()
-      if (done) break
+    // A handle from a worker that is gone, used here and in new workers. A new worker's env
+    // often gets the address of the one that is gone.
+    t.is(await inWorker('stream:stash'), 'stashed')
+    t.regex(String(cancelStashedOnJsThread()), envError)
+    for (let i = 0; i < 3; i++) {
+      t.regex(String(await inWorker('stream:cancel-stashed')), envError)
     }
-  }
-  for (let round = 0; round < 60; round++) {
-    await Promise.all(
-      Array.from({ length: 32 }, () =>
-        drain().then(
-          () => t.fail('erroring stream should reject'),
-          () => {
-            // churn the JS heap so a corrupted V8 handle slot is reused and faults
-            for (let k = 0; k < 200; k++)
-              void { a: k, b: `s${k}`.repeat(4), c: [k] }
-          },
+    dropStashedCancelHandle()
+  },
+)
+
+// Each worker gets its own wasm memory, so the kept future is not visible here.
+test.skipIf(Boolean(process.env.WASI_TEST))(
+  'a queued cancel settles when its env is torn down before the call runs',
+  async (t) => {
+    // The worker queues a cancel while its environment is torn down, after the last call
+    // that can still run; the future must not stay pending.
+    t.is(await inWorker('stream:cancel-at-teardown'), 'armed')
+    t.is(
+      await queuedCancelAtTeardownOutcome(5000),
+      'ReadableStream cancel was dropped before it settled',
+    )
+  },
+)
+
+test.skipIf(noTokioAsync)(
+  'ReadableStream::cancel cancels an unlocked stream and rejects on a locked one',
+  async (t) => {
+    const cancels: unknown[][] = []
+    const makeStream = () =>
+      new ReadableStream<Uint8Array>({
+        cancel(...args: unknown[]) {
+          cancels.push(args)
+        },
+      })
+    await cancelReadableStream(makeStream())
+    await cancelReadableStream(makeStream(), 'bye')
+    t.deepEqual(cancels, [[undefined], ['bye']])
+
+    const locked = makeStream()
+    locked.getReader()
+    await t.throwsAsync(() => cancelReadableStream(locked), {
+      message: /locked/,
+    })
+    t.is(cancels.length, 2)
+  },
+)
+
+// WASI: ReadableStream controller.enqueue does not accept SharedArrayBuffer.
+test.skipIf(Boolean(process.env.WASI_TEST))(
+  'create readable stream from channel',
+  async (t) => {
+    const stream = await createReadableStream()
+    const chunks = []
+    for await (const chunk of stream) {
+      chunks.push(chunk)
+    }
+    t.is(Buffer.concat(chunks).toString('utf-8'), 'hello'.repeat(100))
+    const { ReadableStream } = await import('web-streams-polyfill')
+    // @ts-expect-error ReadableStream polyfill types conflict
+    const streamFromClass = await createReadableStreamFromClass(ReadableStream)
+    const chunksFromClass = []
+    for await (const chunk of streamFromClass) {
+      chunksFromClass.push(chunk)
+    }
+    t.is(Buffer.concat(chunksFromClass).toString('utf-8'), 'hello'.repeat(100))
+  },
+)
+
+// WASI: create_with_stream_bytes is native (tokio) only.
+test.skipIf(Boolean(process.env.WASI_TEST))(
+  'an erroring output ReadableStream rejects without corrupting the heap',
+  async (t) => {
+    // Regression guard for the off-thread `FunctionRef` drop. When a
+    // `create_with_stream_bytes` output rejects, napi drops the pull resolver — which
+    // owns the controller's `enqueue`/`close` `FunctionRef`s — on a Tokio worker
+    // thread. Before the fix, `FunctionRef::drop` deleted those thread-affine
+    // `napi_ref`s off the JS thread, corrupting V8's handle table; the process then
+    // crashed (SIGSEGV/SIGBUS) once the JS thread next touched the damaged heap.
+    // Rejects are fanned out concurrently and interleaved with allocation churn so the
+    // corruption reliably surfaces; a clean run survives every round and each stream
+    // rejects.
+    const drain = async () => {
+      const reader = createErroringReadableStream().getReader()
+      for (;;) {
+        const { done } = await reader.read()
+        if (done) break
+      }
+    }
+    for (let round = 0; round < 60; round++) {
+      await Promise.all(
+        Array.from({ length: 32 }, () =>
+          drain().then(
+            () => t.fail('erroring stream should reject'),
+            () => {
+              // churn the JS heap so a corrupted V8 handle slot is reused and faults
+              for (let k = 0; k < 200; k++)
+                void { a: k, b: `s${k}`.repeat(4), c: [k] }
+            },
+          ),
         ),
-      ),
-    )
-  }
-  t.pass()
-})
-
-test('create readable stream from channel with object', async (t) => {
-  if (process.env.WASI_TEST) {
-    t.pass(
-      'Skip when WASI because ReadableStream controller.enqueue does not accept SharedArrayBuffer',
-    )
-    return
-  }
-  const stream = await createReadableStreamWithObject()
-  const chunks = []
-  for await (const chunk of stream) {
-    chunks.push(chunk)
-  }
-
-  t.is(chunks.length, 100)
-
-  chunks.forEach((chunk, index) => {
-    t.truthy(chunk?.something, `Element ${index} doesn't have chunk.something`)
-    t.is(chunk.something.hello, '', `Element ${index} hello is an empty string`)
-    t.is(chunk.name, '', `Element ${index} name is not an empty string`)
-    t.is(chunk.size, index, `Element ${index} size has to be ${index}`)
-  })
-})
-
-test('readable stream cancellation should cleanup resources', async (t) => {
-  if (process.env.WASI_TEST) {
-    t.pass(
-      'Skip when WASI because ReadableStream controller.enqueue does not accept SharedArrayBuffer',
-    )
-    return
-  }
-  const stream = await createReadableStreamWithObject()
-  const reader = stream.getReader()
-
-  // Read a couple items
-  const first = await reader.read()
-  t.false(first.done)
-  t.is(first.value?.size, 0)
-
-  const second = await reader.read()
-  t.false(second.done)
-  t.is(second.value?.size, 1)
-
-  // Cancel early - this should trigger the cancel callback and cleanup resources
-  await t.notThrowsAsync(async () => {
-    await reader.cancel('user cancelled')
-  })
-
-  // Subsequent reads should return done
-  const afterCancel = await reader.read()
-  t.true(afterCancel.done)
-})
-
-test('spawnThreadInThread should be fine', async (t) => {
-  if (isEmscripten) {
+      )
+    }
     t.pass()
-    return
-  }
+  },
+)
+
+// WASI: ReadableStream controller.enqueue does not accept SharedArrayBuffer.
+test.skipIf(Boolean(process.env.WASI_TEST))(
+  'create readable stream from channel with object',
+  async (t) => {
+    const stream = await createReadableStreamWithObject()
+    const chunks = []
+    for await (const chunk of stream) {
+      chunks.push(chunk)
+    }
+
+    t.is(chunks.length, 100)
+
+    chunks.forEach((chunk, index) => {
+      t.truthy(
+        chunk?.something,
+        `Element ${index} doesn't have chunk.something`,
+      )
+      t.is(
+        chunk.something.hello,
+        '',
+        `Element ${index} hello is an empty string`,
+      )
+      t.is(chunk.name, '', `Element ${index} name is not an empty string`)
+      t.is(chunk.size, index, `Element ${index} size has to be ${index}`)
+    })
+  },
+)
+
+// WASI: ReadableStream controller.enqueue does not accept SharedArrayBuffer.
+test.skipIf(Boolean(process.env.WASI_TEST))(
+  'readable stream cancellation should cleanup resources',
+  async (t) => {
+    const stream = await createReadableStreamWithObject()
+    const reader = stream.getReader()
+
+    // Read a couple items
+    const first = await reader.read()
+    t.false(first.done)
+    t.is(first.value?.size, 0)
+
+    const second = await reader.read()
+    t.false(second.done)
+    t.is(second.value?.size, 1)
+
+    // Cancel early - this should trigger the cancel callback and cleanup resources
+    await t.notThrowsAsync(async () => {
+      await reader.cancel('user cancelled')
+    })
+
+    // Subsequent reads should return done
+    const afterCancel = await reader.read()
+    t.true(afterCancel.done)
+  },
+)
+
+test.skipIf(isEmscripten)('spawnThreadInThread should be fine', async (t) => {
   await new Promise((resolve, reject) => {
     spawnThreadInThread((err, num) => {
       if (err) {
@@ -4888,16 +5097,15 @@ test('should be able to recursively hidden lifetime', async (t) => {
   })
 })
 
-test('should be able to correct lifetime of spawn_future_lifetime', async (t) => {
-  if (noTokioAsync) {
-    t.pass()
-    return
-  }
-  const result = await spawnFutureLifetime(1)
-  t.is(result, '1')
-  const result2 = await promiseRawReturnClassInstance()
-  t.true(result2 instanceof ClassReturnInPromise)
-})
+test.skipIf(noTokioAsync)(
+  'should be able to correct lifetime of spawn_future_lifetime',
+  async (t) => {
+    const result = await spawnFutureLifetime(1)
+    t.is(result, '1')
+    const result2 = await promiseRawReturnClassInstance()
+    t.true(result2 instanceof ClassReturnInPromise)
+  },
+)
 
 test('extends javascript error', (t) => {
   class CustomError extends Error {}

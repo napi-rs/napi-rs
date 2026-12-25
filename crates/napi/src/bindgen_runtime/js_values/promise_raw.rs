@@ -1,4 +1,4 @@
-use std::ffi::c_void;
+use std::ffi::{c_void, CStr};
 use std::marker::PhantomData;
 use std::ptr;
 
@@ -64,6 +64,82 @@ impl<T> PromiseRaw<'_, T> {
   }
 }
 
+impl<'env, T> PromiseRaw<'env, T> {
+  /// Calls the `method` property of the promise with a callback function that runs
+  /// `trampoline` over the boxed `Option<Cb>`.
+  #[inline]
+  fn attach_callback<Cb, R>(
+    &self,
+    method: &CStr,
+    trampoline: crate::Callback,
+    cb: Cb,
+    create_err: &str,
+    call_err: &str,
+  ) -> Result<PromiseRaw<'env, R>> {
+    let mut method_fn = ptr::null_mut();
+    check_status!(unsafe {
+      sys::napi_get_named_property(self.env, self.inner, method.as_ptr(), &mut method_fn)
+    })?;
+    let mut callback = ptr::null_mut();
+    let rust_cb = Box::into_raw(Box::new(Some(cb)));
+    let create_status = unsafe {
+      sys::napi_create_function(
+        self.env,
+        method.as_ptr(),
+        method.to_bytes().len() as isize,
+        Some(trampoline),
+        rust_cb.cast(),
+        &mut callback,
+      )
+    };
+    if create_status != sys::Status::napi_ok {
+      drop(unsafe { Box::from_raw(rust_cb) });
+    }
+    check_status!(create_status, "{create_err}")?;
+
+    // Attach the finalizer to the callback function itself, so the boxed
+    // callback lives exactly as long as the callback is callable. Wrapping
+    // the returned promise instead would let a thenable that stashes the
+    // callback invoke it after the box has been freed.
+    // Note: we don't use `napi_add_finalizer` here because it requires `napi5`
+    //
+    // The finalizer is attached BEFORE `napi_call_function`, which runs user
+    // JavaScript (the `method` property): if that call fails, the wrap owns
+    // the box and the GC frees it once the callback function is collectable.
+    let wrap_status = unsafe {
+      sys::napi_wrap(
+        self.env,
+        callback,
+        rust_cb.cast(),
+        Some(promise_callback_finalizer::<Cb>),
+        ptr::null_mut(),
+        ptr::null_mut(),
+      )
+    };
+    if wrap_status != sys::Status::napi_ok {
+      drop(unsafe { Box::from_raw(rust_cb) });
+    }
+    check_status!(wrap_status, "Wrap finalizer for PromiseRaw failed")?;
+
+    let mut new_promise = ptr::null_mut();
+    check_status!(
+      unsafe {
+        sys::napi_call_function(
+          self.env,
+          self.inner,
+          method_fn,
+          1,
+          [callback].as_ptr(),
+          &mut new_promise,
+        )
+      },
+      "{call_err}"
+    )?;
+
+    Ok(PromiseRaw::new(self.env, new_promise))
+  }
+}
+
 impl<'env, T: ToNapiValue> PromiseRaw<'env, T> {
   /// Create a new promise and resolve it with the given value
   pub fn resolve(env: &Env, value: T) -> Result<Self> {
@@ -107,72 +183,13 @@ impl<'env, T: FromNapiValue> PromiseRaw<'env, T> {
     U: ToNapiValue,
     Callback: 'then + FnOnce(CallbackContext<T>) -> Result<U>,
   {
-    let mut then_fn = ptr::null_mut();
-    const THEN: &[u8; 5] = b"then\0";
-    check_status!(unsafe {
-      sys::napi_get_named_property(self.env, self.inner, THEN.as_ptr().cast(), &mut then_fn)
-    })?;
-    let mut then_callback = ptr::null_mut();
-    let rust_cb = Box::into_raw(Box::new(Some(cb)));
-    let create_status = unsafe {
-      sys::napi_create_function(
-        self.env,
-        THEN.as_ptr().cast(),
-        4,
-        Some(raw_promise_then_callback::<T, U, Callback>),
-        rust_cb.cast(),
-        &mut then_callback,
-      )
-    };
-    if create_status != sys::Status::napi_ok {
-      drop(unsafe { Box::from_raw(rust_cb) });
-    }
-    check_status!(create_status, "Create then function for PromiseRaw failed")?;
-
-    // Attach the finalizer to the callback function itself, so the boxed
-    // callback lives exactly as long as the callback is callable. Wrapping
-    // the returned promise instead would let a thenable that stashes the
-    // callback invoke it after the box has been freed.
-    // Note: we don't use `napi_add_finalizer` here because it requires `napi5`
-    //
-    // The finalizer is attached BEFORE `napi_call_function`, which runs user
-    // JavaScript (the `then` property): if that call fails, the wrap owns the
-    // box and the GC frees it once the callback function is collectable.
-    let wrap_status = unsafe {
-      sys::napi_wrap(
-        self.env,
-        then_callback,
-        rust_cb.cast(),
-        Some(promise_callback_finalizer::<Callback>),
-        ptr::null_mut(),
-        ptr::null_mut(),
-      )
-    };
-    if wrap_status != sys::Status::napi_ok {
-      drop(unsafe { Box::from_raw(rust_cb) });
-    }
-    check_status!(wrap_status, "Wrap finalizer for PromiseRaw failed")?;
-
-    let mut new_promise = ptr::null_mut();
-    check_status!(
-      unsafe {
-        sys::napi_call_function(
-          self.env,
-          self.inner,
-          then_fn,
-          1,
-          [then_callback].as_ptr(),
-          &mut new_promise,
-        )
-      },
-      "Call the PromiseRaw::then failed"
-    )?;
-
-    Ok(PromiseRaw::<U> {
-      env: self.env,
-      inner: new_promise,
-      _phantom: &PhantomData,
-    })
+    self.attach_callback(
+      c"then",
+      raw_promise_then_callback::<T, U, Callback>,
+      cb,
+      "Create then function for PromiseRaw failed",
+      "Call the PromiseRaw::then failed",
+    )
   }
 
   /// Promise.catch method
@@ -182,72 +199,13 @@ impl<'env, T: FromNapiValue> PromiseRaw<'env, T> {
     U: ToNapiValue,
     Callback: 'catch + FnOnce(CallbackContext<E>) -> Result<U>,
   {
-    let mut catch_fn = ptr::null_mut();
-    const CATCH: &[u8; 6] = b"catch\0";
-    check_status!(unsafe {
-      sys::napi_get_named_property(self.env, self.inner, CATCH.as_ptr().cast(), &mut catch_fn)
-    })?;
-    let mut catch_callback = ptr::null_mut();
-    let rust_cb = Box::into_raw(Box::new(Some(cb)));
-    let create_status = unsafe {
-      sys::napi_create_function(
-        self.env,
-        CATCH.as_ptr().cast(),
-        5,
-        Some(raw_promise_catch_callback::<E, U, Callback>),
-        rust_cb.cast(),
-        &mut catch_callback,
-      )
-    };
-    if create_status != sys::Status::napi_ok {
-      drop(unsafe { Box::from_raw(rust_cb) });
-    }
-    check_status!(create_status, "Create catch function for PromiseRaw failed")?;
-
-    // Attach the finalizer to the callback function itself, so the boxed
-    // callback lives exactly as long as the callback is callable. Wrapping
-    // the returned promise instead would let a thenable that stashes the
-    // callback invoke it after the box has been freed.
-    // Note: we don't use `napi_add_finalizer` here because it requires `napi5`
-    //
-    // The finalizer is attached BEFORE `napi_call_function`, which runs user
-    // JavaScript (the `catch` property): if that call fails, the wrap owns
-    // the box and the GC frees it once the callback function is collectable.
-    let wrap_status = unsafe {
-      sys::napi_wrap(
-        self.env,
-        catch_callback,
-        rust_cb.cast(),
-        Some(promise_callback_finalizer::<Callback>),
-        ptr::null_mut(),
-        ptr::null_mut(),
-      )
-    };
-    if wrap_status != sys::Status::napi_ok {
-      drop(unsafe { Box::from_raw(rust_cb) });
-    }
-    check_status!(wrap_status, "Wrap finalizer for PromiseRaw failed")?;
-
-    let mut new_promise = ptr::null_mut();
-    check_status!(
-      unsafe {
-        sys::napi_call_function(
-          self.env,
-          self.inner,
-          catch_fn,
-          1,
-          [catch_callback].as_mut_ptr().cast(),
-          &mut new_promise,
-        )
-      },
-      "Call the PromiseRaw::catch failed"
-    )?;
-
-    Ok(PromiseRaw::<U> {
-      env: self.env,
-      inner: new_promise,
-      _phantom: &PhantomData,
-    })
+    self.attach_callback(
+      c"catch",
+      raw_promise_catch_callback::<E, U, Callback>,
+      cb,
+      "Create catch function for PromiseRaw failed",
+      "Call the PromiseRaw::catch failed",
+    )
   }
 
   /// Promise.finally method
@@ -256,73 +214,13 @@ impl<'env, T: FromNapiValue> PromiseRaw<'env, T> {
     U: ToNapiValue,
     Callback: 'finally + FnOnce(Env) -> Result<U>,
   {
-    let mut then_fn = ptr::null_mut();
-    const FINALLY: &[u8; 8] = b"finally\0";
-
-    check_status!(unsafe {
-      sys::napi_get_named_property(self.env, self.inner, FINALLY.as_ptr().cast(), &mut then_fn)
-    })?;
-    let mut then_callback = ptr::null_mut();
-    let rust_cb = Box::into_raw(Box::new(Some(cb)));
-    let create_status = unsafe {
-      sys::napi_create_function(
-        self.env,
-        FINALLY.as_ptr().cast(),
-        7,
-        Some(raw_promise_finally_callback::<U, Callback>),
-        rust_cb.cast(),
-        &mut then_callback,
-      )
-    };
-    if create_status != sys::Status::napi_ok {
-      drop(unsafe { Box::from_raw(rust_cb) });
-    }
-    check_status!(create_status, "Create then function for PromiseRaw failed")?;
-
-    // Attach the finalizer to the callback function itself, so the boxed
-    // callback lives exactly as long as the callback is callable. Wrapping
-    // the returned promise instead would let a thenable that stashes the
-    // callback invoke it after the box has been freed.
-    // Note: we don't use `napi_add_finalizer` here because it requires `napi5`
-    //
-    // The finalizer is attached BEFORE `napi_call_function`, which runs user
-    // JavaScript (the `finally` property): if that call fails, the wrap owns
-    // the box and the GC frees it once the callback function is collectable.
-    let wrap_status = unsafe {
-      sys::napi_wrap(
-        self.env,
-        then_callback,
-        rust_cb.cast(),
-        Some(promise_callback_finalizer::<Callback>),
-        ptr::null_mut(),
-        ptr::null_mut(),
-      )
-    };
-    if wrap_status != sys::Status::napi_ok {
-      drop(unsafe { Box::from_raw(rust_cb) });
-    }
-    check_status!(wrap_status, "Wrap finalizer for PromiseRaw failed")?;
-
-    let mut new_promise = ptr::null_mut();
-    check_status!(
-      unsafe {
-        sys::napi_call_function(
-          self.env,
-          self.inner,
-          then_fn,
-          1,
-          [then_callback].as_ptr(),
-          &mut new_promise,
-        )
-      },
-      "Call then callback on PromiseRaw failed"
-    )?;
-
-    Ok(Self {
-      env: self.env,
-      inner: new_promise,
-      _phantom: &PhantomData,
-    })
+    self.attach_callback(
+      c"finally",
+      raw_promise_finally_callback::<U, Callback>,
+      cb,
+      "Create then function for PromiseRaw failed",
+      "Call then callback on PromiseRaw failed",
+    )
   }
 
   /// Convert `PromiseRaw<T>` to `Promise<T>`
@@ -392,14 +290,39 @@ where
   U: ToNapiValue,
   Cb: FnOnce(CallbackContext<T>) -> Result<U>,
 {
-  handle_then_callback::<T, U, Cb>(env, cbinfo)
-    .unwrap_or_else(|err| throw_error(env, err, "Error in Promise.then"))
+  handle_settled_callback::<T, U, Cb>(
+    env,
+    cbinfo,
+    "Get callback info from then callback failed",
+    "Promise then callback was called more than once",
+  )
+  .unwrap_or_else(|err| throw_error(env, err, "Error in Promise.then"))
+}
+
+unsafe extern "C" fn raw_promise_catch_callback<E, U, Cb>(
+  env: sys::napi_env,
+  cbinfo: sys::napi_callback_info,
+) -> sys::napi_value
+where
+  E: FromNapiValue,
+  U: ToNapiValue,
+  Cb: FnOnce(CallbackContext<E>) -> Result<U>,
+{
+  handle_settled_callback::<E, U, Cb>(
+    env,
+    cbinfo,
+    "Get callback info from catch callback failed",
+    "Promise catch callback was called more than once",
+  )
+  .unwrap_or_else(|err| throw_error(env, err, "Error in Promise.catch"))
 }
 
 #[inline]
-fn handle_then_callback<T, U, Cb>(
+fn handle_settled_callback<T, U, Cb>(
   env: sys::napi_env,
   cbinfo: sys::napi_callback_info,
+  info_err: &str,
+  reused_err: &str,
 ) -> Result<sys::napi_value>
 where
   T: FromNapiValue,
@@ -420,18 +343,15 @@ where
         &mut rust_cb,
       )
     },
-    "Get callback info from then callback failed"
+    "{info_err}"
   )?;
-  let then_value: T = unsafe { FromNapiValue::from_napi_value(env, callback_values[0]) }?;
+  let value: T = unsafe { FromNapiValue::from_napi_value(env, callback_values[0]) }?;
   // The box is owned by the `napi_wrap` finalizer; only borrow it here and
   // `take()` the FnOnce out, so a thenable invoking this callback more than
   // once gets an error instead of a use-after-free.
   let cb = unsafe { &mut *rust_cb.cast::<Option<Cb>>() };
   let Some(cb) = cb.take() else {
-    return Err(Error::new(
-      Status::GenericFailure,
-      "Promise then callback was called more than once".to_owned(),
-    ));
+    return Err(Error::new(Status::GenericFailure, reused_err.to_owned()));
   };
 
   unsafe {
@@ -439,69 +359,7 @@ where
       env,
       cb(CallbackContext {
         env: Env(env),
-        value: then_value,
-      })?,
-    )
-  }
-}
-
-unsafe extern "C" fn raw_promise_catch_callback<E, U, Cb>(
-  env: sys::napi_env,
-  cbinfo: sys::napi_callback_info,
-) -> sys::napi_value
-where
-  E: FromNapiValue,
-  U: ToNapiValue,
-  Cb: FnOnce(CallbackContext<E>) -> Result<U>,
-{
-  handle_catch_callback::<E, U, Cb>(env, cbinfo)
-    .unwrap_or_else(|err| throw_error(env, err, "Error in Promise.catch"))
-}
-
-#[inline(always)]
-fn handle_catch_callback<E, U, Cb>(
-  env: sys::napi_env,
-  cbinfo: sys::napi_callback_info,
-) -> Result<sys::napi_value>
-where
-  E: FromNapiValue,
-  U: ToNapiValue,
-  Cb: FnOnce(CallbackContext<E>) -> Result<U>,
-{
-  let _napi_native_borrow_barrier = crate::bindgen_runtime::NativeBorrowBarrier::new();
-  let mut callback_values = [ptr::null_mut(); 1];
-  let mut rust_cb = ptr::null_mut();
-  check_status!(
-    unsafe {
-      sys::napi_get_cb_info(
-        env,
-        cbinfo,
-        &mut 1,
-        callback_values.as_mut_ptr(),
-        ptr::null_mut(),
-        &mut rust_cb,
-      )
-    },
-    "Get callback info from catch callback failed"
-  )?;
-  let catch_value: E = unsafe { FromNapiValue::from_napi_value(env, callback_values[0]) }?;
-  // The box is owned by the `napi_wrap` finalizer; only borrow it here and
-  // `take()` the FnOnce out, so a thenable invoking this callback more than
-  // once gets an error instead of a use-after-free.
-  let cb = unsafe { &mut *rust_cb.cast::<Option<Cb>>() };
-  let Some(cb) = cb.take() else {
-    return Err(Error::new(
-      Status::GenericFailure,
-      "Promise catch callback was called more than once".to_owned(),
-    ));
-  };
-
-  unsafe {
-    U::to_napi_value(
-      env,
-      cb(CallbackContext {
-        env: Env(env),
-        value: catch_value,
+        value,
       })?,
     )
   }
@@ -543,9 +401,7 @@ where
     },
     "Get callback info from finally callback failed"
   )?;
-  // The box is owned by the `napi_wrap` finalizer; only borrow it here and
-  // `take()` the FnOnce out, so a thenable invoking this callback more than
-  // once gets an error instead of a use-after-free.
+  // Only borrow the box, as `handle_settled_callback` does.
   let cb = unsafe { &mut *rust_cb.cast::<Option<Cb>>() };
   let Some(cb) = cb.take() else {
     return Err(Error::new(

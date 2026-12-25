@@ -1,22 +1,12 @@
 use super::{ToTypeDef, TypeDef};
 
-use crate::{
-  ty_to_ts_type,
-  typegen::{add_alias, JSDoc},
-  NapiConst,
-};
+use crate::{ty_to_ts_type, typegen::JSDoc, NapiConst};
 
 impl ToTypeDef for NapiConst {
   fn to_type_def(&self) -> Option<TypeDef> {
     if self.skip_typescript {
       return None;
     }
-
-    add_alias(
-      self.name.to_string(),
-      self.js_name.to_string(),
-      self.js_mod.as_deref(),
-    );
 
     // JavaScript reads a constant, so `PathBuf` and `OsString` are strings.
     let ts_type = {

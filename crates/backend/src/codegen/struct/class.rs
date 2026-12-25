@@ -1,0 +1,487 @@
+use proc_macro2::{Ident, Literal, TokenStream};
+
+use crate::{codegen::gen_get_class_constructor, NapiClass, NapiStruct};
+
+/// The trait implementations of a class. `type_name()`, the error texts and the type tag have its
+/// Rust name.
+pub(super) fn gen_napi_value_map_impl(
+  napi_struct: &NapiStruct,
+  copy: bool,
+  to_napi_val_impl: TokenStream,
+) -> TokenStream {
+  let name = &napi_struct.name;
+  let has_lifetime = napi_struct.has_lifetime;
+  let name_str = name.to_string();
+  // The type tag is derived from `crate@version::module_path::ClassName`. This is a
+  // compile-time constant, so the tag is the same when the addon is loaded again, and
+  // Rust forbids a duplicate `module_path::ident`, so no two classes of a crate share
+  // one. `#[napi(type_tag = "SALT")]` replaces `crate@version`, for a class that could
+  // collide with an unrelated addon of the same crate name, version, module and class.
+  let type_tag_body = match &napi_struct.type_tag {
+    Some(salt) => {
+      let salt_lit = Literal::string(salt);
+      quote! {
+        napi::bindgen_prelude::type_tag_from_ident(concat!(
+          #salt_lit, "::", module_path!(), "::", #name_str
+        ))
+      }
+    }
+    None => quote! {
+      // `env!` and `module_path!` expand in the crate and module that own the class.
+      napi::bindgen_prelude::type_tag_from_ident(concat!(
+        env!("CARGO_PKG_NAME"), "@", env!("CARGO_PKG_VERSION"),
+        "::", module_path!(), "::", #name_str
+      ))
+    },
+  };
+  let name = if has_lifetime {
+    quote! { #name<'_> }
+  } else {
+    quote! { #name }
+  };
+  let value_type = if copy {
+    quote! { napi::ValueType::Object }
+  } else {
+    quote! { napi::ValueType::Function }
+  };
+  let get_class_constructor = napi_struct.gen_get_class_constructor(quote! { env });
+  let validate = quote! {
+    unsafe fn validate(env: napi::sys::napi_env, napi_val: napi::sys::napi_value) -> napi::Result<napi::sys::napi_value> {
+      if let Some(ctor_ref) = #get_class_constructor {
+        let mut ctor = std::ptr::null_mut();
+        napi::check_status!(
+          napi::sys::napi_get_reference_value(env, ctor_ref, &mut ctor),
+          "Failed to get constructor reference of class `{}`",
+          #name_str
+        )?;
+        let mut is_instance_of = false;
+        napi::check_status!(
+          napi::sys::napi_instanceof(env, napi_val, ctor, &mut is_instance_of),
+          "Failed to get external value of class `{}`",
+          #name_str
+        )?;
+        if is_instance_of {
+          Ok(std::ptr::null_mut())
+        } else {
+          Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            format!("Value is not instanceof class `{}`", #name_str)
+          ))
+        }
+      } else {
+        Err(napi::Error::new(
+          napi::Status::InvalidArg,
+          format!("Failed to get constructor of class `{}`", #name_str)
+        ))
+      }
+    }
+  };
+  let copy_impls = if copy {
+    quote! {
+      #[automatically_derived]
+      impl napi::bindgen_prelude::ToNapiValue for &#name {
+        unsafe fn to_napi_value(
+          env: napi::bindgen_prelude::sys::napi_env,
+          val: Self,
+        ) -> napi::bindgen_prelude::Result<napi::bindgen_prelude::sys::napi_value> {
+          unsafe { napi::bindgen_prelude::to_napi_value_copy(env, val) }
+        }
+      }
+
+      #[automatically_derived]
+      impl napi::bindgen_prelude::ToNapiValue for &mut #name {
+        unsafe fn to_napi_value(
+          env: napi::bindgen_prelude::sys::napi_env,
+          val: Self,
+        ) -> napi::bindgen_prelude::Result<napi::bindgen_prelude::sys::napi_value> {
+          unsafe { napi::bindgen_prelude::to_napi_value_copy(env, val) }
+        }
+      }
+
+      #[automatically_derived]
+      impl napi::bindgen_prelude::FromNapiValue for #name {
+        unsafe fn from_napi_value(
+          env: napi::bindgen_prelude::sys::napi_env,
+          napi_val: napi::bindgen_prelude::sys::napi_value,
+        ) -> napi::bindgen_prelude::Result<Self> {
+          unsafe { napi::bindgen_prelude::unwrap_copy_class_value::<#name>(env, napi_val) }
+        }
+      }
+
+      #[automatically_derived]
+      impl napi::bindgen_prelude::ValidateNapiValue for #name {
+        #validate
+      }
+    }
+  } else {
+    quote! {}
+  };
+  let from_napi_ref_impl = gen_from_napi_ref_impl(&name, &name_str, false);
+  let from_napi_mut_ref_impl = gen_from_napi_ref_impl(&name, &name_str, true);
+  quote! {
+    #[automatically_derived]
+    impl napi::bindgen_prelude::TypeName for #name {
+      fn type_name() -> &'static str {
+        #name_str
+      }
+
+      fn value_type() -> napi::ValueType {
+        #value_type
+      }
+    }
+
+    #[automatically_derived]
+    impl napi::bindgen_prelude::TypeName for &#name {
+      fn type_name() -> &'static str {
+        #name_str
+      }
+
+      fn value_type() -> napi::ValueType {
+        napi::ValueType::Object
+      }
+    }
+
+    #[automatically_derived]
+    impl napi::bindgen_prelude::TypeName for &mut #name {
+      fn type_name() -> &'static str {
+        #name_str
+      }
+
+      fn value_type() -> napi::ValueType {
+        napi::ValueType::Object
+      }
+    }
+
+    #to_napi_val_impl
+
+    #[automatically_derived]
+    impl napi::bindgen_prelude::TypeTag for #name {
+      fn type_tag() -> napi::bindgen_prelude::sys::napi_type_tag {
+        // A const item makes the compiler evaluate the hash once, at compile time.
+        const TYPE_TAG: napi::bindgen_prelude::sys::napi_type_tag = #type_tag_body;
+        TYPE_TAG
+      }
+    }
+
+    #from_napi_ref_impl
+
+    #from_napi_mut_ref_impl
+
+    #[automatically_derived]
+    impl napi::bindgen_prelude::ValidateNapiValue for &#name {
+      #validate
+    }
+
+    #[automatically_derived]
+    impl napi::bindgen_prelude::ValidateNapiValue for &mut #name {
+      #validate
+    }
+
+    #copy_impls
+  }
+}
+
+/// `FromNapiRef`, or `FromNapiMutRef` when `is_mut`.
+fn gen_from_napi_ref_impl(name: &TokenStream, name_str: &str, is_mut: bool) -> TokenStream {
+  let (trait_name, fn_name, ref_type, reborrow) = if is_mut {
+    (
+      quote! { FromNapiMutRef },
+      quote! { from_napi_mut_ref },
+      quote! { &'static mut Self },
+      quote! { &mut *(wrapped_val as *mut #name) },
+    )
+  } else {
+    (
+      quote! { FromNapiRef },
+      quote! { from_napi_ref },
+      quote! { &'static Self },
+      quote! { &*(wrapped_val as *const #name) },
+    )
+  };
+  quote! {
+    #[automatically_derived]
+    impl napi::bindgen_prelude::#trait_name for #name {
+      unsafe fn #fn_name(
+        env: napi::bindgen_prelude::sys::napi_env,
+        napi_val: napi::bindgen_prelude::sys::napi_value
+      ) -> napi::bindgen_prelude::Result<#ref_type> {
+        let mut wrapped_val: *mut std::ffi::c_void = std::ptr::null_mut();
+
+        napi::bindgen_prelude::check_status!(
+          napi::bindgen_prelude::sys::napi_unwrap(env, napi_val, &mut wrapped_val),
+          "Failed to recover `{}` type from napi value",
+          #name_str,
+        )?;
+
+        // Reject a wrong-class / prototype-spoofed `&T` or `&mut T` argument before
+        // the blind cast. `validate_type_tag` is a no-op on builds without the
+        // `napi8` feature (the gate lives inside napi, since this code expands
+        // in the consumer crate where `cfg(feature = "napi8")` would not see
+        // napi's features).
+        napi::bindgen_prelude::validate_type_tag(
+          env,
+          napi_val,
+          &<#name as napi::bindgen_prelude::TypeTag>::type_tag(),
+          #name_str,
+        )?;
+
+        // Register the alias guard (shared for `&T`, exclusive for `&mut T`) in the
+        // active conversion scope, so the borrow stays tracked for as long as generated
+        // glue holds the reference and an overlapping borrow of the same native value
+        // conflicts instead of aliasing.
+        napi::bindgen_prelude::register_native_borrow_with_value(
+          env,
+          napi_val,
+          wrapped_val.cast::<#name>(),
+          #is_mut,
+        )?;
+
+        Ok(#reborrow)
+      }
+    }
+  }
+}
+
+impl NapiStruct {
+  fn gen_get_class_constructor(&self, env: TokenStream) -> TokenStream {
+    gen_get_class_constructor(env, self.js_mod.as_deref(), &self.js_name)
+  }
+
+  pub(super) fn gen_to_napi_value_ctor_impl_for_non_default_constructor_struct(
+    &self,
+    class: &NapiClass,
+  ) -> TokenStream {
+    let name = &self.name;
+    let js_name = &self.js_name;
+    let get_class_constructor = self.gen_get_class_constructor(quote! { env });
+    // `into_instance` and the others get an `Env`.
+    let get_class_constructor_of_env = self.gen_get_class_constructor(quote! { env.raw() });
+    let iterator_implementation = self.gen_iterator_property(class, name);
+    let async_iterator_implementation = self.gen_async_iterator_property(class, name);
+    let to_napi_value_impl = self.gen_impl_header(quote! { napi::bindgen_prelude::ToNapiValue });
+    let javascript_class_ext_impl =
+      self.gen_impl_header(quote! { napi::bindgen_prelude::JavaScriptClassExt });
+    let finalize_trait = if class.use_custom_finalize {
+      quote! {}
+    } else {
+      let object_finalize_impl =
+        self.gen_impl_header(quote! { napi::bindgen_prelude::ObjectFinalize });
+      quote! {
+        #[automatically_derived]
+        #object_finalize_impl {}
+      }
+    };
+    let pin_disposable_instance = if class.disposable {
+      quote! {
+        napi::bindgen_prelude::pin_disposable_in_active_frame(
+          env.raw(),
+          instance_value,
+          wrapped_value.cast(),
+        )?;
+      }
+    } else {
+      quote! {}
+    };
+    // The iterator code takes the raw `env`, and `into_instance` has an `&Env` of that name.
+    let create_iterators_of_instance = (class.implement_iterator || class.implement_async_iterator)
+      .then(|| {
+        quote! {
+          {
+            let env = env.raw();
+            #iterator_implementation
+            #async_iterator_implementation
+          }
+        }
+      });
+    quote! {
+      #[automatically_derived]
+      #to_napi_value_impl {
+        unsafe fn to_napi_value(
+          env: napi::sys::napi_env,
+          val: #name
+        ) -> napi::Result<napi::bindgen_prelude::sys::napi_value> {
+          if let Some(ctor_ref) = #get_class_constructor {
+            let wrapped_value = napi::bindgen_prelude::alloc_class_value(val);
+            let instance_value = napi::bindgen_prelude::new_instance::<#name>(env, wrapped_value.cast(), ctor_ref)?;
+            #iterator_implementation
+            #async_iterator_implementation
+            Ok(instance_value)
+          } else {
+            Err(napi::bindgen_prelude::Error::new(
+              napi::bindgen_prelude::Status::InvalidArg, format!("Failed to get constructor of class `{}` in `ToNapiValue`", #js_name))
+            )
+          }
+        }
+      }
+
+      #finalize_trait
+
+      #[automatically_derived]
+      #javascript_class_ext_impl {
+        fn into_instance<'scope>(self, env: &'scope napi::Env) -> napi::Result<napi::bindgen_prelude::ClassInstance<'scope, Self>>
+         {
+          if let Some(ctor_ref) = #get_class_constructor_of_env {
+            unsafe {
+              let wrapped_value = napi::bindgen_prelude::alloc_class_value(self);
+              let instance_value = napi::bindgen_prelude::new_instance::<#name>(env.raw(), wrapped_value.cast(), ctor_ref)?;
+              #pin_disposable_instance
+              #create_iterators_of_instance
+              Ok(napi::bindgen_prelude::ClassInstance::new(instance_value, env.raw(), wrapped_value))
+            }
+          } else {
+            Err(napi::bindgen_prelude::Error::new(
+              napi::bindgen_prelude::Status::InvalidArg, format!("Failed to get constructor of class `{}`", #js_name))
+            )
+          }
+        }
+
+        fn into_reference(self, env: napi::Env) -> napi::Result<napi::bindgen_prelude::Reference<Self>> {
+          if let Some(ctor_ref) = #get_class_constructor_of_env {
+            unsafe {
+              let wrapped_value = napi::bindgen_prelude::alloc_class_value(self);
+              let instance_value = napi::bindgen_prelude::new_instance::<#name>(env.raw(), wrapped_value.cast(), ctor_ref)?;
+              {
+                let env = env.raw();
+                #iterator_implementation
+                #async_iterator_implementation
+              }
+              napi::bindgen_prelude::Reference::<#name>::from_value_ptr(wrapped_value.cast(), env.raw())
+            }
+          } else {
+            Err(napi::bindgen_prelude::Error::new(
+              napi::bindgen_prelude::Status::InvalidArg, format!("Failed to get constructor of class `{}`", #js_name))
+            )
+          }
+        }
+
+        fn instance_of<'env, V: napi::JsValue<'env>>(env: &napi::bindgen_prelude::Env, value: &V) -> napi::bindgen_prelude::Result<bool> {
+          if let Some(ctor_ref) = #get_class_constructor_of_env {
+            let mut ctor = std::ptr::null_mut();
+            napi::check_status!(
+              unsafe { napi::sys::napi_get_reference_value(env.raw(), ctor_ref, &mut ctor) },
+              "Failed to get constructor reference of class `{}`",
+              #js_name
+            )?;
+            let mut is_instance_of = false;
+            napi::check_status!(
+              unsafe { napi::sys::napi_instanceof(env.raw(), value.value().value, ctor, &mut is_instance_of) },
+              "Failed to run instanceof for class `{}`",
+              #js_name
+            )?;
+            Ok(is_instance_of)
+          } else {
+            Err(napi::Error::new(napi::Status::GenericFailure, format!("Failed to get constructor of class `{}`", #js_name)))
+          }
+        }
+      }
+    }
+  }
+
+  fn gen_iterator_property(&self, class: &NapiClass, name: &Ident) -> TokenStream {
+    if !class.implement_iterator {
+      return quote! {};
+    }
+    quote! {
+      unsafe { napi::__private::create_iterator::<#name>(env, instance_value, wrapped_value); }
+    }
+  }
+
+  fn gen_async_iterator_property(&self, class: &NapiClass, name: &Ident) -> TokenStream {
+    if !class.implement_async_iterator {
+      return quote! {};
+    }
+    // Not unsafe, unlike `create_iterator`: the futures of an `AsyncGenerator` are
+    // `Send + 'static`, while the caller must uphold the lifetime of a `ScopedGenerator<'a>`.
+    quote! {
+      napi::__private::create_async_iterator::<#name>(env, instance_value, wrapped_value);
+    }
+  }
+
+  pub(super) fn gen_to_napi_value_ctor_impl(&self, class: &NapiClass) -> TokenStream {
+    let name = &self.name;
+    let js_name = &self.js_name;
+    let get_class_constructor = self.gen_get_class_constructor(quote! { env });
+
+    let mut field_conversions = vec![];
+    let mut field_destructions = vec![];
+
+    for field in class.fields.iter() {
+      let ty = &field.ty;
+
+      match &field.name {
+        syn::Member::Named(ident) => {
+          // alias here prevents field name shadowing
+          let alias_ident = format_ident!("{}_", ident);
+          field_destructions.push(quote! { #ident: #alias_ident });
+          field_conversions.push(
+            quote! { <#ty as napi::bindgen_prelude::ToNapiValue>::to_napi_value(env, #alias_ident)? },
+          );
+        }
+        syn::Member::Unnamed(i) => {
+          let arg_name = format_ident!("arg{}", i);
+          field_destructions.push(quote! { #arg_name });
+          field_conversions.push(
+            quote! { <#ty as napi::bindgen_prelude::ToNapiValue>::to_napi_value(env, #arg_name)? },
+          );
+        }
+      }
+    }
+
+    let destructed_fields = if class.is_tuple {
+      quote! {
+        Self (#(#field_destructions),*)
+      }
+    } else {
+      quote! {
+        Self {#(#field_destructions),*}
+      }
+    };
+
+    let finalize_trait = if class.use_custom_finalize {
+      quote! {}
+    } else {
+      let object_finalize_impl =
+        self.gen_impl_header(quote! { napi::bindgen_prelude::ObjectFinalize });
+      quote! { #object_finalize_impl {} }
+    };
+
+    let to_napi_value_impl = self.gen_impl_header(quote! { napi::bindgen_prelude::ToNapiValue });
+
+    quote! {
+      #[automatically_derived]
+      #to_napi_value_impl {
+        unsafe fn to_napi_value(
+          env: napi::bindgen_prelude::sys::napi_env,
+          val: #name,
+        ) -> napi::bindgen_prelude::Result<napi::bindgen_prelude::sys::napi_value> {
+          if let Some(ctor_ref) = #get_class_constructor {
+            let mut ctor = std::ptr::null_mut();
+
+            napi::bindgen_prelude::check_status!(
+              napi::bindgen_prelude::sys::napi_get_reference_value(env, ctor_ref, &mut ctor),
+              "Failed to get constructor reference of class `{}`",
+              #js_name
+            )?;
+
+            let mut instance_value = std::ptr::null_mut();
+            let #destructed_fields = val;
+            let args = vec![#(#field_conversions),*];
+
+            napi::bindgen_prelude::check_status!(
+              napi::bindgen_prelude::sys::napi_new_instance(env, ctor, args.len(), args.as_ptr(), &mut instance_value),
+              "Failed to construct class `{}`",
+              #js_name
+            )?;
+
+            Ok(instance_value)
+          } else {
+            Err(napi::bindgen_prelude::Error::new(
+              napi::bindgen_prelude::Status::InvalidArg, format!("Failed to get constructor of class `{}`", #js_name))
+            )
+          }
+        }
+      }
+      #finalize_trait
+    }
+  }
+}

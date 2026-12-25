@@ -32,11 +32,11 @@ impl<T: 'static> TaggedObject<T> {
 static WRAPPED_OBJECT_PAYLOADS: LazyLock<Mutex<HashSet<usize>>> =
   LazyLock::new(|| Mutex::new(HashSet::new()));
 
-pub(crate) fn register_payload(ptr: *mut c_void) {
+fn register_payload(ptr: *mut c_void) {
   WRAPPED_OBJECT_PAYLOADS.lock().unwrap().insert(ptr as usize);
 }
 
-pub(crate) fn unregister_payload(ptr: *mut c_void) {
+fn unregister_payload(ptr: *mut c_void) {
   WRAPPED_OBJECT_PAYLOADS
     .lock()
     .unwrap()
@@ -103,8 +103,8 @@ pub(crate) fn is_registered_native_payload<Payload: 'static>(ptr: *const c_void)
 /// the payload is leaked, never dropped there or freed under the borrow. The one
 /// exception is an `ExternalRef<T>` that outlives its env on the env's thread (a
 /// `thread_local` dropped at thread exit): its drop cannot know that Node freed
-/// the env, so it drops the payload and calls Node-API on the freed env, as its
-/// `napi_delete_reference` did before #3748. That use is not supported.
+/// the env, so it drops the payload and calls Node-API on the freed env. That use
+/// is not supported.
 ///
 /// While the env runs, a borrowed external is never finalized: the borrow keeps
 /// its JS value alive. So a GC finalize, the common case, skips the borrow lookup
@@ -163,7 +163,7 @@ unsafe fn drop_detached_external_payload<Payload>(
 
 /// Wrap finalizer for `Object::wrap`/`Env::wrap` payloads: deregister the
 /// payload before freeing it, so the registry never outlives the allocation.
-pub(crate) unsafe extern "C" fn finalize_tagged_object<T>(
+unsafe extern "C" fn finalize_tagged_object<T>(
   env: sys::napi_env,
   finalize_data: *mut c_void,
   finalize_hint: *mut c_void,
@@ -220,6 +220,62 @@ pub(crate) unsafe fn unwrap_tagged_object<T: 'static>(
     Ok(payload as *mut TaggedObject<T>)
   } else {
     Err(invalid_arg())
+  }
+}
+
+/// `Object::wrap` and `Env::wrap`: `native_object` is dropped when `obj` is
+/// finalized, or at once when wrapping fails.
+///
+/// # Safety
+///
+/// `env` must be a valid napi env pointer and `obj` a valid js object.
+pub(crate) unsafe fn wrap_tagged_object<T: 'static>(
+  env: sys::napi_env,
+  obj: sys::napi_value,
+  native_object: T,
+  size_hint: Option<usize>,
+) -> Result<()> {
+  let tagged_object = Box::into_raw(Box::new(TaggedObject::new(native_object)));
+  let size_hint_ptr = Box::into_raw(Box::new(size_hint.unwrap_or(0) as i64));
+  if let Err(err) = check_status!(unsafe {
+    sys::napi_wrap(
+      env,
+      obj,
+      tagged_object.cast(),
+      Some(finalize_tagged_object::<T>),
+      size_hint_ptr.cast(),
+      ptr::null_mut(),
+    )
+  }) {
+    drop(unsafe { Box::from_raw(tagged_object) });
+    drop(unsafe { Box::from_raw(size_hint_ptr) });
+    return Err(err);
+  }
+  // Register the payload so `unwrap`/`remove_wrapped` can confirm it is a
+  // live `TaggedObject` produced by this API before dereferencing it.
+  register_payload(tagged_object.cast());
+  Ok(())
+}
+
+/// `Object::remove_wrapped` and `Env::drop_wrapped`: detaches the payload of
+/// `obj` and drops it.
+///
+/// # Safety
+///
+/// `env` must be a valid napi env pointer and `obj` a valid js object.
+pub(crate) unsafe fn remove_wrapped_tagged_object<T: 'static>(
+  env: sys::napi_env,
+  obj: sys::napi_value,
+) -> Result<()> {
+  unsafe {
+    // Validate before detaching: on mismatch the wrap and its finalizer must
+    // stay intact.
+    unwrap_tagged_object::<T>(env, obj)?;
+    let mut detached = ptr::null_mut();
+    check_status!(sys::napi_remove_wrap(env, obj, &mut detached))?;
+    unregister_payload(detached);
+    drop(Box::from_raw(detached as *mut TaggedObject<T>));
+    Ok(())
   }
 }
 

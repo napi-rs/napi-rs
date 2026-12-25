@@ -21,4 +21,5 @@ fn run_build_error_tests() {
   t.pass("tests/build_error_tests/mod_qualified_attrs_pass.rs");
   t.compile_fail("tests/build_error_tests/static_receiver_invalid.rs");
   t.pass("tests/build_error_tests/receiver_lifetime_pass.rs");
+  t.pass("tests/build_error_tests/fallible_generator_pass.rs");
 }

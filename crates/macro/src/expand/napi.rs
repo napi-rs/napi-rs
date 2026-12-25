@@ -1,7 +1,7 @@
 use super::typedef;
 use crate::parser::{
   attrs::{BindgenAttr, BindgenAttrs},
-  ParseNapi,
+  reject_class_struct_attrs, ParseNapi,
 };
 use napi_derive_backend::{BindgenResult, TryToTokens};
 use proc_macro2::{Span, TokenStream};
@@ -22,18 +22,7 @@ pub fn expand(attr: TokenStream, input: TokenStream) -> BindgenResult<TokenStrea
         format!("{attr} is only supported on class methods, accessors and fields"),
       ));
     }
-    if let Some(span) = opts.disposable() {
-      return Err(napi_derive_backend::Diagnostic::span_error(
-        *span,
-        "#[napi(disposable)] can only be applied to a class struct",
-      ));
-    }
-    if let Some(span) = opts.copy() {
-      return Err(napi_derive_backend::Diagnostic::span_error(
-        *span,
-        "#[napi(copy)] can only be applied to a class struct",
-      ));
-    }
+    reject_class_struct_attrs(&opts)?;
     let (js_name, js_name_span) = opts.js_name().map_or_else(
       || (js_mod.ident.to_string(), js_mod.ident.span()),
       |(js_name, span)| (js_name.to_owned(), span),
@@ -157,7 +146,7 @@ fn replace_napi_attr_in_mod(
 #[cfg(test)]
 mod tests {
   use super::expand;
-  use proc_macro2::TokenStream;
+  use proc_macro2::{Delimiter, Group, TokenStream, TokenTree};
   use quote::quote;
 
   fn expand_mod(attr: TokenStream, input: TokenStream) -> String {
@@ -215,6 +204,89 @@ mod tests {
     assert_eq!(expanded.matches("Some (\"my_mod\\0\")").count(), 2);
     assert!(expanded.contains("Some (\"custom_ns\\0\") , \"explicitOther\\0\""));
     assert!(expanded.contains("Some (\"my_mod\\0\") , \"explicitSame\\0\""));
+  }
+
+  #[test]
+  fn a_generator_in_a_namespace_creates_its_iterator() {
+    for (kind, constructor, factory) in [
+      (
+        quote! { iterator },
+        "cb . construct_generator",
+        "cb . generator_factory",
+      ),
+      (
+        quote! { async_iterator },
+        "cb . construct_async_generator",
+        "cb . async_generator_factory",
+      ),
+    ] {
+      let expanded = expand_mod(
+        quote! {},
+        quote! {
+          mod generators {
+            #[napi(#kind)]
+            pub struct NamespacedGenerator {}
+
+            #[napi]
+            impl NamespacedGenerator {
+              #[napi(constructor)]
+              pub fn new() -> Self { Self {} }
+
+              #[napi(factory)]
+              pub fn create() -> Self { Self {} }
+            }
+          }
+        },
+      );
+      assert!(expanded.contains(constructor), "{kind}");
+      assert!(expanded.contains(factory), "{kind}");
+    }
+  }
+
+  #[test]
+  fn a_generator_outside_the_namespace_of_its_impl_creates_its_iterator() {
+    expand(
+      quote! { iterator },
+      quote! { pub struct GeneratorOutsideNamespace {} },
+    )
+    .expect("struct must expand");
+    let expanded = expand(
+      quote! { namespace = "other" },
+      quote! {
+        impl GeneratorOutsideNamespace {
+          #[napi(constructor)]
+          pub fn new() -> Self { Self {} }
+        }
+      },
+    )
+    .expect("impl must expand")
+    .to_string();
+    assert!(expanded.contains("cb . construct_generator"));
+  }
+
+  #[test]
+  fn only_an_async_factory_keeps_a_reference_to_the_class() {
+    expand(quote! {}, quote! { pub struct AsyncStatic {} }).expect("struct must expand");
+    for (attribute, references) in [(quote! {}, 0), (quote! { (factory) }, 1)] {
+      let expanded = expand(
+        quote! {},
+        quote! {
+          impl AsyncStatic {
+            #[napi #attribute]
+            pub async fn create() -> Self { Self {} }
+          }
+        },
+      )
+      .expect("impl must expand")
+      .to_string();
+      for call in ["napi_create_reference", "napi_delete_reference"] {
+        assert_eq!(
+          expanded.matches(call).count(),
+          references,
+          "{call}: {expanded}"
+        );
+      }
+    }
   }
 
   #[test]
@@ -464,5 +536,101 @@ mod tests {
     );
     assert!(valid_expanded.contains("__napi_reborrow_ref"));
     assert!(valid_expanded.contains("__napi_reborrow_mut"));
+  }
+
+  #[test]
+  fn an_impl_belongs_to_the_last_struct_when_the_modules_are_not_known() {
+    let struct_twin = |attrs, name: &str| {
+      let method = quote::format_ident!("{}", name.to_lowercase());
+      expand_mod(attrs, quote! { pub struct Twin { pub value: u32 } });
+      let expanded = expand_mod(
+        quote! {},
+        quote! {
+          impl Twin {
+            #[napi(factory)]
+            pub fn #method() -> Self { Twin { value: 1 } }
+          }
+        },
+      );
+      assert!(expanded.contains(&format!("\"{name}\\0\"")), "{expanded}");
+    };
+    struct_twin(quote! { js_name = "RootTwin" }, "RootTwin");
+    struct_twin(
+      quote! { js_name = "NamespaceTwin", namespace = "twins" },
+      "NamespaceTwin",
+    );
+    struct_twin(quote! { js_name = "LastTwin" }, "LastTwin");
+  }
+
+  #[test]
+  fn a_relative_path_is_adjusted_to_the_module_of_the_generated_code() {
+    let expanded = expand_mod(
+      quote! {},
+      quote! {
+        impl PathUser {
+          #[napi]
+          pub fn convert(
+            &self,
+            own: self::a::Own,
+            list: Vec<super::Parent>,
+            absolute: crate::Absolute,
+            bare: Option<Bare>,
+            sized: [u8; <super::Sized as super::HasLen>::LEN],
+            this: This<super::Parent>,
+          ) -> super::super::Output {
+            unreachable!()
+          }
+        }
+      },
+    );
+    let (_, generated) = expanded.split_once("mod __napi_impl_helper").unwrap();
+    for ty in [
+      quote! { <super::a::Own as },
+      quote! { <Vec<super::super::Parent> as },
+      quote! { <crate::Absolute as },
+      quote! { <Option<Bare> as },
+      quote! { <[u8; <super::super::Sized as super::super::HasLen>::LEN] as },
+      quote! { <super::super::Parent as },
+      quote! { <super::super::super::Output as },
+    ] {
+      assert!(generated.contains(&ty.to_string()), "{ty} in {generated}");
+    }
+  }
+
+  #[test]
+  fn a_returned_self_reference_converts_to_this() {
+    // What `$t` with `$t:ty` becomes in the output of a `macro_rules!` macro.
+    let fragment = |ty: TokenStream| TokenTree::from(Group::new(Delimiter::None, ty));
+    let self_ty = fragment(quote! { Self });
+    let mut_self_ty = fragment(quote! { &mut Self });
+    let returns_this = |method: TokenStream| {
+      expand_mod(quote! {}, quote! { impl SelfRef { #[napi] #method } })
+        .contains("Ok (cb . this ())")
+    };
+
+    for ret in [
+      quote! { &Self },
+      quote! { &mut Self },
+      quote! { Result<&Self> },
+      quote! { Result<&mut Self> },
+      quote! { &#self_ty },
+      quote! { &mut #self_ty },
+      quote! { #mut_self_ty },
+    ] {
+      assert!(
+        returns_this(quote! { pub fn f(&mut self) -> #ret { self } }),
+        "{ret}"
+      );
+    }
+
+    // These can return an argument.
+    for method in [
+      quote! { pub fn f<'a>(&self, other: &'a SelfRef) -> &'a Self { other } },
+      quote! { pub fn f(other: &SelfRef) -> &Self { other } },
+      quote! { pub fn f(other: &mut SelfRef) -> &mut Self { other } },
+      quote! { pub fn f(others: Vec<&SelfRef>) -> Result<&Self> { Ok(others[0]) } },
+    ] {
+      assert!(!returns_this(method.clone()), "{method}");
+    }
   }
 }

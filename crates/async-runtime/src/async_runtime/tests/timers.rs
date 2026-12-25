@@ -1,0 +1,1026 @@
+use super::*;
+
+// The timer heap and its timekeeper (MultiThread), host delegation
+// (CurrentThread), and both interactions with deadlock detection. These tests
+// build their executors locally and never touch the global `RUNTIME` or the
+// process-wide host driver.
+
+#[test]
+fn multi_thread_timer_registration_holds_deadlock_admission_until_heap_publication() {
+  use std::sync::mpsc;
+
+  let executor =
+    park_deadline_executor("timer-registration-admission", 1, 1, Duration::from_secs(1));
+  let (entered_tx, entered_rx) = mpsc::channel();
+  let (release_tx, release_rx) = mpsc::channel();
+  let registration_executor = Arc::clone(&executor);
+  let registration = std::thread::spawn(move || {
+    pause_at(
+      &TIMER_REGISTRATION_ADMISSION_TEST_HOOK,
+      entered_tx,
+      release_rx,
+    );
+    registration_executor.register_timer(
+      1,
+      Instant::now() + Duration::from_secs(60),
+      futures::task::noop_waker(),
+      &Arc::new(AtomicBool::new(false)),
+    );
+  });
+
+  entered_rx
+    .recv_timeout(Duration::from_secs(2))
+    .expect("timer registration must pause after entering verdict admission");
+  let verdict = executor.try_begin_deadlock_verdict();
+  let admission_blocked_verdict = verdict.is_none();
+  drop(verdict);
+  release_tx.send(()).unwrap();
+  registration.join().unwrap();
+
+  assert!(
+    admission_blocked_verdict,
+    "a timer registration must remain announced until its heap entry is visible"
+  );
+  assert!(
+    executor.next_timer_deadline().is_some(),
+    "the admitted registration must publish its timer after release"
+  );
+  executor.begin_shutdown();
+  executor.wait_until_scheduler_idle();
+}
+
+#[derive(Clone, Copy, Debug)]
+enum TimerFireAdmissionPath {
+  Timekeeper,
+  Cooperative,
+  Shutdown,
+}
+
+struct ScheduleAfterTimerWakeRelease {
+  executor: Arc<MultiThreadExecutor>,
+  runnable: Mutex<Option<Runnable>>,
+  entered: std::sync::mpsc::Sender<()>,
+  release: Mutex<std::sync::mpsc::Receiver<()>>,
+  scheduled: std::sync::mpsc::Sender<()>,
+}
+
+impl ScheduleAfterTimerWakeRelease {
+  fn publish(&self) {
+    self.entered.send(()).unwrap();
+    self.release.lock_unpoisoned().recv().unwrap();
+    let runnable = self.runnable.lock_unpoisoned().take();
+    if let Some(runnable) = runnable {
+      self.executor.schedule(runnable);
+    }
+    self.scheduled.send(()).unwrap();
+  }
+}
+
+impl std::task::Wake for ScheduleAfterTimerWakeRelease {
+  fn wake(self: Arc<Self>) {
+    self.publish();
+  }
+
+  fn wake_by_ref(self: &Arc<Self>) {
+    self.publish();
+  }
+}
+
+fn insert_timer_for_fire_admission_test(
+  executor: &MultiThreadExecutor,
+  id: TimerId,
+  deadline: Instant,
+  waker: Waker,
+  fired: Arc<AtomicBool>,
+) {
+  let mut inner = executor.timers.inner.lock_unpoisoned();
+  inner.entries.insert(id, HeapTimerEntry { waker, fired });
+  inner.queue.push(deadline, id);
+}
+
+fn assert_timer_fire_path_holds_deadlock_admission(path: TimerFireAdmissionPath) {
+  use std::sync::mpsc;
+
+  let executor = park_deadline_executor("timer-fire-admission", 1, 1, Duration::from_secs(1));
+  let (runnable, task) = async_task::spawn(async {}, |_| {});
+  task.detach();
+  let (entered_tx, entered_rx) = mpsc::channel();
+  let (release_tx, release_rx) = mpsc::channel();
+  let (scheduled_tx, scheduled_rx) = mpsc::channel();
+  let fired = Arc::new(AtomicBool::new(false));
+  let waker = Waker::from(Arc::new(ScheduleAfterTimerWakeRelease {
+    executor: Arc::clone(&executor),
+    runnable: Mutex::new(Some(runnable)),
+    entered: entered_tx,
+    release: Mutex::new(release_rx),
+    scheduled: scheduled_tx,
+  }));
+
+  let fire_thread = match path {
+    TimerFireAdmissionPath::Timekeeper => {
+      executor.register_timer(1, Instant::now() + Duration::from_millis(20), waker, &fired);
+      None
+    }
+    TimerFireAdmissionPath::Cooperative => {
+      insert_timer_for_fire_admission_test(&executor, 1, Instant::now(), waker, Arc::clone(&fired));
+      let fire_executor = Arc::clone(&executor);
+      Some(std::thread::spawn(move || fire_executor.fire_due_timers()))
+    }
+    TimerFireAdmissionPath::Shutdown => {
+      insert_timer_for_fire_admission_test(
+        &executor,
+        1,
+        Instant::now() + Duration::from_secs(60),
+        waker,
+        Arc::clone(&fired),
+      );
+      let fire_executor = Arc::clone(&executor);
+      Some(std::thread::spawn(move || fire_executor.shutdown_timers()))
+    }
+  };
+
+  // Hang detector: a fresh thread (timekeeper or fire thread) has to get CPU,
+  // which can take seconds on a starved CI runner.
+  entered_rx
+    .recv_timeout(Duration::from_secs(10))
+    .unwrap_or_else(|error| panic!("{path:?} timer waker was not invoked: {error}"));
+  assert!(
+    executor.next_timer_deadline().is_none(),
+    "{path:?} must exercise the remove-before-wake window"
+  );
+  assert!(
+    executor.deadlock_state.admissions.load(Ordering::SeqCst) != 0,
+    "{path:?} must retain admission while its waker is publishing"
+  );
+  let verdict = executor.try_begin_deadlock_verdict();
+  let admission_blocked_verdict = verdict.is_none();
+  drop(verdict);
+
+  release_tx.send(()).unwrap();
+  scheduled_rx
+    .recv_timeout(Duration::from_secs(10))
+    .unwrap_or_else(|error| panic!("{path:?} timer wake did not publish its runnable: {error}"));
+  if let Some(fire_thread) = fire_thread {
+    fire_thread.join().unwrap();
+  }
+  assert!(
+    admission_blocked_verdict,
+    "{path:?} allowed a final verdict while the timer was invisible and its wake unpublished"
+  );
+
+  executor.begin_shutdown();
+  executor.wait_until_scheduler_idle();
+}
+
+#[test]
+fn multi_thread_timer_fire_paths_hold_deadlock_admission_through_wake_publication() {
+  for path in [
+    TimerFireAdmissionPath::Timekeeper,
+    TimerFireAdmissionPath::Cooperative,
+    TimerFireAdmissionPath::Shutdown,
+  ] {
+    assert_timer_fire_path_holds_deadlock_admission(path);
+  }
+}
+
+#[test]
+fn multi_thread_sleep_fires_from_foreign_block_on() {
+  // A thread outside the pool awaits a sleep and nothing else runs on the
+  // executor, so only the timekeeper can fire the timer.
+
+  run_within(Duration::from_secs(10), move || {
+    let executor = multi_thread_executor("timer-foreign", 2, 2);
+    let started = Instant::now();
+    let mut future = std::pin::pin!(async {
+      heap_sleep(&executor, Instant::now() + Duration::from_millis(80)).await;
+    });
+    executor.block_on(future.as_mut());
+    assert!(
+      started.elapsed() >= Duration::from_millis(80),
+      "the sleep must not resolve before its deadline"
+    );
+  })
+  .expect("a sleep awaited from a foreign block_on never fired: no timekeeper");
+}
+
+#[test]
+fn pending_timer_does_not_reduce_single_worker_scheduler_capacity() {
+  // A long timer waits on the timekeeper thread, so the sole worker stays free
+  // for ordinary work.
+
+  run_within(Duration::from_secs(15), move || {
+    let executor = multi_thread_executor("timer-drainer", 1, 1);
+
+    // Arm the timer from a spawned task, so that the sole worker returns to
+    // rayon afterwards (an idle watcher that debounces).
+    let sleep_exec = Arc::clone(&executor);
+    let sleep_done = Arc::new(AtomicBool::new(false));
+    let sleep_flag = Arc::clone(&sleep_done);
+    let sleep_task = spawn_on(&executor, async move {
+      heap_sleep(&sleep_exec, Instant::now() + Duration::from_secs(60)).await;
+      sleep_flag.store(true, Ordering::SeqCst);
+    });
+    wait_until("the timekeeper parked on the 60s deadline", || {
+      executor
+        .timers
+        .inner
+        .lock()
+        .unwrap()
+        .timekeeper_parker
+        .is_some()
+    });
+
+    // Queued work must run now, not in 60 s.
+    let counter = Arc::new(AtomicUsize::new(0));
+    let mut tasks = Vec::new();
+    for _ in 0..32 {
+      let counter = Arc::clone(&counter);
+      let task = spawn_on(&executor, async move {
+        counter.fetch_add(1, Ordering::SeqCst);
+      });
+      tasks.push(task);
+    }
+    for task in tasks {
+      futures::executor::block_on(task);
+    }
+    assert_eq!(counter.load(Ordering::SeqCst), 32);
+    assert!(
+      !sleep_done.load(Ordering::SeqCst),
+      "the 60s timer must still be pending: the work ran DURING the timer wait"
+    );
+    // Cancel the long sleep so the executor tears down promptly.
+    executor.shutdown_timers();
+    futures::executor::block_on(sleep_task);
+  })
+  .expect("queued work lost the only Rayon worker while a timer was pending");
+}
+
+#[test]
+fn multi_thread_timekeeper_starts_only_after_a_timer_is_polled() {
+  let executor = multi_thread_executor("timer-lazy-start", 2, 2);
+  assert!(
+    executor.timers.thread.lock().unwrap().is_none(),
+    "constructing a runtime without timers must not create an extra OS thread"
+  );
+
+  let mut sleep = heap_sleep(&executor, Instant::now() + Duration::from_secs(60));
+  assert!(
+    executor.timers.thread.lock().unwrap().is_none(),
+    "an unpolled sleep has not registered a deadline"
+  );
+  let waker = futures::task::noop_waker();
+  let mut cx = Context::from_waker(&waker);
+  assert!(Pin::new(&mut sleep).poll(&mut cx).is_pending());
+  assert!(
+    executor.timers.thread.lock().unwrap().is_some(),
+    "the first timer registration must start the dedicated service"
+  );
+}
+
+#[test]
+fn closed_timer_heap_does_not_wait_for_the_thread_handle_mutex() {
+  use std::sync::mpsc;
+
+  let executor = multi_thread_executor("timer-closed-start", 1, 1);
+  executor.shutdown_timers();
+  let handle_guard = executor.timers.thread.lock().unwrap();
+  let ensure_executor = Arc::clone(&executor);
+  let (completed_tx, completed_rx) = mpsc::channel();
+  let ensure = std::thread::spawn(move || {
+    ensure_executor.timers.ensure_started().unwrap();
+    completed_tx.send(()).unwrap();
+  });
+
+  // Hang detector: the regression blocks for good on the held lock.
+  completed_rx
+    .recv_timeout(Duration::from_secs(10))
+    .expect("ensure_started consulted or joined the timer handle before observing the closed heap");
+  drop(handle_guard);
+  ensure.join().unwrap();
+}
+
+#[test]
+fn cancelling_non_earliest_timers_keeps_the_deadline_heap_bounded() {
+  const TIMERS: u64 = 4096;
+
+  let executor = multi_thread_executor("timer-indexed-cancel", 1, 1);
+  let base = Instant::now() + Duration::from_secs(3600);
+  for id in 0..TIMERS {
+    executor.register_timer(
+      id,
+      base + Duration::from_secs(id),
+      futures::task::noop_waker(),
+      &Arc::new(AtomicBool::new(false)),
+    );
+  }
+  {
+    let inner = executor.timers.inner.lock().unwrap();
+    assert_eq!(inner.queue.len(), usize::try_from(TIMERS).unwrap());
+    assert_eq!(inner.queue.len(), inner.entries.len());
+  }
+
+  // Keep the earliest node and remove every later one. A lazy BinaryHeap would
+  // keep all 4095 tombstones until that first deadline.
+  for id in 1..TIMERS {
+    executor.cancel_timer(id);
+  }
+  {
+    let inner = executor.timers.inner.lock().unwrap();
+    assert_eq!(inner.entries.len(), 1);
+    assert_eq!(inner.queue.len(), 1);
+    assert_eq!(inner.queue.peek().map(|(_, id)| id), Some(0));
+  }
+
+  executor.cancel_timer(0);
+  {
+    let inner = executor.timers.inner.lock().unwrap();
+    assert!(inner.entries.is_empty());
+    assert!(inner.queue.is_empty());
+  }
+  executor.shutdown_timers();
+  executor.timers.join();
+}
+
+#[cfg(panic = "unwind")]
+#[test]
+fn timer_registration_is_transactional_when_timekeeper_start_fails() {
+  let executor = multi_thread_executor("timer-start-failure", 2, 2);
+  executor
+    .timers
+    .fail_next_start
+    .store(true, Ordering::SeqCst);
+
+  let wake_count = Arc::new(CountingWake(AtomicUsize::new(0)));
+  let waker = Waker::from(Arc::clone(&wake_count));
+  let baseline_waker_refs = Arc::strong_count(&wake_count);
+  let mut cx = Context::from_waker(&waker);
+  let mut sleep = heap_sleep(&executor, Instant::now() + Duration::from_secs(60));
+
+  let failure = catch_unwind(AssertUnwindSafe(|| Pin::new(&mut sleep).poll(&mut cx)));
+  assert!(
+    failure.is_err(),
+    "the injected timer-thread start failure must panic the poll"
+  );
+  {
+    let inner = executor.timers.inner.lock().unwrap();
+    assert!(
+      inner.entries.is_empty(),
+      "a failed start must not retain a timer entry"
+    );
+    assert!(
+      inner.queue.is_empty(),
+      "a failed start must not retain a stale heap node"
+    );
+    assert!(
+      inner.timekeeper_parker.is_none(),
+      "a failed start must not publish a timekeeper parker"
+    );
+  }
+  assert!(
+    executor.timers.thread.lock().unwrap().is_none(),
+    "a failed start must not retain a thread handle"
+  );
+  assert_eq!(
+    Arc::strong_count(&wake_count),
+    baseline_waker_refs,
+    "a failed start must release the cloned timer waker"
+  );
+
+  assert!(
+    Pin::new(&mut sleep).poll(&mut cx).is_pending(),
+    "the same Sleep must be safely retryable after a transient start failure"
+  );
+  {
+    let inner = executor.timers.inner.lock().unwrap();
+    assert_eq!(
+      inner.entries.len(),
+      1,
+      "the retry must publish exactly one timer entry"
+    );
+    assert_eq!(
+      inner.queue.len(),
+      1,
+      "the retry must publish exactly one heap node"
+    );
+  }
+  assert!(
+    executor.timers.thread.lock().unwrap().is_some(),
+    "the retry must start the dedicated timekeeper"
+  );
+
+  drop(sleep);
+  assert!(
+    executor.timers.inner.lock().unwrap().entries.is_empty(),
+    "dropping the retried Sleep must cancel its registration"
+  );
+  executor.shutdown_timers();
+  executor.wait_until_scheduler_idle();
+  assert!(
+    executor.timers.thread.lock().unwrap().is_none(),
+    "shutdown after a recovered start failure must join the timekeeper"
+  );
+}
+
+#[test]
+fn pending_timer_preserves_every_configured_rayon_worker() {
+  use std::sync::mpsc;
+
+  let executor = multi_thread_executor("timer-rayon-capacity", 2, 2);
+  let waker = futures::task::noop_waker();
+  let mut cx = Context::from_waker(&waker);
+  let mut sleep = heap_sleep(&executor, Instant::now() + Duration::from_secs(60));
+  assert!(Pin::new(&mut sleep).poll(&mut cx).is_pending());
+  wait_until("the dedicated timer thread to park", || {
+    executor
+      .timers
+      .inner
+      .lock()
+      .unwrap()
+      .timekeeper_parker
+      .is_some()
+  });
+
+  let released = Arc::new((Mutex::new(false), Condvar::new()));
+  let (started_tx, started_rx) = mpsc::channel();
+  let (completed_tx, completed_rx) = mpsc::channel();
+  for _ in 0..2 {
+    let released = Arc::clone(&released);
+    let started_tx = started_tx.clone();
+    let completed_tx = completed_tx.clone();
+    executor.pool.spawn(move || {
+      started_tx.send(()).unwrap();
+      let (lock, changed) = &*released;
+      let mut released = lock.lock_unpoisoned();
+      while !*released {
+        released = changed
+          .wait(released)
+          .unwrap_or_else(std::sync::PoisonError::into_inner);
+      }
+      completed_tx.send(()).unwrap();
+    });
+  }
+  drop(started_tx);
+  drop(completed_tx);
+
+  let first = started_rx.recv_timeout(Duration::from_secs(2));
+  let second = started_rx.recv_timeout(Duration::from_secs(2));
+  {
+    let (lock, changed) = &*released;
+    *lock.lock_unpoisoned() = true;
+    changed.notify_all();
+  }
+  drop(sleep);
+  for _ in 0..2 {
+    completed_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+  }
+
+  assert!(
+    first.is_ok(),
+    "the first configured Rayon worker did not start"
+  );
+  assert!(
+    second.is_ok(),
+    "a pending timer consumed one of the two configured Rayon workers"
+  );
+}
+
+#[test]
+fn timekeeper_never_enters_a_blocking_closure() {
+  use std::{
+    sync::{Barrier, mpsc},
+    time::Duration,
+  };
+
+  let executor = multi_thread_executor("timer-blocking-isolation", 1, 1);
+  let wake_count = Arc::new(CountingWake(AtomicUsize::new(0)));
+  let waker = Waker::from(Arc::clone(&wake_count));
+  let mut cx = Context::from_waker(&waker);
+  let mut sleep = heap_sleep(&executor, Instant::now() + Duration::from_millis(100));
+  assert!(Pin::new(&mut sleep).poll(&mut cx).is_pending());
+  wait_until(
+    "the timekeeper parked before blocking work was submitted",
+    || {
+      executor
+        .timers
+        .inner
+        .lock()
+        .unwrap()
+        .timekeeper_parker
+        .is_some()
+    },
+  );
+
+  let release = Arc::new(Barrier::new(2));
+  let blocker_release = Arc::clone(&release);
+  let (started_tx, started_rx) = mpsc::sync_channel(1);
+  let blocking = executor.schedule_blocking(move || {
+    started_tx.send(()).unwrap();
+    blocker_release.wait();
+  });
+  // Hang detector: the closure needs a worker to get CPU.
+  started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+
+  wait_until(
+    "the timer waker to fire while the Rayon worker is blocked",
+    || wake_count.0.load(Ordering::SeqCst) != 0,
+  );
+  release.wait();
+  futures::executor::block_on(blocking).unwrap();
+  assert!(Pin::new(&mut sleep).poll(&mut cx).is_ready());
+}
+
+#[test]
+fn nested_block_on_services_timer_wake_while_other_worker_is_blocked() {
+  use std::sync::mpsc;
+
+  struct PendingEntered(Option<mpsc::Sender<()>>);
+
+  impl Future for PendingEntered {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+      if let Some(entered) = self.0.take() {
+        entered.send(()).unwrap();
+      }
+      Poll::Pending
+    }
+  }
+
+  let executor = multi_thread_executor("nested-timer-wake", 2, 1);
+
+  let timer_exec = Arc::clone(&executor);
+  let (timer_tx, timer_rx) = mpsc::channel();
+  let timer_task = spawn_on(&executor, async move {
+    heap_sleep(&timer_exec, Instant::now() + Duration::from_millis(150)).await;
+    timer_tx.send(()).unwrap();
+  });
+  wait_until(
+    "the dedicated timekeeper parked before nested block_on",
+    || {
+      executor
+        .timers
+        .inner
+        .lock()
+        .unwrap()
+        .timekeeper_parker
+        .is_some()
+    },
+  );
+
+  let (entered_tx, entered_rx) = mpsc::channel();
+  let nested_exec = Arc::clone(&executor);
+  let nested_task = spawn_on(&executor, async move {
+    let mut pending = Box::pin(PendingEntered(Some(entered_tx)));
+    let outcome = nested_exec.block_on(pending.as_mut());
+    drop(pending);
+    assert_eq!(
+      outcome,
+      BlockOnOutcome::Stopped,
+      "shutdown must stop the raw nested block_on driver"
+    );
+  });
+  entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+  let (blocking_started_tx, blocking_started_rx) = mpsc::channel();
+  let (release_tx, release_rx) = mpsc::channel();
+  let blocking = executor.schedule_blocking(move || {
+    blocking_started_tx.send(()).unwrap();
+    release_rx.recv().unwrap();
+  });
+  blocking_started_rx
+    .recv_timeout(Duration::from_secs(2))
+    .expect("a general worker must service blocking work");
+  timer_rx
+    .recv_timeout(Duration::from_secs(2))
+    .expect("the timer wake must reach the nested cooperative driver");
+
+  release_tx.send(()).unwrap();
+  futures::executor::block_on(blocking).unwrap();
+  executor.begin_shutdown();
+  assert_eq!(
+    futures::executor::block_on(nested_task.fallible()),
+    Some(())
+  );
+  futures::executor::block_on(timer_task);
+}
+
+#[test]
+fn multi_thread_rearming_to_earlier_deadline_rewakes_timekeeper() {
+  // A new earliest deadline must re-arm a timekeeper that is already parked: a
+  // 60 s timer parks it far in the future, and the 60 ms timer must still fire
+  // on time.
+
+  run_within(Duration::from_secs(15), move || {
+    let executor = multi_thread_executor("timer-rearm", 2, 2);
+
+    let long_exec = Arc::clone(&executor);
+    let long_done = Arc::new(AtomicBool::new(false));
+    let long_flag = Arc::clone(&long_done);
+    let long_task = spawn_on(&executor, async move {
+      heap_sleep(&long_exec, Instant::now() + Duration::from_secs(60)).await;
+      long_flag.store(true, Ordering::SeqCst);
+    });
+    wait_until("the timekeeper parked on the 60s sentinel", || {
+      executor
+        .timers
+        .inner
+        .lock()
+        .unwrap()
+        .timekeeper_parker
+        .is_some()
+    });
+
+    let started = Instant::now();
+    let mut future = std::pin::pin!(async {
+      heap_sleep(&executor, Instant::now() + Duration::from_millis(60)).await;
+    });
+    executor.block_on(future.as_mut());
+    let elapsed = started.elapsed();
+    assert!(
+      elapsed >= Duration::from_millis(60),
+      "fired before its deadline: {elapsed:?}"
+    );
+    assert!(
+      !long_done.load(Ordering::SeqCst),
+      "the 60s sentinel must still be pending: the short timer was fired by a re-armed \
+       timekeeper, not by the sentinel expiring"
+    );
+    executor.shutdown_timers();
+    futures::executor::block_on(long_task);
+  })
+  .expect("a timer earlier than the parked timekeeper's deadline never fired: re-arm-to-earlier is broken");
+}
+
+#[test]
+fn multi_thread_sleep_cancels_registration_on_drop() {
+  // Dropping a `Sleep`, as the losing arm of `tokio::select!`, must retire its
+  // heap registration: no late wake, and the heap drains empty.
+  let executor = multi_thread_executor("timer-cancel", 1, 1);
+  let wake_count = Arc::new(CountingWake(AtomicUsize::new(0)));
+  let waker = Waker::from(Arc::clone(&wake_count));
+  let mut cx = Context::from_waker(&waker);
+
+  // 250 ms is ample for the one statement before the poll: a past-due Sleep
+  // would resolve inline and never register.
+  let deadline = Instant::now() + Duration::from_millis(250);
+  let mut sleep = heap_sleep(&executor, deadline);
+  assert!(
+    Pin::new(&mut sleep).poll(&mut cx).is_pending(),
+    "must register, not resolve"
+  );
+  assert!(
+    executor.next_timer_deadline().is_some(),
+    "the registration must be in the heap"
+  );
+  drop(sleep);
+  assert!(
+    executor.next_timer_deadline().is_none(),
+    "cancel-on-drop must retire the heap registration"
+  );
+  // Wait until the clock is past the deadline, so that the check for a late
+  // wake means something.
+  while Instant::now() < deadline + Duration::from_millis(25) {
+    std::thread::sleep(Duration::from_millis(10));
+  }
+  executor.fire_due_timers();
+  assert_eq!(
+    wake_count.0.load(Ordering::SeqCst),
+    0,
+    "a dropped Sleep's waker must never fire"
+  );
+}
+
+#[test]
+fn cancelling_last_timer_rearms_timekeeper_to_idle_immediately() {
+  let executor = multi_thread_executor("timer-cancel-retire", 2, 2);
+  let waker = futures::task::noop_waker();
+  let mut cx = Context::from_waker(&waker);
+  let mut sleep = heap_sleep(&executor, Instant::now() + Duration::from_secs(60));
+
+  assert!(Pin::new(&mut sleep).poll(&mut cx).is_pending());
+  wait_until(
+    "the timekeeper parked on the timer that will be cancelled",
+    || {
+      executor
+        .timers
+        .inner
+        .lock()
+        .unwrap()
+        .timekeeper_parker
+        .is_some()
+    },
+  );
+
+  drop(sleep);
+  wait_until(
+    "the cancelled timer's timekeeper returned to its idle wait",
+    || {
+      executor.next_timer_deadline().is_none()
+        && executor
+          .timers
+          .inner
+          .lock()
+          .unwrap()
+          .timekeeper_parker
+          .is_none()
+    },
+  );
+}
+
+#[test]
+fn timer_waker_replacement_drops_outside_heap_lock() {
+  struct DropOtherTimer(Mutex<Option<Sleep>>);
+
+  #[expect(
+    clippy::manual_noop_waker,
+    reason = "the no-op wake type has a reentrant Drop used by this regression"
+  )]
+  impl std::task::Wake for DropOtherTimer {
+    fn wake(self: Arc<Self>) {}
+  }
+
+  impl Drop for DropOtherTimer {
+    fn drop(&mut self) {
+      drop(self.0.lock().unwrap().take());
+    }
+  }
+
+  run_within(Duration::from_secs(10), move || {
+    let executor = multi_thread_executor("timer-waker-drop-lock", 1, 1);
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let mut other = heap_sleep(&executor, deadline);
+    let noop = futures::task::noop_waker();
+    let mut noop_cx = Context::from_waker(&noop);
+    assert!(Pin::new(&mut other).poll(&mut noop_cx).is_pending());
+
+    let old = Waker::from(Arc::new(DropOtherTimer(Mutex::new(Some(other)))));
+    let mut primary = heap_sleep(&executor, deadline);
+    let mut old_cx = Context::from_waker(&old);
+    assert!(Pin::new(&mut primary).poll(&mut old_cx).is_pending());
+    drop(old);
+
+    let replacement = futures::task::noop_waker();
+    let mut replacement_cx = Context::from_waker(&replacement);
+    assert!(
+      Pin::new(&mut primary)
+        .poll(&mut replacement_cx)
+        .is_pending()
+    );
+    drop(primary);
+    executor.shutdown_timers();
+  })
+  .expect("RawWaker destruction re-entered cancellation while the heap lock was held");
+}
+
+#[test]
+fn timer_thread_can_drop_the_final_executor_arc_from_a_waker() {
+  use std::sync::mpsc;
+
+  struct DropFinalExecutorOnWake {
+    executor: Mutex<Option<Arc<MultiThreadExecutor>>>,
+    completed: mpsc::Sender<()>,
+  }
+
+  impl std::task::Wake for DropFinalExecutorOnWake {
+    fn wake(self: Arc<Self>) {
+      let executor = self
+        .executor
+        .lock_unpoisoned()
+        .take()
+        .expect("the timer waker must own the final executor reference");
+      assert_eq!(
+        ON_TIMER_THREAD.with(std::cell::Cell::get),
+        Some(executor.id),
+        "the dedicated timer thread must deliver the timer wake"
+      );
+      drop(executor);
+      self
+        .completed
+        .send(())
+        .expect("the test receiver must outlive the timer-thread callback");
+    }
+  }
+
+  let executor = multi_thread_executor("timer-final-arc", 1, 1);
+  let (completed_tx, completed_rx) = mpsc::channel();
+  // This thread must drop its Arc before the deadline passes. A timer that
+  // fires first (a starved runner, or a late timekeeper) leaves
+  // `timekeeper_parker` at None for good, and the wait below could never
+  // succeed. So arm it far out, and pull it in by hand once the timekeeper
+  // sleeps on it.
+  let mut sleep = heap_sleep(&executor, Instant::now() + Duration::from_secs(3600));
+  {
+    let waker = Waker::from(Arc::new(DropFinalExecutorOnWake {
+      executor: Mutex::new(Some(Arc::clone(&executor))),
+      completed: completed_tx,
+    }));
+    let mut cx = Context::from_waker(&waker);
+    assert!(Pin::new(&mut sleep).poll(&mut cx).is_pending());
+  }
+  // Asleep, not just published: a registration permit left over from `poll`
+  // would let the timekeeper loop once more and fire the pulled-in deadline
+  // while this thread still holds an Arc.
+  wait_until(
+    "the timer thread parked before owning the final executor Arc",
+    || {
+      executor
+        .timers
+        .inner
+        .lock()
+        .unwrap()
+        .timekeeper_parker
+        .as_ref()
+        .is_some_and(|parker| parker.state.load(Ordering::SeqCst) == PARKER_SLEEPING)
+    },
+  );
+  let parker = {
+    let mut inner = executor.timers.inner.lock().unwrap();
+    let (_, id) = inner.queue.peek().expect("the sleep's timer must be armed");
+    inner.queue.remove(id);
+    inner.queue.push(Instant::now(), id);
+    Arc::clone(inner.timekeeper_parker.as_ref().unwrap())
+  };
+
+  // `Sleep` holds only a Weak reference, so after this drop the heap waker owns
+  // the last direct executor Arc and releases it from the timer thread, while
+  // `TimerHeap::drop` still owns that thread's handle.
+  drop(executor);
+  parker.unpark();
+  // Hang detector: the unparked timer thread has to get CPU.
+  completed_rx
+    .recv_timeout(Duration::from_secs(10))
+    .expect("dropping the final executor Arc on the timer thread attempted to join itself");
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn multi_thread_shutdown_with_pending_timers_drain_fires() {
+  // `shutdown()` must fire the wakers of armed timers: a `watcher.close()` that
+  // awaits a debounce sleep must complete, not hang. A Sleep polled after
+  // shutdown must fire at once.
+  use std::sync::mpsc;
+
+  run_within(Duration::from_secs(10), move || {
+    let controller = Arc::new(RuntimeController::new());
+    // Default options: MultiThread on native.
+    let backend = controller.backend();
+    let RuntimeExecutor::MultiThread(executor) = &backend.executor else {
+      panic!("default native backend must be MultiThread");
+    };
+    let executor = Arc::downgrade(executor);
+    let mut late = heap_sleep(
+      &executor
+        .upgrade()
+        .expect("the initial executor must be live"),
+      Instant::now() + Duration::from_secs(120),
+    );
+    drop(backend);
+
+    let (parked_tx, parked_rx) = mpsc::channel();
+    let block_controller = Arc::clone(&controller);
+    let block_exec = Weak::clone(&executor);
+    let blocker = std::thread::spawn(move || {
+      let mut future = std::pin::pin!(async {
+        let executor = block_exec
+          .upgrade()
+          .expect("the runtime must remain live while blocking");
+        let sleep = heap_sleep(&executor, Instant::now() + Duration::from_secs(120));
+        drop(executor);
+        parked_tx.send(()).unwrap();
+        sleep.await;
+      });
+      block_controller.block_on(future.as_mut());
+    });
+    parked_rx.recv().unwrap();
+    wait_until("the 120s sleep registered in the heap", || {
+      executor
+        .upgrade()
+        .is_some_and(|executor| executor.next_timer_deadline().is_some())
+    });
+
+    controller
+      .shutdown()
+      .expect("runtime shutdown must succeed");
+    blocker
+      .join()
+      .expect("the blocked sleep must be drain-fired by shutdown, not hang");
+
+    // A Sleep polled after shutdown resolves at once and does not register with
+    // a dead heap.
+    let waker = Waker::from(Arc::new(CountingWake(AtomicUsize::new(0))));
+    let mut cx = Context::from_waker(&waker);
+    assert!(
+      Pin::new(&mut late).poll(&mut cx).is_ready(),
+      "a Sleep polled after shutdown must fire early, never park a closing runtime"
+    );
+  })
+  .expect("shutdown with pending timers hung a blocked close: drain-fire missing");
+}
+
+#[test]
+fn multi_thread_pending_timer_longer_than_park_deadline_does_not_panic() {
+  // A timer wait is a legitimate park, because the clock guarantees its wake.
+  // It must not be declared a BlockOnDeadlock although the park deadline is
+  // shorter than the timer's and the executor makes no progress for several
+  // windows. With worker_threads = 1 the parked driver may also race the
+  // timekeeper and fire the timer itself.
+
+  run_within(Duration::from_secs(10), move || {
+    let executor = park_deadline_executor("timer-vs-deadline", 1, 1, Duration::from_millis(40));
+
+    let task_exec = Arc::clone(&executor);
+    let body = async move {
+      let started = Instant::now();
+      let mut inner = std::pin::pin!(async {
+        heap_sleep(&task_exec, Instant::now() + Duration::from_millis(250)).await;
+      });
+      // Re-entrant `block_on` on the pool worker: the cooperative park.
+      task_exec.block_on(inner.as_mut());
+      assert!(started.elapsed() >= Duration::from_millis(250));
+    };
+    let task = spawn_on(&executor, body);
+
+    // A false BlockOnDeadlock would unwind the task body, and `run_runnable`
+    // catches that, so the task would never complete and the limit would report
+    // it.
+    futures::executor::block_on(task);
+    // The limit covers teardown too: this drop joins the timekeeper.
+    drop(executor);
+  })
+  .expect("the deadline-armed timer wait neither completed nor failed cleanly");
+}
+
+#[test]
+fn multi_thread_timer_registered_at_verdict_edge_is_not_reported_as_deadlock() {
+  // A timer that is registered after a deadline park was committed advances no
+  // progress counter, lands after the permit and queued-work checks, and does
+  // not show in the fingerprint. The heap check must recognize that certain
+  // wake, veto the panic, and let the driver park again until the timer fires
+  // and its wake completes the future.
+
+  // A raw Sleep the hook registers is woken by this waker, which releases
+  // the awaited future's gate.
+  struct GateWake {
+    gate: Arc<Mutex<Option<oneshot::Sender<usize>>>>,
+  }
+  impl std::task::Wake for GateWake {
+    fn wake(self: Arc<Self>) {
+      let gate = self.gate.lock().unwrap().take();
+      if let Some(gate) = gate {
+        let _ = gate.send(23);
+      }
+    }
+  }
+
+  run_within(Duration::from_secs(10), move || {
+    let executor = park_deadline_executor("timer-verdict", 1, 1, Duration::from_millis(40));
+    // Saturate the drainer count, so that no replacement drainer can start and
+    // only the heap check of the verdict can save this park.
+    executor
+      .active_drainers
+      .store(executor.max_drainers, Ordering::SeqCst);
+
+    // The timer registered inside the hook fires, and its waker opens the gate
+    // that the awaited future needs.
+    let (gate_tx, gate_rx) = oneshot::channel::<usize>();
+    let gate_tx = Arc::new(Mutex::new(Some(gate_tx)));
+
+    let hook_exec = Arc::clone(&executor);
+    let hook_gate = Arc::clone(&gate_tx);
+    // Dropping the Sleep cancels it, so it has to outlive the hook.
+    let parked_sleep: Arc<Mutex<Option<Sleep>>> = Arc::new(Mutex::new(None));
+    let hook_sleep_slot = Arc::clone(&parked_sleep);
+    DEADLINE_VERDICT_TEST_HOOK.set(Some(Box::new(move || {
+      let mut sleep = heap_sleep(&hook_exec, Instant::now() + Duration::from_millis(120));
+      let waker = Waker::from(Arc::new(GateWake { gate: hook_gate }));
+      let mut cx = Context::from_waker(&waker);
+      assert!(Pin::new(&mut sleep).poll(&mut cx).is_pending());
+      *hook_sleep_slot.lock().unwrap() = Some(sleep);
+    })));
+
+    // The on-pool marker runs the cooperative branch, and its thread-local
+    // hook, on this thread.
+    let _on_pool = OnPoolWorkerGuard::enter(executor.id);
+    let mut output = None;
+    {
+      let mut future = std::pin::pin!(async {
+        output = Some(gate_rx.await.unwrap());
+      });
+      executor.block_on(future.as_mut());
+    }
+    // Clear the hook before an assert can panic: it holds an executor Arc whose
+    // timekeeper is live, and dropping it from a TLS destructor would join that
+    // thread under the Windows loader lock (see the LOADER-LOCK RULE at
+    // `WorkerTlsDropAction`).
+    DEADLINE_VERDICT_TEST_HOOK.with(|slot| drop(slot.borrow_mut().take()));
+    assert_eq!(
+      output,
+      Some(23),
+      "the edge-registered timer must have fired and released the gate"
+    );
+    executor.active_drainers.store(0, Ordering::SeqCst);
+    // The limit covers teardown too: this drop joins the timekeeper.
+    drop(executor);
+  })
+  .expect("a timer registered between the queued-work re-check and the verdict was reported as a deadlock or its fire was lost");
+}

@@ -1,12 +1,12 @@
-import { spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import test from 'ava'
 
+import { assertExit, runChild } from './child-process-helpers.js'
+
 const __dirname = dirname(fileURLToPath(import.meta.url))
-const script = join(__dirname, 'wasi-async-work-drain.js')
 const packageDirectory = join(__dirname, '..')
 
 /** Lanes that build a WASI artifact before running this suite. */
@@ -39,9 +39,7 @@ const FLAVORS = [
 ] as const
 
 function runMode(mode: string, loader: string) {
-  return spawnSync(process.execPath, [script, mode, loader], {
-    encoding: 'utf8',
-    env: process.env,
+  return runChild('wasi-async-work-drain.js', [mode, loader], {
     timeout: 60_000,
   })
 }
@@ -62,13 +60,10 @@ for (const flavor of FLAVORS) {
   test.skipIf(skip)(
     `dispose() settles outstanding async work instead of stranding it: ${flavor.name}`,
     (t) => {
-      const result = runMode('settles', flavor.loader)
-      const output = `${result.stdout}\n${result.stderr}`
-      t.is(result.error, undefined, result.error?.stack)
+      const { result, output } = runMode('settles', flavor.loader)
       // A stranded work shows up here: the process cannot exit, so the timeout
       // kills it.
-      t.is(result.signal, null, output)
-      t.is(result.status, 0, output)
+      assertExit(t, { result, output })
       t.regex(result.stdout, /drain complete/)
       t.regex(result.stdout, /^ports 0$/m, output)
       // Either outcome is correct — what must never happen is neither.
@@ -85,11 +80,8 @@ for (const flavor of FLAVORS) {
   test.skipIf(skip)(
     `queued async work is cancelled rather than waited for: ${flavor.name}`,
     (t) => {
-      const result = runMode('cancel-queued', flavor.loader)
-      const output = `${result.stdout}\n${result.stderr}`
-      t.is(result.error, undefined, result.error?.stack)
-      t.is(result.signal, null, output)
-      t.is(result.status, 0, output)
+      const { result, output } = runMode('cancel-queued', flavor.loader)
+      assertExit(t, { result, output })
       t.regex(result.stdout, /^ports 0$/m, output)
       const settled = JSON.parse(
         /settled (\[.*\])/.exec(result.stdout)?.[1] ?? '[]',
@@ -127,11 +119,8 @@ for (const flavor of FLAVORS) {
   test.skipIf(skip || flavor.name !== 'threaded')(
     `executing async work is awaited, not cancelled: ${flavor.name}`,
     (t) => {
-      const result = runMode('executing', flavor.loader)
-      const output = `${result.stdout}\n${result.stderr}`
-      t.is(result.error, undefined, result.error?.stack)
-      t.is(result.signal, null, output)
-      t.is(result.status, 0, output)
+      const { result, output } = runMode('executing', flavor.loader)
+      assertExit(t, { result, output })
       t.regex(result.stdout, /^ports 0$/m, output)
       t.regex(result.stdout, /settled \["d0:resolved"\]/, output)
     },
@@ -149,11 +138,11 @@ for (const flavor of FLAVORS) {
   test.skipIf(skip)(
     `a dispose() started from a completion callback still settles it: ${flavor.name}`,
     (t) => {
-      const result = runMode('dispose-from-completion', flavor.loader)
-      const output = `${result.stdout}\n${result.stderr}`
-      t.is(result.error, undefined, result.error?.stack)
-      t.is(result.signal, null, output)
-      t.is(result.status, 0, output)
+      const { result, output } = runMode(
+        'dispose-from-completion',
+        flavor.loader,
+      )
+      assertExit(t, { result, output })
       t.regex(result.stdout, /settled \["t0:resolved"\]/, output)
       t.regex(result.stdout, /^finally true$/m, output)
       t.regex(result.stdout, /^ports 0$/m, output)
@@ -171,11 +160,8 @@ for (const flavor of FLAVORS) {
   test.skipIf(skip)(
     `initialization rollback settles outstanding async work: ${flavor.name}`,
     (t) => {
-      const result = runMode('rollback', flavor.loader)
-      const output = `${result.stdout}\n${result.stderr}`
-      t.is(result.error, undefined, result.error?.stack)
-      t.is(result.signal, null, output)
-      t.is(result.status, 0, output)
+      const { result, output } = runMode('rollback', flavor.loader)
+      assertExit(t, { result, output })
       t.regex(result.stdout, /caller survived the failed initialization/)
       t.regex(result.stdout, /^ports 0$/m, output)
       t.regex(result.stdout, /settled \["t0:(resolved|rejected:AbortError)"\]/)
@@ -203,11 +189,8 @@ const DEFERRED_LOADER = 'example.wasip1-deferred.js'
 test.skipIf(skipDeferred)(
   'the deferred loader settles outstanding async work on dispose',
   (t) => {
-    const result = runMode('deferred-settles', DEFERRED_LOADER)
-    const output = `${result.stdout}\n${result.stderr}`
-    t.is(result.error, undefined, result.error?.stack)
-    t.is(result.signal, null, output)
-    t.is(result.status, 0, output)
+    const { result, output } = runMode('deferred-settles', DEFERRED_LOADER)
+    assertExit(t, { result, output })
     t.regex(result.stdout, /^disposed true$/m, output)
     t.regex(result.stdout, /settled \["t0:resolved"\]/, output)
     t.regex(result.stdout, /^ports 0$/m, output)
@@ -217,11 +200,11 @@ test.skipIf(skipDeferred)(
 test.skipIf(skipDeferred)(
   'the deferred loader cancels queued async work rather than waiting for it',
   (t) => {
-    const result = runMode('deferred-cancel-queued', DEFERRED_LOADER)
-    const output = `${result.stdout}\n${result.stderr}`
-    t.is(result.error, undefined, result.error?.stack)
-    t.is(result.signal, null, output)
-    t.is(result.status, 0, output)
+    const { result, output } = runMode(
+      'deferred-cancel-queued',
+      DEFERRED_LOADER,
+    )
+    assertExit(t, { result, output })
     const settled = JSON.parse(
       /settled (\[.*\])/.exec(result.stdout)?.[1] ?? '[]',
     ) as string[]
@@ -249,11 +232,8 @@ test.skipIf(skipDeferred)(
 test.skipIf(skipDeferred)(
   'the deferred loader settles outstanding async work on initialization rollback',
   (t) => {
-    const result = runMode('deferred-rollback', DEFERRED_LOADER)
-    const output = `${result.stdout}\n${result.stderr}`
-    t.is(result.error, undefined, result.error?.stack)
-    t.is(result.signal, null, output)
-    t.is(result.status, 0, output)
+    const { result, output } = runMode('deferred-rollback', DEFERRED_LOADER)
+    assertExit(t, { result, output })
     t.regex(result.stdout, /caller survived the failed initialization/)
     t.regex(result.stdout, /settled \["t0:(resolved|rejected:AbortError)"\]/)
     t.regex(result.stdout, /^ports 0$/m, output)

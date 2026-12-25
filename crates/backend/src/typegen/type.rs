@@ -2,7 +2,7 @@ use super::{ToTypeDef, TypeDef};
 
 use crate::{
   ty_to_ts_type,
-  typegen::{add_alias, with_type_params, JSDoc},
+  typegen::{add_type, with_type_params, JSDoc},
   NapiType,
 };
 
@@ -12,11 +12,7 @@ impl ToTypeDef for NapiType {
       return None;
     }
 
-    add_alias(
-      self.name.to_string(),
-      self.js_name.to_string(),
-      self.js_mod.as_deref(),
-    );
+    add_type(&self.name, &self.js_name, self.js_mod.as_deref(), false);
 
     Some(TypeDef {
       kind: "type".to_owned(),

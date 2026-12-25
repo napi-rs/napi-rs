@@ -149,8 +149,7 @@ mod tests {
       resolve_drain_linger(Some("0".to_string()), fallback),
       Duration::ZERO
     );
-    // u64::MAX -- the exact value that used to wedge the suite through the
-    // removed first-drainer OnceLock -- clamps to the ceiling.
+    // The largest parseable value clamps to the ceiling.
     assert_eq!(
       resolve_drain_linger(Some(u64::MAX.to_string()), fallback),
       ceiling

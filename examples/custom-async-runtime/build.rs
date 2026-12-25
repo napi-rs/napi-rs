@@ -9,8 +9,7 @@ fn main() {
     }
   }
   // `napi_build::setup()` owns the whole WASI link configuration (emnapi
-  // archive selection, exports, reactor crt). Keeping a copy here previously
-  // drifted from `crates/build/src/wasi.rs` (it still linked the emnapi v1
-  // `emnapi-basic` archives after the emnapi v2 migration).
+  // archive selection, exports, reactor crt). Do not repeat any of it here: a
+  // copy drifts from `crates/build/src/wasi.rs`.
   napi_build::setup();
 }

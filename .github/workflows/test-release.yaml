@@ -373,23 +373,8 @@ jobs:
         shell: msys2 {0}
         run: |
           cargo test
-  # Because dependencies use napi-rs itself they use older versions of napi-rs to install the package, this will fail automatically during build, uncomment when bootstrap issues have been solved
-  #    - name: Install dependencies
-  #      shell: msys2 {0}
-  #      run: |
-  #        yarn install --immutable --mode=skip-build
-  #
-  #    - name: Build tests
-  #      shell: msys2 {0}
-  #      run: yarn build:test
-  #
-  #    - name: Run tests
-  #      shell: msys2 {0}
-  #      run: |
-  #        yarn test:cli
-  #        yarn test
-  #        yarn tsc -p examples/napi/tsconfig.json --noEmit --skipLibCheck
-  #        yarn test:macro
+      # No JS steps here yet: some dependencies are addons built with older napi-rs versions,
+      # which do not support this target, so the build fails.
 
   build_only:
     name: Build only test - ${{ matrix.settings.target }}
@@ -782,6 +767,8 @@ jobs:
           - features: 'napi9,serde-json'
             package: 'napi'
           - features: 'async,compat-mode'
+            package: 'napi'
+          - features: 'web_stream'
             package: 'napi'
           - features: 'compat-mode,strict,type-def,noop,full,default'
             package: 'napi-derive'
@@ -1302,7 +1289,7 @@ jobs:
   # `wasm-ld` report `function signature mismatch` and emit an invalid wasm
   # module. Both lanes below use wasi-sdk 34, so they check that the CLI picks
   # the wasi-sdk 34 archives. The pre-34 selection is covered by the
-  # `selectEmnapiLinkDir` unit tests in cli/src/api/__tests__/build.spec.ts.
+  # `selectEmnapiLinkDir` unit tests in cli/src/api/__tests__/build-wasm.spec.ts.
   wasi-sdk:
     runs-on: ubuntu-latest
     name: WASI via wasi-sdk ${{ matrix.wasi-sdk }} on ${{ matrix.toolchain }} Rust
@@ -1582,7 +1569,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: stable-x86_64-unknown-linux-gnu-node@18-cargo-cache
+          key: stable-x86_64-unknown-linux-gnu-node@24-cargo-cache
       - name: Install dependencies
         run: yarn install --immutable --mode=skip-build
       - name: Build

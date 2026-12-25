@@ -1,6 +1,15 @@
 import test from 'ava'
 
-import { convertU32Array, eitherUint16OrFloat64Array } from '../index.cjs'
+import {
+  convertExternalTypedArray,
+  convertOversizedExternalTypedArray,
+  convertU32Array,
+  eitherUint16OrFloat64Array,
+  externalTypedArraysReleased,
+  refuseBorrowedBytes,
+  refuseOwnedBytes,
+} from '../index.cjs'
+import { getGc } from './gc-helpers.js'
 
 // Pins that a typed array argument which fails conversion (wrong element
 // type, or not a typed array at all) is not kept alive by the native side.
@@ -9,15 +18,6 @@ import { convertU32Array, eitherUint16OrFloat64Array } from '../index.cjs'
 // deleting it, so the value was never collected (and on wasm emnapi's copy of
 // its buffer was never freed). Through `Either<Uint16Array, Float64Array>`
 // that happened on calls that succeed.
-
-async function getGc(): Promise<(() => void) | undefined> {
-  const { setFlagsFromString } = await import('node:v8')
-  const { runInNewContext } = await import('node:vm')
-  // setFlagsFromString does not update the current context's global; the
-  // exposed gc must be pulled out of a freshly created context.
-  setFlagsFromString('--expose-gc')
-  return runInNewContext('gc') as undefined | (() => void)
-}
 
 async function collect(gc: () => void, collected: Set<string>, count: number) {
   for (let i = 0; i < 50 && collected.size < count; i++) {
@@ -92,3 +92,91 @@ test('a typed array argument that a failed Either variant saw can be collected',
   // 'Uint16Array' shows GC ran; the Float64Array leaked before the fix.
   t.deepEqual([...collected].sort(), expected)
 })
+
+// The other direction: the data of a typed array converted to JS is released exactly once, after
+// JS dropped the value, or at once when the conversion fails or there is no data to hand over.
+for (const byMutRef of [false, true]) {
+  const how = byMutRef ? 'through &mut' : 'by value'
+
+  for (const length of [4, 0]) {
+    test.serial(
+      `${length} external bytes converted ${how} are released`,
+      async (t) => {
+        const gc = await getGc()
+        if (!gc) {
+          t.pass('gc not exposed; skipping')
+          return
+        }
+        const before = externalTypedArraysReleased()
+        ;(() => {
+          t.deepEqual(
+            convertExternalTypedArray(length, byMutRef, false),
+            new Uint8Array(length).fill(7),
+          )
+          t.is(externalTypedArraysReleased(), length ? before : before + 1)
+        })()
+        for (let i = 0; i < 50; i++) {
+          gc()
+          await new Promise((resolve) => setImmediate(resolve))
+        }
+        t.is(externalTypedArraysReleased(), before + 1)
+      },
+    )
+  }
+
+  test.serial(
+    `oversized external bytes converted ${how} are released once`,
+    (t) => {
+      const before = externalTypedArraysReleased()
+      t.throws(() => convertOversizedExternalTypedArray(byMutRef))
+      t.is(externalTypedArraysReleased(), before + 1)
+    },
+  )
+
+  test.serial(
+    `external bytes that fail to convert ${how} are released`,
+    (t) => {
+      const before = externalTypedArraysReleased()
+      t.throws(() => convertExternalTypedArray(4, byMutRef, true), {
+        message: 'already pending',
+      })
+      t.is(externalTypedArraysReleased(), before + 1)
+    },
+  )
+}
+
+for (const asArrayBuffer of [false, true]) {
+  for (const oversized of [false, true]) {
+    test.serial(
+      `${oversized ? 'oversized ' : ''}external bytes refused for ${
+        asArrayBuffer ? 'an ArrayBuffer' : 'a BufferSlice'
+      } are released once`,
+      (t) => {
+        const before = externalTypedArraysReleased()
+        t.throws(
+          () => refuseBorrowedBytes(asArrayBuffer, oversized),
+          oversized ? undefined : { message: 'already pending' },
+        )
+        t.is(externalTypedArraysReleased(), before + 1)
+      },
+    )
+  }
+}
+
+// Nothing reports the release of a plain `Vec`, so this measures the process.
+for (const asSlice of [false, true]) {
+  test.serial(
+    `a Vec that fails to convert to a ${asSlice ? 'BufferSlice' : 'Buffer'} is freed`,
+    (t) => {
+      const size = 8 * 1024 * 1024
+      const before = process.memoryUsage().rss
+      for (let i = 0; i < 64; i++) {
+        t.throws(() => refuseOwnedBytes(size, asSlice), {
+          message: 'already pending',
+        })
+      }
+      // Far below the 512 MiB of a leak, above the 256 MiB that ASan keeps.
+      t.true(process.memoryUsage().rss - before < 384 * 1024 * 1024)
+    },
+  )
+}
