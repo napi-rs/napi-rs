@@ -280,6 +280,17 @@ impl NapiStruct {
     } else {
       quote! {}
     };
+    // The iterator code takes the raw `env`, and `into_instance` has an `&Env` of that name.
+    let create_iterators_of_instance = (class.implement_iterator || class.implement_async_iterator)
+      .then(|| {
+        quote! {
+          {
+            let env = env.raw();
+            #iterator_implementation
+            #async_iterator_implementation
+          }
+        }
+      });
     quote! {
       #[automatically_derived]
       #to_napi_value_impl {
@@ -312,6 +323,7 @@ impl NapiStruct {
               let wrapped_value = napi::bindgen_prelude::alloc_class_value(self);
               let instance_value = napi::bindgen_prelude::new_instance::<#name>(env.raw(), wrapped_value.cast(), ctor_ref)?;
               #pin_disposable_instance
+              #create_iterators_of_instance
               Ok(napi::bindgen_prelude::ClassInstance::new(instance_value, env.raw(), wrapped_value))
             }
           } else {

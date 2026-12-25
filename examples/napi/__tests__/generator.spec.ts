@@ -5,7 +5,10 @@ import {
   Fib2,
   Fib3,
   Fib4,
+  AsyncCountdown,
   AsyncFib,
+  createAsyncFibInstance,
+  createFib2Instance,
   DelayedCounter,
   FailingAsyncGenerator,
   FailingGenerator,
@@ -23,6 +26,7 @@ test.after(() => {
 for (const [index, factory] of [
   () => new Fib(),
   () => Fib2.create(0),
+  () => createFib2Instance(0),
   () => new Fib3(0, 1),
 ].entries()) {
   test(`should be able to stop a generator #${index}`, (t) => {
@@ -218,6 +222,25 @@ test.skipIf(noTokioAsync)(
       t.true(settled.rejected, `${String(value)} should reject`)
       t.is(settled.value, value, `${String(value)} should reject with itself`)
     }
+  },
+)
+
+test.skipIf(noTokioAsync)(
+  'an async generator with a struct-level constructor should be iterable',
+  async (t) => {
+    const results: number[] = []
+    for await (const value of new AsyncCountdown(3)) {
+      results.push(value)
+    }
+    t.deepEqual(results, [2, 1, 0])
+  },
+)
+
+test.skipIf(noTokioAsync)(
+  'an async generator made by `into_instance` should be iterable',
+  async (t) => {
+    const iter = createAsyncFibInstance()[Symbol.asyncIterator]()
+    t.deepEqual(await iter.next(), { value: 1, done: false })
   },
 )
 

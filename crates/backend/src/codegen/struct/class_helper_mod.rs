@@ -106,6 +106,8 @@ impl NapiStruct {
 
     let constructor = if class.implement_iterator {
       quote! { unsafe { cb.construct_generator::<#is_empty_struct_hint, #name>(#js_name_str, #construct) } }
+    } else if class.implement_async_iterator {
+      quote! { unsafe { cb.construct_async_generator::<#is_empty_struct_hint, #name>(#js_name_str, #construct) } }
     } else {
       quote! { unsafe { cb.construct::<#is_empty_struct_hint, #name>(#js_name_str, #construct) } }
     };

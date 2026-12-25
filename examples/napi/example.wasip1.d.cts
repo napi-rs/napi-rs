@@ -133,6 +133,18 @@ export type JsAssets = Assets
  *
  * @see https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Iteration_protocols#the_async_iterator_and_async_iterable_protocols
  */
+export declare class AsyncCountdown {
+  remaining: number
+  constructor(remaining: number)
+  [globalThis.Symbol.asyncIterator](): globalThis.__NapiRsAsyncGenerator<AsyncCountdown, number, void, undefined>
+}
+
+/**
+ * This type implements JavaScript's async iterable protocol.
+ * It can be used with `for await...of` loops.
+ *
+ * @see https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Iteration_protocols#the_async_iterator_and_async_iterable_protocols
+ */
 export declare class AsyncDataSource {
   /** Creates an async data source that yields each item with a simulated I/O delay */
   static fromData(data: Array<string>, delayMs: number): AsyncDataSource
@@ -1489,6 +1501,8 @@ export declare function copyThenAdd(delta: CopyPoint, point: CopyPoint): number
 
 export declare function createArraybuffer(): ArrayBuffer
 
+export declare function createAsyncFibInstance(): AsyncFib
+
 export declare function createBigInt(): bigint
 
 export declare function createBigIntI64(): bigint
@@ -1553,6 +1567,8 @@ export declare function createExternalString(content: string): ExternalObject<st
 export declare function createExternalTypedArray(): Uint32Array
 
 export declare function createExternalUtf16String(): string
+
+export declare function createFib2Instance(seed: number): Fib2
 
 /**
  * Create a `napi_external` whose payload is a foreign 1-byte allocation — not

@@ -89,6 +89,11 @@ impl Fib2 {
   }
 }
 
+#[napi]
+pub fn create_fib2_instance(env: &Env, seed: u32) -> Result<ClassInstance<'_, Fib2>> {
+  Fib2::create(seed).into_instance(env)
+}
+
 #[napi(iterator, constructor)]
 pub struct Fib3 {
   pub current: u32,
@@ -210,6 +215,32 @@ impl AsyncFib {
       current: 0,
       next: 1,
     }
+  }
+}
+
+#[napi]
+pub fn create_async_fib_instance(env: &Env) -> Result<ClassInstance<'_, AsyncFib>> {
+  AsyncFib::new().into_instance(env)
+}
+
+#[napi(async_iterator, constructor)]
+pub struct AsyncCountdown {
+  pub remaining: u32,
+}
+
+#[napi]
+impl AsyncGenerator for AsyncCountdown {
+  type Yield = u32;
+  type Next = ();
+  type Return = ();
+
+  fn next(
+    &mut self,
+    _value: Option<Self::Next>,
+  ) -> impl Future<Output = Result<Option<Self::Yield>>> + Send + 'static {
+    let value = self.remaining.checked_sub(1);
+    self.remaining = value.unwrap_or(0);
+    async move { Ok(value) }
   }
 }
 
