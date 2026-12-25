@@ -55,16 +55,17 @@ if (mode.startsWith('deferred-')) {
       new URL(`../.deferred-rollback-${process.pid}.js`, import.meta.url),
     )
     const source = await readFile(fileURLToPath(loaderUrl), 'utf8')
-    const anchor =
-      '__napiStampBindingTarget(__napiModule.exports, __napiBindingTarget)\n'
-    if (source.split(anchor).length - 1 !== 1) {
+    // The tracked loader is formatted with semicolons. A fresh build writes none.
+    const stamp =
+      /__napiStampBindingTarget\(__napiModule\.exports, __napiBindingTarget\);?\n/g
+    if (source.match(stamp)?.length !== 1) {
       throw new Error('the deferred loader no longer stamps exactly once')
     }
     await writeFile(
       copyPath,
       source.replace(
-        anchor,
-        `${anchor}globalThis.__rollbackTask = __napiModule.exports.asyncTaskVoidReturn()
+        stamp,
+        `$&globalThis.__rollbackTask = __napiModule.exports.asyncTaskVoidReturn()
     throw new Error('injected initialization failure')
 `,
       ),
