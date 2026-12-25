@@ -264,12 +264,8 @@ impl TryToTokens for NapiFn {
       }
     };
 
-    // async factory only
-    let use_after_async = if self.is_async && self.parent.is_some() && self.fn_self.is_none() {
-      quote! { true }
-    } else {
-      quote! { false }
-    };
+    // Only a factory uses the reference to the class, and deletes it.
+    let use_after_async = self.is_async && self.kind == FnKind::Factory;
 
     let function_call_inner = quote! {
       napi::bindgen_prelude::CallbackInfo::<#args_len>::new(env, cb, None, #use_after_async).and_then(|#[allow(unused_mut)] mut cb| {

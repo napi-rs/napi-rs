@@ -265,6 +265,28 @@ mod tests {
   }
 
   #[test]
+  fn only_an_async_factory_keeps_a_reference_to_the_class() {
+    expand(quote! {}, quote! { pub struct AsyncStatic {} }).expect("struct must expand");
+    for (attribute, keeps_reference) in [(quote! {}, false), (quote! { (factory) }, true)] {
+      let expanded = expand(
+        quote! {},
+        quote! {
+          impl AsyncStatic {
+            #[napi #attribute]
+            pub async fn create() -> Self { Self {} }
+          }
+        },
+      )
+      .expect("impl must expand")
+      .to_string();
+      assert!(
+        expanded.contains(&format!("(env , cb , None , {keeps_reference})")),
+        "{expanded}"
+      );
+    }
+  }
+
+  #[test]
   fn returns_diagnostic_instead_of_panicking_on_invalid_child_attr() {
     let err = expand(
       quote! {},
