@@ -705,38 +705,35 @@ test('a condition-only exports map shares the declared root entry', async (t) =>
 test('auxiliary export targets do not consume the native root slot', async (t) => {
   const { tmpDir } = t.context
 
-  // `types` lists first in the conditional map, but a declaration file is
-  // not a runtime entry. The native scan must still copy `binding.js` from
-  // the artifacts rather than stopping at the `.d.ts`.
+  // `types` names a file beside the `.node`, but a declaration file is not a
+  // runtime entry. The native scan must still copy `index.js`, which the
+  // handwritten `main` loads, rather than stopping at the `.d.ts`.
   const nativeBinding =
     "module.exports = require('./typed-entry.linux-x64-gnu.node')\n"
 
-  await writeMixedPackage(tmpDir, {
-    binaryName: 'typed-entry',
-    packageFields: {
-      main: './binding.js',
-      exports: {
-        '.': {
-          types: './binding.d.ts',
-          default: './binding.js',
+  await writeFiles(tmpDir, {
+    'package.json': packageJson(
+      'typed-entry',
+      {
+        main: './wrapper.js',
+        exports: {
+          '.': {
+            types: './index.d.ts',
+            default: './wrapper.js',
+          },
         },
       },
-    },
-    loader: wasiLoader('binding.js'),
-    files: {
-      'artifacts/binding.js': nativeBinding,
-      'artifacts/binding.d.ts': 'declare const x: 1\n',
-      'build-output/binding.js':
-        "module.exports = require('./typed-entry.wasi.cjs')\n",
-    },
+      ['x86_64-unknown-linux-gnu'],
+    ),
+    'wrapper.js': "module.exports = require('./index.js')\n",
+    'artifacts/typed-entry.linux-x64-gnu.node': 'bin',
+    'artifacts/index.js': nativeBinding,
+    'artifacts/index.d.ts': 'declare const x: 1\n',
   })
 
-  await collectArtifacts({
-    cwd: tmpDir,
-    buildOutputDir: 'build-output',
-  })
+  await collectArtifacts({ cwd: tmpDir })
 
-  t.is(await readFile(join(tmpDir, 'binding.js'), 'utf8'), nativeBinding)
+  t.is(await readFile(join(tmpDir, 'index.js'), 'utf8'), nativeBinding)
 })
 
 test('a stale managed entry cannot escape the package root through a symlink', async (t) => {
