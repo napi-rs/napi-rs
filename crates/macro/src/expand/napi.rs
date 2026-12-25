@@ -207,6 +207,64 @@ mod tests {
   }
 
   #[test]
+  fn a_generator_in_a_namespace_creates_its_iterator() {
+    for (kind, constructor, factory) in [
+      (
+        quote! { iterator },
+        "cb . construct_generator",
+        "cb . generator_factory",
+      ),
+      (
+        quote! { async_iterator },
+        "cb . construct_async_generator",
+        "cb . async_generator_factory",
+      ),
+    ] {
+      let expanded = expand_mod(
+        quote! {},
+        quote! {
+          mod generators {
+            #[napi(#kind)]
+            pub struct NamespacedGenerator {}
+
+            #[napi]
+            impl NamespacedGenerator {
+              #[napi(constructor)]
+              pub fn new() -> Self { Self {} }
+
+              #[napi(factory)]
+              pub fn create() -> Self { Self {} }
+            }
+          }
+        },
+      );
+      assert!(expanded.contains(constructor), "{kind}");
+      assert!(expanded.contains(factory), "{kind}");
+    }
+  }
+
+  #[test]
+  fn a_generator_outside_the_namespace_of_its_impl_creates_its_iterator() {
+    expand(
+      quote! { iterator },
+      quote! { pub struct GeneratorOutsideNamespace {} },
+    )
+    .expect("struct must expand");
+    let expanded = expand(
+      quote! { namespace = "other" },
+      quote! {
+        impl GeneratorOutsideNamespace {
+          #[napi(constructor)]
+          pub fn new() -> Self { Self {} }
+        }
+      },
+    )
+    .expect("impl must expand")
+    .to_string();
+    assert!(expanded.contains("cb . construct_generator"));
+  }
+
+  #[test]
   fn returns_diagnostic_instead_of_panicking_on_invalid_child_attr() {
     let err = expand(
       quote! {},

@@ -55,6 +55,7 @@ impl ConvertToAST for syn::ItemFn {
       self.vis.clone(),
       None,
       None,
+      None,
     )?;
 
     Ok(Napi {
@@ -70,6 +71,7 @@ pub(super) fn napi_fn_from_decl(
   vis: Visibility,
   parent: Option<&Ident>,
   parent_js_name: Option<String>,
+  parent_namespace: Option<&str>,
 ) -> BindgenResult<NapiFn> {
   reject_class_struct_attrs(opts)?;
   let symbol_for = opts
@@ -223,18 +225,19 @@ pub(super) fn napi_fn_from_decl(
       )
     };
 
-    let namespace = opts.namespace().map(|(m, _)| m.to_owned());
+    let namespace = opts.namespace().map(|(m, _)| m).or(parent_namespace);
     let (parent_is_generator, parent_is_async_generator) = if let Some(p) = parent {
       let generator_struct = GENERATOR_STRUCT.get_or_init(|| Mutex::new(HashMap::new()));
       let generator_struct = generator_struct
         .lock()
         .expect("Lock generator struct failed");
 
-      let key = namespace
-        .as_ref()
-        .map(|n| format!("{n}::{p}"))
-        .unwrap_or_else(|| p.to_string());
-      *generator_struct.get(&key).unwrap_or(&(false, false))
+      // The struct can be outside of the namespace of its `impl`.
+      namespace
+        .and_then(|n| generator_struct.get(&format!("{n}::{p}")))
+        .or_else(|| generator_struct.get(&p.to_string()))
+        .copied()
+        .unwrap_or_default()
     } else {
       (false, false)
     };

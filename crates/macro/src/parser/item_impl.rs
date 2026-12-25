@@ -58,6 +58,7 @@ impl ConvertToAST for syn::ItemImpl {
         Ok(recorded_js_name) => recorded_js_name,
         Err(_) => to_case(struct_name.to_string(), Case::UpperCamel),
       };
+    let namespace = impl_opts.namespace().map(|(m, _)| m.to_owned());
     let parent_is_disposable = is_recorded_struct_disposable(&struct_name);
     let mut items = vec![];
     let mut task_output_type = None;
@@ -131,6 +132,7 @@ impl ConvertToAST for syn::ItemImpl {
           vis,
           Some(&struct_name),
           Some(struct_js_name.clone()),
+          namespace.as_deref(),
         )?;
 
         if parent_is_disposable
@@ -149,8 +151,6 @@ impl ConvertToAST for syn::ItemImpl {
         items.push(func);
       }
     }
-
-    let namespace = impl_opts.namespace().map(|(m, _)| m.to_owned());
 
     Ok(Napi {
       item: NapiItem::Impl(NapiImpl {
