@@ -31,3 +31,13 @@ pub fn test_deferred_long_message(ctx: CallContext) -> Result<Object> {
   deferred.reject(error);
   Ok(promise)
 }
+
+/// Rejects with an error that has a cause.
+#[js_function]
+pub fn test_deferred_with_cause(ctx: CallContext) -> Result<Object> {
+  let (deferred, promise) = ctx.env.create_deferred::<u32, fn(Env) -> Result<u32>>()?;
+  let mut error = Error::from_reason("Fail");
+  error.set_cause(Error::from_reason("Cause"));
+  deferred.reject(error);
+  Ok(promise)
+}

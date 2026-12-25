@@ -329,10 +329,12 @@ pub(super) fn settle_deferred<Data: ToNapiValue, Resolver: FnOnce(Env) -> Result
       // Building the rejection can fail: a message longer than a JavaScript string can be, or an
       // exception (on wasm, emnapi defines a property through a JavaScript descriptor object,
       // which a polluted `Object.prototype` (`get`, `set`) makes invalid). The promise must not
-      // stay pending for ever: reject with what was thrown, or else with the fallback.
-      let error = error
-        .and_then(|error| non_empty(error, "Build the rejection failed"))
-        .or_else(|err| take_pending_exception(env).ok_or(err));
+      // stay pending for ever: reject with what was thrown, or else with the fallback. An error
+      // that was built can leave an exception too, from a setter for its `cause`.
+      let error = match take_pending_exception(env) {
+        Some(thrown) => Ok(thrown),
+        None => error.and_then(|error| non_empty(error, "Build the rejection failed")),
+      };
 
       match error {
         Ok(error) => {

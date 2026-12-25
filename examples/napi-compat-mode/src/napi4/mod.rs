@@ -17,6 +17,7 @@ pub fn register_js(exports: &mut JsObject, env: &Env) -> Result<()> {
     "testDeferredLongMessage",
     deferred::test_deferred_long_message,
   )?;
+  exports.create_named_method("testDeferredWithCause", deferred::test_deferred_with_cause)?;
 
   let obj = env.define_class::<Unknown>(
     "A",

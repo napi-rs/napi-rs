@@ -30,11 +30,12 @@ test('should reject with a fallback error when the rejection cannot be built', a
   })
 })
 
-test('should reject with a fallback error in a worker', async (t) => {
+async function rejectionInWorker(setup: string, call: string) {
   const worker = new Worker(
     `
       const { parentPort, workerData } = require('node:worker_threads')
-      require(workerData).testDeferredLongMessage(${TOO_LONG}).then(
+      ${setup}
+      require(workerData).${call}.then(
         () => parentPort.postMessage('fulfilled'),
         (error) => parentPort.postMessage(error.message),
       )
@@ -45,5 +46,24 @@ test('should reject with a fallback error in a worker', async (t) => {
     },
   )
   const [message] = await once(worker, 'message')
-  t.is(message, 'Rejection failed')
+  return message
+}
+
+test('should reject with a fallback error in a worker', async (t) => {
+  t.is(
+    await rejectionInWorker('', `testDeferredLongMessage(${TOO_LONG})`),
+    'Rejection failed',
+  )
+})
+
+test('should reject with what a setter threw while the rejection was built', async (t) => {
+  t.is(
+    await rejectionInWorker(
+      `Object.defineProperty(Error.prototype, 'cause', {
+        set() { throw new Error('thrown by the setter') },
+      })`,
+      'testDeferredWithCause()',
+    ),
+    'thrown by the setter',
+  )
 })
