@@ -1,6 +1,6 @@
 use napi::{
   bindgen_prelude::{FnArgs, Function, Null},
-  CallContext, JsError, JsObject, JsString, JsValue, Result, Unknown,
+  CallContext, JsError, JsFunction, JsObject, JsString, JsValue, Result, Unknown,
 };
 
 #[js_function(1)]
@@ -44,6 +44,14 @@ pub fn call_function_error(ctx: CallContext) -> Result<Unknown> {
     Ok(v) => Ok(v),
     Err(e) => error_func.call(JsError::from(e).into_unknown(*ctx.env)),
   }
+}
+
+/// Calls the function and returns its name.
+#[js_function(1)]
+pub fn call_unknown_as_function(ctx: CallContext) -> Result<JsString> {
+  let js_func = JsFunction::try_from(ctx.get::<Unknown>(0)?)?;
+  js_func.call_without_args(None)?;
+  ctx.env.create_string_from_std(js_func.name()?)
 }
 
 #[cfg(feature = "latest")]
@@ -92,6 +100,7 @@ pub fn register_js(exports: &mut JsObject) -> Result<()> {
   )?;
   exports.create_named_method("testCallFunctionWithThis", call_function_with_this)?;
   exports.create_named_method("testCallFunctionError", call_function_error)?;
+  exports.create_named_method("testCallUnknownAsFunction", call_unknown_as_function)?;
   #[cfg(feature = "latest")]
   exports.create_named_method(
     "testCreateFunctionFromClosure",

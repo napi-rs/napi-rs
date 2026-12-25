@@ -653,4 +653,4 @@ impl_napi_value_trait!(JsArrayBuffer, ValueType::Object);
 impl_napi_value_trait!(JsTypedArray, ValueType::Object);
 impl_napi_value_trait!(JsDataView, ValueType::Object);
 impl_napi_value_trait!(JsObject, ValueType::Object);
-impl_napi_value_trait!(JsFunction, ValueType::Object);
+impl_napi_value_trait!(JsFunction, ValueType::Function);
