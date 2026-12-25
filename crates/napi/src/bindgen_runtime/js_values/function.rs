@@ -2,14 +2,17 @@ use std::ptr;
 
 use super::{Either, FromNapiValue, ToNapiValue, TypeName, Unknown, ValidateNapiValue};
 
-#[cfg(feature = "napi4")]
-use crate::threadsafe_function::{ThreadsafeCallContext, ThreadsafeFunction};
 #[cfg(feature = "compat-mode")]
 #[allow(deprecated)]
 pub use crate::JsFunction;
 use crate::{
   bindgen_runtime::JsObjectValue, check_pending_exception, check_status, sys, Env, JsValue, Result,
-  Status, ValueType,
+  ValueType,
+};
+#[cfg(feature = "napi4")]
+use crate::{
+  threadsafe_function::{ThreadsafeCallContext, ThreadsafeFunction},
+  Status,
 };
 
 pub trait JsValuesTupleIntoVec {

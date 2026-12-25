@@ -1,4 +1,4 @@
-#[cfg(windows)]
+#[cfg(all(not(feature = "noop"), windows))]
 use std::ptr;
 #[cfg(not(feature = "noop"))]
 use std::sync::atomic::{AtomicUsize, Ordering};

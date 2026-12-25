@@ -934,7 +934,7 @@ pub fn env_teardown_class_refs_deleted() -> usize {
   CLASS_REFS_DELETED.load(Ordering::Relaxed)
 }
 
-#[cfg(all(test, not(feature = "noop")))]
+#[cfg(all(test, feature = "napi9", not(feature = "noop")))]
 pub(crate) mod test_helpers {
   use super::*;
 
