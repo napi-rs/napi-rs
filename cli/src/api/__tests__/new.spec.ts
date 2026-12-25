@@ -7,6 +7,7 @@ import { pathToFileURL } from 'node:url'
 import { parse as parseToml } from '@std/toml'
 import ava, { type TestFn } from 'ava'
 import { load as yamlLoad } from 'js-yaml'
+import { subset } from 'semver'
 
 import { NEW_PROJECT_TARGETS } from '../../utils/target.js'
 import { GENERATED_WASI_BINDING, newProject } from '../new.js'
@@ -420,6 +421,29 @@ for (const packageManager of ['yarn', 'pnpm'] as const) {
       'x86_64-unknown-linux-gnu',
     ])
     t.falsy(jobs['test-macOS-windows-binding'])
+  })
+}
+
+for (const packageManager of ['yarn', 'pnpm'] as const) {
+  test(`the CLI of a ${packageManager} project signs OpenHarmony binaries`, async (t) => {
+    const path = join(t.context.tmpDir, `ohos-${packageManager}`)
+    await newProject({
+      path,
+      packageManager,
+      targets: ['aarch64-unknown-linux-ohos'],
+    })
+    const { devDependencies } = JSON.parse(
+      await readFile(join(path, 'package.json'), 'utf-8'),
+    )
+    t.true(
+      subset(devDependencies['@napi-rs/cli'], '>=3.10.5', {
+        includePrerelease: true,
+      }),
+    )
+    if (packageManager === 'pnpm') {
+      // The CLI in this template is new enough.
+      t.true(existsSync(join(path, 'pnpm-lock.yaml')))
+    }
   })
 }
 

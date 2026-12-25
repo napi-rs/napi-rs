@@ -6,6 +6,7 @@ import { promises as fs } from 'node:fs'
 
 import { parse as parseToml } from '@std/toml'
 import { load as yamlLoad } from 'js-yaml'
+import { subset, validRange } from 'semver'
 
 import {
   applyDefaultNewOptions,
@@ -267,10 +268,19 @@ async function filterTargetsInPackageJson(
   packageJson.napi ??= {}
   packageJson.napi.targets = enabledTargets
 
-  if (includeThreadlessWasi) {
+  // Older CLIs leave OpenHarmony binaries unsigned, and devices can refuse to
+  // load those.
+  const templateCli = validRange(packageJson.devDependencies?.['@napi-rs/cli'])
+  const signsOpenHarmony =
+    templateCli !== null && subset(templateCli, '>=3.10.5')
+  const includeOpenHarmony = enabledTargets.some((target) =>
+    target.endsWith('-ohos'),
+  )
+
+  if (includeThreadlessWasi || (includeOpenHarmony && !signsOpenHarmony)) {
     packageJson.devDependencies ??= {}
     packageJson.devDependencies['@napi-rs/cli'] = `^${CLI_VERSION}`
-    // Template lockfiles can pin an older CLI that predates this target even
+    // Template lockfiles can pin an older CLI that predates the target even
     // when package.json's range is updated. The first install must resolve a
     // lockfile from the generated manifest.
     await fs.rm(
