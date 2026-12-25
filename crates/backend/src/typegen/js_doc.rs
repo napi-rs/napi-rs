@@ -57,10 +57,11 @@ impl JSDoc {
         .map(|l| {
           if l.trim().is_empty() {
             String::new()
-          } else if l.len() >= min_indent {
-            l[min_indent..].to_owned()
           } else {
-            l.to_owned()
+            // The indentation is counted in bytes, and can end inside of a wide whitespace character.
+            l.get(min_indent..)
+              .unwrap_or_else(|| l.trim_start())
+              .to_owned()
           }
         })
         .collect()

@@ -47,6 +47,19 @@ impl Drop for ForgetTypes {
 }
 
 #[test]
+fn js_doc_removes_the_common_indentation() {
+  assert_eq!(
+    JSDoc::new([" first", "   second", "", " third"]).to_string(),
+    "/**\n * first\n *   second\n * \n * third\n */\n"
+  );
+  // The least indented line has one byte of whitespace, the wide space has three.
+  assert_eq!(
+    JSDoc::new([" ascii", "\u{3000}wide"]).to_string(),
+    "/**\n * ascii\n * wide\n */\n"
+  );
+}
+
+#[test]
 fn type_def_display_escapes_all_json_fields() {
   let type_def = TypeDef {
     kind: "impl".to_owned(),
