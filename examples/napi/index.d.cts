@@ -2643,11 +2643,6 @@ export declare function reflectRefsDeletedAtTeardown(): number
 export declare function refThenCopy(point: CopyPoint, delta: CopyPoint): number
 
 /**
- * Rejects a deferred with a message of `length` NUL characters. napi cannot build the rejection
- * when that is longer than a JavaScript string can be. The settle-time callback leaves an
- * exception pending when `callback_throws` is set.
- */
-export declare function rejectDeferredWithLongMessage(length: number, callbackThrows: boolean): Promise<void>
  * Creates a `Buffer` or an `ArrayBuffer` over external bytes. The runtime refuses them, because
  * an exception is pending or because the length is too long for any runtime.
  */
@@ -2655,6 +2650,13 @@ export declare function refuseBorrowedBytes(asArrayBuffer: boolean, oversized: b
 
 /** Converts a `Vec` to a JS `Buffer` while an exception is pending, so that it fails. */
 export declare function refuseOwnedBytes(length: number, asSlice: boolean): void
+
+/**
+ * Rejects a deferred with a message of `length` NUL characters. napi cannot build the rejection
+ * when that is longer than a JavaScript string can be. The settle-time callback leaves an
+ * exception pending when `callback_throws` is set.
+ */
+export declare function rejectDeferredWithLongMessage(length: number, callbackThrows: boolean): Promise<void>
 
 export declare function releaseDisposableAsyncGate(gateId: number): void
 
