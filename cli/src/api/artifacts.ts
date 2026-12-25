@@ -10,6 +10,7 @@ import {
 import {
   commitStagedFileSystemTransaction,
   emscriptenEnvironmentSupportsBrowser,
+  managedPackagePathIsWithin,
   readFileAsync,
   readNapiConfig,
   resolvePackageReconciliationPaths,
@@ -38,8 +39,6 @@ import {
   artifactPlatformArchABI,
   collectArtifactIdentities,
   collectRegularFiles,
-  isPathAtOrBelow,
-  isStrictDescendant,
   rejectDuplicateArtifactIdentities,
 } from './artifacts/scan.js'
 import {
@@ -70,7 +69,7 @@ async function collectArtifactsUnlocked(
   const cwd = resolvedPaths.cwd
   const resolvePath = (...paths: string[]) => {
     const requestedPath = resolve(requestedCwd, ...paths)
-    return isPathAtOrBelow(requestedPath, requestedCwd)
+    return managedPackagePathIsWithin(requestedCwd, requestedPath)
       ? resolve(cwd, relative(requestedCwd, requestedPath))
       : requestedPath
   }
@@ -96,11 +95,12 @@ async function collectArtifactsUnlocked(
       ),
     ),
   ].map((target) => join(npmDir, target))
-  const excludedSourceRoots = isStrictDescendant(outputDir, npmDir)
-    ? [npmDir]
-    : resolve(outputDir) === resolve(npmDir)
+  const excludedSourceRoots =
+    relative(outputDir, npmDir) === ''
       ? managedTargetDirs
-      : []
+      : managedPackagePathIsWithin(outputDir, npmDir)
+        ? [npmDir]
+        : []
   const sourceFiles = await collectRegularFiles(outputDir, excludedSourceRoots)
   const protectedSourcePaths = new Set(sourceFiles)
 

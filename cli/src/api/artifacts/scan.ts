@@ -1,6 +1,11 @@
-import { isAbsolute, join, parse, relative, resolve } from 'node:path'
+import { join, parse, resolve } from 'node:path'
 
-import { isWasmArtifact, readdirAsync, type Target } from '../../utils/index.js'
+import {
+  isWasmArtifact,
+  managedPackagePathIsWithin,
+  readdirAsync,
+  type Target,
+} from '../../utils/index.js'
 
 export function artifactName(binaryName: string, target: Target) {
   const extension = isWasmArtifact(target) ? 'wasm' : 'node'
@@ -61,7 +66,7 @@ export async function collectRegularFiles(
   const resolvedRoot = resolve(root)
   if (
     excludedRoots.some((excludedRoot) =>
-      isPathAtOrBelow(resolvedRoot, excludedRoot),
+      managedPackagePathIsWithin(excludedRoot, resolvedRoot),
     )
   ) {
     return []
@@ -81,21 +86,4 @@ export async function collectRegularFiles(
     }
   }
   return regularFiles
-}
-
-export function isStrictDescendant(root: string, candidate: string) {
-  const relativePath = relative(resolve(root), resolve(candidate))
-  return (
-    relativePath !== '' &&
-    !relativePath.startsWith('..') &&
-    !isAbsolute(relativePath)
-  )
-}
-
-export function isPathAtOrBelow(path: string, root: string) {
-  const relativePath = relative(resolve(root), resolve(path))
-  return (
-    relativePath === '' ||
-    (!relativePath.startsWith('..') && !isAbsolute(relativePath))
-  )
 }

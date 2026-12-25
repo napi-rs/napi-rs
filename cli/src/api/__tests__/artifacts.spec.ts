@@ -170,6 +170,29 @@ test('resolves a relative WASI build output directory from cwd', async (t) => {
   )
 })
 
+test('a repeated run skips an npm directory named with leading dots', async (t) => {
+  const { tmpDir } = t.context
+  const binaryName = 'dotted-npm-dir'
+  const artifact = `${binaryName}.linux-x64-gnu.node`
+
+  await writeFiles(tmpDir, {
+    'package.json': packageJson(binaryName, {}, ['x86_64-unknown-linux-gnu']),
+    [artifact]: 'first build',
+  })
+
+  // `..npm` is inside the output directory, so the copy that the first run
+  // puts there is not a second artifact for the same target.
+  const options = { cwd: tmpDir, outputDir: '.', npmDir: '..npm' }
+  await collectArtifacts(options)
+  await writeFile(join(tmpDir, artifact), 'second build')
+  await collectArtifacts(options)
+
+  t.is(
+    await readFile(join(tmpDir, '..npm', 'linux-x64-gnu', artifact), 'utf8'),
+    'second build',
+  )
+})
+
 test('keeps the generated WASI root entry when package.json#main is a handwritten wrapper', async (t) => {
   const { tmpDir } = t.context
 
