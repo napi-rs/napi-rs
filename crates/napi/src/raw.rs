@@ -70,7 +70,8 @@ pub(crate) fn fallback_rejection(env: sys::napi_env) -> Option<sys::napi_value> 
 
 /// Whether the runtime owns the data that was passed to a `napi_create_external_*` call which
 /// returned `status`. It also does after a `napi_generic_failure`, for example for data that is
-/// too large: Node runs the finalizer then.
+/// too large: Node runs the finalizer then, during the call or later. Bun refuses data larger than
+/// 4 GiB with the same status, but never runs the finalizer, so that data leaks.
 #[inline]
 pub(crate) fn external_data_taken(status: sys::napi_status) -> bool {
   status == sys::Status::napi_ok || status == sys::Status::napi_generic_failure
