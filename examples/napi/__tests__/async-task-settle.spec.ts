@@ -305,13 +305,17 @@ test.serial.skipIf(Boolean(process.env.WASI_TEST))(
         return 'custom reason'
       },
     })
-    const queued = asyncTaskAbortProbe(controller.signal, false)
-    controller.abort()
-    await t.throwsAsync(settledWithin(queued), {
-      any: true,
-      is: 'custom reason',
-    })
-    t.is(asyncTaskAbortProbeComputes(), before)
+    try {
+      const queued = asyncTaskAbortProbe(controller.signal, false)
+      controller.abort()
+      await t.throwsAsync(settledWithin(queued), {
+        any: true,
+        is: 'custom reason',
+      })
+      t.is(asyncTaskAbortProbeComputes(), before)
+    } finally {
+      blockers[0].task.release()
+    }
     const values = await settledWithin(
       Promise.all(blockers.map(({ promise }) => promise)),
     )
