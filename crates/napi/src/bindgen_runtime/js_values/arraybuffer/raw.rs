@@ -3,7 +3,7 @@ use std::mem;
 use std::ptr::{self, NonNull};
 
 use super::TypedArrayType;
-use crate::{check_status, sys, Env, Error, Result, Status};
+use crate::{check_status, raw::external_data_taken, sys, Env, Error, Result, Status};
 
 #[cfg(target_family = "wasm")]
 extern "C" {
@@ -129,8 +129,12 @@ pub(super) fn external_arraybuffer_from_vec<T>(
     }
     data_ptr = underlying_data.cast();
   } else {
+    if external_data_taken(status) {
+      mem::forget(mem::take(data));
+    } else {
+      drop(unsafe { Box::from_raw(finalize_hint) });
+    }
     check_status!(status, "{err_msg}")?;
-    mem::forget(mem::take(data));
   }
   Ok((arraybuffer_value, data_ptr))
 }

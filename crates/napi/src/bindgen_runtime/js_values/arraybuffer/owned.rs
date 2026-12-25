@@ -229,9 +229,7 @@ macro_rules! impl_typed_array {
             if status == sys::Status::napi_ok {
               unsafe { std::ptr::copy_nonoverlapping(hint.data.cast(), underlying_data, length) };
             }
-          } else if status != sys::Status::napi_ok && status != sys::Status::napi_generic_failure {
-            // Refused before the runtime took the data. Only after a `napi_generic_failure`
-            // does Node still run the finalizer.
+          } else if !crate::raw::external_data_taken(status) {
             *self = *unsafe { Box::from_raw(hint_ptr) };
           }
           check_status!(status, "Create external arraybuffer failed")?;

@@ -269,6 +269,23 @@ fn convert_external_typed_array(
   }
 }
 
+/// Too long for any runtime, so the conversion always fails.
+#[napi(ts_return_type = "Uint8Array")]
+fn convert_oversized_external_typed_array(env: &Env, by_mut_ref: bool) -> Result<Unknown<'_>> {
+  let data = Box::into_raw(Box::new(7u8));
+  let mut array = unsafe {
+    Uint8Array::with_external_data(data, usize::MAX, |data, _| {
+      drop(Box::from_raw(data));
+      EXTERNAL_TYPED_ARRAYS_RELEASED.fetch_add(1, Ordering::Relaxed);
+    })
+  };
+  if by_mut_ref {
+    (&mut array).into_unknown(env)
+  } else {
+    array.into_unknown(env)
+  }
+}
+
 #[napi]
 fn external_typed_arrays_released() -> u32 {
   EXTERNAL_TYPED_ARRAYS_RELEASED.load(Ordering::Relaxed)

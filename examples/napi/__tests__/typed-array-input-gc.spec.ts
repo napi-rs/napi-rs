@@ -2,6 +2,7 @@ import test from 'ava'
 
 import {
   convertExternalTypedArray,
+  convertOversizedExternalTypedArray,
   convertU32Array,
   eitherUint16OrFloat64Array,
   externalTypedArraysReleased,
@@ -120,6 +121,15 @@ for (const byMutRef of [false, true]) {
       },
     )
   }
+
+  test.serial(
+    `oversized external bytes converted ${how} are released once`,
+    (t) => {
+      const before = externalTypedArraysReleased()
+      t.throws(() => convertOversizedExternalTypedArray(byMutRef))
+      t.is(externalTypedArraysReleased(), before + 1)
+    },
+  )
 
   test.serial(
     `external bytes that fail to convert ${how} are released`,

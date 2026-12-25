@@ -24,6 +24,14 @@ pub(crate) fn take_pending_exception(env: sys::napi_env) -> Option<sys::napi_val
     .then_some(exception)
 }
 
+/// Whether the runtime owns the data that was passed to a `napi_create_external_*` call which
+/// returned `status`. It also does after a `napi_generic_failure`, for example for data that is
+/// too large: Node runs the finalizer then.
+#[inline]
+pub(crate) fn external_data_taken(status: sys::napi_status) -> bool {
+  status == sys::Status::napi_ok || status == sys::Status::napi_generic_failure
+}
+
 /// `object[key]`, or `None` when the read fails. A failed read may leave an exception pending.
 #[inline]
 pub(crate) fn named_property(

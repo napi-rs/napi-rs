@@ -1212,6 +1212,7 @@ module.exports.concatStr = nativeBinding.concatStr
 module.exports.concatUtf16 = nativeBinding.concatUtf16
 module.exports.contains = nativeBinding.contains
 module.exports.convertExternalTypedArray = nativeBinding.convertExternalTypedArray
+module.exports.convertOversizedExternalTypedArray = nativeBinding.convertOversizedExternalTypedArray
 module.exports.convertU32Array = nativeBinding.convertU32Array
 module.exports.copyThenAdd = nativeBinding.copyThenAdd
 module.exports.createArraybuffer = nativeBinding.createArraybuffer

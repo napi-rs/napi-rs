@@ -1658,6 +1658,8 @@ export const concatStr = __napiModule.exports.concatStr;
 export const concatUtf16 = __napiModule.exports.concatUtf16;
 export const contains = __napiModule.exports.contains;
 export const convertExternalTypedArray = __napiModule.exports.convertExternalTypedArray;
+export const convertOversizedExternalTypedArray =
+  __napiModule.exports.convertOversizedExternalTypedArray;
 export const convertU32Array = __napiModule.exports.convertU32Array;
 export const copyThenAdd = __napiModule.exports.copyThenAdd;
 export const createArraybuffer = __napiModule.exports.createArraybuffer;

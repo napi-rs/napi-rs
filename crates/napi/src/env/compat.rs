@@ -16,7 +16,8 @@ use crate::bindgen_runtime::u128_with_sign_to_napi_value;
 ))]
 use crate::bindgen_runtime::ToNapiValue;
 use crate::{
-  bindgen_runtime::FromNapiValue, check_status, js_values::*, sys, Error, Result, Status,
+  bindgen_runtime::FromNapiValue, check_status, js_values::*, raw::external_data_taken, sys, Error,
+  Result, Status,
 };
 #[cfg(feature = "napi4")]
 use crate::{
@@ -169,6 +170,13 @@ impl Env {
           data = Vec::from_raw_parts(dest_data_ptr.cast(), length, length);
           status
         } else {
+          if status != sys::Status::napi_ok {
+            if external_data_taken(status) {
+              mem::forget(mem::take(&mut data));
+            } else {
+              drop(Box::from_raw(hint_ptr));
+            }
+          }
           status
         }
       }
@@ -335,6 +343,11 @@ impl Env {
           unsafe { ptr::copy_nonoverlapping(data_ptr, underlying_data.cast(), length) };
         }
       } else {
+        if external_data_taken(status) {
+          mem::forget(mem::take(&mut data));
+        } else {
+          drop(unsafe { Box::from_raw(hint_ptr) });
+        }
         check_status!(status, "Failed to create arraybuffer")?;
       }
     }

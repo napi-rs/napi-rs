@@ -1486,6 +1486,9 @@ export declare function contains(source: string, target: string): boolean
  */
 export declare function convertExternalTypedArray(length: number, byMutRef: boolean, exceptionPending: boolean): Uint8Array
 
+/** Too long for any runtime, so the conversion always fails. */
+export declare function convertOversizedExternalTypedArray(byMutRef: boolean): Uint8Array
+
 export declare function convertU32Array(input: Uint32Array): Array<number>
 
 export declare function copyThenAdd(delta: CopyPoint, point: CopyPoint): number
