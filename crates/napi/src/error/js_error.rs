@@ -1,7 +1,11 @@
 use std::ptr;
 
 use super::{Error, Result};
-use crate::{bindgen_runtime::ToNapiValue, sys, Env, Status, Unknown};
+use crate::{
+  bindgen_runtime::ToNapiValue,
+  raw::{data_property, exception_pending},
+  sys, Env, Status, Unknown,
+};
 
 /// Whether `value` is a JavaScript `Error`.
 ///
@@ -27,6 +31,23 @@ pub(crate) unsafe fn is_js_error(env: sys::napi_env, value: sys::napi_value) -> 
   let status = unsafe { sys::napi_is_error(env, value, &mut is_error) };
   debug_assert!(status == sys::Status::napi_ok, "Check Error failed");
   status == sys::Status::napi_ok && is_error
+}
+
+/// Gives `error` the property that an assignment of `code` would create.
+unsafe fn define_error_code(
+  env: sys::napi_env,
+  error: sys::napi_value,
+  code: sys::napi_value,
+) -> sys::napi_status {
+  // emnapi defines a property through a descriptor object, which a polluted `Object.prototype`
+  // (`get`, `set`) makes invalid. Its assignment catches what a setter throws.
+  if cfg!(target_family = "wasm") {
+    return unsafe { sys::napi_set_named_property(env, error, c"code".as_ptr(), code) };
+  }
+  let attributes = sys::PropertyAttributes::writable
+    | sys::PropertyAttributes::enumerable
+    | sys::PropertyAttributes::configurable;
+  unsafe { sys::napi_define_properties(env, error, 1, &data_property(c"code", code, attributes)) }
 }
 
 pub struct JsError<S: AsRef<str> = Status>(Error<S>);
@@ -96,7 +117,23 @@ macro_rules! impl_object_methods {
         {
           return ptr::null_mut();
         }
-        if unsafe { $kind(env, error_code, reason_string, &mut js_error) } != sys::Status::napi_ok {
+        // `$kind` would assign `code`, and not catch what a setter on `Error.prototype` throws: that
+        // ends up as uncaught, and on wasm it unwinds this function, so a promise stays pending.
+        // With an exception pending, `$kind` works but `define_error_code` does not.
+        let define_code = !exception_pending(env);
+        let created_code = if define_code {
+          ptr::null_mut()
+        } else {
+          error_code
+        };
+        if unsafe { $kind(env, created_code, reason_string, &mut js_error) } != sys::Status::napi_ok
+        {
+          return ptr::null_mut();
+        }
+        if define_code
+          && unsafe { define_error_code(env, js_error, error_code) } != sys::Status::napi_ok
+          && exception_pending(env)
+        {
           return ptr::null_mut();
         }
         if let Some(cause_error) = self.0.cause.take() {

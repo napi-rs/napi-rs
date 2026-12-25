@@ -128,7 +128,7 @@ test.serial(
 )
 
 // napi cannot build this rejection. The long timeout is for a debug build, where one scan of the
-// message takes seconds. Not on WASI: emnapi throws through the wasm frames for such a string.
+// message takes seconds.
 const TOO_LONG = constants.MAX_STRING_LENGTH + 1
 for (const [what, callbackThrows, message] of [
   ['a fallback error', false, 'Rejection failed'],
@@ -138,7 +138,7 @@ for (const [what, callbackThrows, message] of [
     'thrown by the settle-time callback',
   ],
 ] as const) {
-  test.serial.skipIf(Boolean(process.env.WASI_TEST))(
+  test.serial(
     `a rejection that cannot be built rejects with ${what}`,
     async (t) => {
       await t.throwsAsync(
@@ -160,7 +160,7 @@ for (const [what, messageLength, message] of [
   ],
   ['error cannot be built', TOO_LONG, 'Rejection failed'],
 ] as const) {
-  test.serial.skipIf(Boolean(process.env.WASI_TEST && messageLength))(
+  test.serial(
     `an AsyncTask whose ${what} rejects, and finally still runs`,
     async (t) => {
       const before = asyncTaskSettleCounters()

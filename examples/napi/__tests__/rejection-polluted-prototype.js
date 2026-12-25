@@ -1,8 +1,9 @@
-// Rejects one `#[napi] async fn` promise while a prototype is polluted, and reports how the
-// promise ended. The addon is built with `deferred_trace`, which puts the message and the code of
+// Rejects one promise, of a `#[napi] async fn` or of an `AsyncTask`, while a prototype is polluted,
+// and reports how the promise ended. The addon is built with `deferred_trace`, which puts the message and the code of
 // the rejection on a trace error: that step must not leave the promise pending.
-// Usage: node <this file> <code-setter|descriptor-get|conversion-descriptor-get>
+// Usage: node <this file> <code-setter|task-code-setter|descriptor-get|conversion-descriptor-get>
 // * code-setter: a setter on `Error.prototype.code` that throws.
+// * task-code-setter: the same for the promise of an `AsyncTask`, which has no trace error.
 // * descriptor-get: `Object.prototype.get`, which every plain descriptor object inherits.
 // * conversion-descriptor-get: `descriptor-get`, while the result of an `async fn` throws a
 //   string as it is converted.
@@ -24,9 +25,11 @@ process.on('unhandledRejection', (error) =>
 const promise =
   kind === 'conversion-descriptor-get'
     ? native.asyncFnThrowInConversion(false)
-    : native.throwAsyncError()
+    : kind === 'task-code-setter'
+      ? native.asyncTaskUnbuildable(1)
+      : native.throwAsyncError()
 // After the call, before the rejection is built on this thread.
-if (kind === 'code-setter') {
+if (kind === 'code-setter' || kind === 'task-code-setter') {
   Object.defineProperty(Error.prototype, 'code', {
     configurable: true,
     get() {

@@ -35,6 +35,31 @@ test.skipIf(noTokioAsync)(
   },
 )
 
+// An `AsyncTask` has no trace error. On WASI the code of its error is assigned, so the promise is
+// rejected with what the setter throws.
+test('a throwing setter on Error.prototype.code does not stop the rejection of an AsyncTask', (t) => {
+  const { result, output, report } = run('task-code-setter')
+  t.is(result.status, 0, output)
+  t.deepEqual(
+    report,
+    process.env.WASI_TEST
+      ? {
+          settled: 'rejected',
+          name: 'Error',
+          message: 'thrown by the code setter',
+          uncaught: [],
+        }
+      : {
+          settled: 'rejected',
+          name: 'Error',
+          message: '\0',
+          code: 'GenericFailure',
+          uncaught: [],
+        },
+    output,
+  )
+})
+
 // Node, Bun and Deno define the property natively. emnapi (WASI) builds a JavaScript descriptor
 // object, which inherits `get` and is then invalid: the define call throws, and the promise is
 // rejected with that `TypeError`. A WASI flavor that builds the rejection inside the call, before

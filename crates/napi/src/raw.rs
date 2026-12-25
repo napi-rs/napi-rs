@@ -34,6 +34,21 @@ pub(crate) fn non_empty(value: sys::napi_value, reason: &str) -> Result<sys::nap
   }
 }
 
+/// An error when `text` is longer than a JavaScript string can be in 64-bit V8. Node refuses to
+/// create such a string, but emnapi throws: that unwinds the wasm frames, and a promise that is
+/// about to be rejected stays pending.
+#[cfg(target_family = "wasm")]
+pub(crate) fn check_string_length(text: &str) -> Result<()> {
+  const MAX_LENGTH: usize = (1 << 29) - 24;
+  if text.len() > MAX_LENGTH && text.encode_utf16().count() > MAX_LENGTH {
+    return Err(Error::new(
+      Status::InvalidArg,
+      "The text is too long for a JavaScript string",
+    ));
+  }
+  Ok(())
+}
+
 /// `new Error('Rejection failed')`, for a promise whose own rejection could not be built. `None`
 /// when the env cannot make even that.
 pub(crate) fn fallback_rejection(env: sys::napi_env) -> Option<sys::napi_value> {

@@ -53,6 +53,8 @@ impl DeferredTrace {
       if let Some(err_raw_value) = unsafe { err.referenced_value(raw_env) } {
         return Ok(err_raw_value);
       }
+      #[cfg(target_family = "wasm")]
+      crate::raw::check_string_length(&err.reason)?;
       // Own data properties, never an assignment. An assignment of `code` runs a setter that
       // JavaScript put on `Error.prototype` or `Object.prototype`, and one that throws would leave
       // the rejection unbuilt: the promise pending for ever, and the exception reported as

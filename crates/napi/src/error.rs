@@ -78,6 +78,8 @@ impl<S: AsRef<str>> ToNapiValue for Error<S> {
     } else {
       // No JS reference, or converting off the owning thread: rebuild a fresh
       // error from `status`/`reason`/`cause`.
+      #[cfg(target_family = "wasm")]
+      crate::raw::check_string_length(&val.reason)?;
       Ok(unsafe { JsError::from(val).into_value(env) })
     }
   }
