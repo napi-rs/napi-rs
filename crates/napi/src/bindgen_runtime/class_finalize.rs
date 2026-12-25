@@ -490,6 +490,7 @@ mod tests {
             info: (raw, std::ptr::null_mut(), Arc::into_raw(callbacks)),
             class_id: Default::default(),
             disposed: false,
+            replaceable: None,
           },
         )
       })
@@ -555,6 +556,7 @@ mod tests {
             info: (raw, std::ptr::null_mut(), Arc::into_raw(callbacks)),
             class_id: Default::default(),
             disposed: false,
+            replaceable: None,
           },
         )
       })

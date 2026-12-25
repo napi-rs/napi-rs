@@ -2,6 +2,14 @@ use std::ffi::c_void;
 
 pub use callback_info::*;
 pub use class_accessor::*;
+#[cfg(feature = "napi5")]
+pub(crate) use class_constructor::finalize_replaceable_value;
+pub use class_constructor::___CALL_FROM_FACTORY;
+#[cfg(not(feature = "noop"))]
+pub(crate) use class_constructor::{class_constructor, noop};
+pub(crate) use class_constructor::{
+  new_empty_instance, remove_replaceable_value, take_replaceable,
+};
 pub use class_finalize::dispose_class_instance;
 pub(crate) use class_finalize::{raw_finalize_unchecked, DeferredDisposeBatch};
 pub(crate) use class_identity::{
@@ -27,6 +35,7 @@ pub mod async_iterator;
 pub use async_iterator::AsyncGenerator;
 mod callback_info;
 mod class_accessor;
+mod class_constructor;
 mod class_finalize;
 mod class_identity;
 mod env;

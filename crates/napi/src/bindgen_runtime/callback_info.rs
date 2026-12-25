@@ -1,79 +1,10 @@
 use std::cell::Cell;
 use std::ffi::c_void;
+use std::num::NonZeroUsize;
 use std::ptr;
 use std::sync::Arc;
 
-#[cfg(not(feature = "noop"))]
-use crate::raw::named_property;
 use crate::{bindgen_prelude::*, check_status, iterator::ScopedGenerator};
-
-thread_local! {
-  #[doc(hidden)]
-  /// Determined is `constructor` called from Class `factory`
-  pub static ___CALL_FROM_FACTORY: Cell<bool> = const { Cell::new(false) };
-  /// The class whose factory is creating an instance.
-  static CLASS_OF_FACTORY: Cell<sys::napi_value> = const { Cell::new(ptr::null_mut()) };
-}
-
-/// `object instanceof class` without `class[Symbol.hasInstance]`, which can depend on properties that
-/// an object does not have before its constructor ran. `false` when the runtime cannot tell.
-#[cfg(not(feature = "noop"))]
-fn is_instance_of(env: sys::napi_env, mut object: sys::napi_value, class: sys::napi_value) -> bool {
-  let Some(class_prototype) = named_property(env, class, c"prototype") else {
-    return false;
-  };
-  loop {
-    let mut prototype = ptr::null_mut();
-    let mut value_type = sys::ValueType::napi_null;
-    let mut is_same = false;
-    unsafe {
-      sys::napi_get_prototype(env, object, &mut prototype);
-      sys::napi_typeof(env, prototype, &mut value_type);
-      sys::napi_strict_equals(env, prototype, class_prototype, &mut is_same);
-    }
-    // Still null after a call that failed.
-    if is_same || value_type == sys::ValueType::napi_null {
-      return is_same;
-    }
-    object = prototype;
-  }
-}
-
-/// The native constructor of a class whose constructor is on the struct. `data` is the generated
-/// one, which always wraps a value.
-///
-/// A factory creates the object first and wraps its value then, so this skips the generated one for
-/// that object, but not for others: the class can be a JavaScript subclass, whose constructor can
-/// create some.
-#[cfg(not(feature = "noop"))]
-pub(crate) unsafe extern "C" fn struct_constructor(
-  env: sys::napi_env,
-  info: sys::napi_callback_info,
-) -> sys::napi_value {
-  let mut this = ptr::null_mut();
-  let mut constructor = ptr::null_mut();
-  let status = unsafe {
-    sys::napi_get_cb_info(
-      env,
-      info,
-      ptr::null_mut(),
-      ptr::null_mut(),
-      &mut this,
-      &mut constructor,
-    )
-  };
-  if status != sys::Status::napi_ok {
-    return ptr::null_mut();
-  }
-  let class = CLASS_OF_FACTORY.get();
-  if !class.is_null() && is_instance_of(env, this, class) {
-    // The subclass can create more objects of itself after `super()`.
-    CLASS_OF_FACTORY.set(ptr::null_mut());
-    return ptr::null_mut();
-  }
-  let constructor: crate::Callback = unsafe { std::mem::transmute(constructor) };
-  unsafe { constructor(env, info) }
-}
 
 #[doc(hidden)]
 pub struct CallbackInfo<const N: usize> {
@@ -152,22 +83,55 @@ impl<const N: usize> CallbackInfo<N> {
   ) -> Result<(sys::napi_value, *mut T)> {
     let class_id = class_id_of::<T>()?;
     let this = self.this();
-    let value_ref = alloc_class_value(obj);
+    let value_ref = self.wrap_value(js_name, this, obj, class_id, take_replaceable())?;
+    Ok((this, value_ref))
+  }
+
+  /// Another call can replace a value that is `replaceable`.
+  fn wrap_value<T: ObjectFinalize + MaybeTypeTag + 'static>(
+    &self,
+    js_name: &str,
+    object: sys::napi_value,
+    value: T,
+    class_id: ClassId,
+    replaceable: Option<NonZeroUsize>,
+  ) -> Result<*mut T> {
+    let value_ref = alloc_class_value(value);
     let mut object_ref = ptr::null_mut();
-    let status = unsafe {
+    let (finalize, wrap_ref): (sys::napi_finalize, _) = match replaceable {
+      None => (Some(raw_finalize_unchecked::<T>), &raw mut object_ref),
+      // See `finalize_replaceable_value`.
+      #[cfg(feature = "napi5")]
+      Some(_) => (None, ptr::null_mut()),
+      // The value leaks when it is replaced.
+      #[cfg(not(feature = "napi5"))]
+      Some(_) => (Some(raw_finalize_unchecked::<T>), ptr::null_mut()),
+    };
+    let wrap = || unsafe {
       sys::napi_wrap(
         self.env,
-        this,
+        object,
         value_ref.cast(),
-        Some(raw_finalize_unchecked::<T>),
+        finalize,
         ptr::null_mut(),
-        &mut object_ref,
+        wrap_ref,
       )
     };
+    let mut status = wrap();
+    if status != sys::Status::napi_ok && unsafe { remove_replaceable_value::<T>(self.env, object) }
+    {
+      status = wrap();
+    }
     if status != sys::Status::napi_ok {
       // Not adopted by a finalizer, so reclaim it here instead of leaking.
       unsafe { drop_unadopted_class_value::<T>(value_ref.cast()) };
       check_status!(status, "Failed to initialize class `{js_name}`")?;
+    }
+    if replaceable.is_some() {
+      check_status!(
+        unsafe { sys::napi_create_reference(self.env, object, 0, &mut object_ref) },
+        "Failed to initialize class `{js_name}`"
+      )?;
     }
     // Allocated only after `napi_wrap` succeeds so a wrap failure cannot leak it.
     let initial_finalize: Box<dyn FnOnce()> = Box::new(|| {});
@@ -184,7 +148,24 @@ impl<const N: usize> CallbackInfo<N> {
       value_ref.cast(),
       (value_ref.cast(), object_ref, finalize_callbacks_ptr),
       class_id,
+      replaceable,
     );
+    #[cfg(feature = "napi5")]
+    if let Some(id) = replaceable {
+      check_status!(
+        unsafe {
+          sys::napi_add_finalizer(
+            self.env,
+            object,
+            value_ref.cast(),
+            Some(finalize_replaceable_value::<T>),
+            id.get() as *mut _,
+            ptr::null_mut(),
+          )
+        },
+        "Failed to initialize class `{js_name}`"
+      )?;
+    }
 
     // Stamp the object's type tag AFTER `add_ref` has adopted the Arc + napi_ref
     // into `REFERENCE_MAP`, so a tag failure cannot leak them: the object is
@@ -194,10 +175,14 @@ impl<const N: usize> CallbackInfo<N> {
     // vacuous without napi8 and on all wasm targets).
     #[cfg(all(feature = "napi8", not(target_family = "wasm")))]
     unsafe {
-      tag_object(self.env, this, &T::type_tag())?;
+      let type_tag = T::type_tag();
+      if let Err(error) = tag_object(self.env, object, &type_tag) {
+        // The object has the tag of a value that was replaced.
+        validate_type_tag(self.env, object, &type_tag, js_name).map_err(|_| error)?;
+      }
     }
 
-    Ok((this, value_ref))
+    Ok(value_ref)
   }
 
   pub fn construct<const IsEmptyStructHint: bool, T: ObjectFinalize + MaybeTypeTag + 'static>(
@@ -288,12 +273,7 @@ impl<const N: usize> CallbackInfo<N> {
     }
     // Intern after releasing the factory reference so saturation cannot leak it.
     let class_id = class_id_of::<T>()?;
-    let outer_class = CLASS_OF_FACTORY.replace(this);
-    ___CALL_FROM_FACTORY.with(|s| s.set(true));
-    let status =
-      unsafe { sys::napi_new_instance(self.env, this, 0, ptr::null_mut(), &mut instance) };
-    ___CALL_FROM_FACTORY.with(|s| s.set(false));
-    CLASS_OF_FACTORY.set(outer_class);
+    let status = unsafe { new_empty_instance(self.env, this, &mut instance) };
     // Error thrown in `constructor`
     if status == sys::Status::napi_pending_exception {
       let mut exception = ptr::null_mut();
@@ -302,47 +282,7 @@ impl<const N: usize> CallbackInfo<N> {
       return Ok((ptr::null_mut(), ptr::null_mut()));
     }
     check_status!(status, "Failed to create instance of class `{}`", js_name)?;
-    let mut object_ref = ptr::null_mut();
-    let value_ref = alloc_class_value(obj);
-    let status = unsafe {
-      sys::napi_wrap(
-        self.env,
-        instance,
-        value_ref.cast(),
-        Some(raw_finalize_unchecked::<T>),
-        ptr::null_mut(),
-        &mut object_ref,
-      )
-    };
-    if status != sys::Status::napi_ok {
-      // Not adopted by a finalizer, so reclaim it here instead of leaking.
-      unsafe { drop_unadopted_class_value::<T>(value_ref.cast()) };
-      check_status!(status, "Failed to initialize class `{}`", js_name)?;
-    }
-    // Allocated only after `napi_wrap` succeeds so a wrap failure cannot leak it.
-    let initial_finalize: Box<dyn FnOnce()> = Box::new(|| {});
-    // See `_construct`: `Arc` is required for `Reference`'s `Sync` impl; the `Cell` is
-    // only touched on the JS thread.
-    #[allow(clippy::arc_with_non_send_sync)]
-    let finalize_callbacks_ptr =
-      Arc::into_raw(Arc::new(Cell::new(Box::into_raw(initial_finalize))));
-
-    // Record the wrapped class for builds without type tags (#3608).
-    crate::bindgen_runtime::add_ref(
-      self.env,
-      value_ref.cast(),
-      (value_ref.cast(), object_ref, finalize_callbacks_ptr),
-      class_id,
-    );
-
-    // Stamp the type tag AFTER `add_ref` so a tag failure cannot leak the Arc +
-    // napi_ref (see `_construct`). Compiled only on napi8 NATIVE targets (the
-    // `T: MaybeTypeTag` bound provides `T::type_tag()` only there).
-    #[cfg(all(feature = "napi8", not(target_family = "wasm")))]
-    unsafe {
-      tag_object(self.env, instance, &T::type_tag())?;
-    }
-
+    let value_ref = self.wrap_value(js_name, instance, obj, class_id, None)?;
     Ok((instance, value_ref))
   }
 

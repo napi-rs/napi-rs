@@ -306,6 +306,7 @@ mod tests {
             info,
             class_id,
             disposed: false,
+            replaceable: None,
           },
         )
       })

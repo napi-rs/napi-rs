@@ -422,12 +422,11 @@ unsafe fn new_instance_raw(
   )?;
 
   let mut result = std::ptr::null_mut();
-  crate::__private::___CALL_FROM_FACTORY.with(|inner| inner.set(true));
-  let status = sys::napi_new_instance(env, ctor, 0, std::ptr::null_mut(), &mut result);
-  // Reset before checking `status`: a stale `true` would make every later JS
-  // `new` of a `#[napi]` class on this thread skip its Rust constructor.
-  crate::__private::___CALL_FROM_FACTORY.with(|inner| inner.set(false));
-  check_status!(status, "Failed to construct class `{}`", class_name)?;
+  check_status!(
+    crate::bindgen_runtime::new_empty_instance(env, ctor, &mut result),
+    "Failed to construct class `{}`",
+    class_name
+  )?;
   let mut object_ref = std::ptr::null_mut();
   check_status!(
     sys::napi_wrap(
@@ -457,6 +456,7 @@ unsafe fn new_instance_raw(
     wrapped_value,
     (wrapped_value, object_ref, finalize_callbacks_ptr),
     class_id,
+    None,
   );
 
   Ok(result)

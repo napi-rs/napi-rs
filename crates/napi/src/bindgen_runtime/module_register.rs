@@ -32,7 +32,8 @@ use crate::check_status_or_throw;
 use crate::NodeVersion;
 #[cfg(not(feature = "noop"))]
 use crate::{
-  bindgen_runtime::env_registration::ClassConstructors, check_status, Error, JsError, Status,
+  bindgen_runtime::{class_constructor, env_registration::ClassConstructors, noop},
+  check_status, Error, JsError, Status,
 };
 use crate::{sys, Property, Result};
 
@@ -676,18 +677,12 @@ unsafe fn register_classes(
           let props = &class_registration.props;
           let (ctor, props): (Vec<_>, Vec<_>) = props.iter().partition(|prop| prop.is_ctor);
 
-          let ctor = ctor.first().map(|c| c.raw(env)).transpose()?;
-          // Only data that is the constructor itself marks the constructor of a struct. A getter that
-          // is called `constructor` shares the property with the constructor of an `impl`.
-          let ctor_data = ctor
-            .as_ref()
-            .filter(|c| c.method.is_some_and(|method| method as *mut _ == c.data))
-            .map_or(ptr::null_mut(), |c| c.data);
-          let ctor = if ctor_data.is_null() {
-            ctor.and_then(|c| c.method).unwrap_or(noop)
-          } else {
-            crate::bindgen_runtime::struct_constructor
-          };
+          let constructor = ctor
+            .first()
+            .map(|c| c.raw(env))
+            .transpose()?
+            .and_then(|c| c.method)
+            .unwrap_or(noop);
           let raw_props = props
             .iter()
             .map(|prop| prop.raw(env))
@@ -701,8 +696,8 @@ unsafe fn register_classes(
               env,
               js_class_name.as_ptr(),
               js_name.len() as isize - 1,
-              Some(ctor),
-              ctor_data,
+              Some(class_constructor),
+              constructor as *mut _,
               raw_props.len(),
               raw_props.as_ptr(),
               &mut class_ptr,
@@ -750,23 +745,6 @@ unsafe fn register_classes(
     }
     Ok(())
   })
-}
-
-#[cfg(not(feature = "noop"))]
-pub(crate) unsafe extern "C" fn noop(
-  env: sys::napi_env,
-  _info: sys::napi_callback_info,
-) -> sys::napi_value {
-  if !crate::bindgen_runtime::___CALL_FROM_FACTORY.with(|s| s.get()) {
-    unsafe {
-      sys::napi_throw_error(
-        env,
-        ptr::null_mut(),
-        c"Class contains no `constructor`, can not new it!".as_ptr(),
-      );
-    }
-  }
-  ptr::null_mut()
 }
 
 #[cfg(all(

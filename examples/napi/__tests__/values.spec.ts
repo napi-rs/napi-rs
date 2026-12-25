@@ -183,6 +183,7 @@ import {
   xxh3,
   imperial,
   Temperature,
+  TypeTagB,
   xxh64Alias,
   deep,
   tsRename,
@@ -1401,6 +1402,200 @@ test('a factory of a subclass of a class with a constructor on the struct', (t) 
       )
     }
   }
+})
+
+test('a factory of a subclass gives every object its own value', (t) => {
+  class Stray extends Animal {}
+  const create = () => [
+    new Rectangle(1, 2).area(),
+    new TypeTagB(3).getValue(),
+    ClassWithFactory.withName('Goose').name,
+    Animal.withKind(Kind.Cat).name,
+    new Animal(Kind.Cat, 'Tom').name,
+    new Stray(Kind.Cat, 'Stray').name,
+  ]
+  for (const beforeSuper of [true, false]) {
+    class Pet extends Animal {
+      others: unknown[]
+      constructor(kind: Kind, name: string, isOther = false) {
+        const early = beforeSuper && create()
+        super(kind, name)
+        this.others = early || create()
+        if (!isOther) {
+          this.others.push(new Pet(Kind.Cat, 'Kitty', true).name)
+        }
+      }
+    }
+    for (const pet of [
+      Pet.withKind(Kind.Dog) as Pet,
+      new Pet(Kind.Dog, 'Default'),
+    ]) {
+      t.true(pet instanceof Pet)
+      t.is(pet.name, 'Default')
+      t.deepEqual(pet.others, [
+        2,
+        3,
+        'Goose',
+        'Default',
+        'Tom',
+        'Stray',
+        'Kitty',
+      ])
+    }
+  }
+})
+
+test('a factory of a function that creates an object of the class', (t) => {
+  const { withKind } = Animal
+  function Pet(kind: Kind) {
+    const pet = new Animal(kind, 'Tom')
+    return Object.setPrototypeOf(pet, Pet.prototype)
+  }
+  Object.setPrototypeOf(Pet.prototype, Animal.prototype)
+  Pet.withKind = withKind
+  const Wrapper = (create: (kind: Kind, name: string) => Animal) =>
+    Object.assign(
+      function (kind: Kind) {
+        return create(kind, 'Tom')
+      },
+      { withKind },
+    )
+  const proxy = new Proxy(Animal, {
+    construct: (target, args: [Kind, string]) => new target(...args),
+  })
+  class Extended extends proxy {}
+
+  const pet = Pet.withKind(Kind.Cat)
+  t.true(pet instanceof Pet)
+  t.is(pet.name, 'Default')
+  Object.setPrototypeOf(Pet, Animal)
+  t.is(Pet.withKind(Kind.Cat).name, 'Default')
+  const wrapper = Wrapper((...args) => new Animal(...args))
+  t.is(wrapper.withKind(Kind.Cat).name, 'Default')
+  t.is(proxy.withKind(Kind.Cat).name, 'Default')
+  t.is(Extended.withKind(Kind.Cat).name, 'Default')
+  t.is(new Animal(Kind.Cat, 'Tom').name, 'Tom')
+
+  // Other objects do not change which one the factory gets.
+  let first: Animal
+  const withSpare = new Proxy(Animal, {
+    construct(target, args: [Kind, string], newTarget) {
+      first = new target(Kind.Cat, 'Spare')
+      return Reflect.construct(target, args, newTarget)
+    },
+  })
+  t.is(withSpare.withKind(Kind.Cat).name, 'Default')
+  const bound = function (this: unknown, ...args: [Kind, string]) {
+    t.is(new Rectangle(1, 2).area(), 2)
+    return new Animal(...args)
+  }.bind(null)
+  t.is(
+    withKind.call(bound as unknown as typeof Animal, Kind.Cat).name,
+    'Default',
+  )
+  const withOthers = Wrapper((...args) => {
+    first = new Animal(...args)
+    t.is(ClassWithFactory.withName('Goose').name, 'Goose')
+    t.is(new Animal(Kind.Cat, 'Tom').name, 'Tom')
+    return first
+  })
+  t.is(withOthers.withKind(Kind.Cat).name, 'Default')
+  const traced = new Proxy(Animal, {
+    get(target, key, receiver) {
+      t.is(new TypeTagB(1).getValue() + new TypeTagB(2).getValue(), 3)
+      return Reflect.get(target, key, receiver)
+    },
+    construct: (target, args: [Kind, string]) => new target(...args),
+  })
+  t.is(traced.withKind(Kind.Cat).name, 'Default')
+})
+
+test('a factory of a subclass whose constructor does more than `super()`', (t) => {
+  class Stray extends Animal {}
+  class Returning extends Animal {
+    constructor(kind: Kind, name: string) {
+      super(kind, name)
+      return new Stray(Kind.Cat, 'Stray')
+    }
+  }
+  t.is(Returning.withKind(Kind.Dog).name, 'Default')
+  t.is(new Returning(Kind.Dog, 'Rex').name, 'Stray')
+
+  class Parent extends Animal {
+    child?: Parent
+    constructor(kind: Kind, name = 'Child', hasChild = true) {
+      const child = hasChild ? new Parent(kind, name, false) : undefined
+      super(kind, name)
+      this.child = child
+    }
+  }
+  t.is(Parent.withKind(Kind.Cat).name, 'Default')
+  t.is(new Parent(Kind.Cat, 'Rex').child!.name, 'Rex')
+
+  class Mixed extends Animal {
+    constructor(kind: Kind, name: string) {
+      super(kind, name)
+      Reflect.apply(TypeTagB, this, [1])
+    }
+  }
+  t.is(Mixed.withKind(Kind.Cat).name, 'Default')
+  class MixedStruct extends Animal {
+    constructor(kind: Kind, name: string) {
+      super(kind, name)
+      Reflect.apply(Rectangle, this, [1, 2])
+    }
+  }
+  t.is(MixedStruct.withKind(Kind.Cat).name, 'Default')
+  function Tile(this: Rectangle, width: number, height: number) {
+    Reflect.apply(Rectangle, this, [width, height])
+  }
+  Tile.square = Rectangle.square
+  Tile.prototype = Object.create(Rectangle.prototype)
+  t.is(Tile.square(3).width, 3)
+
+  const pool: Animal[] = []
+  class Pooled extends Animal {
+    constructor(kind: Kind, name: string) {
+      if (pool.length) {
+        return pool.pop()!
+      }
+      super(kind, name)
+    }
+  }
+  class Keeper extends Animal {
+    constructor(kind: Kind, name: string) {
+      super(kind, name)
+      const direct = new Pooled(Kind.Cat, 'Tom')
+      // The argument of another constructor creates this one.
+      const rules = Object.defineProperty([''], 0, {
+        get: () => `${pool.push(new Pooled(Kind.Cat, 'Tim'))}`,
+      })
+      t.is(new CssStyleSheet('sheet', rules).rules.getRules().length, 1)
+      pool.push(direct)
+    }
+  }
+  t.is(Keeper.withKind(Kind.Dog).name, 'Default')
+  const [tim, tom] = pool
+  t.is(tim.name, 'Tim')
+  t.is(tom.name, 'Tom')
+  t.is(Pooled.withKind(Kind.Cat), tom)
+  t.is(Pooled.withKind(Kind.Cat), tim)
+  t.is(tom.name, 'Default')
+  t.is(tim.name, 'Default')
+
+  // A factory passes no arguments to the constructor.
+  class Labelled extends Animal {
+    label: TypeTagB
+    constructor(kind: Kind, name: string, size: number) {
+      super(kind, name)
+      this.label = new TypeTagB(size)
+    }
+  }
+  t.is(Labelled.withKind(Kind.Cat).name, 'Default')
+  t.is(new Labelled(Kind.Cat, 'Tom', 4).label.getValue(), 4)
+  t.throws(() => new Labelled(Kind.Cat, 'Tom', undefined!), {
+    code: 'NumberExpected',
+  })
 })
 
 test('class factory', (t) => {

@@ -1,6 +1,7 @@
 use std::cell::{Cell, LazyCell};
 use std::ffi::c_void;
 use std::hash::BuildHasherDefault;
+use std::num::NonZeroUsize;
 use std::ops::{Deref, DerefMut};
 use std::ptr;
 use std::sync::{Arc, Weak};
@@ -31,6 +32,8 @@ pub(crate) struct RefEntry {
   /// Set when `[Symbol.dispose]()` detaches the JS wrapper while active borrows,
   /// `ClassInstance` pins, or `Reference<T>` handles defer destruction.
   pub(crate) disposed: bool,
+  /// Set when the constructor of the object ran during a factory call, see `class_constructor.rs`.
+  pub(crate) replaceable: Option<NonZeroUsize>,
 }
 
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -39,6 +42,7 @@ pub(crate) fn add_ref(
   t: *mut c_void,
   value: RefInformation,
   class_id: ClassId,
+  replaceable: Option<NonZeroUsize>,
 ) {
   REFERENCE_MAP.with(|cell| {
     cell.borrow_mut(|map| {
@@ -46,6 +50,7 @@ pub(crate) fn add_ref(
         info: value,
         class_id,
         disposed: false,
+        replaceable,
       };
       if let Some(RefEntry {
         info: (_, previous_ref, previous_rc),
@@ -118,7 +123,7 @@ impl<T: 'static> Reference<T> {
   pub fn add_ref(env: crate::sys::napi_env, t: *mut c_void, value: RefInformation) {
     // Callers outside the runtime may not pass the wrapped class as `T`, so no
     // class is recorded and the class check accepts the entry.
-    add_ref(env, t, value, Default::default());
+    add_ref(env, t, value, Default::default(), None);
   }
 
   #[doc(hidden)]

@@ -37,6 +37,7 @@ impl TestRecordedClassGuard {
               info: (raw, ptr::null_mut(), ptr::null()),
               class_id,
               disposed: false,
+              replaceable: None,
             },
           );
         });
