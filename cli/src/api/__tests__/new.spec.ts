@@ -8,6 +8,7 @@ import { parse as parseToml } from '@std/toml'
 import ava, { type TestFn } from 'ava'
 import { load as yamlLoad } from 'js-yaml'
 
+import { NEW_PROJECT_TARGETS } from '../../utils/target.js'
 import { GENERATED_WASI_BINDING, newProject } from '../new.js'
 
 import { createTempDir } from './_helpers.js'
@@ -334,6 +335,144 @@ test('the Yarn template with only the FreeBSD target has no empty build job', as
   t.falsy(jobs.build)
   t.truthy(jobs['build-freebsd'])
   t.deepEqual(jobs.publish.needs, ['lint', 'build-freebsd'])
+})
+
+for (const packageManager of ['yarn', 'pnpm'] as const) {
+  test(`the CI builds targets that the ${packageManager} template lacks`, async (t) => {
+    const build = `${packageManager} build --target`
+    const aptInstall = 'sudo apt-get update && sudo apt-get install -y'
+    const added = [
+      {
+        host: 'ubuntu-latest',
+        target: 'aarch64-unknown-freebsd',
+        build: `${build} aarch64-unknown-freebsd -x`,
+      },
+      {
+        host: 'ubuntu-latest',
+        target: 'armv7-unknown-linux-musleabihf',
+        build: `${build} armv7-unknown-linux-musleabihf -x`,
+      },
+      {
+        host: 'ubuntu-latest',
+        target: 'powerpc64le-unknown-linux-gnu',
+        build: `${build} powerpc64le-unknown-linux-gnu --use-napi-cross`,
+      },
+      {
+        host: 'ubuntu-latest',
+        target: 's390x-unknown-linux-gnu',
+        build: `${build} s390x-unknown-linux-gnu --use-napi-cross`,
+      },
+      {
+        host: 'ubuntu-latest',
+        target: 'riscv64gc-unknown-linux-gnu',
+        build: `${build} riscv64gc-unknown-linux-gnu`,
+        setup: `${aptInstall} gcc-riscv64-linux-gnu`,
+      },
+      {
+        host: 'ubuntu-latest',
+        target: 'loongarch64-unknown-linux-gnu',
+        build: `${build} loongarch64-unknown-linux-gnu`,
+        setup: `${aptInstall} gcc-13-loongarch64-linux-gnu`,
+      },
+      {
+        host: 'ubuntu-24.04',
+        target: 'aarch64-unknown-linux-ohos',
+        build: `${build} aarch64-unknown-linux-ohos`,
+      },
+      {
+        host: 'ubuntu-24.04',
+        target: 'x86_64-unknown-linux-ohos',
+        build: `${build} x86_64-unknown-linux-ohos`,
+      },
+      {
+        host: 'macos-latest',
+        target: 'universal-apple-darwin',
+        build: `${build} x86_64-apple-darwin && ${build} aarch64-apple-darwin && ${packageManager} napi universalize && rm *.darwin-x64.node *.darwin-arm64.node`,
+      },
+    ]
+
+    const { jobs } = await generateCi(t.context.tmpDir, 'added-targets', {
+      packageManager,
+      targets: [
+        'x86_64-unknown-linux-gnu',
+        ...added.map(({ target }) => target),
+      ],
+    })
+    const [templateEntry, ...addedEntries] = jobs.build.strategy.matrix.settings
+    t.is(templateEntry.target, 'x86_64-unknown-linux-gnu')
+    t.deepEqual(addedEntries, added)
+
+    // The toolchain steps cover the added targets.
+    const { steps } = jobs.build
+    const findStep = (uses: string) =>
+      steps.find((step: any) => step.uses?.startsWith(uses))
+    t.true(findStep('mlugg/setup-zig@').if.includes("'freebsd'"))
+    t.true(findStep('taiki-e/install-action@').if.includes("'freebsd'"))
+    t.true(findStep('openharmony-rs/setup-ohos-sdk@').if.includes("'ohos'"))
+    t.true(
+      findStep('dtolnay/rust-toolchain@').with.targets.includes(
+        "'x86_64-apple-darwin,aarch64-apple-darwin'",
+      ),
+    )
+
+    // The template has no test for them.
+    t.deepEqual(jobs['test-linux-binding'].strategy.matrix.target, [
+      'x86_64-unknown-linux-gnu',
+    ])
+    t.falsy(jobs['test-macOS-windows-binding'])
+  })
+}
+
+test('publishing waits for the build of targets that no job tests', async (t) => {
+  const { jobs } = await generateCi(t.context.tmpDir, 'added-only', {
+    targets: ['x86_64-unknown-freebsd', 'aarch64-unknown-linux-ohos'],
+  })
+  t.deepEqual(jobs.publish.needs, ['lint', 'build-freebsd', 'build'])
+})
+
+// Serial, because it replaces `console.error`.
+test.serial(
+  'every target has a CI build or is reported as missing one',
+  async (t) => {
+    const consoleError = console.error
+    const output: string[] = []
+    console.error = (...args) => output.push(args.join(' '))
+    try {
+      await generateCi(t.context.tmpDir, 'default-targets', {
+        enableDefaultTargets: true,
+      })
+      t.deepEqual(output, [])
+
+      const { jobs } = await generateCi(t.context.tmpDir, 'all-targets', {
+        enableAllTargets: true,
+        enableDefaultTargets: false,
+      })
+      const unbuilt = ['x86_64-pc-windows-gnu', 'powerpc64le-unknown-freebsd']
+      t.is(output.length, 1)
+      t.true(output[0].includes(`has no build for ${unbuilt.join(', ')}.`))
+      t.truthy(jobs['build-freebsd'])
+      t.deepEqual(
+        [
+          ...jobs.build.strategy.matrix.settings.map(
+            (setting: any) => setting.target,
+          ),
+          'x86_64-unknown-freebsd',
+          ...unbuilt,
+        ].sort(),
+        [...NEW_PROJECT_TARGETS].sort(),
+      )
+    } finally {
+      console.error = consoleError
+    }
+  },
+)
+
+test('only targets without a CI build leave no build job', async (t) => {
+  const { jobs } = await generateCi(t.context.tmpDir, 'no-ci-build', {
+    targets: ['x86_64-pc-windows-gnu', 'powerpc64le-unknown-freebsd'],
+  })
+  t.deepEqual(Object.keys(jobs), ['lint', 'publish'])
+  t.deepEqual(jobs.publish.needs, ['lint'])
 })
 
 test('should fail when no path is provided', async (t) => {

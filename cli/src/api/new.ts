@@ -34,6 +34,7 @@ import {
   restrictWasiNodeEngine,
 } from '../utils/version.js'
 import { createWasiBrowserEntry } from './build/wasi-outputs.js'
+import { adaptCiBuildSteps, ciBuildFor } from './new/ci-builds.js'
 import { renameProject } from './rename.js'
 import { createCjsBinding } from './templates/index.js'
 
@@ -464,6 +465,7 @@ export async function updateCargoTomlNodeApiVersion(
 async function filterTargetsInGithubActions(
   filePath: string,
   enabledTargets: string[],
+  packageManager: SupportedPackageManager,
 ): Promise<void> {
   const content = await fs.readFile(filePath, 'utf-8')
   const yaml = yamlLoad(content) as any
@@ -526,6 +528,35 @@ async function filterTargetsInGithubActions(
         setting.build = setting.build.replaceAll(templateTarget, target)
       }
       filteredSettings.push(setting)
+    }
+
+    // The template's own builds win over ours. The Yarn template builds x86_64
+    // FreeBSD outside the matrix.
+    const builtTargets = new Set<string>(
+      filteredSettings.map((setting: any) => setting.target),
+    )
+    if (yaml.jobs['build-freebsd']) {
+      builtTargets.add('x86_64-unknown-freebsd')
+    }
+    const addedTargets: string[] = []
+    const unbuiltTargets: string[] = []
+    for (const target of enabledTargets) {
+      if (builtTargets.has(target)) {
+        continue
+      }
+      const setting = ciBuildFor(target, packageManager)
+      if (setting) {
+        filteredSettings.push(setting)
+        addedTargets.push(target)
+      } else {
+        unbuiltTargets.push(target)
+      }
+    }
+    adaptCiBuildSteps(yaml.jobs.build.steps ?? [], addedTargets)
+    if (unbuiltTargets.length > 0) {
+      debug.warn(
+        `The generated CI has no build for ${unbuiltTargets.join(', ')}. Add one to .github/workflows/CI.yml before you publish: \`napi artifacts\` fails when a configured target has no binary.`,
+      )
     }
     yaml.jobs.build.strategy.matrix.settings = filteredSettings
 
@@ -649,8 +680,9 @@ async function filterTargetsInGithubActions(
     // The Yarn template builds FreeBSD in its own job. The pnpm template builds
     // it in the matrix and has a job that tests it.
     jobsToRemove.push('build-freebsd', 'test-freebsd')
-  } else if (enabledTargets.length === 1 && yaml.jobs?.['build-freebsd']) {
-    // That job builds the only target, so the build matrix is empty.
+  }
+  if (yaml.jobs?.build?.strategy?.matrix?.settings?.length === 0) {
+    // The enabled targets build in a job of their own, or have no CI build.
     jobsToRemove.push('build')
   }
 
@@ -678,13 +710,21 @@ async function filterTargetsInGithubActions(
   }
 
   if (Array.isArray(yaml.jobs?.publish?.needs)) {
-    yaml.jobs.publish.needs = yaml.jobs.publish.needs.filter(
+    const needs = yaml.jobs.publish.needs.filter(
       (need: string) => !jobsToRemove.includes(need),
     )
-    if (untestedJobs.length > 0) {
-      // Publishing waited for the build through the removed test jobs.
-      yaml.jobs.publish.needs.push('build')
+    // The template's publish job waits for the build only through its test
+    // jobs, and not every enabled target has one.
+    if (
+      yaml.jobs.build &&
+      (untestedJobs.length > 0 ||
+        !needs.some((need: string) =>
+          yaml.jobs[need]?.needs?.includes('build'),
+        ))
+    ) {
+      needs.push('build')
     }
+    yaml.jobs.publish.needs = needs
   }
 
   // Write back the filtered YAML
@@ -811,7 +851,11 @@ export async function newProject(userOptions: RawNewOptions) {
       // Filter targets in GitHub Actions CI
       const ciPath = path.join(options.path, '.github', 'workflows', 'CI.yml')
       if (existsSync(ciPath) && options.enableGithubActions) {
-        await filterTargetsInGithubActions(ciPath, options.targets)
+        await filterTargetsInGithubActions(
+          ciPath,
+          options.targets,
+          packageManager,
+        )
       } else if (
         !options.enableGithubActions &&
         existsSync(path.join(options.path, '.github'))
