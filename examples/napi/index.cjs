@@ -1133,6 +1133,7 @@ module.exports.asyncTaskSettleCounters = nativeBinding.asyncTaskSettleCounters
 module.exports.asyncTaskSignalWhenExecuting = nativeBinding.asyncTaskSignalWhenExecuting
 module.exports.asyncTaskSignalWhenExecutingReject = nativeBinding.asyncTaskSignalWhenExecutingReject
 module.exports.asyncTaskThrowInResolve = nativeBinding.asyncTaskThrowInResolve
+module.exports.asyncTaskUnbuildable = nativeBinding.asyncTaskUnbuildable
 module.exports.asyncTaskVoidReturn = nativeBinding.asyncTaskVoidReturn
 module.exports.awaitCopyPointPromise = nativeBinding.awaitCopyPointPromise
 module.exports.awaitRejectionOffThread = nativeBinding.awaitRejectionOffThread

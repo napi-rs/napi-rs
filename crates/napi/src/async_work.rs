@@ -7,6 +7,7 @@ use std::ptr;
 use std::rc::Rc;
 
 use crate::bindgen_runtime::JsObjectValue;
+use crate::raw::non_empty;
 use crate::{
   bindgen_runtime::{NativeBorrowLease, PromiseRaw, ToNapiValue},
   check_status, sys, Env, Error, JsError, Result, ScopedTask, Status,
@@ -378,6 +379,7 @@ fn settle<'task, T: ScopedTask<'task>>(
     let settlement = match check_status!(status)
       .and_then(move |_| value)
       .and_then(|v| unsafe { ToNapiValue::to_napi_value(env, v) })
+      .and_then(|v| non_empty(v, "Settle async task promise failed"))
     {
       Ok(v) => Ok(Settlement::Fulfill(v)),
       // `ToNapiValue for Error` hands the retained value back verbatim —
@@ -392,7 +394,9 @@ fn settle<'task, T: ScopedTask<'task>>(
       // rejecting with a retained primitive or plain object — same
       // contract as the promise settlement path — would settle with a
       // synthesized `Error` instead of the captured value.
-      Err(e) => unsafe { ToNapiValue::to_napi_value(env, e) }.map(Settlement::Reject),
+      Err(e) => unsafe { ToNapiValue::to_napi_value(env, e) }
+        .and_then(|e| non_empty(e, "Build the rejection failed"))
+        .map(Settlement::Reject),
     };
     return promise::conclude(env, &mut work.settler, settlement);
   }

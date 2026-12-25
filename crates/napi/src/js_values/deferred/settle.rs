@@ -1,5 +1,4 @@
 use std::os::raw::c_void;
-use std::ptr;
 #[cfg(not(target_family = "wasm"))]
 use std::sync::atomic::Ordering;
 use std::sync::RwLock;
@@ -17,7 +16,7 @@ use super::FinalizeCallback;
 use super::{
   abandon::abandon_on_js_thread, ABANDONED_QUEUED, ABANDON_REJECTED, TASK_CANCELLED_ERROR,
 };
-use crate::raw::{exception_pending, take_pending_exception};
+use crate::raw::{exception_pending, fallback_rejection, non_empty, take_pending_exception};
 use crate::{bindgen_runtime::ToNapiValue, check_status, sys, Env, Error, Result, Status};
 
 /// The rejection message of a promise whose user `JsDeferred` (`Env::create_deferred`) was
@@ -169,35 +168,6 @@ fn refused_by_env(env: sys::napi_env, status: sys::napi_status) -> bool {
     status,
     sys::Status::napi_pending_exception | sys::Status::napi_cannot_run_js
   ) && !exception_pending(env)
-}
-
-/// `value`, or an error when the handle is empty. A promise cannot be settled with an empty handle:
-/// `napi_resolve_deferred` refuses it, and passing it to a function (thenable mode) crashes Node.
-fn non_empty(value: sys::napi_value, reason: &str) -> Result<sys::napi_value> {
-  if value.is_null() {
-    Err(Error::new(Status::InvalidArg, reason))
-  } else {
-    Ok(value)
-  }
-}
-
-/// `new Error('Rejection failed')`, for a promise whose own rejection could not be built. `None`
-/// when the env cannot make even that.
-fn fallback_rejection(env: sys::napi_env) -> Option<sys::napi_value> {
-  let message = "Rejection failed";
-  let mut raw_message = ptr::null_mut();
-  let mut error = ptr::null_mut();
-  // An empty `raw_message` makes the second call fail, and `error` stays empty.
-  unsafe {
-    sys::napi_create_string_utf8(
-      env,
-      message.as_ptr().cast(),
-      message.len() as isize,
-      &mut raw_message,
-    );
-    sys::napi_create_error(env, ptr::null_mut(), raw_message, &mut error);
-  }
-  (!error.is_null()).then_some(error)
 }
 
 /// Settles the promise this deferred owns, releasing the threadsafe function's thread count on

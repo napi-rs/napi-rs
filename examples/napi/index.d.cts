@@ -1199,6 +1199,13 @@ export declare function asyncTaskSignalWhenExecutingReject(durationMs: number): 
 /** A task whose `resolve` leaves an exception pending: the promise must reject with it. */
 export declare function asyncTaskThrowInResolve(): Promise<number>
 
+/**
+ * A task that fails with a message of `message_length` NUL characters (see
+ * `rejectDeferredWithLongMessage`), or else resolves with a value that has no JavaScript handle.
+ * Its promise must reject.
+ */
+export declare function asyncTaskUnbuildable(messageLength?: number | undefined | null): Promise<void>
+
 export declare function asyncTaskVoidReturn(): Promise<void>
 
 export declare function awaitCopyPointPromise(promise: Promise<CopyPoint>): Promise<number>

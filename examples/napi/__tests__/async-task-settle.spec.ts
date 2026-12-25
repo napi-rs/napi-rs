@@ -20,6 +20,7 @@ import {
   asyncTaskPromiseSettleMode,
   asyncTaskSettleCounters,
   asyncTaskThrowInResolve,
+  asyncTaskUnbuildable,
   panicInAsync,
   rejectDeferredWithLongMessage,
   resolveDeferredWithEmptyHandle,
@@ -151,6 +152,27 @@ for (const [what, callbackThrows, message] of [
   )
 }
 
+for (const [what, messageLength, message] of [
+  [
+    'value has no JavaScript handle',
+    undefined,
+    'Settle async task promise failed',
+  ],
+  ['error cannot be built', TOO_LONG, 'Rejection failed'],
+] as const) {
+  test.serial.skipIf(Boolean(process.env.WASI_TEST && messageLength))(
+    `an AsyncTask whose ${what} rejects, and finally still runs`,
+    async (t) => {
+      const before = asyncTaskSettleCounters()
+      await t.throwsAsync(
+        settledWithin(asyncTaskUnbuildable(messageLength), 60_000),
+        { message },
+      )
+      t.is(asyncTaskSettleCounters().finallyCalls - before.finallyCalls, 1)
+    },
+  )
+}
+
 // The same in a worker, which settles through the thenable.
 test.skipIf(Boolean(process.env.WASI_TEST))(
   'a worker rejects a promise whose value or rejection cannot be built',
@@ -174,6 +196,8 @@ test.skipIf(Boolean(process.env.WASI_TEST))(
         settled(native.resolveDeferredWithEmptyHandle()),
         settled(native.rejectDeferredWithLongMessage(${TOO_LONG}, false)),
         settled(native.rejectDeferredWithLongMessage(${TOO_LONG}, true)),
+        settled(native.asyncTaskUnbuildable()),
+        settled(native.asyncTaskUnbuildable(${TOO_LONG})),
       ]).then((out) => parentPort.postMessage(out))
     `)
     t.deepEqual(result, [
@@ -182,6 +206,8 @@ test.skipIf(Boolean(process.env.WASI_TEST))(
       'Resolve deferred value failed',
       'Rejection failed',
       'thrown by the settle-time callback',
+      'Settle async task promise failed',
+      'Rejection failed',
     ])
   },
 )

@@ -137,7 +137,7 @@ use std::sync::atomic::Ordering;
 
 use super::settle_mode::SettleMode;
 use crate::bindgen_runtime::env_registration::{PromiseCache, RegistrationId};
-use crate::raw::{exception_pending, take_pending_exception};
+use crate::raw::{exception_pending, fallback_rejection, take_pending_exception};
 use crate::{check_status, sys, Error, Result, Status};
 
 mod counters;
@@ -328,9 +328,9 @@ pub(super) fn conclude(
 ) -> Result<bool> {
   let mut settlement = match take_pending_exception(env) {
     Some(exception) => Settlement::Reject(exception),
-    // No JavaScript exception to reject with: a settlement that could not even be built goes to
-    // the caller, which throws it.
-    None => settlement?,
+    // A settlement that could not even be built, and no JavaScript exception to reject with: the
+    // promise must not stay pending for ever.
+    None => settlement.or_else(|err| fallback_rejection(env).map(Settlement::Reject).ok_or(err))?,
   };
   let mut retried = false;
   loop {
