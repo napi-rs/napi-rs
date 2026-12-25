@@ -145,6 +145,8 @@ impl Env {
         // Rust uses 0x1 as the data pointer for empty buffers,
         // but NAPI/V8 only allows multiple buffers to have
         // the same data pointer if it's 0x0.
+        // `JsBufferValue` never drops `data`, so free what an empty `Vec` may have allocated.
+        data = Vec::new();
         sys::napi_create_buffer(self.0, length, ptr::null_mut(), &mut raw_value)
       } else {
         let hint_ptr = Box::into_raw(Box::new((length, data.capacity())));
@@ -167,7 +169,10 @@ impl Env {
             &mut dest_data_ptr,
             &mut raw_value,
           );
-          data = Vec::from_raw_parts(dest_data_ptr.cast(), length, length);
+          if status == sys::Status::napi_ok {
+            // This frees the source. The engine owns the copy: `JsBufferValue` never drops `data`.
+            data = Vec::from_raw_parts(dest_data_ptr.cast(), length, length);
+          }
           status
         } else {
           if status != sys::Status::napi_ok {
@@ -255,7 +260,12 @@ impl Env {
     };
     Ok(JsBufferValue::new(
       unsafe { JsBuffer::from_raw_unchecked(self.0, raw_value) },
-      mem::ManuallyDrop::new(unsafe { Vec::from_raw_parts(data, length, length) }),
+      mem::ManuallyDrop::new(if length == 0 {
+        // The data pointer of an empty copy may be null.
+        Vec::new()
+      } else {
+        unsafe { Vec::from_raw_parts(data, length, length) }
+      }),
     ))
   }
 
@@ -317,7 +327,7 @@ impl Env {
   pub fn create_arraybuffer_with_data(&self, mut data: Vec<u8>) -> Result<JsArrayBufferValue> {
     let length = data.len();
     let mut raw_value = ptr::null_mut();
-    let data_ptr = data.as_mut_ptr();
+    let mut data_ptr = data.as_mut_ptr();
     if length == 0 {
       // Rust uses 0x1 as the data pointer for empty buffers,
       // but NAPI/V8 only allows multiple buffers to have
@@ -345,12 +355,12 @@ impl Env {
           sys::napi_create_arraybuffer(self.0, length, &mut underlying_data, &mut raw_value)
         };
         check_status!(status, "Failed to create arraybuffer")?;
-        if length > 0 {
-          unsafe { ptr::copy_nonoverlapping(data_ptr, underlying_data.cast(), length) };
-        }
+        unsafe { ptr::copy_nonoverlapping(data_ptr, underlying_data.cast(), length) };
+        // `data` is dropped when this function returns, so the value must point at the copy.
+        data_ptr = underlying_data.cast();
       } else {
         if external_data_taken(status) {
-          mem::forget(mem::take(&mut data));
+          mem::forget(data);
         } else {
           drop(unsafe { Box::from_raw(hint_ptr) });
         }
@@ -358,7 +368,6 @@ impl Env {
       }
     }
 
-    mem::forget(data);
     Ok(JsArrayBufferValue::new(
       unsafe { JsArrayBuffer::from_raw_unchecked(self.0, raw_value) },
       data_ptr.cast(),

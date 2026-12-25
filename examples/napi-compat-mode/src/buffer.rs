@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use napi::{
   bindgen_prelude::BufferSlice, noop_finalize, CallContext, ContextlessResult, Env, Error,
-  JsNumber, JsObject, JsString, Result, Status,
+  JsNumber, JsObject, JsString, Result, Status, Unknown,
 };
 
 #[js_function(1)]
@@ -144,6 +144,18 @@ fn borrowed_bytes_released(ctx: CallContext) -> Result<JsNumber> {
     .create_uint32(BORROWED_BYTES_RELEASED.load(Ordering::Relaxed))
 }
 
+/// `(asArrayBuffer, capacity)`: converts an empty `Vec` that has an allocation.
+#[js_function(2)]
+fn convert_cleared_vec(ctx: CallContext) -> Result<Unknown> {
+  let mut data = vec![7; ctx.get::<u32>(1)? as usize];
+  data.clear();
+  Ok(if ctx.get(0)? {
+    ctx.env.create_arraybuffer_with_data(data)?.into_unknown()
+  } else {
+    ctx.env.create_buffer_with_data(data)?.into_unknown()
+  })
+}
+
 pub fn register_js(exports: &mut JsObject) -> Result<()> {
   exports.create_named_method("getBufferLength", get_buffer_length)?;
   exports.create_named_method("bufferToString", buffer_to_string)?;
@@ -164,5 +176,6 @@ pub fn register_js(exports: &mut JsObject) -> Result<()> {
   exports.create_named_method("mutateBuffer", mutate_buffer)?;
   exports.create_named_method("refuseBorrowedBytes", refuse_borrowed_bytes)?;
   exports.create_named_method("borrowedBytesReleased", borrowed_bytes_released)?;
+  exports.create_named_method("convertClearedVec", convert_cleared_vec)?;
   Ok(())
 }
