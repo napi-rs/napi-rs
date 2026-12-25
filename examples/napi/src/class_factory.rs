@@ -1,4 +1,4 @@
-use napi::Result;
+use napi::{Error, Result};
 
 async fn always_4() -> i32 {
   4
@@ -34,5 +34,19 @@ impl ClassWithFactory {
   pub fn set_name(&mut self, name: String) -> &Self {
     self.name = name;
     self
+  }
+
+  #[napi]
+  pub fn append_name(&mut self, suffix: String) -> &mut Self {
+    self.name.push_str(&suffix);
+    self
+  }
+
+  #[napi]
+  pub fn append_non_empty_name(&mut self, suffix: String) -> Result<&mut Self> {
+    if suffix.is_empty() {
+      return Err(Error::from_reason("suffix is empty"));
+    }
+    Ok(self.append_name(suffix))
   }
 }

@@ -146,7 +146,7 @@ fn replace_napi_attr_in_mod(
 #[cfg(test)]
 mod tests {
   use super::expand;
-  use proc_macro2::TokenStream;
+  use proc_macro2::{Delimiter, Group, TokenStream, TokenTree};
   use quote::quote;
 
   fn expand_mod(attr: TokenStream, input: TokenStream) -> String {
@@ -453,5 +453,40 @@ mod tests {
     );
     assert!(valid_expanded.contains("__napi_reborrow_ref"));
     assert!(valid_expanded.contains("__napi_reborrow_mut"));
+  }
+
+  #[test]
+  fn a_returned_self_reference_converts_to_this() {
+    // What `$t` with `$t:ty` becomes in the output of a `macro_rules!` macro.
+    let fragment = |ty: TokenStream| TokenTree::from(Group::new(Delimiter::None, ty));
+    let self_ty = fragment(quote! { Self });
+    let mut_self_ty = fragment(quote! { &mut Self });
+    let returns_this = |method: TokenStream| {
+      let method = expand_mod(quote! {}, quote! { impl SelfRef { #[napi] #method } });
+      method.contains("Ok (cb . this ())") || method.contains("map (| _ | cb . this ())")
+    };
+
+    for ret in [
+      quote! { &Self },
+      quote! { &mut Self },
+      quote! { Result<&Self> },
+      quote! { Result<&mut Self> },
+      quote! { &#self_ty },
+      quote! { &mut #self_ty },
+      quote! { #mut_self_ty },
+    ] {
+      assert!(
+        returns_this(quote! { pub fn f(&mut self) -> #ret { self } }),
+        "{ret}"
+      );
+    }
+
+    // These can return an argument.
+    for method in [
+      quote! { pub fn f<'a>(&self, other: &'a SelfRef) -> &'a Self { other } },
+      quote! { pub fn f(other: &mut SelfRef) -> &mut Self { other } },
+    ] {
+      assert!(!returns_this(method.clone()), "{method}");
+    }
   }
 }

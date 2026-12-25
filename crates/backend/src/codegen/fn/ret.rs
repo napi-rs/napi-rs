@@ -1,15 +1,33 @@
 use proc_macro2::{Ident, TokenStream};
-use quote::ToTokens;
+use syn::{Type, TypePath, TypeReference};
 
 use super::args::hidden_ty_lifetime;
 use crate::{BindgenResult, FnKind, NapiFn};
 
 impl NapiFn {
+  /// Whether the method returns `&Self` or `&mut Self`, which converts to `this`.
+  ///
+  /// An elided lifetime is the receiver's; a named one can belong to another argument.
   pub(super) fn returns_self_ref(&self) -> bool {
-    self.ret.as_ref().is_some_and(|ty| {
-      let ty_string = ty.into_token_stream().to_string();
-      ty_string == "& Self" || ty_string == "&mut Self"
-    })
+    let Some(Type::Reference(TypeReference {
+      lifetime: None,
+      mutability,
+      elem,
+      ..
+    })) = &self.ret
+    else {
+      return false;
+    };
+    // In a `macro_rules!` body, `&$t` holds the `$t:ty` fragment in a group.
+    let mut elem = &**elem;
+    while let Type::Group(group) = elem {
+      elem = &group.elem;
+    }
+    let is_self =
+      matches!(elem, Type::Path(TypePath { qself: None, path, .. }) if path.is_ident("Self"));
+    // Without a receiver the reference is an argument, not `this`. `&Self` stays accepted there
+    // for compatibility.
+    is_self && (mutability.is_none() || self.fn_self.is_some())
   }
 
   pub(super) fn gen_fn_return(&self, ret: &Ident) -> BindgenResult<TokenStream> {

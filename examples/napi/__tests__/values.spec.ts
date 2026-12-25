@@ -1349,6 +1349,20 @@ test('class factory', (t) => {
   )
 })
 
+test('class method returning &mut Self', (t) => {
+  const duck = ClassWithFactory.withName('Default')
+
+  t.is(
+    duck.appendName('-a').appendName('-b').setName('D').appendName('-c'),
+    duck,
+  )
+  t.is(duck.name, 'D-c')
+
+  t.is(duck.appendNonEmptyName('-d').appendNonEmptyName('-e'), duck)
+  t.throws(() => duck.appendNonEmptyName(''), { message: 'suffix is empty' })
+  t.is(duck.name, 'D-c-d-e')
+})
+
 test.skipIf(noTokioAsync)('async class factory', async (t) => {
   const instance = await ClassWithFactory.with4Name('foo')
   t.is(instance.name, 'foo-4')
