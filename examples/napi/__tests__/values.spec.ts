@@ -2765,9 +2765,9 @@ test.skip('async task with abort controller', async (t) => {
   try {
     ctrl.abort()
     await promise
-    t.fail('Should throw AbortError')
+    t.fail('Should throw the abort reason')
   } catch (err: unknown) {
-    t.is((err as Error).message, 'AbortError')
+    t.is(err, ctrl.signal.reason)
   }
 })
 
@@ -2775,8 +2775,8 @@ AbortSignalTest('async task with an already aborted signal', async (t) => {
   const ctrl = new AbortController()
   ctrl.abort()
   await t.throwsAsync(withAbortController(1, 2, ctrl.signal), {
-    name: 'AbortError',
-    message: 'AbortError',
+    any: true,
+    is: ctrl.signal.reason,
   })
 })
 
@@ -2824,8 +2824,8 @@ AbortSignalTest('with abort signal handle', async (t) => {
     t.is(ret, 999)
   } catch (err: unknown) {
     // sometimes on CI, the scheduled task is able to abort
-    // so we only allow it to throw AbortError
-    t.is((err as Error).message, 'AbortError')
+    // so we only allow it to throw the abort reason
+    t.is(err, ctrl.signal.reason)
   }
 })
 
@@ -2848,8 +2848,8 @@ test('abort signal should be able to reuse with different tasks', async (t) => {
       await promise
     } catch (err: unknown) {
       // sometimes on CI, the scheduled task is able to abort
-      // so we only allow it to throw AbortError
-      t.is((err as Error).message, 'AbortError')
+      // so we only allow it to throw the abort reason
+      t.is(err, ctrl.signal.reason)
     }
   })
 })

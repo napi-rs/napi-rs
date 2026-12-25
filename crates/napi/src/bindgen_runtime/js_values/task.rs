@@ -12,7 +12,9 @@ use crate::{
   bindgen_prelude::{
     FnArgs, FromNapiValue, Function, JsObjectValue, ToNapiValue, TypeName, Unknown,
   },
-  check_status, sys, type_of, Env, Error, JsError, JsValue, ScopedTask, Status, Value, ValueType,
+  check_status,
+  error::clear_pending_exception,
+  sys, type_of, Env, Error, JsError, JsValue, ScopedTask, Status, Value, ValueType,
 };
 
 use super::Object;
@@ -56,6 +58,9 @@ impl<T: for<'task> ScopedTask<'task>> AsyncTask<T> {
 }
 
 type AbortCallback = Rc<RefCell<Vec<Box<dyn Fn()>>>>;
+/// The JavaScript signal's `reason`, shared with the task that rejects with it. `None` until the
+/// signal aborts, and for a signal that has no `reason`.
+pub(crate) type AbortReason = Rc<RefCell<Option<Rc<Error>>>>;
 /// Arguments of `signal.addEventListener('abort', listener)`.
 type AddEventListenerArgs<'env> = FnArgs<(&'env str, Function<'env, (), Unknown<'env>>)>;
 
@@ -66,6 +71,7 @@ pub struct AbortSignal {
   /// Whether the JavaScript signal has aborted: it was already aborted when it was converted,
   /// or its `abort` event has fired since.
   aborted: Rc<Cell<bool>>,
+  reason: AbortReason,
   abort: AbortCallback,
 }
 
@@ -143,6 +149,20 @@ fn listen_for_abort(env: &Env, signal: Object) -> crate::Result<()> {
   Ok(())
 }
 
+/// The `reason` of an aborted signal, retained as is: it can be any JavaScript value. `None` where
+/// signals have no `reason`, as before Node.js 17.2 and in some `AbortController` polyfills, and
+/// where reading it throws: the task must be cancelled even then.
+fn abort_reason(signal: &Object) -> Option<Rc<Error>> {
+  let Ok(reason) = signal.get_named_property_unchecked::<Unknown>("reason") else {
+    clear_pending_exception(signal.0.env);
+    return None;
+  };
+  match reason.get_type() {
+    Ok(ValueType::Undefined) | Err(_) => None,
+    Ok(_) => Some(Rc::new(Error::from_unknown_without_coercion(reason))),
+  }
+}
+
 impl FromNapiValue for AbortSignal {
   unsafe fn from_napi_value(env: sys::napi_env, napi_val: sys::napi_value) -> crate::Result<Self> {
     let signal = Object(
@@ -156,11 +176,13 @@ impl FromNapiValue for AbortSignal {
     let async_work_inner: Rc<Cell<sys::napi_async_work>> = Rc::new(Cell::new(ptr::null_mut()));
     let task_status = Rc::new(Cell::new(0));
     let aborted = Rc::new(Cell::new(false));
+    let reason = AbortReason::default();
     let abort_cbs = Rc::new(RefCell::new(vec![]));
     let abort_signal = AbortSignal {
       raw_work: async_work_inner.clone(),
       status: task_status.clone(),
       aborted: aborted.clone(),
+      reason: reason.clone(),
       abort: abort_cbs.clone(),
     };
     let js_env = Env::from_raw(env);
@@ -233,6 +255,7 @@ impl FromNapiValue for AbortSignal {
       .get_named_property_unchecked::<Unknown>("aborted")?
       .coerce_to_bool()?
     {
+      reason.replace(abort_reason(&signal));
       aborted.set(true);
       task_status.set(2);
     } else {
@@ -242,6 +265,7 @@ impl FromNapiValue for AbortSignal {
       raw_work: async_work_inner,
       status: task_status,
       aborted,
+      reason,
       abort: abort_cbs,
     })
   }
@@ -322,19 +346,16 @@ fn on_abort_impl(
       return Ok(undefined);
     }
     // The signal aborts only once, so its entries are done after this. Take them out of the stack
-    // before any callback runs: a callback can run JavaScript that converts this signal again,
-    // which pushes onto the stack. A repeated `abort` event finds no callback to run twice.
+    // before any more JavaScript runs. A callback can convert this signal again, which pushes onto
+    // the stack, and a `reason` getter can dispatch another `abort` event, which would reject the
+    // tasks with the reason it reads. A repeated `abort` event finds nothing to do.
     let entries = std::mem::take(&mut (*stack).entries);
-    // Mark every entry aborted before any callback runs: a callback can register on another
-    // entry of the same signal, and that registration must run at once too.
+    // Cancel before reading `reason` or running a callback: either can take a while, and a task
+    // that is still queued could start in the meantime.
     for abort_controller in entries.iter() {
+      // Mark every entry aborted before any callback runs: a callback can register on another
+      // entry of the same signal, and that registration must run at once too.
       abort_controller.aborted.set(true);
-    }
-    for abort_controller in entries.iter() {
-      // call abort callback
-      for cb in abort_controller.abort.borrow().iter() {
-        cb();
-      }
 
       // This entry's task has completed or is already cancelled, so there is nothing to cancel.
       // Cancelling a work again while its completion callback runs would complete it twice. Other
@@ -346,7 +367,7 @@ fn on_abort_impl(
       if raw_async_work.is_null() {
         // No work is queued for this entry yet: the signal aborted while the `#[napi]` function
         // that took it was still running. Mark the task cancelled, so `async_work::run` queues
-        // it without computing it and it rejects with `AbortError`.
+        // it without computing it and it rejects with the abort reason.
         abort_controller.status.set(2);
         continue;
       }
@@ -357,6 +378,19 @@ fn on_abort_impl(
       } else {
         // abort function must be called from JavaScript main thread, so Relaxed Ordering is ok.
         abort_controller.status.set(2);
+      }
+    }
+    // A cancelled task rejects on a later turn of the event loop, so the reason is there by then.
+    if !entries.is_empty() {
+      let reason = abort_reason(&signal);
+      for abort_controller in entries.iter() {
+        abort_controller.reason.replace(reason.clone());
+      }
+    }
+    for abort_controller in entries.iter() {
+      // call abort callback
+      for cb in abort_controller.abort.borrow().iter() {
+        cb();
       }
     }
     let mut undefined = ptr::null_mut();
@@ -384,12 +418,13 @@ impl<T: for<'task> ScopedTask<'task>> ToNapiValue for AsyncTask<T> {
         env,
         val.inner,
         Some(abort_signal.status.clone()),
+        Some(abort_signal.reason.clone()),
         borrow_lease,
       )?;
       abort_signal.raw_work.set(async_promise.napi_async_work);
       Ok(async_promise.promise_object().inner)
     } else {
-      let async_promise = async_work::run(env, val.inner, None, borrow_lease)?;
+      let async_promise = async_work::run(env, val.inner, None, None, borrow_lease)?;
       Ok(async_promise.promise_object().inner)
     }
   }
