@@ -969,6 +969,7 @@ module.exports.CatchOnConstructor2 = nativeBinding.CatchOnConstructor2
 module.exports.ClassInArray = nativeBinding.ClassInArray
 module.exports.ClassReturnInPromise = nativeBinding.ClassReturnInPromise
 module.exports.ClassWithFactory = nativeBinding.ClassWithFactory
+module.exports.ClassWithFactoryPair = nativeBinding.ClassWithFactoryPair
 module.exports.ClassWithLifetime = nativeBinding.ClassWithLifetime
 module.exports.ClosableStreamRead = nativeBinding.ClosableStreamRead
 module.exports.Context = nativeBinding.Context

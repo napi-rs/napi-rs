@@ -49,4 +49,51 @@ impl ClassWithFactory {
     }
     Ok(self.append_name(suffix))
   }
+
+  #[napi]
+  pub fn pick(value: &ClassWithFactory) -> &Self {
+    value
+  }
+
+  #[napi]
+  pub fn rename(value: &mut ClassWithFactory, name: String) -> &mut Self {
+    value.name = name;
+    value
+  }
+
+  #[napi]
+  pub fn pick_last(values: Vec<&ClassWithFactory>) -> Result<&Self> {
+    values
+      .last()
+      .copied()
+      .ok_or_else(|| Error::from_reason("values is empty"))
+  }
+
+  #[napi]
+  pub fn pick_from_pair(pair: &ClassWithFactoryPair, second: bool) -> &Self {
+    if second {
+      &pair.second
+    } else {
+      &pair.first
+    }
+  }
+}
+
+/// Holds two `ClassWithFactory` that have no JavaScript object. One of them has the address of
+/// the pair itself.
+#[napi]
+pub struct ClassWithFactoryPair {
+  first: ClassWithFactory,
+  second: ClassWithFactory,
+}
+
+#[napi]
+impl ClassWithFactoryPair {
+  #[napi(constructor)]
+  pub fn new(first: String, second: String) -> Self {
+    Self {
+      first: ClassWithFactory { name: first },
+      second: ClassWithFactory { name: second },
+    }
+  }
 }

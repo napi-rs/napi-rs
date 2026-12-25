@@ -1943,6 +1943,7 @@ export const CatchOnConstructor2 = __napiModule.exports.CatchOnConstructor2
 export const ClassInArray = __napiModule.exports.ClassInArray
 export const ClassReturnInPromise = __napiModule.exports.ClassReturnInPromise
 export const ClassWithFactory = __napiModule.exports.ClassWithFactory
+export const ClassWithFactoryPair = __napiModule.exports.ClassWithFactoryPair
 export const ClassWithLifetime = __napiModule.exports.ClassWithLifetime
 export const ClosableStreamRead = __napiModule.exports.ClosableStreamRead
 export const Context = __napiModule.exports.Context

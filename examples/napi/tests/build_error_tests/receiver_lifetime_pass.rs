@@ -447,10 +447,27 @@ impl<'a: 'static> OutlivesLabel<'a> {
   }
 }
 
+// An `impl` can have static methods on a type that is not a `#[napi]` class.
+pub struct NotAClass;
+
+#[napi]
+impl NotAClass {
+  #[napi]
+  pub fn return_field(holder: &NotAClassHolder) -> &Self {
+    &holder.field
+  }
+}
+
+#[napi]
+pub struct NotAClassHolder {
+  field: NotAClass,
+}
+
 fn main() {
   let _ = ReceiverCases::new(1, "hello".to_owned());
   let _ = async_this_cases::AsyncThisHolder { count: 1 };
   let _ = StaticLabel { value: "static" };
   let _ = GenericLabel { value: "generic" };
   let _ = OutlivesLabel { value: "outlives" };
+  let _ = NotAClassHolder { field: NotAClass };
 }

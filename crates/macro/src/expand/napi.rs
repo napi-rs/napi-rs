@@ -542,7 +542,9 @@ mod tests {
     // These can return an argument.
     for method in [
       quote! { pub fn f<'a>(&self, other: &'a SelfRef) -> &'a Self { other } },
+      quote! { pub fn f(other: &SelfRef) -> &Self { other } },
       quote! { pub fn f(other: &mut SelfRef) -> &mut Self { other } },
+      quote! { pub fn f(others: Vec<&SelfRef>) -> Result<&Self> { Ok(others[0]) } },
     ] {
       assert!(!returns_this(method.clone()), "{method}");
     }

@@ -338,18 +338,21 @@ impl NapiFn {
     }
   }
 
+  fn parent_ts_name(&self) -> Option<String> {
+    let origin_name = self.parent.as_ref()?.to_string();
+    Some(
+      CLASS_STRUCTS
+        .with_borrow(|c| c.get(&origin_name).map(|c| c.js_name.clone()))
+        .unwrap_or_else(|| to_case(origin_name, Case::Pascal)),
+    )
+  }
+
   fn gen_ts_func_ret(&self) -> String {
     match self.kind {
       FnKind::Constructor | FnKind::Setter => "".to_owned(),
       FnKind::Factory => self
-        .parent
-        .clone()
-        .map(|i| {
-          let origin_name = i.to_string();
-          let parent = CLASS_STRUCTS
-            .with_borrow(|c| c.get(&origin_name).map(|c| c.js_name.clone()))
-            .unwrap_or_else(|| to_case(origin_name, Case::Pascal));
-
+        .parent_ts_name()
+        .map(|parent| {
           if self.is_async {
             format!(": Promise<{parent}>")
           } else {
@@ -363,7 +366,11 @@ impl NapiFn {
           if ts_type == "undefined" {
             "void".to_owned()
           } else if ts_type == "Self" {
-            "this".to_owned()
+            // TypeScript has no `this` type in a static method.
+            self
+              .parent_ts_name()
+              .filter(|_| self.fn_self.is_none())
+              .unwrap_or_else(|| "this".to_owned())
           } else {
             ts_type
           }

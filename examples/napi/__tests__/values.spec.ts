@@ -94,6 +94,7 @@ import {
   acceptCopyPointAsync,
   NinjaTurtle,
   ClassWithFactory,
+  ClassWithFactoryPair,
   CustomNumEnum,
   Context,
   GetterSetterWithClosures,
@@ -1361,6 +1362,26 @@ test('class method returning &mut Self', (t) => {
   t.is(duck.appendNonEmptyName('-d').appendNonEmptyName('-e'), duck)
   t.throws(() => duck.appendNonEmptyName(''), { message: 'suffix is empty' })
   t.is(duck.name, 'D-c-d-e')
+})
+
+test('static class method returning &Self', (t) => {
+  const duck = ClassWithFactory.withName('Duck')
+  const goose = ClassWithFactory.withName('Goose')
+
+  t.is(ClassWithFactory.pick(duck), duck)
+  t.is(ClassWithFactory.rename(duck, 'D'), duck)
+  t.is(duck.name, 'D')
+  t.is(ClassWithFactory.pickLast([duck, goose]), goose)
+  t.throws(() => ClassWithFactory.pickLast([]), { message: 'values is empty' })
+
+  const pair = new ClassWithFactoryPair('a', 'b')
+  for (const second of [false, true]) {
+    t.throws(() => ClassWithFactory.pickFromPair(pair, second), {
+      code: 'InvalidArg',
+      message:
+        'The value returned by `ClassWithFactory.pickFromPair` does not belong to a live JavaScript object',
+    })
+  }
 })
 
 test.skipIf(noTokioAsync)('async class factory', async (t) => {
