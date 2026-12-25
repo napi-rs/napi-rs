@@ -76,68 +76,67 @@ impl NapiFn {
     }
   }
 
-  pub(super) fn gen_fn_return(&self, ret: &Ident) -> BindgenResult<TokenStream> {
+  /// Creates the JS object of the instance that a constructor or a factory returns in `ret`.
+  fn gen_instance(&self, ret: &Ident) -> TokenStream {
     let js_name = &self.js_name;
+    let returns_parent = matches!(
+      (&self.ret, &self.parent),
+      (Some(Type::Path(ty)), Some(parent))
+        if ty.path.segments.last().is_some_and(|segment| segment.ident == *parent)
+    );
+    // An iterator class in a namespace also accepts what a class without an iterator does: to
+    // return another class, and an error that only converts to a `JsError`. Outside of a
+    // namespace it converts its error to a `napi::Error`.
+    let in_namespace = self.js_mod.is_some();
+    let is_iterator = !in_namespace || returns_parent;
+    let is_generator = is_iterator && self.parent_is_generator;
+    let is_async_generator = is_iterator && self.parent_is_async_generator;
+    let method = if self.kind == FnKind::Constructor {
+      let method = if is_generator {
+        quote! { construct_generator }
+      } else if is_async_generator {
+        quote! { construct_async_generator }
+      } else {
+        quote! { construct }
+      };
+      let class = match &self.parent {
+        Some(parent) if !self.is_ret_result => quote! { #parent },
+        _ => quote! { _ },
+      };
+      quote! { #method::<false, #class> }
+    } else if is_generator {
+      quote! { generator_factory }
+    } else if is_async_generator {
+      quote! { async_generator_factory }
+    } else {
+      quote! { factory }
+    };
 
+    let converts_error = !in_namespace && (is_generator || is_async_generator);
+    if !self.is_ret_result || (self.is_async && (returns_parent || !converts_error)) {
+      // An async function has already rejected its promise with an error, `ret` is the value.
+      quote! { cb.#method(#js_name, #ret) }
+    } else if converts_error {
+      quote! { cb.#method(#js_name, #ret?) }
+    } else {
+      quote! {
+        match #ret {
+          Ok(value) => {
+            cb.#method(#js_name, value)
+          }
+          Err(err) => {
+            napi::bindgen_prelude::JsError::from(err).throw_into(env);
+            Ok(std::ptr::null_mut())
+          }
+        }
+      }
+    }
+  }
+
+  pub(super) fn gen_fn_return(&self, ret: &Ident) -> BindgenResult<TokenStream> {
     if let Some(ty) = &self.ret {
-      if self.kind == FnKind::Constructor {
-        let parent = self
-          .parent
-          .as_ref()
-          .expect("Parent must exist for constructor");
-        if self.is_ret_result {
-          if self.parent_is_generator {
-            Ok(quote! { cb.construct_generator::<false, _>(#js_name, #ret?) })
-          } else if self.parent_is_async_generator {
-            Ok(quote! { cb.construct_async_generator::<false, _>(#js_name, #ret?) })
-          } else {
-            Ok(quote! {
-              match #ret {
-                Ok(value) => {
-                  cb.construct::<false, _>(#js_name, value)
-                }
-                Err(err) => {
-                  napi::bindgen_prelude::JsError::from(err).throw_into(env);
-                  Ok(std::ptr::null_mut())
-                }
-              }
-            })
-          }
-        } else if self.parent_is_generator {
-          Ok(quote! { cb.construct_generator::<false, #parent>(#js_name, #ret) })
-        } else if self.parent_is_async_generator {
-          Ok(quote! { cb.construct_async_generator::<false, #parent>(#js_name, #ret) })
-        } else {
-          Ok(quote! { cb.construct::<false, #parent>(#js_name, #ret) })
-        }
-      } else if self.kind == FnKind::Factory {
-        if self.is_ret_result {
-          if self.parent_is_generator {
-            Ok(quote! { cb.generator_factory(#js_name, #ret?) })
-          } else if self.parent_is_async_generator {
-            Ok(quote! { cb.async_generator_factory(#js_name, #ret?) })
-          } else if self.is_async {
-            Ok(quote! { cb.factory(#js_name, #ret) })
-          } else {
-            Ok(quote! {
-              match #ret {
-                Ok(value) => {
-                  cb.factory(#js_name, value)
-                }
-                Err(err) => {
-                  napi::bindgen_prelude::JsError::from(err).throw_into(env);
-                  Ok(std::ptr::null_mut())
-                }
-              }
-            })
-          }
-        } else if self.parent_is_generator {
-          Ok(quote! { cb.generator_factory(#js_name, #ret) })
-        } else if self.parent_is_async_generator {
-          Ok(quote! { cb.async_generator_factory(#js_name, #ret) })
-        } else {
-          Ok(quote! { cb.factory(#js_name, #ret) })
-        }
+      if matches!(self.kind, FnKind::Constructor | FnKind::Factory) {
+        Ok(self.gen_instance(ret))
       } else if self.returns_self_ref() {
         Ok(self.gen_self_ref_return(ret))
       } else if self.is_ret_result {

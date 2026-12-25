@@ -225,17 +225,22 @@ pub(super) fn napi_fn_from_decl(
       )
     };
 
-    let namespace = opts.namespace().map(|(m, _)| m).or(parent_namespace);
+    let mut js_mod = opts.namespace().map(|(m, _)| m.to_owned());
     let (parent_is_generator, parent_is_async_generator) = if let Some(p) = parent {
       let generator_struct = GENERATOR_STRUCT.get_or_init(|| Mutex::new(HashMap::new()));
       let generator_struct = generator_struct
         .lock()
         .expect("Lock generator struct failed");
 
+      let key = |namespace: &str| format!("{namespace}::{p}");
+      let own_key = js_mod.take().map_or_else(|| p.to_string(), |n| key(&n));
+      let in_namespace = parent_namespace.and_then(|n| generator_struct.get(&key(n)));
+      if in_namespace.is_some() {
+        js_mod = parent_namespace.map(str::to_owned);
+      }
       // The struct can be outside of the namespace of its `impl`.
-      namespace
-        .and_then(|n| generator_struct.get(&format!("{n}::{p}")))
-        .or_else(|| generator_struct.get(&p.to_string()))
+      in_namespace
+        .or_else(|| generator_struct.get(&own_key))
         .copied()
         .unwrap_or_default()
     } else {
@@ -301,7 +306,7 @@ pub(super) fn napi_fn_from_decl(
       attrs,
       strict: opts.strict().is_some(),
       return_if_invalid: opts.return_if_invalid().is_some(),
-      js_mod: opts.namespace().map(|(m, _)| m.to_owned()),
+      js_mod,
       ts_type: opts.ts_type().map(|(m, _)| m.to_owned()),
       ts_generic_types: opts.ts_generic_types().map(|(m, _)| m.to_owned()),
       ts_args_type: opts.ts_args_type().map(|(m, _)| m.to_owned()),

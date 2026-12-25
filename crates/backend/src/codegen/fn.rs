@@ -264,7 +264,7 @@ impl TryToTokens for NapiFn {
       }
     };
 
-    // Only a factory uses the reference to the class, and deletes it.
+    // Only a factory uses the reference to the class. It deletes it when it creates the instance.
     let use_after_async = self.is_async && self.kind == FnKind::Factory;
 
     let function_call_inner = quote! {
