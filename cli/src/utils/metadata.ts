@@ -121,13 +121,6 @@ export function collectFeatureSelection(options: {
   }
 }
 
-export function collectRequestedFeatures(
-  features?: string[],
-  cargoOptions?: string[],
-): string[] {
-  return collectFeatureSelection({ features, cargoOptions }).features
-}
-
 // Crates that will actually compile `napi-derive` with its `type-def` feature in
 // this build, and are therefore expected to emit a type-def intermediate file.
 // Prefer the resolved dependency graph: a crate whose `napi-derive` dependency is

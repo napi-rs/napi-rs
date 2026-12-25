@@ -8,7 +8,7 @@ import test from 'ava'
 import {
   type CargoResolveNode,
   type CargoWorkspaceMetadata,
-  collectRequestedFeatures,
+  collectFeatureSelection,
   type Crate,
   createCargoMetadataInvocation,
   getNapiDeriveDependentCrates,
@@ -402,11 +402,11 @@ test('getNapiDeriveDependentCrates ignores optional transitive napi-derive enabl
   )
 })
 
-test('collectRequestedFeatures collects features from options and cargoOptions before --', (t) => {
+test('collectFeatureSelection collects features from options and cargoOptions before --', (t) => {
   t.deepEqual(
-    collectRequestedFeatures(
-      ['alpha,beta'],
-      [
+    collectFeatureSelection({
+      features: ['alpha,beta'],
+      cargoOptions: [
         '--features',
         'helper/node',
         '-Fextra',
@@ -415,8 +415,12 @@ test('collectRequestedFeatures collects features from options and cargoOptions b
         '--features',
         'ignored/feat',
       ],
-    ),
-    ['alpha', 'beta', 'helper/node', 'extra', 'gamma', 'delta'],
+    }),
+    {
+      features: ['alpha', 'beta', 'helper/node', 'extra', 'gamma', 'delta'],
+      allFeatures: false,
+      noDefaultFeatures: false,
+    },
   )
 })
 
