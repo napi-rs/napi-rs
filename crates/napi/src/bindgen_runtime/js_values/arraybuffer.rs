@@ -718,7 +718,7 @@ macro_rules! impl_typed_array {
         let mut data_copied = data.as_ref().to_vec();
         let ret = $name {
           data: data_copied.as_mut_ptr(),
-          length: data.as_ref().len(),
+          length: data_copied.len(),
           capacity: data_copied.capacity(),
           finalizer_notify: ptr::null_mut::<fn(*mut $rust_type, usize)>(),
           raw: None,
