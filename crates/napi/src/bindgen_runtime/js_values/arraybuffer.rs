@@ -718,7 +718,7 @@ macro_rules! impl_typed_array {
         let mut data_copied = data.as_ref().to_vec();
         let ret = $name {
           data: data_copied.as_mut_ptr(),
-          length: data.as_ref().len(),
+          length: data_copied.len(),
           capacity: data_copied.capacity(),
           finalizer_notify: ptr::null_mut::<fn(*mut $rust_type, usize)>(),
           raw: None,
@@ -2128,5 +2128,75 @@ impl<T: Into<Vec<i64>>> From<T> for BigInt64Array {
 impl<T: Into<Vec<u64>>> From<T> for BigUint64Array {
   fn from(data: T) -> Self {
     BigUint64Array::new(data.into())
+  }
+}
+
+#[cfg(test)]
+mod owned_copy_tests {
+  use super::{Float32Array, Uint8Array};
+  use std::cell::Cell;
+
+  struct ChangingSlice<'a, T> {
+    calls: Cell<usize>,
+    first: &'a [T],
+    later: &'a [T],
+  }
+
+  impl<T> AsRef<[T]> for ChangingSlice<'_, T> {
+    fn as_ref(&self) -> &[T] {
+      let calls = self.calls.get();
+      self.calls.set(calls + 1);
+      if calls == 0 {
+        self.first
+      } else {
+        self.later
+      }
+    }
+  }
+
+  #[test]
+  fn copied_typed_array_uses_only_the_copied_slice_length() {
+    // AsRef has no contract requiring successive calls to return the same slice.
+    let source = ChangingSlice {
+      calls: Cell::new(0),
+      first: &[1_u8, 2],
+      later: &[1, 2, 3, 4],
+    };
+    let array = Uint8Array::with_data_copied(source);
+    let length = array.length;
+    if length > array.capacity {
+      std::mem::forget(array);
+      panic!("copied length exceeds allocation: {length}");
+    }
+    // Check the recorded length before creating a slice. The old metadata
+    // could describe more elements than the allocation actually contains.
+    assert_eq!(array.length, 2);
+    assert_eq!(array.as_ref(), &[1, 2]);
+  }
+
+  #[test]
+  fn copied_typed_array_keeps_empty_and_nonempty_audio_buffers() {
+    let empty = ChangingSlice {
+      calls: Cell::new(0),
+      first: &[] as &[f32],
+      later: &[0.5],
+    };
+    let array = Float32Array::with_data_copied(empty);
+    let length = array.length;
+    if length > array.capacity {
+      std::mem::forget(array);
+      panic!("copied length exceeds allocation: {length}");
+    }
+    assert_eq!(array.length, 0);
+    assert!(array.is_empty());
+
+    let source = ChangingSlice {
+      calls: Cell::new(0),
+      first: &[0.5_f32, -0.25],
+      later: &[],
+    };
+    let array = Float32Array::with_data_copied(source);
+    assert_eq!(array.length, 2);
+    assert_eq!(array.as_ref(), &[0.5, -0.25]);
   }
 }
