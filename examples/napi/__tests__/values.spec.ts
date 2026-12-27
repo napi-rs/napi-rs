@@ -1546,6 +1546,32 @@ test('a factory of a subclass whose constructor does more than `super()`', (t) =
     }
   }
   t.is(MixedStruct.withKind(Kind.Cat).name, 'Default')
+  // On WASI, `instanceof` runs this trap first, and then the native constructor gets another answer.
+  const withPrototype = (getPrototype: () => object) => {
+    let reads = 0
+    const proxy: object = new Proxy(
+      {},
+      { getPrototypeOf: () => (++reads % 2 ? null : getPrototype()) },
+    )
+    return proxy
+  }
+  const endless = withPrototype(() => endless)
+  const throwing = withPrototype(() => {
+    throw new Error('getPrototypeOf')
+  })
+  for (const receiver of [endless, throwing]) {
+    class Calling extends Animal {
+      value: number
+      constructor(kind: Kind, name: string) {
+        super(kind, name)
+        Reflect.apply(TypeTagB, receiver, [1])
+        this.value = new TypeTagB(2).getValue()
+      }
+    }
+    const calling = Calling.withKind(Kind.Cat) as Calling
+    t.is(calling.name, 'Default')
+    t.is(calling.value, 2)
+  }
   function Tile(this: Rectangle, width: number, height: number) {
     Reflect.apply(Rectangle, this, [width, height])
   }

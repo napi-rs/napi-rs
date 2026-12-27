@@ -31,6 +31,10 @@ thread_local! {
   static LAST_REPLACEABLE: Cell<NonZeroUsize> = const { Cell::new(NonZeroUsize::MIN) };
 }
 
+/// How many prototypes of an object are compared. With a proxy, there can always be one more.
+#[cfg(not(feature = "noop"))]
+const MAX_PROTOTYPE_DEPTH: usize = 1024;
+
 #[derive(Clone, Copy)]
 enum State {
   /// Every `new` creates an ordinary object.
@@ -279,16 +283,20 @@ fn has_value(env: sys::napi_env, object: sys::napi_value) -> bool {
   unsafe { sys::napi_unwrap(env, object, &mut ptr::null_mut()) == sys::Status::napi_ok }
 }
 
-/// `prototype.isPrototypeOf(object)`
+/// `prototype.isPrototypeOf(object)`, but `false` when a proxy throws or the chain has no end.
 #[cfg(not(feature = "noop"))]
 fn is_in_prototype_chain(
   env: sys::napi_env,
   prototype: sys::napi_value,
   mut object: sys::napi_value,
 ) -> bool {
-  loop {
+  for _ in 0..MAX_PROTOTYPE_DEPTH {
     let mut next = ptr::null_mut();
-    unsafe { sys::napi_get_prototype(env, object, &mut next) };
+    // emnapi runs the `getPrototypeOf` trap of a proxy.
+    if unsafe { sys::napi_get_prototype(env, object, &mut next) } != sys::Status::napi_ok {
+      take_pending_exception(env);
+      return false;
+    }
     if strict_equals(env, next, prototype) {
       return true;
     }
@@ -297,6 +305,7 @@ fn is_in_prototype_chain(
     }
     object = next;
   }
+  false
 }
 
 /// `false` for an empty handle.
