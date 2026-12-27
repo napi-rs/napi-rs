@@ -1,6 +1,7 @@
 import test from 'ava'
 
 import {
+  appendBuffer,
   convertExternalTypedArray,
   convertOversizedExternalTypedArray,
   convertU32Array,
@@ -57,14 +58,27 @@ test('a typed array argument that fails conversion can be collected', async (t) 
     } catch (e) {
       errors.push((e as Error).message)
     }
+    const notBuffer = { length: 1 }
+    registry.register(notBuffer, 'plain object')
+    try {
+      appendBuffer(notBuffer as unknown as Buffer)
+    } catch (e) {
+      errors.push((e as Error).message)
+    }
   })()
   t.deepEqual(errors, [
     'Expected Uint32Array, got Float64Array',
     'Get TypedArray info failed',
+    'Failed to get Buffer pointer and length',
   ])
-  const expected = ['Float64Array', 'matching Uint32Array', 'plain Array']
+  const expected = [
+    'Float64Array',
+    'matching Uint32Array',
+    'plain Array',
+    'plain object',
+  ]
   await collect(gc, collected, expected.length)
-  // 'matching Uint32Array' shows GC ran; the other two leaked before the fix.
+  // 'matching Uint32Array' shows GC ran; the others leaked before the fix.
   t.deepEqual([...collected].sort(), expected)
 })
 

@@ -601,20 +601,16 @@ impl FromNapiValue for Buffer {
       unsafe { sys::napi_create_reference(env, napi_val, 1, &mut ref_) },
       "Failed to create reference from Buffer"
     )?;
-    check_status!(
+    let inner = check_status!(
       unsafe { sys::napi_get_buffer_info(env, napi_val, &mut buf, &mut len as *mut usize) },
       "Failed to get Buffer pointer and length"
-    )?;
-
+    )
     // `slice::from_raw_parts` needs a non-null pointer, also for an empty Buffer.
-    let inner = match view_data_ptr(buf, len, "Buffer") {
-      Ok(inner) => inner,
-      Err(err) => {
-        // Nothing owns `ref_` yet: delete it, or the value is never collected.
-        unsafe { sys::napi_delete_reference(env, ref_) };
-        return Err(err);
-      }
-    };
+    .and_then(|_| view_data_ptr(buf, len, "Buffer"))
+    .inspect_err(|_| {
+      // Nothing owns `ref_` yet: delete it, or the value is never collected.
+      unsafe { sys::napi_delete_reference(env, ref_) };
+    })?;
 
     Ok(Self {
       inner,
