@@ -70,6 +70,21 @@ thread_local! {
   > = LazyCell::new(Default::default);
 }
 
+/// The entry of the value that a `Reference` or a `WeakReference` was created for.
+///
+/// At the end of an environment, the finalizer of the object can run while they still exist. It
+/// removes the entry and deletes the `napi_ref`, and another object can use the address then.
+fn referenced_entry<T>(
+  value: *mut T,
+  finalize_callbacks: *const Cell<*mut dyn FnOnce()>,
+) -> Option<RefEntry> {
+  REFERENCE_MAP
+    .try_with(|cell| cell.borrow_mut(|map| map.get(&value.cast()).copied()))
+    .ok()
+    .flatten()
+    .filter(|entry| ptr::addr_eq(entry.info.2, finalize_callbacks))
+}
+
 /// Create a [`napi_ref`](https://nodejs.org/api/n-api.html#napi_ref) from `Class` instance.
 ///
 /// Unref the [`napi_ref`](https://nodejs.org/api/n-api.html#napi_ref) when the `Reference` is dropped.
@@ -89,18 +104,7 @@ unsafe impl<T: Sync> Sync for Reference<T> {}
 
 impl<T> Drop for Reference<T> {
   fn drop(&mut self) {
-    // At the end of an environment, the finalizer of the object can run before this. It removes the
-    // entry and deletes `napi_ref`, and another object can use the address then.
-    let is_alive = REFERENCE_MAP
-      .try_with(|cell| {
-        cell.borrow_mut(|map| {
-          map
-            .get(&self.raw.cast())
-            .is_some_and(|entry| ptr::addr_eq(entry.info.2, Arc::as_ptr(&self.finalize_callbacks)))
-        })
-      })
-      .unwrap_or(false);
-    if !is_alive {
+    if referenced_entry(self.raw, Arc::as_ptr(&self.finalize_callbacks)).is_none() {
       return;
     }
     let mut ref_count = 0;
@@ -322,9 +326,8 @@ impl<T: 'static> WeakReference<T> {
     if Weak::strong_count(&self.finalize_callbacks) == 0 {
       return false;
     }
-    let ptr = self.raw.cast::<c_void>();
-    REFERENCE_MAP
-      .with(|cell| cell.borrow_mut(|map| map.get(&ptr).is_some_and(|entry| !entry.disposed)))
+    referenced_entry(self.raw, self.finalize_callbacks.as_ptr())
+      .is_some_and(|entry| !entry.disposed)
   }
 
   pub fn upgrade(&self, env: Env) -> Result<Option<Reference<T>>> {
@@ -456,5 +459,49 @@ impl<T: 'static, S: 'static> Deref for SharedReference<T, S> {
 impl<T: 'static, S: 'static> DerefMut for SharedReference<T, S> {
   fn deref_mut(&mut self) -> &mut Self::Target {
     unsafe { Box::leak(Box::from_raw(self.raw)) }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  type FinalizeCallbacks = Arc<Cell<*mut dyn FnOnce()>>;
+
+  fn set_entry(value: *mut c_void, finalize_callbacks: &FinalizeCallbacks) {
+    let entry = RefEntry {
+      info: (value, ptr::null_mut(), Arc::as_ptr(finalize_callbacks)),
+      class_id: Default::default(),
+      disposed: false,
+      replaceable: None,
+    };
+    REFERENCE_MAP.with(|cell| cell.borrow_mut(|map| map.insert(value, entry)));
+  }
+
+  #[test]
+  #[allow(clippy::arc_with_non_send_sync)]
+  fn a_weak_reference_does_not_see_another_object_at_its_address() {
+    // Nothing calls them, and a closure without captures needs no memory.
+    let finalize_callbacks =
+      || -> FinalizeCallbacks { Arc::new(Cell::new(Box::into_raw(Box::new(|| {})))) };
+    let mut value = 1u32;
+    let raw = &raw mut value;
+    // A `Reference` keeps this one when the environment ends.
+    let first = finalize_callbacks();
+    let mut weak = WeakReference {
+      raw,
+      napi_ref: ptr::null_mut(),
+      finalize_callbacks: Arc::downgrade(&first),
+    };
+    set_entry(raw.cast(), &first);
+    assert_eq!(weak.get(), Some(&1));
+
+    let second = finalize_callbacks();
+    set_entry(raw.cast(), &second);
+    assert_eq!(weak.get(), None);
+    assert_eq!(weak.get_mut(), None);
+
+    REFERENCE_MAP.with(|cell| cell.borrow_mut(|map| map.remove(&raw.cast())));
+    assert_eq!(weak.get(), None);
   }
 }
