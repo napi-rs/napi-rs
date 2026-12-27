@@ -165,7 +165,8 @@ mod imperial {
   }
 }
 
-#[napi]
+// The position of the macro is inside of the attribute here.
+#[cfg_attr(not(feature = "cfg_attr_napi"), napi)]
 impl Temperature {
   #[napi(constructor)]
   pub fn new(degrees: f64) -> Self {

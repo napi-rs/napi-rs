@@ -12,20 +12,34 @@ pub(super) struct Scope {
   pub(super) is_module: bool,
 }
 
+/// What an open delimiter belongs to.
+#[derive(Clone, Copy, PartialEq)]
+enum Block<'a> {
+  Module(&'a str),
+  /// `#[..]`. The compiler says that the `napi` of `#[cfg_attr(.., napi)]` is in there, but also
+  /// the code that a macro in `derive(..)` generates, which can be in a module of its own.
+  Attribute,
+  Other,
+}
+
 /// The scopes of a file, each with the position where it starts.
 pub(super) fn scopes(source: &str) -> Vec<(Position, Scope)> {
   // The compiler does not count it either.
   let mut rest = source.strip_prefix('\u{feff}').unwrap_or(source);
   let mut position = (1, 1);
-  // The name of the module, or `None` for another block, of every open delimiter.
-  let mut open: Vec<Option<&str>> = vec![];
+  let mut open: Vec<Block> = vec![];
   let mut scopes = vec![(position, scope(&open))];
   let mut last_words = [""; 2];
+  let mut is_after_hash = false;
   while let Some(first) = rest.chars().next() {
     let token = &rest[..token_len(rest)];
     match first {
-      '{' if last_words[0] == "mod" => open.push(Some(last_words[1])),
-      '{' | '(' | '[' => open.push(None),
+      '{' | '(' | '[' => open.push(match open.last() {
+        Some(Block::Attribute) if last_words[1] != "derive" => Block::Attribute,
+        _ if first == '[' && is_after_hash => Block::Attribute,
+        _ if first == '{' && last_words[0] == "mod" => Block::Module(last_words[1]),
+        _ => Block::Other,
+      }),
       '}' | ')' | ']' => {
         open.pop();
       }
@@ -33,8 +47,10 @@ pub(super) fn scopes(source: &str) -> Vec<(Position, Scope)> {
     }
     if is_word(first) {
       last_words = [last_words[1], token];
+      is_after_hash = false;
     } else if !first.is_whitespace() && !is_comment(token) {
       last_words = [""; 2];
+      is_after_hash = first == '#';
       let scope = scope(&open);
       if scopes.last().is_some_and(|(_, last)| *last != scope) {
         scopes.push((position, scope));
@@ -56,10 +72,14 @@ pub(super) fn scope_at(scopes: &[(Position, Scope)], position: Position) -> Scop
   scopes[next - 1].1.clone()
 }
 
-fn scope(open: &[Option<&str>]) -> Scope {
+fn scope(open: &[Block]) -> Scope {
+  let modules = open.iter().filter_map(|block| match block {
+    Block::Module(name) => Some(name.to_string()),
+    _ => None,
+  });
   Scope {
-    module: open.iter().flatten().map(|name| name.to_string()).collect(),
-    is_module: open.iter().all(Option::is_some),
+    module: modules.collect(),
+    is_module: !open.contains(&Block::Other),
   }
 }
 
@@ -178,6 +198,21 @@ $ pub mod a { $a
   $a struct S { field: $a! } }
 $ mod b {} $ fn f() { mod c { $c! } } $
 macro! { mod d { $d! } } modulo! { $! } impl mod_x { $! } mod @name { $! } $ ",
+    );
+  }
+
+  #[test]
+  fn an_attribute_is_in_the_scope_of_its_item() {
+    check(
+      "#[cfg_attr(all(), $ napi)] $ struct S;
+mod a {
+  # /* */ [cfg_attr(all(not(test)), $a napi(js_name = \"[\", $a constructor))] $a
+  fn f() { #[cfg_attr(all(), $a! napi)] $a! impl S { $a! } } $a
+  macro! { #[cfg_attr(all(), $a! napi)] $a! } $a
+  const A: [$a! u8; 1] = [$a! 1]; #[macro! { mod b { $a } }] $a
+  #[derive($a! Debug)] #[cfg_attr(all(), derive($a! Clone, $a! Copy), $a napi)] $a struct S;
+}
+$ ",
     );
   }
 
