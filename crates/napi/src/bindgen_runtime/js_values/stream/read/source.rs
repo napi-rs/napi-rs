@@ -45,9 +45,9 @@ impl<T: ToNapiValue + Send + 'static> ReadableStream<'_, T> {
 
   /// Creates a new `ReadableStream` with the given `stream` and `ReadableStream` class.
   ///
-  /// This is useful if the runtime only supports Node-API 4 but doesn't support the WebStream API.
+  /// This is useful if the runtime supports Node-API 5 but doesn't support the WebStream API.
   ///
-  /// Node-API 4 was initially introduced in `v10.16.0` and WebStream was introduced in `v16.5.0`.
+  /// Node-API 5 was initially introduced in `v10.17.0` and WebStream was introduced in `v16.5.0`.
   pub fn with_readable_stream_class<S: Stream<Item = Result<T>> + Unpin + Send + 'static>(
     env: &Env,
     readable_stream_class: &Unknown,
