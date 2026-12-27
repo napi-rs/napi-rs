@@ -83,11 +83,11 @@ impl<const N: usize> CallbackInfo<N> {
   ) -> Result<(sys::napi_value, *mut T)> {
     let class_id = class_id_of::<T>()?;
     let this = self.this();
-    let value_ref = self.wrap_value(js_name, this, obj, class_id, take_replaceable())?;
+    let value_ref = self.wrap_value(js_name, this, obj, class_id, take_replaceable(), false)?;
     Ok((this, value_ref))
   }
 
-  /// Another call can replace a value that is `replaceable`.
+  /// Only a factory `can_replace` the value of an object, and only one that was `replaceable`.
   fn wrap_value<T: ObjectFinalize + MaybeTypeTag + 'static>(
     &self,
     js_name: &str,
@@ -95,6 +95,7 @@ impl<const N: usize> CallbackInfo<N> {
     value: T,
     class_id: ClassId,
     replaceable: Option<NonZeroUsize>,
+    can_replace: bool,
   ) -> Result<*mut T> {
     let value_ref = alloc_class_value(value);
     let mut object_ref = ptr::null_mut();
@@ -118,7 +119,9 @@ impl<const N: usize> CallbackInfo<N> {
       )
     };
     let mut status = wrap();
-    if status != sys::Status::napi_ok && unsafe { remove_replaceable_value::<T>(self.env, object) }
+    if can_replace
+      && status != sys::Status::napi_ok
+      && unsafe { remove_replaceable_value::<T>(self.env, object) }
     {
       status = wrap();
     }
@@ -282,7 +285,7 @@ impl<const N: usize> CallbackInfo<N> {
       return Ok((ptr::null_mut(), ptr::null_mut()));
     }
     check_status!(status, "Failed to create instance of class `{}`", js_name)?;
-    let value_ref = self.wrap_value(js_name, instance, obj, class_id, None)?;
+    let value_ref = self.wrap_value(js_name, instance, obj, class_id, None, true)?;
     Ok((instance, value_ref))
   }
 

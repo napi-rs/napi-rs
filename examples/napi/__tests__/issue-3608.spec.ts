@@ -92,9 +92,14 @@ test('constructor called without `new` on an object made during a factory call',
     message: 'Value is not an instance of class `Issue3608Holder`',
   })
 
-  // The other object keeps its own value.
-  t.throws(() => callWithoutNew.call(other!))
-  t.deepEqual(other!.read(), [11, 22, 3.5])
+  // The other object keeps its own value, also when its own class is called.
+  t.is(other!.bump(), 12)
+  for (const constructor of [Issue3608Wide, Issue3608Other]) {
+    t.throws(() => Reflect.apply(constructor, other!, []), {
+      message: 'Failed to initialize class `constructor`',
+    })
+  }
+  t.deepEqual(other!.read(), [12, 22, 3.5])
 })
 
 test('object of another class as `&T`, `&mut T`, `ClassInstance<T>` and `Reference<T>` argument', (t) => {
