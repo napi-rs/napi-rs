@@ -143,6 +143,14 @@ where
       "Failed to convert napi value into rust type `DateTime`",
     )?;
 
+    // The time value of an invalid `Date` is `NaN`, which `as i64` would turn into the Unix epoch.
+    if milliseconds_since_epoch_utc.is_nan() {
+      return Err(Error::new(
+        Status::DateExpected,
+        "Found invalid date".to_owned(),
+      ));
+    }
+
     match Local.timestamp_millis_opt(milliseconds_since_epoch_utc as i64) {
       LocalResult::Single(dt) => Ok(dt.into()),
       _ => Err(Error::new(
