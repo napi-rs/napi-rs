@@ -577,6 +577,8 @@ mod tests {
             bare: Option<Bare>,
             sized: [u8; <super::Sized as super::HasLen>::LEN],
             this: This<super::Parent>,
+            receiver: [u8; { impl Len { const fn get(&self) -> usize { self.0 } } LEN.get() }],
+            nested: [u8; { mod a { pub mod b { pub const LEN: usize = super::LEN; } } a::b::LEN }],
           ) -> super::super::Output {
             unreachable!()
           }
@@ -591,6 +593,10 @@ mod tests {
       quote! { <Option<Bare> as },
       quote! { <[u8; <super::super::Sized as super::super::HasLen>::LEN] as },
       quote! { <super::super::Parent as },
+      quote! { <[u8; { impl Len { const fn get(&self) -> usize { self.0 } } LEN.get() }] as },
+      quote! {
+        <[u8; { mod a { pub mod b { pub const LEN: usize = super::LEN; } } a::b::LEN }] as
+      },
       quote! { <super::super::super::Output as },
     ] {
       assert!(generated.contains(&ty.to_string()), "{ty} in {generated}");

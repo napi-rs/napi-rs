@@ -4,7 +4,7 @@
 use proc_macro2::Ident;
 use syn::{
   fold::{fold_expr_path, fold_path, fold_type_path, Fold},
-  ExprPath, Path, PathSegment, QSelf, Type, TypePath,
+  ExprPath, ItemMod, Path, PathSegment, QSelf, Type, TypePath,
 };
 
 use crate::{NapiClass, NapiFn, NapiFnArg, NapiFnArgKind};
@@ -14,7 +14,8 @@ struct ToHelperMod;
 impl Fold for ToHelperMod {
   fn fold_path(&mut self, path: Path) -> Path {
     let mut path = fold_path(self, path);
-    if path.leading_colon.is_none() {
+    // `self` alone is the receiver of a method, for example in the length of an array.
+    if path.leading_colon.is_none() && path.segments.len() > 1 {
       let first = &mut path.segments[0].ident;
       let parent = Ident::new("super", first.span());
       if first == "self" {
@@ -24,6 +25,11 @@ impl Fold for ToHelperMod {
       }
     }
     path
+  }
+
+  /// Its paths are relative to itself.
+  fn fold_item_mod(&mut self, item: ItemMod) -> ItemMod {
+    item
   }
 
   fn fold_type_path(&mut self, ty: TypePath) -> TypePath {
