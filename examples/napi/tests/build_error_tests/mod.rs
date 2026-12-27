@@ -16,6 +16,7 @@ mod copy_pass;
 mod disposable_invalid;
 mod fallible_generator_pass;
 mod receiver_lifetime_pass;
+mod same_name_iterator_pass;
 mod static_receiver_invalid;
 mod symbol_for_invalid;
 mod well_known_symbol_invalid;

@@ -13,7 +13,7 @@ use super::{
   get_register_ident,
   item_attr::find_ts_arg_type_and_remove_attribute,
   reject_class_struct_attrs,
-  structs::struct_in,
+  structs::ExpandedStruct,
   symbol_key_attr,
   types::{
     extract_callback_trait_types, extract_fn_closure_generics, extract_result_ty, replace_self,
@@ -67,6 +67,7 @@ pub(super) struct ParentImpl<'a> {
   pub(super) namespace: Option<&'a str>,
   /// Whether the struct is in a namespace too, which can be another one.
   pub(super) struct_has_namespace: bool,
+  pub(super) iterator_struct: Option<&'a ExpandedStruct>,
 }
 
 pub(super) fn napi_fn_from_decl(
@@ -229,23 +230,13 @@ pub(super) fn napi_fn_from_decl(
       )
     };
 
-    let mut js_mod = opts.namespace().map(|(m, _)| m.to_owned());
-    let (parent_is_generator, parent_is_async_generator) = if let Some(parent) = &parent_impl {
-      let own_namespace = js_mod.take();
-      let in_namespace = parent
-        .namespace
-        .and_then(|namespace| struct_in(parent.struct_name, Some(namespace)));
-      if in_namespace.is_some() || parent.struct_has_namespace {
-        js_mod = parent.namespace.map(str::to_owned);
-      }
-      // The struct can be outside of the namespace of its `impl`.
-      in_namespace
-        .or_else(|| struct_in(parent.struct_name, own_namespace.as_deref()))
-        .map(|parent| (parent.is_generator, parent.is_async_generator))
-        .unwrap_or_default()
-    } else {
-      (false, false)
-    };
+    let own_namespace = opts.namespace().map(|(namespace, _)| namespace);
+    let js_mod = parent_impl.as_ref().map_or(own_namespace, |parent| {
+      parent.namespace.filter(|_| parent.struct_has_namespace)
+    });
+    let iterator_struct = parent_impl
+      .as_ref()
+      .and_then(|parent| parent.iterator_struct);
 
     let kind = fn_kind(opts);
 
@@ -306,14 +297,15 @@ pub(super) fn napi_fn_from_decl(
       attrs,
       strict: opts.strict().is_some(),
       return_if_invalid: opts.return_if_invalid().is_some(),
-      js_mod,
+      js_mod: js_mod.map(str::to_owned),
       ts_type: opts.ts_type().map(|(m, _)| m.to_owned()),
       ts_generic_types: opts.ts_generic_types().map(|(m, _)| m.to_owned()),
       ts_args_type: opts.ts_args_type().map(|(m, _)| m.to_owned()),
       ts_return_type: opts.ts_return_type().map(|(m, _)| m.to_owned()),
       skip_typescript: opts.skip_typescript().is_some() || symbol_for.is_some(),
-      parent_is_generator,
-      parent_is_async_generator,
+      parent_is_generator: iterator_struct.is_some_and(|expanded| expanded.is_generator),
+      parent_is_async_generator: iterator_struct
+        .is_some_and(|expanded| expanded.is_async_generator),
       writable,
       enumerable,
       configurable,

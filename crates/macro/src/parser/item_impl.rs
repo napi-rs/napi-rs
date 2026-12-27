@@ -10,7 +10,7 @@ use super::{
   get_register_ident,
   item_fn::{napi_fn_from_decl, ParentImpl},
   reject_class_struct_attrs, reject_fn_only_attrs,
-  structs::{check_struct_of_impl, struct_of_impl},
+  structs::{check_struct_of_impl, iterator_struct_of_impl, struct_of_impl},
   types::{extract_path_ident, get_ty},
   ConvertToAST, ParseNapi,
 };
@@ -55,7 +55,8 @@ impl ConvertToAST for syn::ItemImpl {
 
     let namespace = impl_opts.namespace().map(|(m, _)| m.to_owned());
     // Not found for a `Task`, whose struct needs no `#[napi]`.
-    let expanded_struct = struct_of_impl(struct_path);
+    let expanded_struct = struct_of_impl(struct_path, namespace.as_deref());
+    let iterator_struct = iterator_struct_of_impl(struct_path, namespace.as_deref());
     let struct_has_namespace = expanded_struct
       .as_ref()
       .is_some_and(|expanded| expanded.namespace.is_some());
@@ -119,7 +120,11 @@ impl ConvertToAST for syn::ItemImpl {
         }
 
         if opts.constructor().is_some() || opts.factory().is_some() {
-          check_struct_of_impl(struct_path, opts.constructor().is_some())?;
+          check_struct_of_impl(
+            struct_path,
+            namespace.as_deref(),
+            opts.constructor().is_some(),
+          )?;
         }
 
         let vis = method.vis.clone();
@@ -141,6 +146,7 @@ impl ConvertToAST for syn::ItemImpl {
             struct_js_name: &struct_js_name,
             namespace: namespace.as_deref(),
             struct_has_namespace,
+            iterator_struct: iterator_struct.as_ref(),
           }),
         )?;
 

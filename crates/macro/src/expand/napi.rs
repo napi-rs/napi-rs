@@ -540,11 +540,11 @@ mod tests {
 
   #[test]
   fn an_impl_belongs_to_the_last_struct_when_the_modules_are_not_known() {
-    let struct_twin = |attrs, name: &str| {
+    let struct_twin = |attrs| expand_mod(attrs, quote! { pub struct Twin { pub value: u32 } });
+    let check_impl = |attrs, name: &str| {
       let method = quote::format_ident!("{}", name.to_lowercase());
-      expand_mod(attrs, quote! { pub struct Twin { pub value: u32 } });
       let expanded = expand_mod(
-        quote! {},
+        attrs,
         quote! {
           impl Twin {
             #[napi(factory)]
@@ -554,12 +554,15 @@ mod tests {
       );
       assert!(expanded.contains(&format!("\"{name}\\0\"")), "{expanded}");
     };
-    struct_twin(quote! { js_name = "RootTwin" }, "RootTwin");
-    struct_twin(
-      quote! { js_name = "NamespaceTwin", namespace = "twins" },
-      "NamespaceTwin",
-    );
-    struct_twin(quote! { js_name = "LastTwin" }, "LastTwin");
+    struct_twin(quote! { js_name = "RootTwin" });
+    check_impl(quote! {}, "RootTwin");
+    struct_twin(quote! { js_name = "NamespaceTwin", namespace = "twins" });
+    check_impl(quote! {}, "NamespaceTwin");
+    struct_twin(quote! { js_name = "LastTwin" });
+    check_impl(quote! {}, "LastTwin");
+    // The namespace of the `impl` comes first.
+    check_impl(quote! { namespace = "twins" }, "NamespaceTwin");
+    check_impl(quote! { namespace = "other" }, "LastTwin");
   }
 
   #[test]
