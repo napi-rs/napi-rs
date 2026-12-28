@@ -217,8 +217,9 @@ impl ToTypeDef for NapiImpl {
         exact_methods: self
           .items
           .iter()
-          .filter(|f| f.fn_self.is_some() && !f.has_inherited_receiver())
-          .map(|f| f.js_name.clone())
+          // `symbol_for` members are not declared, so there is nothing to omit.
+          .filter(|f| f.is_exact_only() && f.symbol_for.is_none())
+          .map(|f| f.ts_name())
           .collect(),
         kind: "impl".to_owned(),
         name: self.js_name.to_owned(),

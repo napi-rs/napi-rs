@@ -71,7 +71,10 @@ interface TypeDefLine {
   instance_parent?: string
   /** What the class's interface extends, set by `resolveInstanceParents`. */
   instanceParentType?: string
-  /** Methods that reject a descendant as `this`, omitted from its type. */
+  /**
+   * Names, as declared, of the members that reject a descendant as `this`,
+   * omitted from its type. A symbol member is named by its computed key.
+   */
   exact_methods?: string[]
   asyncIterator?: [yieldType: string, returnType: string, nextType: string]
   js_doc?: string
@@ -2774,7 +2777,11 @@ function resolveInstanceParents(
       ? `${parent.js_mod}.${parent.name}`
       : parent.name
     const omitted = new Set(
-      parent.exact_methods?.map((name) => JSON.stringify(name)),
+      parent.exact_methods?.map((name) =>
+        name.startsWith('[')
+          ? `typeof ${name.slice(1, -1)}`
+          : JSON.stringify(name),
+      ),
     )
     // `parent` is resolved, so its keys include those of its own ancestors.
     const childKeys = memberKeysOf(child)

@@ -60,19 +60,32 @@ impl NapiFn {
   /// `This<Object>` or `This<JsObject>` would accept a descendant but are
   /// also kept exact-only. Narrowing it is a possible later refinement.
   pub fn has_inherited_receiver(&self) -> bool {
-    matches!(self.fn_self, Some(FnSelf::Ref | FnSelf::MutRef))
-      && !self.args.iter().any(|arg| match &arg.kind {
-        NapiFnArgKind::PatType(arg) => match arg.ty.as_ref() {
-          syn::Type::Path(ty) => ty.path.segments.last().is_some_and(|s| {
-            s.ident == "Reference"
-              || (s.ident == "This"
-                && matches!(&s.arguments, syn::PathArguments::AngleBracketed(args)
-                  if args.args.iter().any(|a| matches!(a, syn::GenericArgument::Type(_)))))
-          }),
-          _ => false,
-        },
+    matches!(self.fn_self, Some(FnSelf::Ref | FnSelf::MutRef)) && !self.has_exact_arg()
+  }
+
+  /// Whether this instance member rejects a descendant as `this`. A getter or
+  /// setter is an instance member even without a Rust receiver.
+  pub fn is_exact_only(&self) -> bool {
+    match self.fn_self {
+      Some(_) => !self.has_inherited_receiver(),
+      None => matches!(self.kind, FnKind::Getter | FnKind::Setter) && self.has_exact_arg(),
+    }
+  }
+
+  /// Whether an argument is a `Reference<T>` or a typed `This<T>`.
+  fn has_exact_arg(&self) -> bool {
+    self.args.iter().any(|arg| match &arg.kind {
+      NapiFnArgKind::PatType(arg) => match arg.ty.as_ref() {
+        syn::Type::Path(ty) => ty.path.segments.last().is_some_and(|s| {
+          s.ident == "Reference"
+            || (s.ident == "This"
+              && matches!(&s.arguments, syn::PathArguments::AngleBracketed(args)
+                if args.args.iter().any(|a| matches!(a, syn::GenericArgument::Type(_)))))
+        }),
         _ => false,
-      })
+      },
+      _ => false,
+    })
   }
 }
 

@@ -86,11 +86,7 @@ impl ToTypeDef for NapiFn {
     }
 
     let prefix = self.gen_ts_func_prefix();
-    // A well-known symbol member is declared with a computed key.
-    let name = match &self.well_known_symbol {
-      Some((name, _)) => format!("[globalThis.Symbol.{name}]"),
-      None => self.js_name.clone(),
-    };
+    let name = self.ts_name();
     for ts_type in [
       &self.ts_type,
       &self.ts_generic_types,
@@ -338,6 +334,15 @@ impl NapiFn {
         .collect::<FnArgList>()
         .with_setter_context(matches!(self.kind, FnKind::Setter))
     )
+  }
+
+  /// The name in the declaration. A well-known symbol member is declared with a
+  /// computed key.
+  pub(super) fn ts_name(&self) -> String {
+    match &self.well_known_symbol {
+      Some((name, _)) => format!("[globalThis.Symbol.{name}]"),
+      None => self.js_name.clone(),
+    }
   }
 
   fn gen_ts_func_prefix(&self) -> &'static str {

@@ -1252,3 +1252,23 @@ test('extends omits a grandparent member the child overrides', async (t) => {
   )
   t.deepEqual(await typeCheck(dts), [])
 })
+
+test('extends omits an exact-only symbol member, not its Rust name', async (t) => {
+  const { dts } = await processInlineTypeDef([
+    ...classDef('Base', '', {
+      methods:
+        '[globalThis.Symbol.toPrimitive](hint: string): number\nprimitive(): number',
+    }).map((def) =>
+      def.kind === 'impl'
+        ? { ...def, exact_methods: ['[globalThis.Symbol.toPrimitive]'] }
+        : def,
+    ),
+    ...classDef('Child', '', { parent: 'Base' }),
+  ])
+  t.true(
+    dts.includes(
+      'export interface Child extends globalThis.Omit<Base, typeof globalThis.Symbol.toPrimitive> {}',
+    ),
+  )
+  t.deepEqual(await typeCheck(dts), [])
+})

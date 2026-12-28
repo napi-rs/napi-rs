@@ -10,8 +10,10 @@ function check() {
   if (expected) {
     assert.throws(() => require(addon), { message: expected })
   } else {
-    const { Child, Parent } = require(addon)
-    assert(Child.create() instanceof Parent)
+    const { Parent, b, Child = b.Child } = require(addon)
+    const child = Child.create()
+    assert(child instanceof Parent)
+    assert.equal(child.value, 1)
   }
 }
 

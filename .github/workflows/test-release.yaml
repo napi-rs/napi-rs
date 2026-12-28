@@ -856,6 +856,8 @@ jobs:
         run: |
           yarn workspace @examples/napi build --target x86_64-unknown-freebsd -x
           yarn tsc -p examples/napi/tsconfig.json
+          # inheritance-types.spec type-checks this fixture's source, which tsc does not emit.
+          cp examples/napi/__tests__/fixtures/inheritance-types.ts examples/napi/dist/__tests__/fixtures/
           rm -rf examples/napi/__tests__
           mv examples/napi/dist/__tests__ examples/napi/
       - name: Start VM

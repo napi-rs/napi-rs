@@ -22,7 +22,8 @@ const BUFFER_TYPE_IMPORT_MARKER_BASE: &str = "__NAPI_RS_TYPE_IMPORT_BUFFER__";
 pub struct TypeDef {
   /// Rust name of the class's `#[napi(extends)]` parent, resolved by the CLI.
   pub instance_parent: Option<String>,
-  /// JS names of the methods of an `impl` that reject a descendant as `this`.
+  /// Names, as declared, of the members of an `impl` that reject a descendant as
+  /// `this`. A symbol member is named by its computed key.
   pub exact_methods: Vec<String>,
   pub kind: String,
   pub name: String,
@@ -1635,6 +1636,67 @@ mod tests {
       ts_type: ts_type.map(str::to_owned),
       has_lifetime: false,
     }
+  }
+
+  /// Exact-only members are listed as they are declared, whether or not they
+  /// have a Rust receiver. Statics and undeclared members are not listed.
+  #[test]
+  fn exact_methods_match_the_declared_members() {
+    use crate::FnKind::{Getter, Normal, Setter};
+
+    let member = |name: &str, signature: &str, kind, has_receiver: bool| {
+      let mut member = test_fn(name, signature, &[]);
+      member.kind = kind;
+      if !has_receiver {
+        member.fn_self = None;
+      }
+      member
+    };
+    let exact = "fn f(this: This<&OvHolder>)";
+    let mut symbol = member("primitive", exact, Normal, true);
+    symbol.well_known_symbol = Some(("toPrimitive".to_owned(), proc_macro2::Span::call_site()));
+    let mut registered = member("registered", exact, Normal, true);
+    registered.symbol_for = Some(("key".to_owned(), proc_macro2::Span::call_site()));
+    registered.skip_typescript = true;
+
+    let def = crate::NapiImpl {
+      name: syn::Ident::new("OvHolder", proc_macro2::Span::call_site()),
+      js_name: "Holder".to_owned(),
+      has_lifetime: false,
+      items: vec![
+        member("method", exact, Normal, true),
+        member("getter", exact, Getter, false),
+        member("setter", exact, Setter, false),
+        symbol,
+        registered,
+        member("isStatic", exact, Normal, false),
+        member("inherited", "fn f()", Normal, true),
+        member("inheritedGetter", "fn f()", Getter, true),
+        member("untypedThis", "fn f(this: This)", Getter, false),
+      ],
+      task_output_type: None,
+      iterator_yield_type: None,
+      iterator_next_type: None,
+      iterator_return_type: None,
+      async_iterator_yield_type: None,
+      async_iterator_next_type: None,
+      async_iterator_return_type: None,
+      js_mod: None,
+      comments: vec![],
+      register_name: syn::Ident::new("ov_holder", proc_macro2::Span::call_site()),
+    }
+    .to_type_def()
+    .expect("type def");
+
+    assert_eq!(
+      def.exact_methods,
+      [
+        "method",
+        "getter",
+        "setter",
+        "[globalThis.Symbol.toPrimitive]"
+      ]
+    );
   }
 
   #[test]

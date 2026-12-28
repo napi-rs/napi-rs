@@ -1,16 +1,21 @@
 //! `#[napi(extends)]` hierarchies that compile but must fail when the addon is
-//! loaded. Run by `check.sh`, which enables one feature at a time.
+//! loaded, and unusual ones that must work. Run by `check.sh`, which enables one
+//! feature at a time.
 
 use napi_derive::napi;
 
 /// Extends whichever `Parent` the enabled feature selects.
-#[napi(extends = Parent)]
+#[cfg_attr(not(feature = "split-child"), napi(extends = Parent))]
+#[cfg_attr(feature = "split-child", napi(namespace = "a", extends = Parent))]
 #[repr(C)]
 pub struct Child {
   parent: Parent,
 }
 
-#[napi]
+/// With `split-child`, this registers a second `Child` in another namespace than
+/// the struct. Its instances must inherit too.
+#[cfg_attr(not(feature = "split-child"), napi)]
+#[cfg_attr(feature = "split-child", napi(namespace = "b"))]
 impl Child {
   /// Creates a child, to show that the addon works when nothing is broken.
   #[napi(factory)]

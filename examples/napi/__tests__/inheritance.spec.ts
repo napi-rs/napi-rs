@@ -58,7 +58,8 @@ test('inherited methods work across a multilevel chain', (t) => {
   t.is(child.value, 4)
   t.is(+child, 4)
   t.is(child.ownValue(), 7)
-  t.is(child.sameObject(), child)
+  // `Omit` turns the declared `this` into `InheritanceBase`.
+  t.is<unknown, unknown>(child.sameObject(), child)
 
   const grandchild = InheritanceGrandchild.create(1, 2, 9)
   t.is(grandchild.doubled(), 2)
@@ -88,13 +89,13 @@ test('exact-only members reject descendants', (t) => {
   t.is(base.exactValue(), 4)
   // Native: V8's method signature (`Illegal invocation`). wasm: the exact
   // class-identity check in the callback.
-  t.throws(() => child.exactValue())
+  t.throws(() => (child as any).exactValue())
   // A typed `This<&Parent>` argument converts with the exact check too.
   t.is(base.thisValue(), 8)
   t.throws(() => (child as any).thisValue())
   // `&Parent` arguments are not receivers and keep the exact check.
   t.is(inheritanceExactArgument(base), 4)
-  t.throws(() => inheritanceExactArgument(child), {
+  t.throws(() => inheritanceExactArgument(child as any), {
     message: /not an instance of class `InheritanceRoot`/,
   })
 })

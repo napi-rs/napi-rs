@@ -2033,6 +2033,12 @@ unsafe fn register_classes(
       .get()
       .and_then(|h| h.as_ref().ok());
     for (type_id, js_mods) in inner {
+      // Only the struct registers a layout, but an `impl` block in another
+      // namespace defines a class of the same type, which has the same parent.
+      let parent = js_mods
+        .values()
+        .find_map(|class| class.layout)
+        .and_then(|layout| layout.parent);
       for (js_mod, class_registration) in js_mods {
         unsafe {
           let js_name = class_registration.js_name;
@@ -2100,7 +2106,7 @@ unsafe fn register_classes(
             .entry(*type_id)
             .or_default()
             .push((*js_mod, prototype));
-          if let Some(parent) = class_registration.layout.and_then(|layout| layout.parent) {
+          if let Some(parent) = parent {
             edges.push((*js_mod, parent, prototype));
           }
           // Standalone functions avoid V8's exact-class method signature.

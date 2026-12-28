@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Asserts that an addon whose #[napi(extends)] hierarchy is broken in a way the
-# compiler cannot see throws the matching error on load, without crashing.
+# compiler cannot see throws the matching error on load, without crashing, and
+# that a valid one links its prototypes.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -18,6 +19,7 @@ check() {
 }
 
 check ''
+check split-child
 check iterator-parent 'Iterator classes cannot participate in #[napi(extends)]'
 check missing-parent 'Missing parent in #[napi(extends)] hierarchy'
 check ambiguous-parent 'Ambiguous #[napi(extends)] parent namespace'
