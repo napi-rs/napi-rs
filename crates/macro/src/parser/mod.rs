@@ -1910,7 +1910,7 @@ impl ConvertToAST for syn::ItemEnum {
       let mut variants = vec![];
       let mut tags = HashSet::new();
       for variant in self.variants.iter_mut() {
-        if let Some(case) = discriminant_case {
+        if let Some(case) = discriminant_case.filter(|_| structured_enum) {
           let tag = to_case(variant.ident.to_string(), case);
           if !tags.insert(tag.clone()) {
             errors.push(err_span!(

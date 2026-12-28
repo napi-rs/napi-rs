@@ -93,14 +93,18 @@ fn expand_item(
   tokens: &mut TokenStream,
 ) -> BindgenResult<()> {
   let napi = item.parse_napi(tokens, opts)?;
-  // Structured enums lower to a struct, which has no enum-level skip flag.
-  let skip_typescript = matches!(item, Item::Enum(_)) && opts.skip_typescript().is_some();
+  let skip_typescript = skip_enum_type_def(item, opts);
   opts.check_used()?;
   napi.try_to_tokens(tokens)?;
   if !skip_typescript {
     typedef::output_type_def(&napi)?;
   }
   Ok(())
+}
+
+// Structured enums lower to a struct, which has no enum-level skip flag.
+fn skip_enum_type_def(item: &Item, opts: &BindgenAttrs) -> bool {
+  matches!(item, Item::Enum(_)) && opts.skip_typescript().is_some()
 }
 
 fn is_napi_attr(attr: &Attribute) -> bool {
@@ -175,12 +179,20 @@ mod tests {
   }
 
   #[test]
-  fn skip_typescript_is_accepted_on_structured_enums() {
-    expand_mod(
-      quote! { structured_enum, skip_typescript },
-      quote! { pub enum State { Ready, InProgress } },
-    );
-    expand_mod(
+  fn skip_typescript_preserves_structured_enum_conversions() {
+    let input = quote! { pub enum State { Ready, InProgress } };
+    let item = syn::parse2(input.clone()).unwrap();
+    let attr = quote! { structured_enum, skip_typescript };
+    assert!(super::skip_enum_type_def(
+      &item,
+      &syn::parse2(attr.clone()).unwrap()
+    ));
+    assert!(!super::skip_enum_type_def(
+      &item,
+      &syn::parse_quote!(structured_enum)
+    ));
+    let expanded = expand_mod(attr, input);
+    let module = expand_mod(
       quote! {},
       quote! {
         mod api {
@@ -189,6 +201,10 @@ mod tests {
         }
       },
     );
+    for tokens in [expanded, module] {
+      assert!(tokens.contains("ToNapiValue for State"));
+      assert!(tokens.contains("FromNapiValue for State"));
+    }
   }
 
   #[test]
