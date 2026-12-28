@@ -1908,7 +1908,18 @@ impl ConvertToAST for syn::ItemEnum {
 
       let mut errors = vec![];
       let mut variants = vec![];
+      let mut tags = HashSet::new();
       for variant in self.variants.iter_mut() {
+        if let Some(case) = discriminant_case {
+          let tag = to_case(variant.ident.to_string(), case);
+          if !tags.insert(tag.clone()) {
+            errors.push(err_span!(
+              variant.ident,
+              "duplicate discriminant '{}' after case conversion",
+              tag
+            ));
+          }
+        }
         let (fields, is_tuple) = convert_fields(&mut variant.fields, false, false)?;
         for field in fields.iter() {
           if field.js_name == discriminant {
@@ -2165,6 +2176,17 @@ mod tests {
     let def = parsed.to_type_def().unwrap();
     assert_eq!(def.kind, "type");
     assert_eq!(def.def, "  | { type: 'Ready' }\n  | { type: 'InProgress' }");
+  }
+
+  #[test]
+  fn structured_enum_rejects_duplicate_tags_after_case_conversion() {
+    let err = parse_enum(parse_quote! {
+      #[napi(structured_enum, discriminant_case = "snake_case")]
+      pub enum State { Ready, _Ready }
+    })
+    .err()
+    .unwrap();
+    assert!(format!("{err:?}").contains("duplicate discriminant"));
   }
 
   #[test]
