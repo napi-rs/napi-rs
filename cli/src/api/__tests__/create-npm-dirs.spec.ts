@@ -97,6 +97,39 @@ async function startRegistryServer(
   }
 }
 
+test('sets libc only for matching Linux packages, including ARM hard-float', async (t) => {
+  const { tmpDir, packageJsonPath } = t.context
+  await writeFile(
+    packageJsonPath,
+    JSON.stringify({
+      name: 'test-package',
+      version: '1.0.0',
+      napi: {
+        targets: [
+          'armv7-unknown-linux-gnueabihf',
+          'armv7-unknown-linux-musleabihf',
+          'x86_64-unknown-linux-gnu',
+          'x86_64-unknown-linux-musl',
+          'x86_64-pc-windows-gnu',
+        ],
+      },
+    }),
+  )
+
+  await createNpmDirs({ cwd: tmpDir })
+
+  async function libc(target: string) {
+    const path = join(tmpDir, 'npm', target, 'package.json')
+    return JSON.parse(await readFile(path, 'utf8')).libc
+  }
+
+  t.deepEqual(await libc('linux-arm-gnueabihf'), ['glibc'])
+  t.deepEqual(await libc('linux-arm-musleabihf'), ['musl'])
+  t.deepEqual(await libc('linux-x64-gnu'), ['glibc'])
+  t.deepEqual(await libc('linux-x64-musl'), ['musl'])
+  t.is(await libc('win32-x64-gnu'), undefined)
+})
+
 test('should omit exports fields from publishConfig in scoped packages', async (t) => {
   const { tmpDir, packageJsonPath } = t.context
 
