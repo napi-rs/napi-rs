@@ -16,8 +16,14 @@ use syn::{PathSegment, Type, TypePath, TypeSlice};
 const BUFFER_TYPE_IMPORT_SENTINEL: &str = "\0napi-rs-buffer-type-import\0";
 const BUFFER_TYPE_IMPORT_MARKER_BASE: &str = "__NAPI_RS_TYPE_IMPORT_BUFFER__";
 
+/// One entry of the intermediate type-def file, which the CLI turns into
+/// TypeScript declarations.
 #[derive(Default, Debug)]
 pub struct TypeDef {
+  /// Rust name of the class's `#[napi(extends)]` parent, resolved by the CLI.
+  pub instance_parent: Option<String>,
+  /// JS names of the methods of an `impl` that reject a descendant as `this`.
+  pub exact_methods: Vec<String>,
   pub kind: String,
   pub name: String,
   pub original_name: Option<String>,
@@ -394,6 +400,8 @@ impl Display for JSDoc {
 }
 
 impl Display for TypeDef {
+  /// Writes the entry as one line of JSON. Optional fields are left out when
+  /// empty, so a CLI that does not know them sees no difference.
   fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
     let uses_buffer_type = self.def.contains(BUFFER_TYPE_IMPORT_SENTINEL);
     let marker = if uses_buffer_type {
@@ -451,10 +459,16 @@ impl Display for TypeDef {
     };
     let unresolved_refs = json_list("unresolved_refs", &self.type_refs.unresolved);
     let ts_override_names = json_list("ts_override_names", &self.type_refs.ts_override_names);
+    let instance_parent = self
+      .instance_parent
+      .as_ref()
+      .map(|parent| format!(", \"instance_parent\": \"{}\"", escape_json(parent)))
+      .unwrap_or_default();
+    let exact_methods = json_list("exact_methods", &self.exact_methods);
 
     write!(
       f,
-      r#"{{"kind": "{}", "name": "{}", "js_doc": "{}", "def": "{}"{}{}{}{}{}{}}}"#,
+      r#"{{"kind": "{}", "name": "{}", "js_doc": "{}", "def": "{}"{}{}{}{}{}{}{}{}}}"#,
       escape_json(&self.kind),
       escape_json(&self.name),
       escape_json(&self.js_doc.to_string()),
@@ -465,6 +479,8 @@ impl Display for TypeDef {
       root_refs,
       unresolved_refs,
       ts_override_names,
+      instance_parent,
+      exact_methods,
     )
   }
 }
@@ -1260,6 +1276,7 @@ mod tests {
     ToTypeDef, TypeDef, TypeRefs, BUFFER_TYPE_IMPORT_MARKER_BASE, BUFFER_TYPE_IMPORT_SENTINEL,
   };
 
+  /// Quotes, backslashes and newlines in any field survive a JSON round trip.
   #[test]
   fn type_def_display_escapes_all_json_fields() {
     let type_def = TypeDef {
@@ -1274,6 +1291,8 @@ mod tests {
         unresolved: vec!["Later\\".to_owned()],
         ts_override_names: vec!["a.\"B\"".to_owned()],
       },
+      instance_parent: Some("Parent\"\\".to_owned()),
+      exact_methods: vec!["exact".to_owned(), "a\"b".to_owned()],
     };
 
     let parsed: serde_json::Value =
@@ -1294,6 +1313,12 @@ mod tests {
     assert_eq!(parsed["root_refs"][0].as_str(), Some("ns.\"Root\""));
     assert_eq!(parsed["unresolved_refs"][0].as_str(), Some("Later\\"));
     assert_eq!(parsed["ts_override_names"][0].as_str(), Some("a.\"B\""));
+    assert_eq!(
+      parsed["instance_parent"].as_str(),
+      type_def.instance_parent.as_deref()
+    );
+    assert_eq!(parsed["exact_methods"][0].as_str(), Some("exact"));
+    assert_eq!(parsed["exact_methods"][1].as_str(), Some("a\"b"));
   }
 
   #[test]
@@ -2296,6 +2321,7 @@ mod tests {
     );
   }
 
+  /// `PathBuf` fields of these kinds are declared as `string`, not `PathLike`.
   #[test]
   fn class_enum_and_transparent_path_fields_are_strings() {
     let path_like = format!("string | {BUFFER_TYPE_IMPORT_SENTINEL} | URL");
@@ -2309,6 +2335,8 @@ mod tests {
         use_custom_finalize: false,
         disposable: false,
         copy: false,
+        extends: None,
+        parent_field: None,
       }))
     };
     let fields = "path: string\nos: string\npaths: Array<string>\nreadonly maybe?: string";

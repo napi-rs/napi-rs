@@ -404,6 +404,8 @@ impl TryToTokens for NapiFn {
 }
 
 impl NapiFn {
+  /// Generates the code that turns the callback's `this` and arguments into the
+  /// values the Rust function takes, including the receiver check and borrow.
   fn gen_arg_conversions(&self) -> BindgenResult<ArgConversions> {
     let mut arg_conversions = vec![];
     let mut this_conversions = vec![];
@@ -585,14 +587,28 @@ impl NapiFn {
 
     // fetch this
     if let Some(parent) = &self.parent {
+      // Both paths take the same scoped borrow of the same address. The inherited one
+      // also accepts an instance of a `#[napi(extends)]` descendant, whose embedded
+      // `#parent` is at offset zero.
+      let (unwrap_receiver, borrow_receiver) = if self.has_inherited_receiver() {
+        (
+          quote! { napi::bindgen_prelude::unwrap_inherited_receiver::<#parent>(env, cb.this())? },
+          quote! { napi::bindgen_prelude::register_inherited_borrow_with_value },
+        )
+      } else {
+        (
+          quote! { cb.unwrap_raw::<#parent>()? },
+          quote! { napi::bindgen_prelude::register_native_borrow_with_value },
+        )
+      };
       match self.fn_self {
-        // `receiver_unwrap` always calls `register_native_borrow_with_value`. In a
+        // `receiver_unwrap` always registers a borrow with its JS value. In a
         // `new_async` scope (root_values = true) that roots `cb.this()` or returns `Err`, so
         // `this` needs no second root.
         Some(FnSelf::Ref) => {
           receiver_unwrap = quote! {
-            let this_ptr = cb.unwrap_raw::<#parent>()?;
-            napi::bindgen_prelude::register_native_borrow_with_value(
+            let this_ptr = #unwrap_receiver;
+            #borrow_receiver(
               env,
               cb.this(),
               this_ptr,
@@ -635,8 +651,8 @@ impl NapiFn {
         }
         Some(FnSelf::MutRef) => {
           receiver_unwrap = quote! {
-            let this_ptr = cb.unwrap_raw::<#parent>()?;
-            napi::bindgen_prelude::register_native_borrow_with_value(
+            let this_ptr = #unwrap_receiver;
+            #borrow_receiver(
               env,
               cb.this(),
               this_ptr,

@@ -59,6 +59,7 @@ enum TypeDefKind {
   Impl = 'impl',
 }
 
+/** One entry of the intermediate type-def file napi-derive writes. */
 interface TypeDefLine {
   kind: TypeDefKind
   name: string
@@ -66,6 +67,12 @@ interface TypeDefLine {
   def: string
   def_with_type_import_markers?: string
   extends?: string
+  /** Rust name of the class's `#[napi(extends)]` parent. */
+  instance_parent?: string
+  /** What the class's interface extends, set by `resolveInstanceParents`. */
+  instanceParentType?: string
+  /** Methods that reject a descendant as `this`, omitted from its type. */
+  exact_methods?: string[]
   asyncIterator?: [yieldType: string, returnType: string, nextType: string]
   js_doc?: string
   js_mod?: string
@@ -271,6 +278,9 @@ function prettyPrint(
       }
       s += `${exportDeclare(ambient)} class ${line.name}${extendsDef} ${blockBody(classDef)}`
       s += iteratorInterface
+      if (line.instanceParentType) {
+        s += `\n\nexport interface ${line.name} extends ${line.instanceParentType} {}`
+      }
       if (line.original_name && line.original_name !== line.name) {
         s += `\nexport type ${line.original_name} = ${line.name}`
       }
@@ -497,6 +507,10 @@ export async function processTypeDef(
   return processTypeDefs([intermediateTypeFile], constEnum, runtimeStringEnum)
 }
 
+/**
+ * Like {@link processTypeDef}, for the type-def files of several crates.
+ * References and `#[napi(extends)]` parents are resolved across all of them.
+ */
 export async function processTypeDefs(
   intermediateTypeFiles: string[],
   constEnum: boolean,
@@ -512,11 +526,13 @@ export async function processTypeDefs(
     reservedDeclarationText,
   )
   const typeImports = collectTypeImports(typeDefsWithUniqueMarkers.flat())
+  const groupedTypeDefs = typeDefsWithUniqueMarkers.map((defs) =>
+    preprocessTypeDef(preserveTypeImportMarkers(defs)),
+  )
+  const instanceParents = resolveInstanceParents(groupedTypeDefs)
   const dtsWithTypeImportMarkers = resolveNapiTypeReferences(
     renderTypeDefs(
-      typeDefsWithUniqueMarkers.map((defs) =>
-        preprocessTypeDef(preserveTypeImportMarkers(defs)),
-      ),
+      groupedTypeDefs,
       constEnum,
       runtimeStringEnum,
       exports,
@@ -524,6 +540,7 @@ export async function processTypeDefs(
     ),
     typeDefs.flat(),
     reservedDeclarationText,
+    instanceParents,
   )
   const dts = rewriteTypeImportReferences(
     dtsWithTypeImportMarkers,
@@ -731,6 +748,10 @@ const ROOT_ALIAS_BASE = '__NapiRsRoot_'
  * two `#[napi]` types share is left as written too: napi-derive may have
  * named the wrong one.
  *
+ * `instanceParents` maps a namespaced `#[napi(extends)]` class to its
+ * parent's root path, which its interface's `extends` clause gets the same
+ * shadowing check for.
+ *
  * `reservedDeclarationText` (the `--dts-header`) is parsed in front of the
  * declarations, so a name it declares counts as resolved.
  */
@@ -738,6 +759,7 @@ function resolveNapiTypeReferences(
   source: string,
   defs: TypeDefLine[],
   reservedDeclarationText: string,
+  instanceParents: Map<string, string>,
 ): string {
   const typePaths = new Map<string, string | null>()
   const rustNames = new Map<string, string>()
@@ -806,7 +828,7 @@ function resolveNapiTypeReferences(
       refsByDeclaration.set(key, refs)
     }
   }
-  if (refsByDeclaration.size === 0) {
+  if (refsByDeclaration.size === 0 && instanceParents.size === 0) {
     return source
   }
 
@@ -883,6 +905,71 @@ function resolveNapiTypeReferences(
     replacement: string
     start: number
   }> = []
+  /**
+   * `path` as it must be written at `location` to mean the root path, or
+   * `undefined` when it cannot be: the root path does not resolve, or no alias
+   * can stand in for it.
+   */
+  const spellRootPath = (
+    path: string,
+    location: Node,
+    hasTypeArguments: boolean,
+  ): string | undefined => {
+    const [first, ...rest] = path.split('.')
+    const meaning = rest.length
+      ? typeScript.SymbolFlags.Namespace
+      : typeScript.SymbolFlags.Type
+    const fromRoot = checker.resolveName(first, sourceFile, meaning, false)
+    if (fromRoot === undefined) {
+      return undefined
+    }
+    if (checker.resolveName(first, location, meaning, false) === fromRoot) {
+      return path
+    }
+    // An alias of a type whose parameters it cannot see (an import in the
+    // header) would not take the reference's type arguments.
+    // Nor can an alias copy a type parameter named like its target
+    // (`type Wrap<Wrap> = ...`): the copy would hide the target.
+    const typeParameters = rest.length ? undefined : typeParametersOf(fromRoot)
+    if (
+      (!rest.length && hasTypeArguments && !typeParameters) ||
+      typeParameters?.some((parameter) => parameter.name.text === first)
+    ) {
+      return undefined
+    }
+    return [aliasFor(first, rest.length > 0, fromRoot), ...rest].join('.')
+  }
+  /** Queues `name`, written as `text`, to become `replacement` if they differ. */
+  const replaceName = (name: Node, text: string, replacement?: string) => {
+    if (replacement !== undefined && replacement !== text) {
+      replacements.push({
+        start: name.getStart(sourceFile) - prefix.length,
+        end: name.end - prefix.length,
+        replacement,
+      })
+    }
+  }
+  /** The `Parent` of `extends Parent` or `extends globalThis.Omit<Parent, ...>`. */
+  const resolveInstanceParent = (
+    declaration: import('typescript').InterfaceDeclaration,
+    path: string,
+  ) => {
+    for (const {
+      expression,
+      typeArguments,
+    } of declaration.heritageClauses?.flatMap((clause) => [...clause.types]) ??
+      []) {
+      const omitted = typeArguments?.[0]
+      const name =
+        omitted && typeScript.isTypeReferenceNode(omitted)
+          ? omitted.typeName
+          : expression
+      if (name.getText(sourceFile) === path) {
+        replaceName(name, path, spellRootPath(path, name, false))
+      }
+    }
+  }
+  /** Respells a type reference that napi-derive recorded for declaration `key`. */
   const resolveReference = (
     reference: import('typescript').TypeReferenceNode,
     key: string | undefined,
@@ -918,41 +1005,16 @@ function resolveNapiTypeReferences(
     if (path === undefined) {
       return
     }
-    const [first, ...rest] = path.split('.')
-    const meaning = rest.length
-      ? typeScript.SymbolFlags.Namespace
-      : typeScript.SymbolFlags.Type
-    const fromRoot = checker.resolveName(first, sourceFile, meaning, false)
-    if (fromRoot === undefined) {
-      return
-    }
-    let replacement = path
-    if (checker.resolveName(first, entityName, meaning, false) !== fromRoot) {
-      // An alias of a type whose parameters it cannot see (an import in the
-      // header) would not take the reference's type arguments.
-      // Nor can an alias copy a type parameter named like its target
-      // (`type Wrap<Wrap> = ...`): the copy would hide the target.
-      const typeParameters = rest.length
-        ? undefined
-        : typeParametersOf(fromRoot)
-      if (
-        (!rest.length && reference.typeArguments?.length && !typeParameters) ||
-        typeParameters?.some((parameter) => parameter.name.text === first)
-      ) {
-        return
-      }
-      replacement = [aliasFor(first, rest.length > 0, fromRoot), ...rest].join(
-        '.',
-      )
-    }
-    if (replacement !== text) {
-      replacements.push({
-        start: entityName.getStart(sourceFile) - prefix.length,
-        end: entityName.end - prefix.length,
-        replacement,
-      })
-    }
+    replaceName(
+      entityName,
+      text,
+      spellRootPath(path, entityName, !!reference.typeArguments?.length),
+    )
   }
+  /**
+   * Walks the generated declarations, tracking the namespace path and the
+   * `declarationKey` of the statement each reference belongs to.
+   */
   const visit = (node: Node, namespace: string, key: string | undefined) => {
     if (typeScript.isModuleDeclaration(node)) {
       if (
@@ -979,6 +1041,18 @@ function resolveNapiTypeReferences(
           )
         }
       }
+      return
+    }
+    const instanceParent =
+      key !== undefined && typeScript.isInterfaceDeclaration(node)
+        ? instanceParents.get(key)
+        : undefined
+    if (
+      instanceParent !== undefined &&
+      typeScript.isInterfaceDeclaration(node)
+    ) {
+      // The interface has no members, so there is nothing else to visit.
+      resolveInstanceParent(node, instanceParent)
       return
     }
     if (typeScript.isTypeReferenceNode(node)) {
@@ -2584,6 +2658,10 @@ async function readIntermediateTypeFile(file: string) {
   })
 }
 
+/**
+ * Groups one file's definitions by namespace and merges each class's `impl`
+ * and `extends` entries into its `struct` entry.
+ */
 function preprocessTypeDef(defs: TypeDefLine[]): Map<string, TypeDefLine[]> {
   const namespaceGrouped = new Map<string, TypeDefLine[]>()
   const classDefs = new Map<string, TypeDefLine>()
@@ -2609,6 +2687,10 @@ function preprocessTypeDef(defs: TypeDefLine[]): Map<string, TypeDefLine[]> {
       // merge `impl` into class definition
       const classDef = classDefs.get(classKey)
       if (classDef) {
+        classDef.exact_methods = [
+          ...(classDef.exact_methods ?? []),
+          ...(def.exact_methods ?? []),
+        ]
         const asyncIterator = parseAsyncGeneratorImpl(def.def)
         if (asyncIterator) {
           classDef.asyncIterator = asyncIterator
@@ -2630,6 +2712,117 @@ function preprocessTypeDef(defs: TypeDefLine[]): Map<string, TypeDefLine[]> {
   }
 
   return namespaceGrouped
+}
+
+/**
+ * Resolves each `#[napi(extends)]` class's `instance_parent` (a Rust name)
+ * to the parent's declared type, after every intermediate file has been
+ * preprocessed. A parent may live in another crate's file, so this must see
+ * all of them. Prefers a parent in the child's namespace, then a unique one
+ * anywhere, like the runtime's prototype wiring; a missing or ambiguous
+ * parent, or a cycle, is an error.
+ *
+ * Members the child cannot take from the parent's type are omitted from it: the
+ * parent's exact-only methods, and every inherited member the child declares
+ * itself, which TypeScript would otherwise require to have a compatible type.
+ *
+ * Returns the parent's path from the module root for every namespaced child,
+ * keyed like `resolveNapiTypeReferences` keys declarations: only there can a
+ * nested namespace shadow the path's first segment.
+ */
+function resolveInstanceParents(
+  groupedTypeDefs: Map<string, TypeDefLine[]>[],
+): Map<string, string> {
+  const classDefs = groupedTypeDefs.flatMap((grouped) =>
+    [...grouped.values()]
+      .flat()
+      .filter((def) => def.kind === TypeDefKind.Struct),
+  )
+  const namespacedParents = new Map<string, string>()
+  const visiting = new Set<TypeDefLine>()
+  const resolved = new Set<TypeDefLine>()
+  /** The `keyof` types of each class's instance members, inherited ones included. */
+  const memberKeys = new Map<TypeDefLine, Set<string>>()
+  const memberKeysOf = (def: TypeDefLine): Set<string> => {
+    const keys = memberKeys.get(def) ?? instanceMemberKeys(def)
+    memberKeys.set(def, keys)
+    return keys
+  }
+  /**
+   * Sets `child.instanceParentType`, resolving the parent's own parent first.
+   * Throws rather than pick between several classes with the same Rust name.
+   */
+  const resolveParent = (child: TypeDefLine): void => {
+    if (!child.instance_parent || resolved.has(child)) return
+    if (visiting.has(child)) throw new Error('Cycle in #[napi(extends)] types')
+    visiting.add(child)
+    const candidates = classDefs.filter(
+      (candidate) => candidate.original_name === child.instance_parent,
+    )
+    const local = candidates.filter(
+      (candidate) => candidate.js_mod === child.js_mod,
+    )
+    const matches = local.length ? local : candidates
+    if (matches.length !== 1) {
+      throw new Error(
+        `Missing or ambiguous #[napi(extends)] parent ${child.instance_parent} for ${child.name}`,
+      )
+    }
+    const parent = matches[0]!
+    resolveParent(parent)
+    const parentName = parent.js_mod
+      ? `${parent.js_mod}.${parent.name}`
+      : parent.name
+    const omitted = new Set(
+      parent.exact_methods?.map((name) => JSON.stringify(name)),
+    )
+    // `parent` is resolved, so its keys include those of its own ancestors.
+    const childKeys = memberKeysOf(child)
+    for (const key of memberKeysOf(parent)) {
+      if (omitted.has(key)) continue
+      if (childKeys.has(key)) omitted.add(key)
+      else childKeys.add(key)
+    }
+    child.instanceParentType = omitted.size
+      ? `globalThis.Omit<${parentName}, ${[...omitted].sort().join(' | ')}>`
+      : parentName
+    if (child.js_mod) {
+      namespacedParents.set(
+        declarationKey(child.js_mod, child.name),
+        parentName,
+      )
+    }
+    visiting.delete(child)
+    resolved.add(child)
+  }
+  for (const child of classDefs) resolveParent(child)
+  return namespacedParents
+}
+
+/**
+ * The `keyof` type of every instance member a class declares itself, such as
+ * `"value"` or `typeof globalThis.Symbol.toPrimitive`.
+ */
+function instanceMemberKeys(def: TypeDefLine): Set<string> {
+  const typeScript = loadTypeScript()
+  const sourceFile = parseDeclarationFile(`declare class _ {\n${def.def}\n}`)
+  const keys = new Set<string>()
+  for (const statement of sourceFile.statements) {
+    if (!typeScript.isClassDeclaration(statement)) continue
+    for (const member of statement.members) {
+      const { name } = member
+      const isStatic =
+        typeScript.getCombinedModifierFlags(member) &
+        typeScript.ModifierFlags.Static
+      if (!name || isStatic) continue
+      keys.add(
+        typeScript.isComputedPropertyName(name)
+          ? `typeof ${name.expression.getText(sourceFile)}`
+          : JSON.stringify(name.text),
+      )
+    }
+  }
+  return keys
 }
 
 export function correctStringIdent(src: string, ident: number): string {
