@@ -22,3 +22,10 @@ fn run_build_error_tests() {
   t.compile_fail("tests/build_error_tests/static_receiver_invalid.rs");
   t.pass("tests/build_error_tests/receiver_lifetime_pass.rs");
 }
+
+/// Every `extends_*.rs` fixture is a `#[napi(extends)]` misuse that must not compile.
+#[test]
+fn inheritance_layout_errors() {
+  let t = trybuild::TestCases::new();
+  t.compile_fail("tests/build_error_tests/extends_*.rs");
+}

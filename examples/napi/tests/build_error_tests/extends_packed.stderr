@@ -1,0 +1,10 @@
+error: #[napi(extends = ...)] cannot use #[repr(packed)]: the parent must be aligned
+  --> tests/build_error_tests/extends_packed.rs:9:1
+   |
+ 9 | / /// Rejected: packing could misalign the parent.
+10 | | #[napi(extends = Parent)]
+11 | | #[repr(C, packed(2))]
+12 | | pub struct Child {
+13 | |   parent: Parent,
+14 | | }
+   | |_^

@@ -1,0 +1,25 @@
+# Standalone (excluded from the workspace): a broken hierarchy fails the load of
+# the whole addon, so it cannot live in the examples. Each feature breaks it in
+# one way; without features the addon loads.
+[package]
+name = "extends-broken-hierarchy"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+ambiguous-parent = []
+iterator-parent = []
+missing-parent = []
+
+[dependencies]
+napi = { path = "../../crates/napi", features = ["napi8"] }
+napi-derive = { path = "../../crates/macro" }
+
+[build-dependencies]
+napi-build = { path = "../../crates/build" }
+
+[workspace]

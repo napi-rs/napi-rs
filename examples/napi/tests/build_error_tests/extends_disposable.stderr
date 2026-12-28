@@ -1,0 +1,10 @@
+error: #[napi(extends = ...)] cannot be combined with #[napi(disposable)]
+  --> tests/build_error_tests/extends_disposable.rs:9:1
+   |
+ 9 | / /// Rejected: a child cannot be disposable.
+10 | | #[napi(extends = Parent, disposable)]
+11 | | #[repr(C)]
+12 | | pub struct Child {
+13 | |   parent: Parent,
+14 | | }
+   | |_^
