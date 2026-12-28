@@ -63,10 +63,7 @@ pub fn expand(attr: TokenStream, input: TokenStream) -> BindgenResult<TokenStrea
             _ => &mut empty_attrs,
           },
         )? {
-          let napi = item.parse_napi(&mut tokens, &item_opts)?;
-          item_opts.check_used()?;
-          napi.try_to_tokens(&mut tokens)?;
-          typedef::output_type_def(&napi)?;
+          expand_item(item, &item_opts, &mut tokens)?;
         } else {
           item.to_tokens(&mut tokens);
         };
@@ -85,12 +82,25 @@ pub fn expand(attr: TokenStream, input: TokenStream) -> BindgenResult<TokenStrea
     let mod_tokens = quote! { #(#js_mod_attrs)* #visible mod #mod_name { #tokens } };
     Ok(mod_tokens)
   } else {
-    let napi = item.parse_napi(&mut tokens, &opts)?;
-    opts.check_used()?;
-    napi.try_to_tokens(&mut tokens)?;
-    typedef::output_type_def(&napi)?;
+    expand_item(&mut item, &opts, &mut tokens)?;
     Ok(tokens)
   }
+}
+
+fn expand_item(
+  item: &mut Item,
+  opts: &BindgenAttrs,
+  tokens: &mut TokenStream,
+) -> BindgenResult<()> {
+  let napi = item.parse_napi(tokens, opts)?;
+  // Structured enums lower to a struct, which has no enum-level skip flag.
+  let skip_typescript = matches!(item, Item::Enum(_)) && opts.skip_typescript().is_some();
+  opts.check_used()?;
+  napi.try_to_tokens(tokens)?;
+  if !skip_typescript {
+    typedef::output_type_def(&napi)?;
+  }
+  Ok(())
 }
 
 fn is_napi_attr(attr: &Attribute) -> bool {
@@ -162,6 +172,23 @@ mod tests {
 
   fn expand_mod(attr: TokenStream, input: TokenStream) -> String {
     expand(attr, input).unwrap().to_string()
+  }
+
+  #[test]
+  fn skip_typescript_is_accepted_on_structured_enums() {
+    expand_mod(
+      quote! { structured_enum, skip_typescript },
+      quote! { pub enum State { Ready, InProgress } },
+    );
+    expand_mod(
+      quote! {},
+      quote! {
+        mod api {
+          #[napi(structured_enum, skip_typescript)]
+          pub enum State { Ready, InProgress }
+        }
+      },
+    );
   }
 
   #[test]

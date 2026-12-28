@@ -2178,6 +2178,21 @@ mod tests {
     assert_eq!(def.def, "  | { type: 'Ready' }\n  | { type: 'InProgress' }");
   }
 
+  #[cfg(feature = "type-def")]
+  #[test]
+  fn structured_enum_quotes_custom_discriminants() {
+    use napi_derive_backend::ToTypeDef;
+    let parsed = parse_enum(parse_quote! {
+      #[napi(structured_enum, discriminant = "state-\"key")]
+      pub enum State { Ready }
+    })
+    .unwrap();
+    assert_eq!(
+      parsed.to_type_def().unwrap().def,
+      r#"  | { "state-\"key": 'Ready' }"#
+    );
+  }
+
   #[test]
   fn structured_enum_rejects_duplicate_tags_after_case_conversion() {
     let err = parse_enum(parse_quote! {

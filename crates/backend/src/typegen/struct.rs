@@ -360,32 +360,42 @@ impl NapiStruct {
         .filter_map(|f| self.gen_field(f).map(|(field, _, _)| field))
         .collect::<Vec<_>>()
         .join("\n"),
-      NapiStructKind::StructuredEnum(structured_enum) => structured_enum
-        .variants
-        .iter()
-        .map(|variant| {
-          let def = iter::once(format!(
-            "{}: '{}'",
-            structured_enum.discriminant,
-            if let Some(case) = structured_enum.discriminant_case {
-              to_case(variant.name.to_string(), case)
-            } else {
-              variant.name.to_string()
-            }
-          ))
-          .chain(
-            variant
-              .fields
-              .iter()
-              .filter(|f| f.getter)
-              .filter_map(|f| self.gen_field(f).map(|(field, _, _)| field)),
-          )
+      NapiStructKind::StructuredEnum(structured_enum) => {
+        let key = &structured_enum.discriminant;
+        let key = if !key.is_empty()
+          && key.chars().enumerate().all(|(i, c)| {
+            c == '_' || c == '$' || c.is_ascii_alphabetic() || (i > 0 && c.is_ascii_digit())
+          }) {
+          key.clone()
+        } else {
+          format!("\"{}\"", super::escape_json(key))
+        };
+        structured_enum
+          .variants
+          .iter()
+          .map(|variant| {
+            let def = iter::once(format!(
+              "{key}: '{}'",
+              if let Some(case) = structured_enum.discriminant_case {
+                to_case(variant.name.to_string(), case)
+              } else {
+                variant.name.to_string()
+              }
+            ))
+            .chain(
+              variant
+                .fields
+                .iter()
+                .filter(|f| f.getter)
+                .filter_map(|f| self.gen_field(f).map(|(field, _, _)| field)),
+            )
+            .collect::<Vec<_>>()
+            .join("; ");
+            format!("  | {{ {def} }}")
+          })
           .collect::<Vec<_>>()
-          .join("; ");
-          format!("  | {{ {def} }}")
-        })
-        .collect::<Vec<_>>()
-        .join("\n"),
+          .join("\n")
+      }
     }
   }
 }
