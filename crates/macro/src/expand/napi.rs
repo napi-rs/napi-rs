@@ -96,10 +96,7 @@ fn expand_item(
   let skip_typescript = skip_enum_type_def(item, opts);
   opts.check_used()?;
   napi.try_to_tokens(tokens)?;
-  if !skip_typescript {
-    typedef::output_type_def(&napi)?;
-  }
-  Ok(())
+  typedef::output_type_def(&napi, skip_typescript)
 }
 
 // Structured enums lower to a struct, which has no enum-level skip flag.

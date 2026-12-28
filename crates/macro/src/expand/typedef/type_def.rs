@@ -98,9 +98,15 @@ fn append_type_def(file: &Path, type_def: &TypeDef) -> BindgenResult<()> {
     })
 }
 
-pub fn output_type_def(napi: &Napi) -> BindgenResult<()> {
+fn type_def_for_output(napi: &Napi, skip_typescript: bool) -> Option<TypeDef> {
+  // Structured enums register their JS name during conversion. Later signatures
+  // need that alias even if the user supplies the declaration.
+  napi.to_type_def().filter(|_| !skip_typescript)
+}
+
+pub fn output_type_def(napi: &Napi, skip_typescript: bool) -> BindgenResult<()> {
   if let Some(file) = get_type_def_file() {
-    if let Some(type_def) = napi.to_type_def() {
+    if let Some(type_def) = type_def_for_output(napi, skip_typescript) {
       append_type_def(&file, &type_def)?;
     }
   }
@@ -136,6 +142,28 @@ mod tests {
     fn drop(&mut self) {
       let _ = fs::remove_dir_all(&self.0);
     }
+  }
+
+  #[test]
+  fn skipped_structured_enum_keeps_its_alias_in_signatures() {
+    use crate::parser::ParseNapi;
+    use syn::parse_quote;
+
+    let mut item: syn::Item = parse_quote! { pub enum InternalState { Ready, Running } };
+    let opts = parse_quote!(structured_enum, skip_typescript, js_name = "Status");
+    let parsed = item.parse_napi(&mut Default::default(), &opts).unwrap();
+    assert!(type_def_for_output(&parsed, true).is_none());
+
+    let mut function: syn::Item = parse_quote! { pub fn current() -> InternalState { todo!() } };
+    let parsed = function
+      .parse_napi(&mut Default::default(), &Default::default())
+      .unwrap();
+    let signature = type_def_for_output(&parsed, false).unwrap();
+    assert!(
+      signature.def.contains("current(): Status"),
+      "{}",
+      signature.def
+    );
   }
 
   #[test]
