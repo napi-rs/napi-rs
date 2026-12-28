@@ -312,6 +312,7 @@ enum PropertyValue {
   Err(Status, String),
 }
 
+/// A property, accessor or method to define on a JavaScript object or class.
 #[derive(Clone)]
 pub struct Property {
   key: Option<PropertyKey>,
@@ -322,6 +323,9 @@ pub struct Property {
   value: Option<PropertyValue>,
   data: *mut c_void,
   pub(crate) is_ctor: bool,
+  /// Set by [`Property::with_inherited_receiver`]. If the class has children,
+  /// the method is defined without V8's exact-class signature.
+  pub(crate) inherited_receiver: bool,
   #[cfg(feature = "napi5")]
   pub(crate) closures: PropertyClosures,
   #[cfg(feature = "napi5")]
@@ -341,6 +345,7 @@ impl Default for Property {
       value: None,
       data: ptr::null_mut(),
       is_ctor: Default::default(),
+      inherited_receiver: false,
       #[cfg(feature = "napi5")]
       closures: PropertyClosures::default(),
       #[cfg(feature = "napi5")]
@@ -375,6 +380,13 @@ impl From<PropertyAttributes> for sys::napi_property_attributes {
 }
 
 impl Property {
+  /// Marks a generated method whose callback validates a borrowed class receiver.
+  #[doc(hidden)]
+  pub fn with_inherited_receiver(mut self) -> Self {
+    self.inherited_receiver = true;
+    self
+  }
+
   pub fn new() -> Self {
     Default::default()
   }

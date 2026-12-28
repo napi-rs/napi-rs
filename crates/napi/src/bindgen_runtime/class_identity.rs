@@ -292,6 +292,18 @@ pub(crate) fn type_id_of<T: ?Sized>() -> TypeId {
   })
 }
 
+/// Whether the class recorded when `wrapped` was wrapped is a descendant of
+/// `T` in the validated hierarchy. Used where type tags are unavailable.
+#[cfg(not(all(feature = "napi8", not(target_family = "wasm"))))]
+pub(crate) fn check_inherited_class_identity<T>(wrapped: *mut c_void) -> bool {
+  let recorded = super::REFERENCE_MAP
+    .with(|cell| cell.borrow_mut(|map| map.get(&wrapped).and_then(|entry| entry.class_id)));
+  let Some(actual) = recorded.and_then(|id| cached_class_type_id(id.get() as usize - 1)) else {
+    return false;
+  };
+  matches!(super::inheritance::HIERARCHY.get(), Some(Ok(h)) if h.accepts(type_id_of::<T>(), actual))
+}
+
 /// Check that `wrapped`, a `napi_unwrap` result, may be cast to `*mut T`.
 /// `wrapped` is only used as a map key and for address checks; it is never read.
 #[cfg(all(test, not(all(feature = "napi8", not(target_family = "wasm")))))]
