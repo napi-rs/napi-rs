@@ -1872,10 +1872,22 @@ impl ConvertToAST for syn::ItemEnum {
       .map_or_else(|| self.ident.to_string(), |(s, _)| s.to_string());
     let is_string_enum = opts.string_enum().is_some();
 
-    if self
-      .variants
-      .iter()
-      .any(|v| !matches!(v.fields, syn::Fields::Unit))
+    let structured_enum = opts.structured_enum().is_some();
+    if structured_enum && self.variants.is_empty() {
+      bail_span!(self.ident, "structured_enum requires at least one variant");
+    }
+    if structured_enum && is_string_enum {
+      bail_span!(
+        self.ident,
+        "structured_enum cannot be combined with string_enum"
+      );
+    }
+
+    if structured_enum
+      || self
+        .variants
+        .iter()
+        .any(|v| !matches!(v.fields, syn::Fields::Unit))
     {
       let discriminant = opts.discriminant().map_or("type", |(s, _)| s);
       let discriminant_case = opts.discriminant_case().map(|c|
@@ -2121,5 +2133,79 @@ impl ConvertToAST for syn::ItemType {
       }),
       _ => bail_span!(self, "only public type allowed"),
     }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use syn::parse_quote;
+
+  fn parse_enum(mut item: syn::ItemEnum) -> BindgenResult<Napi> {
+    let opts = BindgenAttrs::find(&mut item.attrs)?;
+    item.convert_to_ast(&opts)
+  }
+
+  #[test]
+  fn fieldless_enums_are_numeric_by_default() {
+    let parsed = parse_enum(parse_quote! { pub enum State { Ready, InProgress } }).unwrap();
+    assert!(matches!(parsed.item, NapiItem::Enum(e) if !e.is_string_enum));
+  }
+
+  #[cfg(feature = "type-def")]
+  #[test]
+  fn structured_enum_emits_a_union_for_unit_variants() {
+    use napi_derive_backend::ToTypeDef;
+
+    let parsed = parse_enum(parse_quote! {
+      #[napi(structured_enum)]
+      pub enum State { Ready, InProgress }
+    })
+    .unwrap();
+    let def = parsed.to_type_def().unwrap();
+    assert_eq!(def.kind, "type");
+    assert_eq!(def.def, "  | { type: 'Ready' }\n  | { type: 'InProgress' }");
+  }
+
+  #[test]
+  fn structured_enum_rejects_an_empty_union() {
+    let err = parse_enum(parse_quote! {
+      #[napi(structured_enum)]
+      pub enum Empty {}
+    })
+    .err()
+    .unwrap();
+    assert!(format!("{err:?}").contains("at least one variant"));
+  }
+
+  #[test]
+  fn fieldless_enums_can_use_a_discriminant() {
+    let parsed = parse_enum(parse_quote! {
+      #[napi(structured_enum, discriminant = "kind", discriminant_case = "snake_case")]
+      pub enum State { Ready, InProgress }
+    })
+    .unwrap();
+    let NapiItem::Struct(NapiStruct {
+      kind: NapiStructKind::StructuredEnum(e),
+      ..
+    }) = parsed.item
+    else {
+      panic!("expected a structured enum");
+    };
+    assert_eq!(e.discriminant, "kind");
+    assert_eq!(e.discriminant_case, Some(Case::Snake));
+    assert_eq!(e.variants.len(), 2);
+    assert!(e.variants.iter().all(|variant| variant.fields.is_empty()));
+  }
+
+  #[test]
+  fn structured_enum_rejects_string_enum() {
+    let err = parse_enum(parse_quote! {
+      #[napi(structured_enum, string_enum)]
+      pub enum State { Ready, InProgress }
+    })
+    .err()
+    .unwrap();
+    assert!(format!("{err:?}").contains("cannot be combined"));
   }
 }
