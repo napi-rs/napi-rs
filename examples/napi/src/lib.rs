@@ -143,6 +143,7 @@ mod string;
 mod symbol;
 mod task;
 mod threadsafe_function;
+mod threadsafe_function_teardown;
 mod transparent;
 mod r#type;
 mod type_tag;
