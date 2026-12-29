@@ -623,6 +623,84 @@ test('PathLike in Either', (t) => {
   })
 })
 
+test('PathLike rejects parsed JSON that looks like a file URL', (t) => {
+  const fromJson = JSON.parse(
+    JSON.stringify({
+      href: 'file:///tmp/foo',
+      protocol: 'file:',
+      hostname: '',
+      pathname: '/tmp/foo',
+    }),
+  )
+  t.is(pathOrObject(fromJson), 'object')
+  const expected = {
+    message: 'Expect value to be string, Buffer, or URL, but received Object',
+  }
+  t.throws(() => appendToOsString(fromJson), expected)
+  t.throws(() => joinPath(fromJson, 'bar'), expected)
+
+  // `fileURLToPath` never returns for this `pathname`. Spawned, so that a
+  // regression fails the test instead of blocking it.
+  const loader = join(__dirname, '..', 'index.cjs')
+  const result = spawnSync(
+    process.execPath,
+    [
+      '-e',
+      `
+      const { pathOrObject } = require(${JSON.stringify(loader)})
+      const fromJson = JSON.parse(
+        '{"href":"x","protocol":"file:","hostname":"","pathname":{"length":1e300}}',
+      )
+      console.log('endless-pathname ' + pathOrObject(fromJson))
+      `,
+    ],
+    { encoding: 'utf8', env: process.env, timeout: 60_000 },
+  )
+  const output = `${result.error}\n${result.stdout}\n${result.stderr}`
+  t.is(result.status, 0, output)
+  t.true(result.stdout.includes('endless-pathname object'), output)
+})
+
+test('PathLike accepts a URL of another realm', (t) => {
+  const fileUrl =
+    process.platform === 'win32'
+      ? new URL('file:///C:/foo/bar')
+      : new URL('file:///tmp/foo%20bar')
+  // Like jsdom's `URL`: the same interface, but not an instance of the global
+  // `URL`. The path comes from `href` alone.
+  class ForeignURL {
+    href = fileUrl.href
+    protocol = fileUrl.protocol
+    hostname = ''
+    pathname = '/other'
+    get [Symbol.toStringTag]() {
+      return 'URL'
+    }
+  }
+  const foreignUrl = new ForeignURL() as unknown as URL
+  t.is(pathOrObject(foreignUrl), `path:${fileURLToPath(fileUrl)}`)
+  t.is(appendToOsString(foreignUrl), fileURLToPath(fileUrl) + pathSuffix)
+})
+
+test('PathLike in Either leaves no exception when Symbol throws', (t) => {
+  // The class string of a URL is read through `globalThis.Symbol`.
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'Symbol')!
+  const httpUrlLike = { href: 'http://example.com/', protocol: 'http:' }
+  let result: string
+  Object.defineProperty(globalThis, 'Symbol', {
+    configurable: true,
+    get() {
+      throw new Error('Symbol getter')
+    },
+  })
+  try {
+    result = pathOrObject(httpUrlLike)
+  } finally {
+    Object.defineProperty(globalThis, 'Symbol', descriptor)
+  }
+  t.is(result, 'object')
+})
+
 test('PathLike file URL needs process.getBuiltinModule', (t) => {
   // Node 18 and Node 20 before 20.16 have no `process.getBuiltinModule`.
   // Spawned, because it must be gone before the addon converts a URL.

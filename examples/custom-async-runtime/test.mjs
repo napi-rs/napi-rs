@@ -283,8 +283,20 @@ await assert.rejects(binding.asyncDouble(1), (error) => {
   return true
 })
 
+// `dispose` runs, and drops its captures, on the JavaScript thread when the
+// future fails and when the backend declines the task.
+await assert.rejects(
+  binding.spawnWithDispose(false),
+  /custom runtime dispose error/,
+)
+assert.deepEqual(binding.takeDisposeEvents(), ['disposed', 'dropped'])
+binding.rejectNextSpawn()
+await assert.rejects(binding.spawnWithDispose(false), { code: 'QueueFull' })
+assert.deepEqual(binding.takeDisposeEvents(), ['disposed', 'dropped'])
+
 const beforeLifecycle = binding.getRuntimeMetrics()
 const cancelled = binding.asyncNever()
+const cancelledWithDispose = binding.spawnWithDispose(true)
 let cancelledIteratorCoercions = 0
 const cancelledIterator = new binding.RuntimeAsyncIterator()[
   Symbol.asyncIterator
@@ -297,6 +309,9 @@ const cancelledIteratorRequest = cancelledIterator.throw({
 })
 binding.shutdownRuntime()
 await assert.rejects(cancelled, /cancel/i)
+// So it does when the backend drops the task.
+await assert.rejects(cancelledWithDispose, /cancel/i)
+assert.deepEqual(binding.takeDisposeEvents(), ['disposed', 'dropped'])
 // On the minimal SPI there is no admission gate: the throw hook was already
 // admitted (and its argument coerced) synchronously when `.throw()` ran on
 // the JavaScript thread, so the request settles normally.
@@ -2471,6 +2486,48 @@ if (isThreadlessWasi) {
     'the queued settlement must leave the counter, or every later disposal drain waits out its bound over a queue that is already empty',
   )
   abandonedContext.destroy()
+
+  // A task that outlives its env, here because the host skips the barrier: what its `dispose`
+  // captures still drops on this thread.
+  const outlivedContext = createContext({ autoDestroy: false })
+  outlivedContext.suppressDestroy()
+  let outlivedInstance
+  const { napiModule: outlivedModule } = instantiateNapiModuleSync(
+    await readFile(wasmPath),
+    {
+      context: outlivedContext,
+      asyncWorkPoolSize: 0,
+      plugins: [emnapiAsyncWorkPlugin, emnapiTSFNPlugin],
+      wasi: new WASI({ version: 'preview1', env: process.env }),
+      overwriteImports(importObject) {
+        importObject.env = {
+          ...importObject.env,
+          ...importObject.napi,
+          ...importObject.emnapi,
+          memory: new WebAssembly.Memory({ initial: 4000, maximum: 65536 }),
+        }
+        return importObject
+      },
+      beforeInit({ instance }) {
+        outlivedInstance = instance
+        for (const name of Object.keys(instance.exports)) {
+          if (name.startsWith('__napi_register__')) {
+            instance.exports[name]()
+          }
+        }
+      },
+    },
+  )
+  outlivedModule.exports.spawnWithDispose(true)
+  assert.equal(outlivedInstance.exports.dispose_capture_was_only_dropped(), 0)
+  outlivedContext.destroy()
+  // @emnapi/core finalizes the env's threadsafe functions one turn later.
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(
+    outlivedInstance.exports.dispose_capture_was_only_dropped(),
+    1,
+    'env teardown must drop the captures of `dispose` on the JavaScript thread, without running it, while the task is still alive',
+  )
 }
 
 if (combinedWasiDirectory) {

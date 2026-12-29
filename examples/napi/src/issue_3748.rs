@@ -13,7 +13,7 @@
 use std::collections::HashSet;
 use std::future::poll_fn;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::task::{Poll, Waker};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
@@ -41,6 +41,10 @@ static SPAWNED_CLEANUPS: AtomicU32 = AtomicU32::new(0);
 static SPAWN_IN_DROP_PANICKED: AtomicU32 = AtomicU32::new(0);
 static DISPOSE_FINALIZED: AtomicU32 = AtomicU32::new(0);
 static DISPOSE_HANDLES_MADE: AtomicU32 = AtomicU32::new(0);
+static LEASES_DROPPED_ON_JS_THREAD: AtomicU32 = AtomicU32::new(0);
+static LEASES_DROPPED_AFTER_INSTANCE: AtomicU32 = AtomicU32::new(0);
+/// The runtime of the last `Issue3748Disposable::lease` call.
+static LEASE_RUNTIME: Mutex<Option<tokio::runtime::Handle>> = Mutex::new(None);
 static DROPPED_IDS: LazyLock<Mutex<HashSet<u32>>> = LazyLock::new(Default::default);
 
 /// Permits and the wakers of the futures that wait for one.
@@ -296,6 +300,31 @@ impl Issue3748Pending {
   }
 }
 
+/// The output of an `async fn(&self)` that still borrows its instance. Its drop counts whether the
+/// instance was freed before, without reading it.
+pub struct Issue3748Lease<'a> {
+  id: u32,
+  owner: ThreadId,
+  _instance: &'a Issue3748Disposable,
+}
+
+impl Drop for Issue3748Lease<'_> {
+  fn drop(&mut self) {
+    if std::thread::current().id() == self.owner {
+      LEASES_DROPPED_ON_JS_THREAD.fetch_add(1, Ordering::SeqCst);
+    }
+    if was_dropped(self.id) {
+      LEASES_DROPPED_AFTER_INSTANCE.fetch_add(1, Ordering::SeqCst);
+    }
+  }
+}
+
+impl ToNapiValue for Issue3748Lease<'_> {
+  unsafe fn to_napi_value(env: sys::napi_env, val: Self) -> Result<sys::napi_value> {
+    unsafe { u32::to_napi_value(env, val.id) }
+  }
+}
+
 /// Disposed (`[Symbol.dispose]()`) while an `async fn` borrows it: its finalize is deferred until
 /// the borrow is released, which the env teardown does from its cleanup hook. The finalize makes
 /// a handle, or returns an error (which the release throws): both need a handle scope.
@@ -303,6 +332,8 @@ impl Issue3748Pending {
 pub struct Issue3748Disposable {
   id: u32,
   fail: bool,
+  owner: ThreadId,
+  teardown_started: Arc<AtomicBool>,
 }
 
 impl Drop for Issue3748Disposable {
@@ -331,6 +362,8 @@ impl Issue3748Disposable {
     Self {
       id: NEXT_ID.fetch_add(1, Ordering::SeqCst),
       fail,
+      owner: std::thread::current().id(),
+      teardown_started: Default::default(),
     }
   }
 
@@ -347,6 +380,95 @@ impl Issue3748Disposable {
     }
     RESUMED.fetch_add(1, Ordering::SeqCst);
     self.id
+  }
+
+  // The methods below hold `self` until the env teardown in other ways, for
+  // `dispose-at-teardown.js`. They are not in the typings.
+
+  /// An `AsyncBlock` that never settles. It borrows `self` until the async runtime drops it, which
+  /// it does when the last env that has the addon loaded is torn down.
+  #[napi(skip_typescript)]
+  pub fn wait_in_block(&self, env: &Env) -> Result<AsyncBlock<()>> {
+    AsyncBlockBuilder::new(async {
+      STARTED.fetch_add(1, Ordering::SeqCst);
+      std::future::pending().await
+    })
+    .build(env)
+  }
+
+  /// Blocks in its only poll until `mark_teardown_start`'s hook ran, then returns ready.
+  #[napi(skip_typescript)]
+  pub async fn complete_in_teardown(&self) -> u32 {
+    STARTED.fetch_add(1, Ordering::SeqCst);
+    poll_fn(|_| {
+      while !self.teardown_started.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(1));
+      }
+      Poll::Ready(self.id)
+    })
+    .await
+  }
+
+  /// Hooks run last in, first out: called after `complete_in_teardown`, this adds one that runs
+  /// right before the teardown hook of that call.
+  #[napi(skip_typescript)]
+  pub fn mark_teardown_start(&self, env: &Env) -> Result<()> {
+    env.add_env_cleanup_hook(self.teardown_started.clone(), |started| {
+      started.store(true, Ordering::SeqCst)
+    })?;
+    Ok(())
+  }
+
+  /// Waits at the gate, then returns an output that borrows `self`.
+  #[napi(skip_typescript)]
+  pub async fn lease(&self) -> Issue3748Lease<'_> {
+    *LEASE_RUNTIME.lock().unwrap() = Some(tokio::runtime::Handle::current());
+    STARTED.fetch_add(1, Ordering::SeqCst);
+    pass_gate().await;
+    Issue3748Lease {
+      id: self.id,
+      owner: self.owner,
+      _instance: self,
+    }
+  }
+
+  /// Hooks run last in, first out: called after `leases` calls of `lease`, this adds one that runs
+  /// right before their teardown hooks. It opens the gate and returns once the async runtime has
+  /// no task left: every output is then queued to JavaScript, which does not run any more.
+  #[napi(skip_typescript)]
+  pub fn queue_leases_in_teardown(env: &Env, leases: u32) -> Result<()> {
+    env.add_env_cleanup_hook(leases, |leases| {
+      issue3748_open_gate(leases);
+      let runtime = LEASE_RUNTIME.lock().unwrap().take().unwrap();
+      let started = Instant::now();
+      while runtime.metrics().num_alive_tasks() > 0 && started.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(1));
+      }
+    })?;
+    Ok(())
+  }
+
+  /// How many outputs of `lease` were dropped on the JavaScript thread of their instance.
+  #[napi(skip_typescript)]
+  pub fn leases_dropped_on_js_thread() -> u32 {
+    LEASES_DROPPED_ON_JS_THREAD.load(Ordering::SeqCst)
+  }
+
+  /// How many outputs of `lease` were dropped after the instance they borrow.
+  #[napi(skip_typescript)]
+  pub fn leases_dropped_after_instance() -> u32 {
+    LEASES_DROPPED_AFTER_INSTANCE.load(Ordering::SeqCst)
+  }
+
+  /// Keeps a `Reference` to this instance in an env cleanup hook, which drops it.
+  #[napi(skip_typescript)]
+  pub fn hold_until_teardown(
+    &self,
+    env: &Env,
+    reference: Reference<Issue3748Disposable>,
+  ) -> Result<()> {
+    env.add_env_cleanup_hook(reference, drop)?;
+    Ok(())
   }
 }
 

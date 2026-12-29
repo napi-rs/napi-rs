@@ -33,6 +33,7 @@ pub(crate) mod env_registration;
 mod error;
 pub mod iterator;
 pub(crate) mod js_values;
+pub(crate) mod lent_memory;
 mod module_register;
 mod native_borrow;
 mod type_tag;
@@ -199,6 +200,10 @@ pub(crate) enum DeferredBatchError {
 /// finalizers' Node-API calls with `Status::PendingException`: the exception of
 /// the callback whose borrows held the values (its glue throws before the
 /// deferred finalizers run), or one an earlier finalizer threw.
+///
+/// The batch opens a handle scope of its own. A release can come from an env
+/// cleanup hook, where Node has none open and aborts the process on the first
+/// handle made: by a finalizer, or by `finish` for the error one returned.
 pub(crate) struct DeferredDisposeBatch {
   throw_on_err: bool,
   /// The first non-null env the batch ran on, and the exception that was
@@ -206,6 +211,11 @@ pub(crate) struct DeferredDisposeBatch {
   /// finalizer runs and thrown again by `finish`, over any finalizer error.
   first_env: Option<(sys::napi_env, Option<sys::napi_value>)>,
   first_err: Option<DeferredBatchError>,
+  /// Opened on the first non-null env, before the first finalizer runs, and
+  /// closed after `finish` threw: the exceptions above are handles in it. One
+  /// scope serves the envs of a batch: they share a thread, and so an isolate.
+  /// `None` too when it could not be opened: the finalizers still run.
+  scope: Option<HandleScopeGuard>,
 }
 
 fn is_exception_pending(env: sys::napi_env) -> bool {
@@ -220,6 +230,7 @@ impl DeferredDisposeBatch {
       throw_on_err,
       first_env: None,
       first_err: None,
+      scope: None,
     }
   }
 
@@ -262,6 +273,9 @@ impl DeferredDisposeBatch {
     finalize: unsafe fn(sys::napi_env, *mut c_void) -> Result<()>,
     has_more: bool,
   ) {
+    if self.scope.is_none() && !env.is_null() {
+      self.scope = HandleScopeGuard::open(env);
+    }
     self.take_pending_exception(env);
     let has_saved_exception = matches!(self.first_env, Some((_, Some(_))));
     // Clear what a finalizer throws when a later finalizer still has to run, at
@@ -299,6 +313,8 @@ impl DeferredDisposeBatch {
   }
 
   pub(crate) fn finish(self) {
+    // Dropped on return, after the throw below.
+    let _scope = self.scope;
     if let Some((env, Some(exc))) = self.first_env {
       // The exception that was pending before the batch wins over the
       // finalizers' errors, as it did when it was left in place.
@@ -516,7 +532,7 @@ pub(crate) unsafe extern "C" fn raw_finalize_unchecked<T: ObjectFinalize>(
 #[doc(hidden)]
 pub unsafe extern "C" fn drop_buffer(
   _env: sys::napi_env,
-  #[allow(unused)] finalize_data: *mut c_void,
+  finalize_data: *mut c_void,
   finalize_hint: *mut c_void,
 ) {
   #[cfg(all(debug_assertions, not(windows), not(target_family = "wasm")))]
@@ -526,9 +542,8 @@ pub unsafe extern "C" fn drop_buffer(
       buffer.remove(&(finalize_data as *mut u8));
     });
   }
-  unsafe {
-    drop(Box::from_raw(finalize_hint as *mut Buffer));
-  }
+  let buffer = unsafe { *Box::from_raw(finalize_hint as *mut Buffer) };
+  lent_memory::finalize(finalize_data, buffer);
 }
 
 /// # Safety
@@ -551,9 +566,8 @@ pub unsafe extern "C" fn drop_buffer_slice(
   if finalize_data.is_null() {
     return;
   }
-  unsafe {
-    drop(Vec::from_raw_parts(finalize_data, len, cap));
-  }
+  let data = unsafe { Vec::from_raw_parts(finalize_data.cast::<u8>(), len, cap) };
+  lent_memory::finalize(finalize_data, data);
 }
 
 /// Create an object with properties
