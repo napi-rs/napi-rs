@@ -1,9 +1,10 @@
 use std::marker::PhantomData;
-use std::ptr;
 
 use crate::{
-  bindgen_runtime::{FromNapiValue, JsObjectValue, TypeName, ValidateNapiValue},
-  check_status, sys, Error, JsValue, Result, Status, Value, ValueType,
+  bindgen_runtime::{
+    js_date_value, validate_js_date, FromNapiValue, JsObjectValue, TypeName, ValidateNapiValue,
+  },
+  sys, JsValue, Result, Value, ValueType,
 };
 
 #[derive(Clone, Copy)]
@@ -21,16 +22,7 @@ impl TypeName for JsDate<'_> {
 
 impl ValidateNapiValue for JsDate<'_> {
   unsafe fn validate(env: sys::napi_env, napi_val: sys::napi_value) -> Result<sys::napi_value> {
-    let mut is_date = false;
-    check_status!(unsafe { sys::napi_is_date(env, napi_val, &mut is_date) })?;
-    if !is_date {
-      return Err(Error::new(
-        Status::InvalidArg,
-        "Expected a Date object".to_owned(),
-      ));
-    }
-
-    Ok(ptr::null_mut())
+    unsafe { validate_js_date(env, napi_val) }
   }
 }
 
@@ -68,8 +60,6 @@ impl JsDate<'_> {
   }
 
   pub fn value_of(&self) -> Result<f64> {
-    let mut timestamp: f64 = 0.0;
-    check_status!(unsafe { sys::napi_get_date_value(self.0.env, self.0.value, &mut timestamp) })?;
-    Ok(timestamp)
+    unsafe { js_date_value(self.0.env, self.0.value) }
   }
 }

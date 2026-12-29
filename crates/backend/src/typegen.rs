@@ -534,6 +534,7 @@ static KNOWN_TYPES: LazyLock<HashMap<&'static str, (&'static str, bool, bool)>> 
       ("NaiveDateTime", ("Date", false, false)),
       ("Date", ("Date", false, false)),
       ("JsDate", ("Date", false, false)),
+      ("SystemTime", ("Date", false, false)),
     ]);
 
     // Buffer types
