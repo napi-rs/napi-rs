@@ -179,19 +179,26 @@ unsafe fn check_js_status(
   if status == sys::Status::napi_ok {
     return Ok(());
   }
+  Err(
+    unsafe { take_pending_exception(env)? }
+      .unwrap_or_else(|| Error::new(Status::from(status), message())),
+  )
+}
+
+unsafe fn take_pending_exception(env: sys::napi_env) -> Result<Option<Error>> {
   let mut is_pending = false;
   let pending_status = unsafe { sys::napi_is_exception_pending(env, &mut is_pending) };
-  if pending_status == sys::Status::napi_ok && is_pending {
-    let mut exception = ptr::null_mut();
-    check_status!(
-      unsafe { sys::napi_get_and_clear_last_exception(env, &mut exception) },
-      "Failed to take the pending exception"
-    )?;
-    return Err(Error::from_unknown_without_coercion(unsafe {
-      Unknown::from_raw_unchecked(env, exception)
-    }));
+  if pending_status != sys::Status::napi_ok || !is_pending {
+    return Ok(None);
   }
-  Err(Error::new(Status::from(status), message()))
+  let mut exception = ptr::null_mut();
+  check_status!(
+    unsafe { sys::napi_get_and_clear_last_exception(env, &mut exception) },
+    "Failed to take the pending exception"
+  )?;
+  Ok(Some(Error::from_unknown_without_coercion(unsafe {
+    Unknown::from_raw_unchecked(env, exception)
+  })))
 }
 
 unsafe fn value_type_of(env: sys::napi_env, napi_val: sys::napi_value) -> Result<ValueType> {
@@ -272,7 +279,11 @@ unsafe fn whatwg_url(env: sys::napi_env, napi_val: sys::napi_value) -> Result<Op
 
 /// Whether `Object.prototype.toString` gives `[object URL]` for the object.
 unsafe fn has_url_class_string(env: sys::napi_env, napi_val: sys::napi_value) -> Result<bool> {
-  let to_string_tag = well_known_symbol(env, "toStringTag")?;
+  let to_string_tag = match well_known_symbol(env, "toStringTag") {
+    Ok(symbol) => symbol,
+    // A getter on `globalThis.Symbol` may have thrown.
+    Err(err) => return Err(unsafe { take_pending_exception(env)? }.unwrap_or(err)),
+  };
   let mut tag = ptr::null_mut();
   unsafe {
     check_js_status(

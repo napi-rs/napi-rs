@@ -682,6 +682,25 @@ test('PathLike accepts a URL of another realm', (t) => {
   t.is(appendToOsString(foreignUrl), fileURLToPath(fileUrl) + pathSuffix)
 })
 
+test('PathLike in Either leaves no exception when Symbol throws', (t) => {
+  // The class string of a URL is read through `globalThis.Symbol`.
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'Symbol')!
+  const httpUrlLike = { href: 'http://example.com/', protocol: 'http:' }
+  let result: string
+  Object.defineProperty(globalThis, 'Symbol', {
+    configurable: true,
+    get() {
+      throw new Error('Symbol getter')
+    },
+  })
+  try {
+    result = pathOrObject(httpUrlLike)
+  } finally {
+    Object.defineProperty(globalThis, 'Symbol', descriptor)
+  }
+  t.is(result, 'object')
+})
+
 test('PathLike file URL needs process.getBuiltinModule', (t) => {
   // Node 18 and Node 20 before 20.16 have no `process.getBuiltinModule`.
   // Spawned, because it must be gone before the addon converts a URL.
