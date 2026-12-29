@@ -3989,6 +3989,9 @@ fn execute_erased_future(
   // environment is destroyed.
   #[cfg(all(target_family = "wasm", not(feature = "noop")))]
   if wasm_env_disposing() {
+    // Inside the barrier the rejection settles at once, and calls the waiting callback: the future
+    // drops first, as everywhere (see `fut_then_settle`).
+    drop(fut);
     deferred.reject(Error::new(
       crate::Status::Cancelled,
       WASM_ENV_DISPOSING_ERROR,
@@ -4284,6 +4287,9 @@ impl<
   /// `dispose` does not have to be `Send`, and can own what only the JavaScript thread may release.
   /// It does not run when the env is torn down before the promise settles: its captures are then
   /// dropped on the JavaScript thread.
+  ///
+  /// On wasm, a task dropped before it completed can leave its promise pending. `dispose` then does
+  /// not run either, and its captures are dropped at env teardown.
   pub fn with_dispose(mut self, dispose: Dispose) -> Self {
     self.dispose = Some(dispose);
     self

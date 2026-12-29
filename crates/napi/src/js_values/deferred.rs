@@ -1422,8 +1422,8 @@ unsafe extern "C" fn deferred_env_teardown_cb(data: *mut c_void) {
 }
 
 /// Finalize callback of the deferred's threadsafe function: unregisters the teardown hook (when
-/// it is still registered — during an env teardown the drain already consumed it) and frees the
-/// shared hook data exactly once.
+/// it is still registered — during an env teardown the drain already consumed it), drops a
+/// callback still waiting for the promise, and frees the shared hook data exactly once.
 unsafe extern "C" fn deferred_finalize_cb(
   env: sys::napi_env,
   finalize_data: *mut c_void,
@@ -1451,6 +1451,11 @@ unsafe extern "C" fn deferred_finalize_cb(
     .lock()
     .expect("JsDeferred pending lock failed")
     .take();
+  // On wasm no teardown hook did this, and the task may outlive the env and drop the callback's
+  // last owner on its own thread. Elsewhere the callback is gone by now.
+  if let Some(callback) = hook_data.handle.waiting_callback() {
+    callback.discard();
+  }
 }
 
 fn js_deferred_new_raw(

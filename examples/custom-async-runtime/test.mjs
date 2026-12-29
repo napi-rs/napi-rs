@@ -2486,6 +2486,48 @@ if (isThreadlessWasi) {
     'the queued settlement must leave the counter, or every later disposal drain waits out its bound over a queue that is already empty',
   )
   abandonedContext.destroy()
+
+  // A task that outlives its env, here because the host skips the barrier: what its `dispose`
+  // captures still drops on this thread.
+  const outlivedContext = createContext({ autoDestroy: false })
+  outlivedContext.suppressDestroy()
+  let outlivedInstance
+  const { napiModule: outlivedModule } = instantiateNapiModuleSync(
+    await readFile(wasmPath),
+    {
+      context: outlivedContext,
+      asyncWorkPoolSize: 0,
+      plugins: [emnapiAsyncWorkPlugin, emnapiTSFNPlugin],
+      wasi: new WASI({ version: 'preview1', env: process.env }),
+      overwriteImports(importObject) {
+        importObject.env = {
+          ...importObject.env,
+          ...importObject.napi,
+          ...importObject.emnapi,
+          memory: new WebAssembly.Memory({ initial: 4000, maximum: 65536 }),
+        }
+        return importObject
+      },
+      beforeInit({ instance }) {
+        outlivedInstance = instance
+        for (const name of Object.keys(instance.exports)) {
+          if (name.startsWith('__napi_register__')) {
+            instance.exports[name]()
+          }
+        }
+      },
+    },
+  )
+  outlivedModule.exports.spawnWithDispose(true)
+  assert.equal(outlivedInstance.exports.dispose_capture_was_only_dropped(), 0)
+  outlivedContext.destroy()
+  // @emnapi/core finalizes the env's threadsafe functions one turn later.
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(
+    outlivedInstance.exports.dispose_capture_was_only_dropped(),
+    1,
+    'env teardown must drop the captures of `dispose` on the JavaScript thread, without running it, while the task is still alive',
+  )
 }
 
 if (combinedWasiDirectory) {

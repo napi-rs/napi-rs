@@ -106,12 +106,12 @@ mod slot {
 
   impl<Data, Callback> Drop for SettleCallbackSlot<Data, Callback> {
     fn drop(&mut self) {
-      // Normally empty: the promise settled, or the env teardown hook emptied it.
+      // Normally empty: the promise settled, or env teardown emptied it.
       if let Some(callback) = self.take() {
         catch_unwind_safely(move || drop(callback));
       } else {
         // On another thread with the callback still here, the JavaScript thread will not come for
-        // it any more (on wasm, a task dropped unsettled). Leaked: it can only be dropped there.
+        // it any more. Leaked: it can only be dropped there.
         std::mem::forget(self.callback.take());
       }
     }
@@ -170,7 +170,7 @@ mod slot {
       };
       match callback {
         Some(callback) => callback.resolved(env, data),
-        // The env teardown hook emptied the slot after this settle was queued.
+        // Env teardown emptied the slot after this settle was queued.
         None => Err(Error::new(
           Status::Cancelled,
           "the callback of the future was dropped by env teardown",

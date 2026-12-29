@@ -1799,6 +1799,14 @@ pub fn take_dispose_events() -> Vec<String> {
     .collect()
 }
 
+/// Whether the capture was dropped, without `dispose`, on the JavaScript thread. A raw export: the
+/// test asks after it destroyed the env.
+#[cfg(target_family = "wasm")]
+#[no_mangle]
+pub extern "C" fn dispose_capture_was_only_dropped() -> bool {
+  matches!(lock(&DISPOSE_EVENTS).as_slice(), ["dropped"])
+}
+
 #[napi(async_runtime)]
 pub fn runtime_context_is_active() -> bool {
   state().active_guards.load(Ordering::Relaxed) > 0
