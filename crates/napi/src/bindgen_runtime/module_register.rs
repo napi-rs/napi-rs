@@ -1420,24 +1420,20 @@ pub unsafe extern "C" fn napi_register_module_v1(
   #[cfg(feature = "node_version_detect")]
   {
     NODE_VERSION.get_or_init(|| {
-      let mut node_version = MaybeUninit::uninit();
+      let mut node_version: MaybeUninit<*const sys::napi_node_version> = MaybeUninit::uninit();
       check_status_or_throw!(
         env,
         unsafe { sys::napi_get_node_version(env, node_version.as_mut_ptr()) },
         "Failed to get node version"
       );
-      let node_version = *node_version.assume_init();
+      let node_version = unsafe { &*node_version.assume_init() };
+      let version = unsafe { NodeVersion::from_raw(node_version) }.expect("Invalid release name");
       unsafe {
-        NODE_VERSION_MAJOR = node_version.major;
-        NODE_VERSION_MINOR = node_version.minor;
-        NODE_VERSION_PATCH = node_version.patch;
+        NODE_VERSION_MAJOR = version.major;
+        NODE_VERSION_MINOR = version.minor;
+        NODE_VERSION_PATCH = version.patch;
       }
-      NodeVersion {
-        major: node_version.major,
-        minor: node_version.minor,
-        patch: node_version.patch,
-        release: unsafe { CStr::from_ptr(node_version.release).to_str().unwrap() },
-      }
+      version
     });
   }
 

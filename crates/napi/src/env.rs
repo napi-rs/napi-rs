@@ -1654,8 +1654,7 @@ impl Env {
   pub fn get_node_version(&self) -> Result<NodeVersion> {
     let mut result = ptr::null();
     check_status!(unsafe { sys::napi_get_node_version(self.0, &mut result) })?;
-    let version = unsafe { *result };
-    version.try_into()
+    unsafe { NodeVersion::from_raw(&*result) }
   }
 
   /// get raw env ptr
