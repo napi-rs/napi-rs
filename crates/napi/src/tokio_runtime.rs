@@ -2808,8 +2808,9 @@ const SLOT_DONE: u8 = 4;
 /// The future returned ready: its output is on its way to the settle. Set before `SLOT_DONE`.
 #[cfg(all(not(feature = "noop"), not(target_family = "wasm")))]
 const SLOT_READY: u8 = 8;
-/// The settle handed the output off: queued it to JavaScript, or dropped it. Set after
-/// `SLOT_READY`, by the task, once `JsDeferred::resolve` / `reject` returned.
+/// The settle handed the output off: queued it to JavaScript (it is in [`TaskSlot::output`] until
+/// that call runs), or dropped it. Set after `SLOT_READY`, by the task, once
+/// `JsDeferred::resolve` / `reject` returned.
 #[cfg(all(not(feature = "noop"), not(target_family = "wasm")))]
 const SLOT_HANDED_OFF: u8 = 16;
 
@@ -2835,11 +2836,17 @@ type WeakFinalizeCallback =
 /// within the same budget. When the budget runs out first, it leaves them held (the instance is
 /// kept, leaked), as for a poll it gave up on.
 ///
+/// Handed off does not mean gone: an output queued to JavaScript that the env teardown overtakes
+/// is never converted, and the host drops the queued call after every hook ran. The release can
+/// free the instance at once (a `dispose()` stored while the call borrowed it), so the output
+/// stays in the slot (`output`) while it is queued, and the hook drops it before the release.
+///
 /// The budget bounds only those waits, not the drop of an idle future: its `Drop` runs on the
 /// terminating worker's JavaScript thread for as long as it takes, and must not wait on that
 /// worker (see `CancelOnTeardown`).
 ///
-/// No lock: a poll is one compare-exchange and one store around the inner poll.
+/// No lock around a poll: it is one compare-exchange and one store around the inner poll. `output`
+/// has a lock, held only to store or take it.
 #[cfg(all(not(feature = "noop"), not(target_family = "wasm")))]
 struct TaskSlot {
   state: std::sync::atomic::AtomicU8,
@@ -2849,6 +2856,10 @@ struct TaskSlot {
   /// The waker of the last poll that returned pending, to finish the task once the hook dropped
   /// its future. Guarded like `fut`.
   waker: std::cell::UnsafeCell<Option<std::task::Waker>>,
+  /// The output of the finished future (with its conversion) while it is queued to JavaScript.
+  /// The queued call takes it when it runs or drops (see [`QueuedOutput`]), the teardown hook
+  /// when it runs first.
+  output: std::sync::Mutex<Option<ErasedSettle>>,
   /// The settle-time callback slot of the call's deferred: the release of its borrow scope.
   /// Weak: the deferred's clones own it, so when they all drop unsettled (a runtime shutdown
   /// drops the task) the callback drops with the last one, at once, as without this slot. A
@@ -2862,10 +2873,10 @@ struct TaskSlot {
 }
 
 // SAFETY: `fut` and `waker` are only touched by the thread that owns them through `state` (see
-// the field docs), and both are `Send`. `finalize` points to a `!Send` boxed callback: it is
-// taken and called only by `cancel_claimed`, on the env's JavaScript thread; anywhere else only
-// the `Weak` is dropped, as every `JsDeferred` clone already drops its `Arc` of the same slot on
-// any thread.
+// the field docs), and both are `Send`, as is what the lock of `output` guards. `finalize` points
+// to a `!Send` boxed callback: it is taken and called only by `cancel_claimed`, on the env's
+// JavaScript thread; anywhere else only the `Weak` is dropped, as every `JsDeferred` clone already
+// drops its `Arc` of the same slot on any thread.
 #[cfg(all(not(feature = "noop"), not(target_family = "wasm")))]
 unsafe impl Send for TaskSlot {}
 #[cfg(all(not(feature = "noop"), not(target_family = "wasm")))]
@@ -2876,6 +2887,32 @@ impl TaskSlot {
   /// Takes the future (and the waker) out of the slot. The caller owns the slot.
   unsafe fn take(&self) -> (Option<ErasedFuture>, Option<std::task::Waker>) {
     unsafe { ((*self.fut.get()).take(), (*self.waker.get()).take()) }
+  }
+
+  /// Keeps the output in the slot until the returned settle runs or drops, or the teardown hook
+  /// takes it.
+  fn queue_output(self: &std::sync::Arc<Self>, output: ErasedSettle) -> ErasedSettle {
+    *self
+      .output
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(output);
+    let queued = QueuedOutput(self.clone());
+    Box::new(move |env| match queued.0.take_output() {
+      Some(settle) => settle(env),
+      // The teardown hook dropped it.
+      None => Err(Error::new(
+        crate::Status::Cancelled,
+        TASK_CANCELLED_BY_TEARDOWN_ERROR,
+      )),
+    })
+  }
+
+  fn take_output(&self) -> Option<ErasedSettle> {
+    self
+      .output
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .take()
   }
 
   /// Waits for the slot to be free and takes it for the hook (`SLOT_DONE`). `false` when the
@@ -2971,6 +3008,18 @@ impl TaskSlot {
       }
       std::thread::sleep(std::time::Duration::from_micros(50));
     }
+  }
+}
+
+/// Held by the call that settles the promise with [`TaskSlot::output`]: drops the output with that
+/// call when it never runs, on the same thread as without the slot.
+#[cfg(all(not(feature = "noop"), not(target_family = "wasm")))]
+struct QueuedOutput(std::sync::Arc<TaskSlot>);
+
+#[cfg(all(not(feature = "noop"), not(target_family = "wasm")))]
+impl Drop for QueuedOutput {
+  fn drop(&mut self) {
+    drop(self.0.take_output());
   }
 }
 
@@ -3113,11 +3162,15 @@ impl TaskSlot {
     });
     // A future that returned ready left its output to the task, which settles it on its thread:
     // the output may still borrow the instance (`&self` in the output of an `async fn(&self)`)
-    // until the settle queued or dropped it. Wait for that, within the env's teardown budget.
+    // until the settle hands it off. Wait for that, within the env's teardown budget.
     // When the budget runs out first, the borrows stay held: the callback drops unrun with the
     // last clone of the deferred (its borrows are abandoned, the instance is kept, leaked), as for
     // a poll the hook gave up on.
     if self.wait_for_hand_off(deadline, on_wait) {
+      // A queued output is still in the slot: the env is going away, so its call never runs. Drop
+      // it first, because the release below can free the instance it borrows.
+      let output = self.take_output();
+      crate::bindgen_runtime::catch_unwind_safely(move || drop(output));
       // Nothing holds the borrows now: release them with the live env, as a settle would. Gone
       // when every clone of the deferred dropped: the callback dropped with the last one.
       let finalize = self.finalize.upgrade().and_then(|slot| {
@@ -3148,12 +3201,12 @@ struct TaskFuture {
 }
 
 #[cfg(not(feature = "noop"))]
+const TASK_CANCELLED_BY_TEARDOWN_ERROR: &str = "task was cancelled by env teardown";
+
+#[cfg(not(feature = "noop"))]
 fn task_cancelled_output() -> ErasedOutput {
   Err((
-    Error::new(
-      crate::Status::Cancelled,
-      "task was cancelled by env teardown",
-    ),
+    Error::new(crate::Status::Cancelled, TASK_CANCELLED_BY_TEARDOWN_ERROR),
     None,
   ))
 }
@@ -3395,6 +3448,7 @@ mod task_slot_tests {
       state: std::sync::atomic::AtomicU8::new(0),
       fut: std::cell::UnsafeCell::new(Some(erased)),
       waker: std::cell::UnsafeCell::new(None),
+      output: std::sync::Mutex::new(None),
       finalize: Arc::downgrade(&finalize),
       #[cfg(feature = "tokio_rt")]
       on_built_in_runtime: std::sync::atomic::AtomicBool::new(true),
@@ -3735,6 +3789,122 @@ mod task_slot_tests {
     assert_eq!(finalized.load(Ordering::SeqCst), 0);
     drop(output);
   }
+
+  /// A finished slot whose output is queued to JavaScript: the settle handed it off.
+  struct Queued {
+    slot: Slot,
+    finalized: Arc<AtomicUsize>,
+    /// What the threadsafe function would call.
+    call: ErasedSettle,
+    converted: Arc<AtomicUsize>,
+    /// The thread of each drop of the output, and how often the borrows were released before it.
+    drops: Arc<Mutex<Vec<(std::thread::ThreadId, usize)>>>,
+  }
+
+  impl Queued {
+    fn drops(&self) -> Vec<(std::thread::ThreadId, usize)> {
+      self.drops.lock().unwrap().clone()
+    }
+  }
+
+  fn queued_slot() -> Queued {
+    struct Output {
+      finalized: Arc<AtomicUsize>,
+      drops: Arc<Mutex<Vec<(std::thread::ThreadId, usize)>>>,
+    }
+    impl Drop for Output {
+      fn drop(&mut self) {
+        let released = self.finalized.load(Ordering::SeqCst);
+        let mut drops = self.drops.lock().unwrap();
+        drops.push((std::thread::current().id(), released));
+      }
+    }
+    let (slot, finalized, _) = ready_slot();
+    let converted = Arc::new(AtomicUsize::new(0));
+    let drops = Arc::new(Mutex::new(Vec::new()));
+    let output = Output {
+      finalized: finalized.clone(),
+      drops: drops.clone(),
+    };
+    let conversions = converted.clone();
+    let call = slot.queue_output(Box::new(move |_| {
+      let _output = output;
+      conversions.fetch_add(1, Ordering::SeqCst);
+      Ok(ptr::null_mut())
+    }));
+    slot.state.fetch_or(SLOT_HANDED_OFF, Ordering::SeqCst);
+    Queued {
+      slot,
+      finalized,
+      call,
+      converted,
+      drops,
+    }
+  }
+
+  #[test]
+  fn teardown_drops_a_queued_output_before_it_releases() {
+    let queued = queued_slot();
+    assert!(queued.drops().is_empty());
+    queued.slot.cancel_on_teardown(ptr::null_mut());
+    // The release can free the instance the output borrows: the output goes first.
+    let this_thread = std::thread::current().id();
+    assert_eq!(queued.drops(), [(this_thread, 0)]);
+    assert_eq!(queued.finalized.load(Ordering::SeqCst), 1);
+    // The queued call finds nothing left to convert.
+    assert!((queued.call)(ptr::null_mut()).is_err());
+    assert_eq!(queued.converted.load(Ordering::SeqCst), 0);
+    assert_eq!(queued.drops.lock().unwrap().len(), 1);
+  }
+
+  #[test]
+  fn teardown_releases_after_a_panicking_drop_of_a_queued_output() {
+    struct PanickingDrop;
+    impl Drop for PanickingDrop {
+      fn drop(&mut self) {
+        panic!("output drop");
+      }
+    }
+    let (slot, finalized, _) = ready_slot();
+    let output = PanickingDrop;
+    let call = slot.queue_output(Box::new(move |_| {
+      let _output = output;
+      Ok(ptr::null_mut())
+    }));
+    slot.state.fetch_or(SLOT_HANDED_OFF, Ordering::SeqCst);
+    slot.cancel_on_teardown(ptr::null_mut());
+    assert_eq!(finalized.load(Ordering::SeqCst), 1);
+    drop(call);
+  }
+
+  #[test]
+  fn a_queued_output_goes_with_its_call() {
+    // The call runs: it converts the output, and leaves nothing for the hook.
+    let queued = queued_slot();
+    assert!((queued.call)(ptr::null_mut()).is_ok());
+    assert_eq!(queued.converted.load(Ordering::SeqCst), 1);
+    assert_eq!(queued.drops.lock().unwrap().len(), 1);
+    queued.slot.cancel_on_teardown(ptr::null_mut());
+    assert_eq!(queued.finalized.load(Ordering::SeqCst), 1);
+    assert_eq!(queued.drops.lock().unwrap().len(), 1);
+
+    // The call drops without running (the env already refused it): the output drops with it, on
+    // the same thread, and not when the slot goes.
+    let Queued {
+      slot: _slot,
+      call,
+      converted,
+      drops,
+      ..
+    } = queued_slot();
+    let dropper = std::thread::spawn(move || {
+      drop(call);
+      std::thread::current().id()
+    });
+    let dropper = dropper.join().unwrap();
+    assert_eq!(drops.lock().unwrap().as_slice(), [(dropper, 0)]);
+    assert_eq!(converted.load(Ordering::SeqCst), 0);
+  }
 }
 
 /// Shared future → Promise bridge behind [`execute_tokio_future`] and
@@ -3795,6 +3965,7 @@ fn execute_erased_future(
       state: std::sync::atomic::AtomicU8::new(0),
       fut: std::cell::UnsafeCell::new(Some(fut)),
       waker: std::cell::UnsafeCell::new(None),
+      output: std::sync::Mutex::new(None),
       finalize: std::sync::Arc::downgrade(&finalize_slot),
       #[cfg(feature = "tokio_rt")]
       on_built_in_runtime: std::sync::atomic::AtomicBool::new(false),
@@ -3876,17 +4047,25 @@ fn execute_erased_future(
   // `fut` drops before `deferred` however the task ends (see `fut_then_settle`).
   let inner = fut_then_settle(fut, deferred, move |output, deferred| {
     match output {
-      Ok(settle) => deferred.resolve(move |env| {
-        settle(env.raw()).map(|v| unsafe { Unknown::from_raw_unchecked(env.raw(), v) })
-      }),
+      Ok(settle) => {
+        // While it is queued, the env teardown hook can still reach it.
+        #[cfg(not(target_family = "wasm"))]
+        let settle = match &hand_off_slot {
+          Some(slot) => slot.queue_output(settle),
+          None => settle,
+        };
+        deferred.resolve(move |env| {
+          settle(env.raw()).map(|v| unsafe { Unknown::from_raw_unchecked(env.raw(), v) })
+        })
+      }
       Err((e, unused_resolver)) => {
         deferred.reject(e);
         // After the rejection is queued, so that a panic in its drop does not replace the error.
         drop(unused_resolver);
       }
     }
-    // The output is queued to JavaScript or dropped: the env teardown hook may release the
-    // borrows it could hold.
+    // The output is queued to JavaScript or dropped: the env teardown hook may drop it, if it is
+    // still queued, and release the borrows it could hold.
     #[cfg(not(target_family = "wasm"))]
     if let Some(slot) = hand_off_slot {
       slot

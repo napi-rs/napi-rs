@@ -42,6 +42,7 @@ function run(holder: string, finalize: string) {
 for (const [holder, finalize] of [
   ['async-block', 'handle'],
   ['async-fn', 'handle'],
+  ['async-fn-output', 'handle'],
   ['reference', 'handle'],
   ['reference', 'err'],
 ]) {
@@ -66,6 +67,13 @@ for (const [holder, finalize] of [
         finalize === 'handle' ? report.finalized : 0,
         output,
       )
+      // The output of a call may borrow the instance: it goes first.
+      t.is(
+        report.outputsDroppedOnJsThread,
+        holder === 'async-fn-output' ? report.instances : 0,
+        output,
+      )
+      t.is(report.outputsDroppedAfterInstance, 0, output)
     },
   )
 }
