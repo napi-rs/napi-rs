@@ -13,7 +13,7 @@
 use std::collections::HashSet;
 use std::future::poll_fn;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::task::{Poll, Waker};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
@@ -303,6 +303,7 @@ impl Issue3748Pending {
 pub struct Issue3748Disposable {
   id: u32,
   fail: bool,
+  teardown_started: Arc<AtomicBool>,
 }
 
 impl Drop for Issue3748Disposable {
@@ -331,6 +332,7 @@ impl Issue3748Disposable {
     Self {
       id: NEXT_ID.fetch_add(1, Ordering::SeqCst),
       fail,
+      teardown_started: Default::default(),
     }
   }
 
@@ -347,6 +349,54 @@ impl Issue3748Disposable {
     }
     RESUMED.fetch_add(1, Ordering::SeqCst);
     self.id
+  }
+
+  // The methods below hold `self` until the env teardown in other ways, for
+  // `dispose-at-teardown.js`. They are not in the typings.
+
+  /// An `AsyncBlock` that never settles. It borrows `self` until the async runtime drops it, which
+  /// it does when the last env that has the addon loaded is torn down.
+  #[napi(skip_typescript)]
+  pub fn wait_in_block(&self, env: &Env) -> Result<AsyncBlock<()>> {
+    AsyncBlockBuilder::new(async {
+      STARTED.fetch_add(1, Ordering::SeqCst);
+      std::future::pending().await
+    })
+    .build(env)
+  }
+
+  /// Blocks in its only poll until `mark_teardown_start`'s hook ran, then returns ready.
+  #[napi(skip_typescript)]
+  pub async fn complete_in_teardown(&self) -> u32 {
+    STARTED.fetch_add(1, Ordering::SeqCst);
+    poll_fn(|_| {
+      while !self.teardown_started.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(1));
+      }
+      Poll::Ready(self.id)
+    })
+    .await
+  }
+
+  /// Hooks run last in, first out: called after `complete_in_teardown`, this adds one that runs
+  /// right before the teardown hook of that call.
+  #[napi(skip_typescript)]
+  pub fn mark_teardown_start(&self, env: &Env) -> Result<()> {
+    env.add_env_cleanup_hook(self.teardown_started.clone(), |started| {
+      started.store(true, Ordering::SeqCst)
+    })?;
+    Ok(())
+  }
+
+  /// Keeps a `Reference` to this instance in an env cleanup hook, which drops it.
+  #[napi(skip_typescript)]
+  pub fn hold_until_teardown(
+    &self,
+    env: &Env,
+    reference: Reference<Issue3748Disposable>,
+  ) -> Result<()> {
+    env.add_env_cleanup_hook(reference, drop)?;
+    Ok(())
   }
 }
 
