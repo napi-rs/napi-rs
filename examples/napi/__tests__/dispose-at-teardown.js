@@ -10,6 +10,10 @@
 // * async-fn: a pending `async fn(&self)` whose poll returns ready during the teardown. Whether
 //   the call's own teardown hook (which has a scope) or a runtime thread then releases the
 //   instance is a race that goes either way about as often, so this runs several workers.
+// * async-fn-output: the finished output of an `async fn(&self)`, which still borrows the instance
+//   and is queued to JavaScript when the teardown starts. An env cleanup hook that runs right
+//   before the calls' own hooks lets the futures finish and waits until their outputs are queued.
+//   The outputs must drop before the instances.
 // * reference: a `Reference<T>` that an env cleanup hook drops.
 // Finalize:
 // * handle: makes a handle.
@@ -27,6 +31,7 @@ import {
 const RUNS = {
   'async-block': [1, 10],
   'async-fn': [10, 1],
+  'async-fn-output': [1, 10],
   reference: [1, 10],
 }
 
@@ -47,6 +52,8 @@ if (!isMainThread) {
     } else if (holder === 'async-fn') {
       void instance.completeInTeardown()
       instance.markTeardownStart()
+    } else if (holder === 'async-fn-output') {
+      void instance.lease()
     } else {
       instance.holdUntilTeardown()
     }
@@ -57,6 +64,9 @@ if (!isMainThread) {
     while (native.issue3748Counters().started < before.started + instances) {
       await new Promise((resolve) => setTimeout(resolve, 1))
     }
+  }
+  if (holder === 'async-fn-output') {
+    native.Issue3748Disposable.queueLeasesInTeardown(instances)
   }
   parentPort.postMessage(
     native.issue3748Counters().disposeFinalized - before.disposeFinalized,
@@ -77,8 +87,9 @@ if (!isMainThread) {
     })
     await worker.terminate()
   }
+  const native = load(addon)
   const { disposeFinalized: finalized, disposeHandlesMade: handlesMade } =
-    load(addon).issue3748Counters()
+    native.issue3748Counters()
   writeSync(
     1,
     `dispose-at-teardown ${JSON.stringify({
@@ -86,6 +97,10 @@ if (!isMainThread) {
       finalizedBefore,
       finalized,
       handlesMade,
+      outputsDroppedOnJsThread:
+        native.Issue3748Disposable.leasesDroppedOnJsThread(),
+      outputsDroppedAfterInstance:
+        native.Issue3748Disposable.leasesDroppedAfterInstance(),
     })}\n`,
   )
 }
