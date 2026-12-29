@@ -1,10 +1,10 @@
 use std::convert::TryFrom;
 use std::ptr;
 
-use super::*;
+use super::{JsValue, NapiRaw, NapiValue, Value};
 use crate::{
-  bindgen_runtime::{FromNapiValue, TypeName},
-  check_status, sys, Result,
+  bindgen_runtime::{FromNapiValue, TypeName, ValidateNapiValue},
+  check_status, sys, Error, Result, Status, ValueType,
 };
 
 #[deprecated(since = "3.0.0", note = "Use `napi::bindgen_prelude::BigInt` instead")]
@@ -34,16 +34,8 @@ impl JsValue<'_> for JsBigInt {
 
 impl FromNapiValue for JsBigInt {
   unsafe fn from_napi_value(env: sys::napi_env, napi_val: sys::napi_value) -> Result<Self> {
-    let mut word_count = 0usize;
-    check_status!(unsafe {
-      sys::napi_get_value_bigint_words(
-        env,
-        napi_val,
-        ptr::null_mut(),
-        &mut word_count,
-        ptr::null_mut(),
-      )
-    })?;
+    let (status, word_count) = unsafe { word_count(env, napi_val) };
+    check_status!(status)?;
     Ok(JsBigInt {
       raw: Value {
         env,
@@ -53,6 +45,27 @@ impl FromNapiValue for JsBigInt {
       word_count,
     })
   }
+}
+
+unsafe fn word_count(env: sys::napi_env, value: sys::napi_value) -> (sys::napi_status, usize) {
+  let mut word_count = 0usize;
+  let status = unsafe {
+    sys::napi_get_value_bigint_words(
+      env,
+      value,
+      ptr::null_mut(),
+      &mut word_count,
+      ptr::null_mut(),
+    )
+  };
+  (status, word_count)
+}
+
+/// Combine the two least significant words, which come first.
+fn words_to_u128(words: &[u64]) -> u128 {
+  let low = words.first().copied().unwrap_or(0);
+  let high = words.get(1).copied().unwrap_or(0);
+  u128::from(low) | (u128::from(high) << 64)
 }
 
 impl JsBigInt {
@@ -86,37 +99,11 @@ impl NapiRaw for &JsBigInt {
 
 impl NapiValue for JsBigInt {
   unsafe fn from_raw(env: sys::napi_env, value: sys::napi_value) -> Result<Self> {
-    let mut word_count = 0usize;
-    check_status!(unsafe {
-      sys::napi_get_value_bigint_words(
-        env,
-        value,
-        ptr::null_mut(),
-        &mut word_count,
-        ptr::null_mut(),
-      )
-    })?;
-    Ok(JsBigInt {
-      raw: Value {
-        env,
-        value,
-        value_type: ValueType::BigInt,
-      },
-      word_count,
-    })
+    unsafe { Self::from_napi_value(env, value) }
   }
 
   unsafe fn from_raw_unchecked(env: sys::napi_env, value: sys::napi_value) -> Self {
-    let mut word_count = 0usize;
-    let status = unsafe {
-      sys::napi_get_value_bigint_words(
-        env,
-        value,
-        ptr::null_mut(),
-        &mut word_count,
-        ptr::null_mut(),
-      )
-    };
+    let (status, word_count) = unsafe { word_count(env, value) };
     debug_assert!(
       Status::from(status) == Status::Ok,
       "napi_get_value_bigint_words failed"
@@ -195,22 +182,7 @@ impl JsBigInt {
   pub fn get_i128(&mut self) -> Result<(i128, bool)> {
     let (signed, words) = self.get_words()?;
 
-    let low_part = words.first().copied().unwrap_or(0).to_ne_bytes();
-    let high_part = words.get(1).copied().unwrap_or(0).to_ne_bytes();
-
-    let mut val = [0_u8; std::mem::size_of::<i128>()];
-    let high_val: &mut [u8];
-    let low_val: &mut [u8];
-    if cfg!(target_endian = "little") {
-      (low_val, high_val) = val.split_at_mut(low_part.len());
-    } else {
-      (high_val, low_val) = val.split_at_mut(low_part.len());
-    }
-
-    high_val.copy_from_slice(&high_part);
-    low_val.copy_from_slice(&low_part);
-
-    let mut val = i128::from_ne_bytes(val);
+    let mut val = words_to_u128(&words) as i128;
 
     let mut loss = words.len() > 2;
     let mut overflow = false;
@@ -229,22 +201,7 @@ impl JsBigInt {
   pub fn get_u128(&mut self) -> Result<(bool, u128, bool)> {
     let (signed, words) = self.get_words()?;
 
-    let low_part = words.first().copied().unwrap_or(0).to_ne_bytes();
-    let high_part = words.get(1).copied().unwrap_or(0).to_ne_bytes();
-
-    let mut val = [0_u8; std::mem::size_of::<i128>()];
-    let high_val: &mut [u8];
-    let low_val: &mut [u8];
-    if cfg!(target_endian = "little") {
-      (low_val, high_val) = val.split_at_mut(low_part.len());
-    } else {
-      (high_val, low_val) = val.split_at_mut(low_part.len());
-    }
-
-    high_val.copy_from_slice(&high_part);
-    low_val.copy_from_slice(&low_part);
-
-    let val = u128::from_ne_bytes(val);
+    let val = words_to_u128(&words);
 
     let len = words.len();
 

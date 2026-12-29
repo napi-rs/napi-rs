@@ -1,7 +1,6 @@
 import { existsSync } from 'node:fs'
 import { mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 
 import ava, { type TestFn } from 'ava'
 
@@ -9,73 +8,131 @@ import { collectArtifacts } from '../artifacts.js'
 import { WASI_ARTIFACT_METADATA_PREFIX } from '../build.js'
 import { createNpmDirs } from '../create-npm-dirs.js'
 
+import { createTempDir } from './_helpers.js'
+
 const test = ava as TestFn<{ tmpDir: string }>
 
 test.beforeEach(async (t) => {
-  const tmpDir = join(
-    tmpdir(),
-    'napi-rs-test',
-    `artifacts-spec-${Date.now()}-${Math.random().toString(36).slice(2)}`,
-  )
-
-  await mkdir(tmpDir, { recursive: true })
-  t.context = { tmpDir }
+  t.context = { tmpDir: await createTempDir('artifacts-spec') }
 })
 
 test.afterEach.always(async (t) => {
-  if (existsSync(t.context.tmpDir)) {
-    await rm(t.context.tmpDir, { recursive: true, force: true })
-  }
+  await rm(t.context.tmpDir, { recursive: true, force: true })
 })
+
+/** Writes `files`, keyed by their path relative to `root`. */
+async function writeFiles(root: string, files: Record<string, string>) {
+  for (const [path, content] of Object.entries(files)) {
+    await mkdir(dirname(join(root, path)), { recursive: true })
+    await writeFile(join(root, path), content)
+  }
+}
+
+function packageJson(
+  binaryName: string,
+  fields: Record<string, unknown>,
+  targets: string[],
+) {
+  return JSON.stringify({
+    name: `@napi-rs/${binaryName}`,
+    version: '0.0.0',
+    ...fields,
+    napi: { binaryName, targets },
+  })
+}
+
+/**
+ * A `*.wasi.cjs` loader. Its first line records the root entry contract;
+ * `metadata` replaces fields of it, or omits those that are `undefined`.
+ */
+function wasiLoader(
+  rootEntry: string,
+  metadata: Record<string, unknown> = {},
+  code = 'module.exports = {}',
+) {
+  return `${WASI_ARTIFACT_METADATA_PREFIX}${JSON.stringify({
+    version: 2,
+    rootEntry,
+    exports: ['create'],
+    managedRootEntries: ['browser.js', rootEntry],
+    ...metadata,
+  })}\n${code}\n`
+}
+
+/** The loader files of a `wasm32-wasip1-threads` build. */
+const threadedLoaderFiles = (binaryName: string, loader: string) => ({
+  [`${binaryName}.wasi.cjs`]: loader,
+  [`${binaryName}.wasi.d.cts`]:
+    'declare const _default: {}\nexport = _default\n',
+  [`${binaryName}.wasi-browser.js`]: 'export {}\n',
+  'wasi-worker.mjs': 'export {}\n',
+  'wasi-worker-browser.mjs': 'export {}\n',
+})
+
+/** The loader files of a `wasm32-wasip1` build. */
+const threadlessLoaderFiles = (binaryName: string, loader: string) => ({
+  [`${binaryName}.wasip1.cjs`]: loader,
+  [`${binaryName}.wasip1.d.cts`]:
+    'declare const _default: {}\nexport = _default\n',
+  [`${binaryName}.wasip1-browser.js`]: 'export {}\n',
+  [`${binaryName}.wasip1-deferred.js`]: 'export {}\n',
+  [`${binaryName}.wasip1-deferred.d.ts`]: 'export {}\n',
+})
+
+/**
+ * Writes a package with an x64 Linux and a threaded WASI build: the two
+ * binaries go to `artifactsDir`, the WASI loader files to `loaderDir`. `files`
+ * adds more files. All paths are relative to `root`.
+ */
+async function writeMixedPackage(
+  root: string,
+  options: {
+    binaryName: string
+    packageFields: Record<string, unknown>
+    loader: string
+    artifactsDir?: string
+    loaderDir?: string
+    files: Record<string, string>
+  },
+) {
+  const { binaryName, artifactsDir = 'artifacts', files } = options
+  await writeFiles(root, {
+    'package.json': packageJson(binaryName, options.packageFields, [
+      'x86_64-unknown-linux-gnu',
+      'wasm32-wasip1-threads',
+    ]),
+    [`${artifactsDir}/${binaryName}.linux-x64-gnu.node`]: 'bin',
+    [`${artifactsDir}/${binaryName}.wasm32-wasi.wasm`]: 'wasm',
+    ...files,
+  })
+  await writeFiles(
+    join(root, options.loaderDir ?? 'build-output'),
+    threadedLoaderFiles(binaryName, options.loader),
+  )
+}
 
 test('resolves a relative WASI build output directory from cwd', async (t) => {
   const { tmpDir } = t.context
   const binaryName = 'wasi-artifact'
   const packageName = '@napi-rs/wasi-artifact'
-  const buildOutputDir = join(tmpDir, 'build-output')
   const wasiPackageDir = join(tmpDir, 'npm', 'wasm32-wasi')
-
-  await Promise.all([
-    mkdir(join(tmpDir, 'artifacts'), { recursive: true }),
-    mkdir(buildOutputDir, { recursive: true }),
-    mkdir(wasiPackageDir, { recursive: true }),
-  ])
-  await writeFile(
-    join(tmpDir, 'package.json'),
-    JSON.stringify({
-      name: packageName,
-      version: '0.0.0',
-      napi: {
-        binaryName,
-        targets: ['wasm32-wasi-preview1-threads'],
-      },
-    }),
-  )
-
   const browserEntry =
     "const worker = new URL('./wasi-worker-browser.mjs', import.meta.url)\n"
-  await Promise.all([
-    writeFile(
-      join(tmpDir, 'artifacts', `${binaryName}.wasm32-wasi.wasm`),
-      'wasm artifact',
-    ),
-    writeFile(join(buildOutputDir, `${binaryName}.wasi.cjs`), 'node binding'),
-    writeFile(
-      join(buildOutputDir, `${binaryName}.wasi.d.cts`),
-      'node binding types',
-    ),
-    writeFile(join(buildOutputDir, 'wasi-worker.mjs'), 'node worker'),
-    writeFile(
-      join(buildOutputDir, `${binaryName}.wasi-browser.js`),
-      browserEntry,
-    ),
-    writeFile(
-      join(buildOutputDir, 'wasi-worker-browser.mjs'),
-      'browser worker',
-    ),
-    writeFile(join(buildOutputDir, 'browser.js'), 'root browser'),
-    writeFile(join(buildOutputDir, 'index.js'), 'root index'),
-  ])
+
+  await mkdir(wasiPackageDir, { recursive: true })
+  await writeFiles(tmpDir, {
+    'package.json': packageJson(binaryName, {}, [
+      'wasm32-wasi-preview1-threads',
+    ]),
+    'artifacts/wasi-artifact.wasm32-wasi.wasm': 'wasm artifact',
+    'build-output/wasi-artifact.wasi.cjs': 'node binding',
+    'build-output/wasi-artifact.wasi.d.cts': 'node binding types',
+    'build-output/wasi-worker.mjs': 'node worker',
+    'build-output/wasi-artifact.wasi-browser.js': browserEntry,
+    'build-output/wasi-worker-browser.mjs': 'browser worker',
+    'build-output/browser.js': 'root browser',
+    'build-output/index.js': 'root index',
+  })
 
   await collectArtifacts({
     cwd: tmpDir,
@@ -113,61 +170,55 @@ test('resolves a relative WASI build output directory from cwd', async (t) => {
   )
 })
 
+test('a repeated run skips an npm directory named with leading dots', async (t) => {
+  const { tmpDir } = t.context
+  const binaryName = 'dotted-npm-dir'
+  const artifact = `${binaryName}.linux-x64-gnu.node`
+
+  await writeFiles(tmpDir, {
+    'package.json': packageJson(binaryName, {}, ['x86_64-unknown-linux-gnu']),
+    [artifact]: 'first build',
+  })
+
+  // `..npm` is inside the output directory, so the copy that the first run
+  // puts there is not a second artifact for the same target.
+  const options = { cwd: tmpDir, outputDir: '.', npmDir: '..npm' }
+  await collectArtifacts(options)
+  await writeFile(join(tmpDir, artifact), 'second build')
+  await collectArtifacts(options)
+
+  t.is(
+    await readFile(join(tmpDir, '..npm', 'linux-x64-gnu', artifact), 'utf8'),
+    'second build',
+  )
+})
+
 test('keeps the generated WASI root entry when package.json#main is a handwritten wrapper', async (t) => {
   const { tmpDir } = t.context
-  const binaryName = 'mixed-entry'
-  const packageName = '@napi-rs/mixed-entry'
-  const artifactsDir = join(tmpDir, 'artifacts')
 
   // Mirrors packages like @node-rs/bcrypt: `main` points at a handwritten
   // `index.js` wrapper while `napi build --js binding.js` generates the
   // loader under a different name recorded as `rootEntry` in the WASI
   // loader metadata.
-  await mkdir(artifactsDir, { recursive: true })
-  await writeFile(
-    join(tmpDir, 'package.json'),
-    JSON.stringify({
-      name: packageName,
-      version: '0.0.0',
-      main: 'index.js',
-      napi: {
-        binaryName,
-        targets: ['x86_64-unknown-linux-gnu', 'wasm32-wasip1-threads'],
-      },
+  await writeMixedPackage(tmpDir, {
+    binaryName: 'mixed-entry',
+    packageFields: { main: 'index.js' },
+    loader: wasiLoader('binding.js', {
+      managedRootEntries: [
+        'browser.js',
+        'binding.js',
+        'mixed-entry.wasm',
+        'mixed-entry.debug.wasm',
+      ],
     }),
-  )
-
-  const loader = `${WASI_ARTIFACT_METADATA_PREFIX}${JSON.stringify({
-    version: 2,
-    rootEntry: 'binding.js',
-    exports: ['create'],
-    managedRootEntries: [
-      'browser.js',
-      'binding.js',
-      `${binaryName}.wasm`,
-      `${binaryName}.debug.wasm`,
-    ],
-  })}\nmodule.exports = {}\n`
-
-  await Promise.all([
-    writeFile(join(artifactsDir, `${binaryName}.linux-x64-gnu.node`), 'bin'),
-    writeFile(join(artifactsDir, `${binaryName}.wasm32-wasi.wasm`), 'wasm'),
-    writeFile(join(artifactsDir, `${binaryName}.wasi.cjs`), loader),
-    writeFile(
-      join(artifactsDir, `${binaryName}.wasi.d.cts`),
-      'declare const _default: {}\nexport = _default\n',
-    ),
-    writeFile(
-      join(artifactsDir, `${binaryName}.wasi-browser.js`),
-      'export {}\n',
-    ),
-    writeFile(join(artifactsDir, 'wasi-worker.mjs'), 'export {}\n'),
-    writeFile(join(artifactsDir, 'wasi-worker-browser.mjs'), 'export {}\n'),
-    // The generated loader sits at the package root alongside the wrapper,
-    // next to neither the `.node` artifact nor `package.json#main`.
-    writeFile(join(tmpDir, 'binding.js'), 'module.exports = {}\n'),
-    writeFile(join(tmpDir, 'index.js'), 'module.exports = {}\n'),
-  ])
+    loaderDir: 'artifacts',
+    files: {
+      // The generated loader sits at the package root alongside the wrapper,
+      // next to neither the `.node` artifact nor `package.json#main`.
+      'binding.js': 'module.exports = {}\n',
+      'index.js': 'module.exports = {}\n',
+    },
+  })
 
   await collectArtifacts({ cwd: tmpDir })
 
@@ -185,61 +236,25 @@ test('keeps the generated WASI root entry when package.json#main is a handwritte
 
 test('the WASI artifact source wins over a stale package-root root entry', async (t) => {
   const { tmpDir } = t.context
-  const binaryName = 'mixed-entry'
-  const packageName = '@napi-rs/mixed-entry'
-  const artifactsDir = join(tmpDir, 'artifacts')
-  const buildOutputDir = join(tmpDir, 'build-output')
 
   // Same layout as above but with --build-output-dir: binaries land in
   // `artifacts`, the generated WASI loader set including `binding.js` lands
   // in `build-output`, and the package root holds a stale `binding.js` next
   // to the handwritten `index.js` wrapper. A second stale copy beside the
   // `.node` artifacts must not suppress the WASI-source copy either.
-  await mkdir(artifactsDir, { recursive: true })
-  await mkdir(buildOutputDir, { recursive: true })
-  await writeFile(
-    join(tmpDir, 'package.json'),
-    JSON.stringify({
-      name: packageName,
-      version: '0.0.0',
-      main: 'index.js',
-      napi: {
-        binaryName,
-        targets: ['x86_64-unknown-linux-gnu', 'wasm32-wasip1-threads'],
-      },
-    }),
-  )
-
-  const loader = `${WASI_ARTIFACT_METADATA_PREFIX}${JSON.stringify({
-    version: 2,
-    rootEntry: 'binding.js',
-    exports: ['create'],
-    managedRootEntries: ['browser.js', 'binding.js'],
-  })}\nmodule.exports = {}\n`
   const freshBinding = 'module.exports = { fresh: true }\n'
 
-  await Promise.all([
-    writeFile(join(artifactsDir, `${binaryName}.linux-x64-gnu.node`), 'bin'),
-    writeFile(join(artifactsDir, `${binaryName}.wasm32-wasi.wasm`), 'wasm'),
-    writeFile(
-      join(artifactsDir, 'binding.js'),
-      'module.exports = { stale: "native-adjacent" }\n',
-    ),
-    writeFile(join(buildOutputDir, `${binaryName}.wasi.cjs`), loader),
-    writeFile(
-      join(buildOutputDir, `${binaryName}.wasi.d.cts`),
-      'declare const _default: {}\nexport = _default\n',
-    ),
-    writeFile(
-      join(buildOutputDir, `${binaryName}.wasi-browser.js`),
-      'export {}\n',
-    ),
-    writeFile(join(buildOutputDir, 'wasi-worker.mjs'), 'export {}\n'),
-    writeFile(join(buildOutputDir, 'wasi-worker-browser.mjs'), 'export {}\n'),
-    writeFile(join(buildOutputDir, 'binding.js'), freshBinding),
-    writeFile(join(tmpDir, 'binding.js'), 'module.exports = { stale: true }\n'),
-    writeFile(join(tmpDir, 'index.js'), 'module.exports = {}\n'),
-  ])
+  await writeMixedPackage(tmpDir, {
+    binaryName: 'mixed-entry',
+    packageFields: { main: 'index.js' },
+    loader: wasiLoader('binding.js'),
+    files: {
+      'artifacts/binding.js': 'module.exports = { stale: "native-adjacent" }\n',
+      'build-output/binding.js': freshBinding,
+      'binding.js': 'module.exports = { stale: true }\n',
+      'index.js': 'module.exports = {}\n',
+    },
+  })
 
   await collectArtifacts({
     cwd: tmpDir,
@@ -257,57 +272,21 @@ test('the WASI artifact source wins over a stale package-root root entry', async
 
 test('a WASI-source root entry never replaces the shared native main loader', async (t) => {
   const { tmpDir } = t.context
-  const binaryName = 'same-entry'
-  const packageName = '@napi-rs/same-entry'
-  const artifactsDir = join(tmpDir, 'artifacts')
-  const buildOutputDir = join(tmpDir, 'build-output')
 
   // The default layout: `main` is the generated loader `index.js`, which the
   // WASI metadata also records as rootEntry. The `index.js` inside the WASI
   // artifact source is the WASI loader (`*.wasi.cjs` chain), so it must lose
   // to the native loader copies even though all three differ.
-  await mkdir(artifactsDir, { recursive: true })
-  await mkdir(buildOutputDir, { recursive: true })
-  await writeFile(
-    join(tmpDir, 'package.json'),
-    JSON.stringify({
-      name: packageName,
-      version: '0.0.0',
-      main: 'index.js',
-      napi: {
-        binaryName,
-        targets: ['x86_64-unknown-linux-gnu', 'wasm32-wasip1-threads'],
-      },
-    }),
-  )
-
-  const loader = `${WASI_ARTIFACT_METADATA_PREFIX}${JSON.stringify({
-    version: 2,
-    rootEntry: 'index.js',
-    exports: ['create'],
-    managedRootEntries: ['browser.js', 'index.js'],
-  })}\nmodule.exports = {}\n`
-
-  await Promise.all([
-    writeFile(join(artifactsDir, `${binaryName}.linux-x64-gnu.node`), 'bin'),
-    writeFile(join(artifactsDir, `${binaryName}.wasm32-wasi.wasm`), 'wasm'),
-    writeFile(join(buildOutputDir, `${binaryName}.wasi.cjs`), loader),
-    writeFile(
-      join(buildOutputDir, `${binaryName}.wasi.d.cts`),
-      'declare const _default: {}\nexport = _default\n',
-    ),
-    writeFile(
-      join(buildOutputDir, `${binaryName}.wasi-browser.js`),
-      'export {}\n',
-    ),
-    writeFile(join(buildOutputDir, 'wasi-worker.mjs'), 'export {}\n'),
-    writeFile(join(buildOutputDir, 'wasi-worker-browser.mjs'), 'export {}\n'),
-    writeFile(
-      join(buildOutputDir, 'index.js'),
-      "module.exports = require('./same-entry.wasi.cjs')\n",
-    ),
-    writeFile(join(tmpDir, 'index.js'), 'module.exports = { native: true }\n'),
-  ])
+  await writeMixedPackage(tmpDir, {
+    binaryName: 'same-entry',
+    packageFields: { main: 'index.js' },
+    loader: wasiLoader('index.js'),
+    files: {
+      'build-output/index.js':
+        "module.exports = require('./same-entry.wasi.cjs')\n",
+      'index.js': 'module.exports = { native: true }\n',
+    },
+  })
 
   await collectArtifacts({
     cwd: tmpDir,
@@ -324,59 +303,20 @@ test('a WASI-source root entry never replaces the shared native main loader', as
 
 test('a package main like ./binding.js aliases the same root destination', async (t) => {
   const { tmpDir } = t.context
-  const binaryName = 'alias-entry'
-  const packageName = '@napi-rs/alias-entry'
-  const artifactsDir = join(tmpDir, 'artifacts')
-  const buildOutputDir = join(tmpDir, 'build-output')
 
   // `main: "./binding.js"` and metadata `rootEntry: "binding.js"` resolve to
   // the same package-root path, so the entry is the shared native loader and
   // the WASI-source copy must not claim it.
-  await mkdir(artifactsDir, { recursive: true })
-  await mkdir(buildOutputDir, { recursive: true })
-  await writeFile(
-    join(tmpDir, 'package.json'),
-    JSON.stringify({
-      name: packageName,
-      version: '0.0.0',
-      main: './binding.js',
-      napi: {
-        binaryName,
-        targets: ['x86_64-unknown-linux-gnu', 'wasm32-wasip1-threads'],
-      },
-    }),
-  )
-
-  const loader = `${WASI_ARTIFACT_METADATA_PREFIX}${JSON.stringify({
-    version: 2,
-    rootEntry: 'binding.js',
-    exports: ['create'],
-    managedRootEntries: ['browser.js', 'binding.js'],
-  })}\nmodule.exports = {}\n`
-
-  await Promise.all([
-    writeFile(join(artifactsDir, `${binaryName}.linux-x64-gnu.node`), 'bin'),
-    writeFile(join(artifactsDir, `${binaryName}.wasm32-wasi.wasm`), 'wasm'),
-    writeFile(join(buildOutputDir, `${binaryName}.wasi.cjs`), loader),
-    writeFile(
-      join(buildOutputDir, `${binaryName}.wasi.d.cts`),
-      'declare const _default: {}\nexport = _default\n',
-    ),
-    writeFile(
-      join(buildOutputDir, `${binaryName}.wasi-browser.js`),
-      'export {}\n',
-    ),
-    writeFile(join(buildOutputDir, 'wasi-worker.mjs'), 'export {}\n'),
-    writeFile(join(buildOutputDir, 'wasi-worker-browser.mjs'), 'export {}\n'),
-    writeFile(
-      join(buildOutputDir, 'binding.js'),
-      "module.exports = require('./alias-entry.wasi.cjs')\n",
-    ),
-    writeFile(
-      join(tmpDir, 'binding.js'),
-      'module.exports = { native: true }\n',
-    ),
-  ])
+  await writeMixedPackage(tmpDir, {
+    binaryName: 'alias-entry',
+    packageFields: { main: './binding.js' },
+    loader: wasiLoader('binding.js'),
+    files: {
+      'build-output/binding.js':
+        "module.exports = require('./alias-entry.wasi.cjs')\n",
+      'binding.js': 'module.exports = { native: true }\n',
+    },
+  })
 
   await collectArtifacts({
     cwd: tmpDir,
@@ -391,53 +331,23 @@ test('a package main like ./binding.js aliases the same root destination', async
 
 test('a symlinked parent cannot redirect a root entry outside the package root', async (t) => {
   const { tmpDir } = t.context
-  const binaryName = 'link-entry'
-  const packageName = '@napi-rs/link-entry'
-  const artifactsDir = join(tmpDir, 'artifacts')
   const siblingDir = join(tmpDir, '..', `sibling-${Date.now()}`)
 
   // `nested/binding.js` passes the lexical `..` check, but `nested` is a
   // symlink to a sibling directory, so the canonical destination leaves the
   // package root even though it stays inside the transaction boundary.
-  await mkdir(artifactsDir, { recursive: true })
   await mkdir(siblingDir, { recursive: true })
   await symlink(siblingDir, join(tmpDir, 'nested'))
-  await writeFile(
-    join(tmpDir, 'package.json'),
-    JSON.stringify({
-      name: packageName,
-      version: '0.0.0',
-      main: 'index.js',
-      napi: {
-        binaryName,
-        targets: ['x86_64-unknown-linux-gnu', 'wasm32-wasip1-threads'],
-      },
-    }),
-  )
 
-  const loader = `${WASI_ARTIFACT_METADATA_PREFIX}${JSON.stringify({
-    version: 2,
-    rootEntry: 'nested/binding.js',
-    exports: ['create'],
-    managedRootEntries: ['browser.js', 'nested/binding.js'],
-  })}\nmodule.exports = {}\n`
-
-  await Promise.all([
-    writeFile(join(artifactsDir, `${binaryName}.linux-x64-gnu.node`), 'bin'),
-    writeFile(join(artifactsDir, `${binaryName}.wasm32-wasi.wasm`), 'wasm'),
-    writeFile(join(artifactsDir, `${binaryName}.wasi.cjs`), loader),
-    writeFile(
-      join(artifactsDir, `${binaryName}.wasi.d.cts`),
-      'declare const _default: {}\nexport = _default\n',
-    ),
-    writeFile(
-      join(artifactsDir, `${binaryName}.wasi-browser.js`),
-      'export {}\n',
-    ),
-    writeFile(join(artifactsDir, 'wasi-worker.mjs'), 'export {}\n'),
-    writeFile(join(artifactsDir, 'wasi-worker-browser.mjs'), 'export {}\n'),
-    writeFile(join(tmpDir, 'index.js'), 'module.exports = {}\n'),
-  ])
+  await writeMixedPackage(tmpDir, {
+    binaryName: 'link-entry',
+    packageFields: { main: 'index.js' },
+    loader: wasiLoader('nested/binding.js'),
+    loaderDir: 'artifacts',
+    files: {
+      'index.js': 'module.exports = {}\n',
+    },
+  })
 
   try {
     await t.throwsAsync(collectArtifacts({ cwd: tmpDir }), {
@@ -451,60 +361,24 @@ test('a symlinked parent cannot redirect a root entry outside the package root',
 
 test('a WASI-declared index.js resolves from the artifact source when main is a different wrapper', async (t) => {
   const { tmpDir } = t.context
-  const binaryName = 'index-entry'
-  const packageName = '@napi-rs/index-entry'
-  const artifactsDir = join(tmpDir, 'artifacts')
-  const buildOutputDir = join(tmpDir, 'build-output')
 
   // `main` points at a handwritten `wrapper.js` and the WASI loader metadata
   // declares `index.js` as its generated root entry. `index.js` is only a
   // shared name when it is the effective main; here it is a distinct WASI
   // root entry that must resolve from the build output, not from the stale
   // package-root copy.
-  await mkdir(artifactsDir, { recursive: true })
-  await mkdir(buildOutputDir, { recursive: true })
-  await writeFile(
-    join(tmpDir, 'package.json'),
-    JSON.stringify({
-      name: packageName,
-      version: '0.0.0',
-      main: 'wrapper.js',
-      napi: {
-        binaryName,
-        targets: ['x86_64-unknown-linux-gnu', 'wasm32-wasip1-threads'],
-      },
-    }),
-  )
-
-  const loader = `${WASI_ARTIFACT_METADATA_PREFIX}${JSON.stringify({
-    version: 2,
-    rootEntry: 'index.js',
-    exports: ['create'],
-    managedRootEntries: ['browser.js', 'index.js'],
-  })}\nmodule.exports = {}\n`
   const freshIndex = "module.exports = require('./index-entry.wasi.cjs')\n"
 
-  await Promise.all([
-    writeFile(join(artifactsDir, `${binaryName}.linux-x64-gnu.node`), 'bin'),
-    writeFile(join(artifactsDir, `${binaryName}.wasm32-wasi.wasm`), 'wasm'),
-    writeFile(join(buildOutputDir, `${binaryName}.wasi.cjs`), loader),
-    writeFile(
-      join(buildOutputDir, `${binaryName}.wasi.d.cts`),
-      'declare const _default: {}\nexport = _default\n',
-    ),
-    writeFile(
-      join(buildOutputDir, `${binaryName}.wasi-browser.js`),
-      'export {}\n',
-    ),
-    writeFile(join(buildOutputDir, 'wasi-worker.mjs'), 'export {}\n'),
-    writeFile(join(buildOutputDir, 'wasi-worker-browser.mjs'), 'export {}\n'),
-    writeFile(join(buildOutputDir, 'index.js'), freshIndex),
-    writeFile(join(tmpDir, 'index.js'), 'module.exports = { stale: true }\n'),
-    writeFile(
-      join(tmpDir, 'wrapper.js'),
-      'module.exports = { native: true }\n',
-    ),
-  ])
+  await writeMixedPackage(tmpDir, {
+    binaryName: 'index-entry',
+    packageFields: { main: 'wrapper.js' },
+    loader: wasiLoader('index.js'),
+    files: {
+      'build-output/index.js': freshIndex,
+      'index.js': 'module.exports = { stale: true }\n',
+      'wrapper.js': 'module.exports = { native: true }\n',
+    },
+  })
 
   await collectArtifacts({
     cwd: tmpDir,
@@ -522,94 +396,36 @@ test('a WASI-declared index.js resolves from the artifact source when main is a 
 
 test('a distinct root entry follows the threaded root loader across WASI flavors', async (t) => {
   const { tmpDir } = t.context
-  const binaryName = 'flavor-entry'
-  const packageName = '@napi-rs/flavor-entry'
-  const nativeDir = join(tmpDir, 'artifacts', 'native')
-  const threadlessDir = join(tmpDir, 'artifacts', 'wasip1')
-  const threadsDir = join(tmpDir, 'artifacts', 'threads')
 
   // Both WASI flavors are configured, the threadless target first. The root
   // loader comes from the threaded target, so the generated `binding.js`
   // must come from the threaded source too: each flavor's copy embeds
   // loader references for its own `*.wasi.cjs` chain.
-  await Promise.all([
-    mkdir(nativeDir, { recursive: true }),
-    mkdir(threadlessDir, { recursive: true }),
-    mkdir(threadsDir, { recursive: true }),
-  ])
-  await writeFile(
-    join(tmpDir, 'package.json'),
-    JSON.stringify({
-      name: packageName,
-      version: '0.0.0',
-      main: 'index.js',
-      napi: {
-        binaryName,
-        targets: [
-          'x86_64-unknown-linux-gnu',
-          'wasm32-wasip1',
-          'wasm32-wasip1-threads',
-        ],
-      },
-    }),
-  )
-
-  const loaderFor = (rootEntryFlavor: string) =>
-    `${WASI_ARTIFACT_METADATA_PREFIX}${JSON.stringify({
-      version: 2,
-      rootEntry: 'binding.js',
-      exports: ['create'],
-      managedRootEntries: ['browser.js', 'binding.js'],
-    })}\nmodule.exports = { flavor: '${rootEntryFlavor}' }\n`
-
-  await Promise.all([
-    writeFile(join(nativeDir, `${binaryName}.linux-x64-gnu.node`), 'bin'),
-    writeFile(
-      join(threadsDir, `${binaryName}.wasm32-wasi.wasm`),
-      'threads wasm',
+  await writeFiles(tmpDir, {
+    'package.json': packageJson('flavor-entry', { main: 'index.js' }, [
+      'x86_64-unknown-linux-gnu',
+      'wasm32-wasip1',
+      'wasm32-wasip1-threads',
+    ]),
+    'index.js': 'module.exports = { native: true }\n',
+    'artifacts/native/flavor-entry.linux-x64-gnu.node': 'bin',
+  })
+  await writeFiles(join(tmpDir, 'artifacts', 'threads'), {
+    'flavor-entry.wasm32-wasi.wasm': 'threads wasm',
+    ...threadedLoaderFiles(
+      'flavor-entry',
+      wasiLoader('binding.js', {}, "module.exports = { flavor: 'threads' }"),
     ),
-    writeFile(join(threadsDir, `${binaryName}.wasi.cjs`), loaderFor('threads')),
-    writeFile(
-      join(threadsDir, `${binaryName}.wasi.d.cts`),
-      'declare const _default: {}\nexport = _default\n',
+    'binding.js': "module.exports = require('./flavor-entry.wasi.cjs')\n",
+  })
+  await writeFiles(join(tmpDir, 'artifacts', 'wasip1'), {
+    'flavor-entry.wasm32-wasip1.wasm': 'threadless wasm',
+    ...threadlessLoaderFiles(
+      'flavor-entry',
+      wasiLoader('binding.js', {}, "module.exports = { flavor: 'wasip1' }"),
     ),
-    writeFile(join(threadsDir, `${binaryName}.wasi-browser.js`), 'export {}\n'),
-    writeFile(join(threadsDir, 'wasi-worker.mjs'), 'export {}\n'),
-    writeFile(join(threadsDir, 'wasi-worker-browser.mjs'), 'export {}\n'),
-    writeFile(
-      join(threadsDir, 'binding.js'),
-      "module.exports = require('./flavor-entry.wasi.cjs')\n",
-    ),
-    writeFile(
-      join(threadlessDir, `${binaryName}.wasm32-wasip1.wasm`),
-      'threadless wasm',
-    ),
-    writeFile(
-      join(threadlessDir, `${binaryName}.wasip1.cjs`),
-      loaderFor('wasip1'),
-    ),
-    writeFile(
-      join(threadlessDir, `${binaryName}.wasip1.d.cts`),
-      'declare const _default: {}\nexport = _default\n',
-    ),
-    writeFile(
-      join(threadlessDir, `${binaryName}.wasip1-browser.js`),
-      'export {}\n',
-    ),
-    writeFile(
-      join(threadlessDir, `${binaryName}.wasip1-deferred.js`),
-      'export {}\n',
-    ),
-    writeFile(
-      join(threadlessDir, `${binaryName}.wasip1-deferred.d.ts`),
-      'export {}\n',
-    ),
-    writeFile(
-      join(threadlessDir, 'binding.js'),
-      "module.exports = require('./flavor-entry.wasip1.cjs')\n",
-    ),
-    writeFile(join(tmpDir, 'index.js'), 'module.exports = { native: true }\n'),
-  ])
+    'binding.js': "module.exports = require('./flavor-entry.wasip1.cjs')\n",
+  })
 
   await collectArtifacts({ cwd: tmpDir })
 
@@ -623,59 +439,20 @@ test('a distinct root entry follows the threaded root loader across WASI flavors
 
 test('a main specifier Node resolves to a declared root entry stays shared', async (t) => {
   const { tmpDir } = t.context
-  const binaryName = 'extless-entry'
-  const packageName = '@napi-rs/extless-entry'
-  const artifactsDir = join(tmpDir, 'artifacts')
-  const buildOutputDir = join(tmpDir, 'build-output')
 
   // CommonJS `main` resolution maps `./binding` to `binding.js`, so the
   // WASI-declared `binding.js` is the native root entry — the WASI-source
   // copy is the WASI loader chain and must never claim that destination.
-  await mkdir(artifactsDir, { recursive: true })
-  await mkdir(buildOutputDir, { recursive: true })
-  await writeFile(
-    join(tmpDir, 'package.json'),
-    JSON.stringify({
-      name: packageName,
-      version: '0.0.0',
-      main: './binding',
-      napi: {
-        binaryName,
-        targets: ['x86_64-unknown-linux-gnu', 'wasm32-wasip1-threads'],
-      },
-    }),
-  )
-
-  const loader = `${WASI_ARTIFACT_METADATA_PREFIX}${JSON.stringify({
-    version: 2,
-    rootEntry: 'binding.js',
-    exports: ['create'],
-    managedRootEntries: ['browser.js', 'binding.js'],
-  })}\nmodule.exports = {}\n`
-
-  await Promise.all([
-    writeFile(join(artifactsDir, `${binaryName}.linux-x64-gnu.node`), 'bin'),
-    writeFile(join(artifactsDir, `${binaryName}.wasm32-wasi.wasm`), 'wasm'),
-    writeFile(join(buildOutputDir, `${binaryName}.wasi.cjs`), loader),
-    writeFile(
-      join(buildOutputDir, `${binaryName}.wasi.d.cts`),
-      'declare const _default: {}\nexport = _default\n',
-    ),
-    writeFile(
-      join(buildOutputDir, `${binaryName}.wasi-browser.js`),
-      'export {}\n',
-    ),
-    writeFile(join(buildOutputDir, 'wasi-worker.mjs'), 'export {}\n'),
-    writeFile(join(buildOutputDir, 'wasi-worker-browser.mjs'), 'export {}\n'),
-    writeFile(
-      join(buildOutputDir, 'binding.js'),
-      "module.exports = require('./extless-entry.wasi.cjs')\n",
-    ),
-    writeFile(
-      join(tmpDir, 'binding.js'),
-      'module.exports = { native: true }\n',
-    ),
-  ])
+  await writeMixedPackage(tmpDir, {
+    binaryName: 'extless-entry',
+    packageFields: { main: './binding' },
+    loader: wasiLoader('binding.js'),
+    files: {
+      'build-output/binding.js':
+        "module.exports = require('./extless-entry.wasi.cjs')\n",
+      'binding.js': 'module.exports = { native: true }\n',
+    },
+  })
 
   await collectArtifacts({
     cwd: tmpDir,
@@ -690,60 +467,20 @@ test('a main specifier Node resolves to a declared root entry stays shared', asy
 
 test('a directory main keeps its index.js shared with the native root entry', async (t) => {
   const { tmpDir } = t.context
-  const binaryName = 'dir-entry'
-  const packageName = '@napi-rs/dir-entry'
-  const artifactsDir = join(tmpDir, 'artifacts')
-  const buildOutputDir = join(tmpDir, 'build-output')
 
   // `main: "./dist"` resolves via the directory lookup to `dist/index.js`,
   // so a WASI-declared `dist/index.js` is the native root entry and the
   // WASI-source copy must not claim it.
-  await mkdir(artifactsDir, { recursive: true })
-  await mkdir(join(buildOutputDir, 'dist'), { recursive: true })
-  await mkdir(join(tmpDir, 'dist'), { recursive: true })
-  await writeFile(
-    join(tmpDir, 'package.json'),
-    JSON.stringify({
-      name: packageName,
-      version: '0.0.0',
-      main: './dist',
-      napi: {
-        binaryName,
-        targets: ['x86_64-unknown-linux-gnu', 'wasm32-wasip1-threads'],
-      },
-    }),
-  )
-
-  const loader = `${WASI_ARTIFACT_METADATA_PREFIX}${JSON.stringify({
-    version: 2,
-    rootEntry: 'dist/index.js',
-    exports: ['create'],
-    managedRootEntries: ['browser.js', 'dist/index.js'],
-  })}\nmodule.exports = {}\n`
-
-  await Promise.all([
-    writeFile(join(artifactsDir, `${binaryName}.linux-x64-gnu.node`), 'bin'),
-    writeFile(join(artifactsDir, `${binaryName}.wasm32-wasi.wasm`), 'wasm'),
-    writeFile(join(buildOutputDir, `${binaryName}.wasi.cjs`), loader),
-    writeFile(
-      join(buildOutputDir, `${binaryName}.wasi.d.cts`),
-      'declare const _default: {}\nexport = _default\n',
-    ),
-    writeFile(
-      join(buildOutputDir, `${binaryName}.wasi-browser.js`),
-      'export {}\n',
-    ),
-    writeFile(join(buildOutputDir, 'wasi-worker.mjs'), 'export {}\n'),
-    writeFile(join(buildOutputDir, 'wasi-worker-browser.mjs'), 'export {}\n'),
-    writeFile(
-      join(buildOutputDir, 'dist', 'index.js'),
-      "module.exports = require('./dir-entry.wasi.cjs')\n",
-    ),
-    writeFile(
-      join(tmpDir, 'dist', 'index.js'),
-      'module.exports = { native: true }\n',
-    ),
-  ])
+  await writeMixedPackage(tmpDir, {
+    binaryName: 'dir-entry',
+    packageFields: { main: './dist' },
+    loader: wasiLoader('dist/index.js'),
+    files: {
+      'build-output/dist/index.js':
+        "module.exports = require('./dir-entry.wasi.cjs')\n",
+      'dist/index.js': 'module.exports = { native: true }\n',
+    },
+  })
 
   await collectArtifacts({
     cwd: tmpDir,
@@ -758,60 +495,23 @@ test('a directory main keeps its index.js shared with the native root entry', as
 
 test('a file shadowing a directory main leaves the declared entry distinct', async (t) => {
   const { tmpDir } = t.context
-  const binaryName = 'shadow-entry'
-  const packageName = '@napi-rs/shadow-entry'
-  const artifactsDir = join(tmpDir, 'artifacts')
-  const buildOutputDir = join(tmpDir, 'build-output')
 
   // `main: "./dist"` resolves to `dist.js` because the file exists, so the
   // directory lookup never runs and `dist/index.js` is not the package
   // entry. The WASI-declared `dist/index.js` is a distinct generated file
   // and resolves from the build output, replacing the stale root copy.
-  await mkdir(artifactsDir, { recursive: true })
-  await mkdir(join(buildOutputDir, 'dist'), { recursive: true })
-  await mkdir(join(tmpDir, 'dist'), { recursive: true })
-  await writeFile(
-    join(tmpDir, 'package.json'),
-    JSON.stringify({
-      name: packageName,
-      version: '0.0.0',
-      main: './dist',
-      napi: {
-        binaryName,
-        targets: ['x86_64-unknown-linux-gnu', 'wasm32-wasip1-threads'],
-      },
-    }),
-  )
-
-  const loader = `${WASI_ARTIFACT_METADATA_PREFIX}${JSON.stringify({
-    version: 2,
-    rootEntry: 'dist/index.js',
-    exports: ['create'],
-    managedRootEntries: ['browser.js', 'dist/index.js'],
-  })}\nmodule.exports = {}\n`
   const freshIndex = "module.exports = require('./shadow-entry.wasi.cjs')\n"
 
-  await Promise.all([
-    writeFile(join(artifactsDir, `${binaryName}.linux-x64-gnu.node`), 'bin'),
-    writeFile(join(artifactsDir, `${binaryName}.wasm32-wasi.wasm`), 'wasm'),
-    writeFile(join(buildOutputDir, `${binaryName}.wasi.cjs`), loader),
-    writeFile(
-      join(buildOutputDir, `${binaryName}.wasi.d.cts`),
-      'declare const _default: {}\nexport = _default\n',
-    ),
-    writeFile(
-      join(buildOutputDir, `${binaryName}.wasi-browser.js`),
-      'export {}\n',
-    ),
-    writeFile(join(buildOutputDir, 'wasi-worker.mjs'), 'export {}\n'),
-    writeFile(join(buildOutputDir, 'wasi-worker-browser.mjs'), 'export {}\n'),
-    writeFile(join(buildOutputDir, 'dist', 'index.js'), freshIndex),
-    writeFile(join(tmpDir, 'dist.js'), 'module.exports = { native: true }\n'),
-    writeFile(
-      join(tmpDir, 'dist', 'index.js'),
-      'module.exports = { stale: true }\n',
-    ),
-  ])
+  await writeMixedPackage(tmpDir, {
+    binaryName: 'shadow-entry',
+    packageFields: { main: './dist' },
+    loader: wasiLoader('dist/index.js'),
+    files: {
+      'build-output/dist/index.js': freshIndex,
+      'dist.js': 'module.exports = { native: true }\n',
+      'dist/index.js': 'module.exports = { stale: true }\n',
+    },
+  })
 
   await collectArtifacts({
     cwd: tmpDir,
@@ -827,32 +527,18 @@ test('a file shadowing a directory main leaves the declared entry distinct', asy
 
 test('a self-referential directory main resolves to index.js', async (t) => {
   const { tmpDir } = t.context
-  const binaryName = 'self-entry'
-  const packageName = '@napi-rs/self-entry'
-  const artifactsDir = join(tmpDir, 'artifacts')
 
   // `main: "."` names the package directory itself; its own package.json
   // main points back at the same directory, which Node resolves as
   // index.js. Collection must terminate instead of recursing through the
   // same manifest forever.
-  await mkdir(artifactsDir, { recursive: true })
-  await writeFile(
-    join(tmpDir, 'package.json'),
-    JSON.stringify({
-      name: packageName,
-      version: '0.0.0',
-      main: '.',
-      napi: {
-        binaryName,
-        targets: ['x86_64-unknown-linux-gnu'],
-      },
-    }),
-  )
-
-  await Promise.all([
-    writeFile(join(artifactsDir, `${binaryName}.linux-x64-gnu.node`), 'bin'),
-    writeFile(join(tmpDir, 'index.js'), 'module.exports = { native: true }\n'),
-  ])
+  await writeFiles(tmpDir, {
+    'package.json': packageJson('self-entry', { main: '.' }, [
+      'x86_64-unknown-linux-gnu',
+    ]),
+    'artifacts/self-entry.linux-x64-gnu.node': 'bin',
+    'index.js': 'module.exports = { native: true }\n',
+  })
 
   await collectArtifacts({ cwd: tmpDir })
 
@@ -864,60 +550,25 @@ test('a self-referential directory main resolves to index.js', async (t) => {
 
 test('a main resolved through the native artifacts keeps the native loader', async (t) => {
   const { tmpDir } = t.context
-  const binaryName = 'clean-entry'
-  const packageName = '@napi-rs/clean-entry'
-  const artifactsDir = join(tmpDir, 'artifacts')
-  const buildOutputDir = join(tmpDir, 'build-output')
 
   // The package root has no pre-existing loader: `main: "./binding"`
   // resolves to `binding.js`, which ships inside the native artifacts. The
   // WASI metadata declares the same name, but the resolved entry is the
   // native loader — publishing the WASI-source copy would make `require`
   // of the package main load the WASM build.
-  await mkdir(artifactsDir, { recursive: true })
-  await mkdir(buildOutputDir, { recursive: true })
-  await writeFile(
-    join(tmpDir, 'package.json'),
-    JSON.stringify({
-      name: packageName,
-      version: '0.0.0',
-      main: './binding',
-      napi: {
-        binaryName,
-        targets: ['x86_64-unknown-linux-gnu', 'wasm32-wasip1-threads'],
-      },
-    }),
-  )
-
-  const loader = `${WASI_ARTIFACT_METADATA_PREFIX}${JSON.stringify({
-    version: 2,
-    rootEntry: 'binding.js',
-    exports: ['create'],
-    managedRootEntries: ['browser.js', 'binding.js'],
-  })}\nmodule.exports = {}\n`
   const nativeBinding =
     "module.exports = require('./clean-entry.linux-x64-gnu.node')\n"
 
-  await Promise.all([
-    writeFile(join(artifactsDir, `${binaryName}.linux-x64-gnu.node`), 'bin'),
-    writeFile(join(artifactsDir, `${binaryName}.wasm32-wasi.wasm`), 'wasm'),
-    writeFile(join(artifactsDir, 'binding.js'), nativeBinding),
-    writeFile(join(buildOutputDir, `${binaryName}.wasi.cjs`), loader),
-    writeFile(
-      join(buildOutputDir, `${binaryName}.wasi.d.cts`),
-      'declare const _default: {}\nexport = _default\n',
-    ),
-    writeFile(
-      join(buildOutputDir, `${binaryName}.wasi-browser.js`),
-      'export {}\n',
-    ),
-    writeFile(join(buildOutputDir, 'wasi-worker.mjs'), 'export {}\n'),
-    writeFile(join(buildOutputDir, 'wasi-worker-browser.mjs'), 'export {}\n'),
-    writeFile(
-      join(buildOutputDir, 'binding.js'),
-      "module.exports = require('./clean-entry.wasi.cjs')\n",
-    ),
-  ])
+  await writeMixedPackage(tmpDir, {
+    binaryName: 'clean-entry',
+    packageFields: { main: './binding' },
+    loader: wasiLoader('binding.js'),
+    files: {
+      'artifacts/binding.js': nativeBinding,
+      'build-output/binding.js':
+        "module.exports = require('./clean-entry.wasi.cjs')\n",
+    },
+  })
 
   await collectArtifacts({
     cwd: tmpDir,
@@ -931,56 +582,23 @@ test('a main resolved through the native artifacts keeps the native loader', asy
 
 test('an existing extensionless main shadows the declared extension variant', async (t) => {
   const { tmpDir } = t.context
-  const binaryName = 'exact-entry'
-  const packageName = '@napi-rs/exact-entry'
-  const artifactsDir = join(tmpDir, 'artifacts')
-  const buildOutputDir = join(tmpDir, 'build-output')
 
   // `main: "./binding"` resolves to the extensionless file `binding`
   // because it exists, so `binding.js` is unreachable as the package
   // entry. The WASI-declared `binding.js` is a distinct generated file and
   // resolves from the build output, replacing the stale root copy.
-  await mkdir(artifactsDir, { recursive: true })
-  await mkdir(buildOutputDir, { recursive: true })
-  await writeFile(
-    join(tmpDir, 'package.json'),
-    JSON.stringify({
-      name: packageName,
-      version: '0.0.0',
-      main: './binding',
-      napi: {
-        binaryName,
-        targets: ['x86_64-unknown-linux-gnu', 'wasm32-wasip1-threads'],
-      },
-    }),
-  )
-
-  const loader = `${WASI_ARTIFACT_METADATA_PREFIX}${JSON.stringify({
-    version: 2,
-    rootEntry: 'binding.js',
-    exports: ['create'],
-    managedRootEntries: ['browser.js', 'binding.js'],
-  })}\nmodule.exports = {}\n`
   const freshBinding = "module.exports = require('./exact-entry.wasi.cjs')\n"
 
-  await Promise.all([
-    writeFile(join(artifactsDir, `${binaryName}.linux-x64-gnu.node`), 'bin'),
-    writeFile(join(artifactsDir, `${binaryName}.wasm32-wasi.wasm`), 'wasm'),
-    writeFile(join(buildOutputDir, `${binaryName}.wasi.cjs`), loader),
-    writeFile(
-      join(buildOutputDir, `${binaryName}.wasi.d.cts`),
-      'declare const _default: {}\nexport = _default\n',
-    ),
-    writeFile(
-      join(buildOutputDir, `${binaryName}.wasi-browser.js`),
-      'export {}\n',
-    ),
-    writeFile(join(buildOutputDir, 'wasi-worker.mjs'), 'export {}\n'),
-    writeFile(join(buildOutputDir, 'wasi-worker-browser.mjs'), 'export {}\n'),
-    writeFile(join(buildOutputDir, 'binding.js'), freshBinding),
-    writeFile(join(tmpDir, 'binding'), 'module.exports = { exact: true }\n'),
-    writeFile(join(tmpDir, 'binding.js'), 'module.exports = { stale: true }\n'),
-  ])
+  await writeMixedPackage(tmpDir, {
+    binaryName: 'exact-entry',
+    packageFields: { main: './binding' },
+    loader: wasiLoader('binding.js'),
+    files: {
+      'build-output/binding.js': freshBinding,
+      binding: 'module.exports = { exact: true }\n',
+      'binding.js': 'module.exports = { stale: true }\n',
+    },
+  })
 
   await collectArtifacts({
     cwd: tmpDir,
@@ -996,61 +614,25 @@ test('an existing extensionless main shadows the declared extension variant', as
 
 test('an exports entry target shares its name with the native root entry', async (t) => {
   const { tmpDir } = t.context
-  const binaryName = 'exports-entry'
-  const packageName = '@napi-rs/exports-entry'
-  const artifactsDir = join(tmpDir, 'artifacts')
-  const buildOutputDir = join(tmpDir, 'build-output')
 
   // `exports["."]` resolves ahead of `main`, so `entry.js` is the package
   // entry even though `main` names a wrapper. The WASI metadata declares
   // the same name; the native artifact copy must win over the WASI-source
   // loader chain.
-  await mkdir(artifactsDir, { recursive: true })
-  await mkdir(buildOutputDir, { recursive: true })
-  await writeFile(
-    join(tmpDir, 'package.json'),
-    JSON.stringify({
-      name: packageName,
-      version: '0.0.0',
-      main: 'wrapper.js',
-      exports: { '.': './entry.js' },
-      napi: {
-        binaryName,
-        targets: ['x86_64-unknown-linux-gnu', 'wasm32-wasip1-threads'],
-      },
-    }),
-  )
-
-  const loader = `${WASI_ARTIFACT_METADATA_PREFIX}${JSON.stringify({
-    version: 2,
-    rootEntry: 'entry.js',
-    exports: ['create'],
-    managedRootEntries: ['browser.js', 'entry.js'],
-  })}\nmodule.exports = {}\n`
   const nativeEntry =
     "module.exports = require('./exports-entry.linux-x64-gnu.node')\n"
 
-  await Promise.all([
-    writeFile(join(artifactsDir, `${binaryName}.linux-x64-gnu.node`), 'bin'),
-    writeFile(join(artifactsDir, `${binaryName}.wasm32-wasi.wasm`), 'wasm'),
-    writeFile(join(artifactsDir, 'entry.js'), nativeEntry),
-    writeFile(join(buildOutputDir, `${binaryName}.wasi.cjs`), loader),
-    writeFile(
-      join(buildOutputDir, `${binaryName}.wasi.d.cts`),
-      'declare const _default: {}\nexport = _default\n',
-    ),
-    writeFile(
-      join(buildOutputDir, `${binaryName}.wasi-browser.js`),
-      'export {}\n',
-    ),
-    writeFile(join(buildOutputDir, 'wasi-worker.mjs'), 'export {}\n'),
-    writeFile(join(buildOutputDir, 'wasi-worker-browser.mjs'), 'export {}\n'),
-    writeFile(
-      join(buildOutputDir, 'entry.js'),
-      "module.exports = require('./exports-entry.wasi.cjs')\n",
-    ),
-    writeFile(join(tmpDir, 'wrapper.js'), 'module.exports = { wrap: true }\n'),
-  ])
+  await writeMixedPackage(tmpDir, {
+    binaryName: 'exports-entry',
+    packageFields: { main: 'wrapper.js', exports: { '.': './entry.js' } },
+    loader: wasiLoader('entry.js'),
+    files: {
+      'artifacts/entry.js': nativeEntry,
+      'build-output/entry.js':
+        "module.exports = require('./exports-entry.wasi.cjs')\n",
+      'wrapper.js': 'module.exports = { wrap: true }\n',
+    },
+  })
 
   await collectArtifacts({
     cwd: tmpDir,
@@ -1062,65 +644,22 @@ test('an exports entry target shares its name with the native root entry', async
 
 test('a missing nested main falls back to the directory index', async (t) => {
   const { tmpDir } = t.context
-  const binaryName = 'nested-miss'
-  const packageName = '@napi-rs/nested-miss'
-  const artifactsDir = join(tmpDir, 'artifacts')
-  const buildOutputDir = join(tmpDir, 'build-output')
 
   // `main: "./dist"` finds `dist/package.json` whose `main` points at a
   // file that does not exist. Node then falls back to `dist/index.js`, so
   // the WASI-declared `dist/index.js` shares the native root entry and the
   // WASI-source copy must not overwrite the existing native file.
-  await mkdir(artifactsDir, { recursive: true })
-  await mkdir(join(buildOutputDir, 'dist'), { recursive: true })
-  await mkdir(join(tmpDir, 'dist'), { recursive: true })
-  await writeFile(
-    join(tmpDir, 'package.json'),
-    JSON.stringify({
-      name: packageName,
-      version: '0.0.0',
-      main: './dist',
-      napi: {
-        binaryName,
-        targets: ['x86_64-unknown-linux-gnu', 'wasm32-wasip1-threads'],
-      },
-    }),
-  )
-  await writeFile(
-    join(tmpDir, 'dist', 'package.json'),
-    JSON.stringify({ main: './lib.js' }),
-  )
-
-  const loader = `${WASI_ARTIFACT_METADATA_PREFIX}${JSON.stringify({
-    version: 2,
-    rootEntry: 'dist/index.js',
-    exports: ['create'],
-    managedRootEntries: ['browser.js', 'dist/index.js'],
-  })}\nmodule.exports = {}\n`
-
-  await Promise.all([
-    writeFile(join(artifactsDir, `${binaryName}.linux-x64-gnu.node`), 'bin'),
-    writeFile(join(artifactsDir, `${binaryName}.wasm32-wasi.wasm`), 'wasm'),
-    writeFile(join(buildOutputDir, `${binaryName}.wasi.cjs`), loader),
-    writeFile(
-      join(buildOutputDir, `${binaryName}.wasi.d.cts`),
-      'declare const _default: {}\nexport = _default\n',
-    ),
-    writeFile(
-      join(buildOutputDir, `${binaryName}.wasi-browser.js`),
-      'export {}\n',
-    ),
-    writeFile(join(buildOutputDir, 'wasi-worker.mjs'), 'export {}\n'),
-    writeFile(join(buildOutputDir, 'wasi-worker-browser.mjs'), 'export {}\n'),
-    writeFile(
-      join(buildOutputDir, 'dist', 'index.js'),
-      "module.exports = require('./nested-miss.wasi.cjs')\n",
-    ),
-    writeFile(
-      join(tmpDir, 'dist', 'index.js'),
-      'module.exports = { native: true }\n',
-    ),
-  ])
+  await writeMixedPackage(tmpDir, {
+    binaryName: 'nested-miss',
+    packageFields: { main: './dist' },
+    loader: wasiLoader('dist/index.js'),
+    files: {
+      'build-output/dist/index.js':
+        "module.exports = require('./nested-miss.wasi.cjs')\n",
+      'dist/package.json': JSON.stringify({ main: './lib.js' }),
+      'dist/index.js': 'module.exports = { native: true }\n',
+    },
+  })
 
   await collectArtifacts({
     cwd: tmpDir,
@@ -1135,58 +674,25 @@ test('a missing nested main falls back to the directory index', async (t) => {
 
 test('a condition-only exports map shares the declared root entry', async (t) => {
   const { tmpDir } = t.context
-  const binaryName = 'cond-entry'
-  const packageName = '@napi-rs/cond-entry'
-  const artifactsDir = join(tmpDir, 'artifacts')
-  const buildOutputDir = join(tmpDir, 'build-output')
 
   // A condition-only exports map has no '.' key but still declares the
   // package entry. The WASI-declared `binding.js` shares the native root
   // entry, so the WASI-source copy never claims it.
-  await mkdir(artifactsDir, { recursive: true })
-  await mkdir(buildOutputDir, { recursive: true })
-  await writeFile(
-    join(tmpDir, 'package.json'),
-    JSON.stringify({
-      name: packageName,
-      version: '0.0.0',
-      exports: { node: './binding.js', default: './binding.js' },
-      napi: {
-        binaryName,
-        targets: ['x86_64-unknown-linux-gnu', 'wasm32-wasip1-threads'],
-      },
-    }),
-  )
-
-  const loader = `${WASI_ARTIFACT_METADATA_PREFIX}${JSON.stringify({
-    version: 2,
-    rootEntry: 'binding.js',
-    exports: ['create'],
-    managedRootEntries: ['browser.js', 'binding.js'],
-  })}\nmodule.exports = {}\n`
   const nativeBinding =
     "module.exports = require('./cond-entry.linux-x64-gnu.node')\n"
 
-  await Promise.all([
-    writeFile(join(artifactsDir, `${binaryName}.linux-x64-gnu.node`), 'bin'),
-    writeFile(join(artifactsDir, `${binaryName}.wasm32-wasi.wasm`), 'wasm'),
-    writeFile(join(artifactsDir, 'binding.js'), nativeBinding),
-    writeFile(join(buildOutputDir, `${binaryName}.wasi.cjs`), loader),
-    writeFile(
-      join(buildOutputDir, `${binaryName}.wasi.d.cts`),
-      'declare const _default: {}\nexport = _default\n',
-    ),
-    writeFile(
-      join(buildOutputDir, `${binaryName}.wasi-browser.js`),
-      'export {}\n',
-    ),
-    writeFile(join(buildOutputDir, 'wasi-worker.mjs'), 'export {}\n'),
-    writeFile(join(buildOutputDir, 'wasi-worker-browser.mjs'), 'export {}\n'),
-    writeFile(
-      join(buildOutputDir, 'binding.js'),
-      "module.exports = require('./cond-entry.wasi.cjs')\n",
-    ),
-  ])
+  await writeMixedPackage(tmpDir, {
+    binaryName: 'cond-entry',
+    packageFields: {
+      exports: { node: './binding.js', default: './binding.js' },
+    },
+    loader: wasiLoader('binding.js'),
+    files: {
+      'artifacts/binding.js': nativeBinding,
+      'build-output/binding.js':
+        "module.exports = require('./cond-entry.wasi.cjs')\n",
+    },
+  })
 
   await collectArtifacts({
     cwd: tmpDir,
@@ -1198,142 +704,67 @@ test('a condition-only exports map shares the declared root entry', async (t) =>
 
 test('auxiliary export targets do not consume the native root slot', async (t) => {
   const { tmpDir } = t.context
-  const binaryName = 'typed-entry'
-  const packageName = '@napi-rs/typed-entry'
-  const artifactsDir = join(tmpDir, 'artifacts')
-  const buildOutputDir = join(tmpDir, 'build-output')
 
-  // `types` lists first in the conditional map, but a declaration file is
-  // not a runtime entry. The native scan must still copy `binding.js` from
-  // the artifacts rather than stopping at the `.d.ts`.
-  await mkdir(artifactsDir, { recursive: true })
-  await mkdir(buildOutputDir, { recursive: true })
-  await writeFile(
-    join(tmpDir, 'package.json'),
-    JSON.stringify({
-      name: packageName,
-      version: '0.0.0',
-      main: './binding.js',
-      exports: {
-        '.': {
-          types: './binding.d.ts',
-          default: './binding.js',
-        },
-      },
-      napi: {
-        binaryName,
-        targets: ['x86_64-unknown-linux-gnu', 'wasm32-wasip1-threads'],
-      },
-    }),
-  )
-
-  const loader = `${WASI_ARTIFACT_METADATA_PREFIX}${JSON.stringify({
-    version: 2,
-    rootEntry: 'binding.js',
-    exports: ['create'],
-    managedRootEntries: ['browser.js', 'binding.js'],
-  })}\nmodule.exports = {}\n`
+  // `types` names a file beside the `.node`, but a declaration file is not a
+  // runtime entry. The native scan must still copy `index.js`, which the
+  // handwritten `main` loads, rather than stopping at the `.d.ts`.
   const nativeBinding =
     "module.exports = require('./typed-entry.linux-x64-gnu.node')\n"
 
-  await Promise.all([
-    writeFile(join(artifactsDir, `${binaryName}.linux-x64-gnu.node`), 'bin'),
-    writeFile(join(artifactsDir, `${binaryName}.wasm32-wasi.wasm`), 'wasm'),
-    writeFile(join(artifactsDir, 'binding.js'), nativeBinding),
-    writeFile(join(artifactsDir, 'binding.d.ts'), 'declare const x: 1\n'),
-    writeFile(join(buildOutputDir, `${binaryName}.wasi.cjs`), loader),
-    writeFile(
-      join(buildOutputDir, `${binaryName}.wasi.d.cts`),
-      'declare const _default: {}\nexport = _default\n',
+  await writeFiles(tmpDir, {
+    'package.json': packageJson(
+      'typed-entry',
+      {
+        main: './wrapper.js',
+        exports: {
+          '.': {
+            types: './index.d.ts',
+            default: './wrapper.js',
+          },
+        },
+      },
+      ['x86_64-unknown-linux-gnu'],
     ),
-    writeFile(
-      join(buildOutputDir, `${binaryName}.wasi-browser.js`),
-      'export {}\n',
-    ),
-    writeFile(join(buildOutputDir, 'wasi-worker.mjs'), 'export {}\n'),
-    writeFile(join(buildOutputDir, 'wasi-worker-browser.mjs'), 'export {}\n'),
-    writeFile(
-      join(buildOutputDir, 'binding.js'),
-      "module.exports = require('./typed-entry.wasi.cjs')\n",
-    ),
-  ])
-
-  await collectArtifacts({
-    cwd: tmpDir,
-    buildOutputDir: 'build-output',
+    'wrapper.js': "module.exports = require('./index.js')\n",
+    'artifacts/typed-entry.linux-x64-gnu.node': 'bin',
+    'artifacts/index.js': nativeBinding,
+    'artifacts/index.d.ts': 'declare const x: 1\n',
   })
 
-  t.is(await readFile(join(tmpDir, 'binding.js'), 'utf8'), nativeBinding)
+  await collectArtifacts({ cwd: tmpDir })
+
+  t.is(await readFile(join(tmpDir, 'index.js'), 'utf8'), nativeBinding)
 })
 
 test('a stale managed entry cannot escape the package root through a symlink', async (t) => {
   const { tmpDir } = t.context
-  const binaryName = 'escape-entry'
-  const packageName = '@napi-rs/escape-entry'
   const packageDir = join(tmpDir, 'pkg')
   const siblingDir = join(tmpDir, 'sibling')
-  const artifactsDir = join(tmpDir, 'artifacts')
-  const buildOutputDir = join(packageDir, 'build-output')
 
   // The old loader at the package root recorded `linked/old.js` as a
   // managed root entry. `linked` is now a symlink into a sibling package,
   // so deleting the stale entry must not follow the link.
-  await mkdir(artifactsDir, { recursive: true })
-  await mkdir(buildOutputDir, { recursive: true })
-  await mkdir(siblingDir, { recursive: true })
-  await mkdir(join(packageDir), { recursive: true })
+  await mkdir(packageDir)
+  await mkdir(siblingDir)
   await symlink(siblingDir, join(packageDir, 'linked'))
   await writeFile(join(siblingDir, 'old.js'), 'module.exports = {}\n')
-  await writeFile(
-    join(packageDir, 'package.json'),
-    JSON.stringify({
-      name: packageName,
-      version: '0.0.0',
-      main: 'index.js',
-      napi: {
-        binaryName,
-        targets: ['x86_64-unknown-linux-gnu', 'wasm32-wasip1-threads'],
-      },
-    }),
-  )
-
-  const oldLoader = `${WASI_ARTIFACT_METADATA_PREFIX}${JSON.stringify({
-    version: 2,
-    rootEntry: 'linked/old.js',
-    managedRootEntries: ['browser.js', 'linked/old.js'],
-  })}\nmodule.exports = {}\n`
-  const newLoader = `${WASI_ARTIFACT_METADATA_PREFIX}${JSON.stringify({
-    version: 2,
-    rootEntry: 'binding.js',
-    exports: ['create'],
-    managedRootEntries: ['browser.js', 'binding.js'],
-  })}\nmodule.exports = {}\n`
-
-  await Promise.all([
-    writeFile(join(packageDir, `${binaryName}.wasi.cjs`), oldLoader),
-    writeFile(join(artifactsDir, `${binaryName}.linux-x64-gnu.node`), 'bin'),
-    writeFile(join(artifactsDir, `${binaryName}.wasm32-wasi.wasm`), 'wasm'),
-    writeFile(join(buildOutputDir, `${binaryName}.wasi.cjs`), newLoader),
-    writeFile(
-      join(buildOutputDir, `${binaryName}.wasi.d.cts`),
-      'declare const _default: {}\nexport = _default\n',
-    ),
-    writeFile(
-      join(buildOutputDir, `${binaryName}.wasi-browser.js`),
-      'export {}\n',
-    ),
-    writeFile(join(buildOutputDir, 'wasi-worker.mjs'), 'export {}\n'),
-    writeFile(join(buildOutputDir, 'wasi-worker-browser.mjs'), 'export {}\n'),
-    writeFile(join(buildOutputDir, 'binding.js'), 'module.exports = {}\n'),
-    writeFile(
-      join(packageDir, 'index.js'),
-      'module.exports = { native: true }\n',
-    ),
-  ])
+  await writeMixedPackage(packageDir, {
+    binaryName: 'escape-entry',
+    packageFields: { main: 'index.js' },
+    loader: wasiLoader('binding.js'),
+    artifactsDir: '../artifacts',
+    files: {
+      'escape-entry.wasi.cjs': wasiLoader('linked/old.js', {
+        exports: undefined,
+      }),
+      'build-output/binding.js': 'module.exports = {}\n',
+      'index.js': 'module.exports = { native: true }\n',
+    },
+  })
 
   await collectArtifacts({
     cwd: packageDir,
-    outputDir: artifactsDir,
+    outputDir: join(tmpDir, 'artifacts'),
     buildOutputDir: 'build-output',
   })
 
@@ -1347,60 +778,25 @@ test('a stale managed entry cannot escape the package root through a symlink', a
 
 test('an extensionless declared main entry is copied from native artifacts', async (t) => {
   const { tmpDir } = t.context
-  const binaryName = 'bare-entry'
-  const packageName = '@napi-rs/bare-entry'
-  const artifactsDir = join(tmpDir, 'artifacts')
-  const buildOutputDir = join(tmpDir, 'build-output')
 
   // `main: "./binding"` resolves to the extensionless file `binding`, which
   // ships in the native artifacts. The WASI metadata declares the same
   // name, so the entry is shared and the native copy must reach the
   // package root — filtering it out of the scan because it lacks an
   // extension would fail collection instead.
-  await mkdir(artifactsDir, { recursive: true })
-  await mkdir(buildOutputDir, { recursive: true })
-  await writeFile(
-    join(tmpDir, 'package.json'),
-    JSON.stringify({
-      name: packageName,
-      version: '0.0.0',
-      main: './binding',
-      napi: {
-        binaryName,
-        targets: ['x86_64-unknown-linux-gnu', 'wasm32-wasip1-threads'],
-      },
-    }),
-  )
-
-  const loader = `${WASI_ARTIFACT_METADATA_PREFIX}${JSON.stringify({
-    version: 2,
-    rootEntry: 'binding',
-    exports: ['create'],
-    managedRootEntries: ['browser.js', 'binding'],
-  })}\nmodule.exports = {}\n`
   const nativeBinding =
     "module.exports = require('./bare-entry.linux-x64-gnu.node')\n"
 
-  await Promise.all([
-    writeFile(join(artifactsDir, `${binaryName}.linux-x64-gnu.node`), 'bin'),
-    writeFile(join(artifactsDir, `${binaryName}.wasm32-wasi.wasm`), 'wasm'),
-    writeFile(join(artifactsDir, 'binding'), nativeBinding),
-    writeFile(join(buildOutputDir, `${binaryName}.wasi.cjs`), loader),
-    writeFile(
-      join(buildOutputDir, `${binaryName}.wasi.d.cts`),
-      'declare const _default: {}\nexport = _default\n',
-    ),
-    writeFile(
-      join(buildOutputDir, `${binaryName}.wasi-browser.js`),
-      'export {}\n',
-    ),
-    writeFile(join(buildOutputDir, 'wasi-worker.mjs'), 'export {}\n'),
-    writeFile(join(buildOutputDir, 'wasi-worker-browser.mjs'), 'export {}\n'),
-    writeFile(
-      join(buildOutputDir, 'binding'),
-      "module.exports = require('./bare-entry.wasi.cjs')\n",
-    ),
-  ])
+  await writeMixedPackage(tmpDir, {
+    binaryName: 'bare-entry',
+    packageFields: { main: './binding' },
+    loader: wasiLoader('binding'),
+    files: {
+      'artifacts/binding': nativeBinding,
+      'build-output/binding':
+        "module.exports = require('./bare-entry.wasi.cjs')\n",
+    },
+  })
 
   await collectArtifacts({
     cwd: tmpDir,
@@ -1412,67 +808,26 @@ test('an extensionless declared main entry is copied from native artifacts', asy
 
 test('a dying managed entry does not shadow a declared main resolution', async (t) => {
   const { tmpDir } = t.context
-  const binaryName = 'moved-entry'
-  const packageName = '@napi-rs/moved-entry'
-  const artifactsDir = join(tmpDir, 'artifacts')
-  const buildOutputDir = join(tmpDir, 'build-output')
 
   // The previous loader managed `dist.js` at the package root; the new
   // contract declares `dist/index.js`. The transaction deletes `dist.js`,
   // so `main: "./dist"` resolves through the directory form and
   // `dist/index.js` is shared — the WASI-source copy must not overwrite
   // the native loader that wins after `dist.js` is gone.
-  await mkdir(artifactsDir, { recursive: true })
-  await mkdir(join(buildOutputDir, 'dist'), { recursive: true })
-  await mkdir(join(tmpDir, 'dist'), { recursive: true })
-  await writeFile(
-    join(tmpDir, 'package.json'),
-    JSON.stringify({
-      name: packageName,
-      version: '0.0.0',
-      main: './dist',
-      napi: {
-        binaryName,
-        targets: ['x86_64-unknown-linux-gnu', 'wasm32-wasip1-threads'],
-      },
-    }),
-  )
-
-  const oldLoader = `${WASI_ARTIFACT_METADATA_PREFIX}${JSON.stringify({
-    version: 2,
-    rootEntry: 'dist.js',
-    managedRootEntries: ['browser.js', 'dist.js'],
-  })}\nmodule.exports = {}\n`
-  const newLoader = `${WASI_ARTIFACT_METADATA_PREFIX}${JSON.stringify({
-    version: 2,
-    rootEntry: 'dist/index.js',
-    exports: ['create'],
-    managedRootEntries: ['browser.js', 'dist/index.js'],
-  })}\nmodule.exports = {}\n`
   const nativeIndex = 'module.exports = { native: true }\n'
 
-  await Promise.all([
-    writeFile(join(tmpDir, `${binaryName}.wasi.cjs`), oldLoader),
-    writeFile(join(tmpDir, 'dist.js'), 'module.exports = { old: true }\n'),
-    writeFile(join(artifactsDir, `${binaryName}.linux-x64-gnu.node`), 'bin'),
-    writeFile(join(artifactsDir, `${binaryName}.wasm32-wasi.wasm`), 'wasm'),
-    writeFile(join(buildOutputDir, `${binaryName}.wasi.cjs`), newLoader),
-    writeFile(
-      join(buildOutputDir, `${binaryName}.wasi.d.cts`),
-      'declare const _default: {}\nexport = _default\n',
-    ),
-    writeFile(
-      join(buildOutputDir, `${binaryName}.wasi-browser.js`),
-      'export {}\n',
-    ),
-    writeFile(join(buildOutputDir, 'wasi-worker.mjs'), 'export {}\n'),
-    writeFile(join(buildOutputDir, 'wasi-worker-browser.mjs'), 'export {}\n'),
-    writeFile(
-      join(buildOutputDir, 'dist', 'index.js'),
-      "module.exports = require('./moved-entry.wasi.cjs')\n",
-    ),
-    writeFile(join(tmpDir, 'dist', 'index.js'), nativeIndex),
-  ])
+  await writeMixedPackage(tmpDir, {
+    binaryName: 'moved-entry',
+    packageFields: { main: './dist' },
+    loader: wasiLoader('dist/index.js'),
+    files: {
+      'moved-entry.wasi.cjs': wasiLoader('dist.js', { exports: undefined }),
+      'dist.js': 'module.exports = { old: true }\n',
+      'build-output/dist/index.js':
+        "module.exports = require('./moved-entry.wasi.cjs')\n",
+      'dist/index.js': nativeIndex,
+    },
+  })
 
   await collectArtifacts({
     cwd: tmpDir,
@@ -1487,59 +842,24 @@ test('a dying managed entry does not shadow a declared main resolution', async (
 
 test('an unresolvable main falls back to the package-root index.js', async (t) => {
   const { tmpDir } = t.context
-  const binaryName = 'fallback-entry'
-  const packageName = '@napi-rs/fallback-entry'
-  const artifactsDir = join(tmpDir, 'artifacts')
-  const buildOutputDir = join(tmpDir, 'build-output')
 
   // `main` points at a file that exists nowhere, so Node falls back to the
   // package-root `index.js`. The WASI-declared `index.js` shares that
   // entry: the native root file survives and the WASI-source copy must
   // not replace it.
-  await mkdir(artifactsDir, { recursive: true })
-  await mkdir(buildOutputDir, { recursive: true })
-  await writeFile(
-    join(tmpDir, 'package.json'),
-    JSON.stringify({
-      name: packageName,
-      version: '0.0.0',
-      main: './gone.js',
-      napi: {
-        binaryName,
-        targets: ['x86_64-unknown-linux-gnu', 'wasm32-wasip1-threads'],
-      },
-    }),
-  )
-
-  const loader = `${WASI_ARTIFACT_METADATA_PREFIX}${JSON.stringify({
-    version: 2,
-    rootEntry: 'index.js',
-    exports: ['create'],
-    managedRootEntries: ['browser.js', 'index.js'],
-  })}\nmodule.exports = {}\n`
   const nativeIndex =
     "module.exports = require('./fallback-entry.linux-x64-gnu.node')\n"
 
-  await Promise.all([
-    writeFile(join(artifactsDir, `${binaryName}.linux-x64-gnu.node`), 'bin'),
-    writeFile(join(artifactsDir, `${binaryName}.wasm32-wasi.wasm`), 'wasm'),
-    writeFile(join(buildOutputDir, `${binaryName}.wasi.cjs`), loader),
-    writeFile(
-      join(buildOutputDir, `${binaryName}.wasi.d.cts`),
-      'declare const _default: {}\nexport = _default\n',
-    ),
-    writeFile(
-      join(buildOutputDir, `${binaryName}.wasi-browser.js`),
-      'export {}\n',
-    ),
-    writeFile(join(buildOutputDir, 'wasi-worker.mjs'), 'export {}\n'),
-    writeFile(join(buildOutputDir, 'wasi-worker-browser.mjs'), 'export {}\n'),
-    writeFile(
-      join(buildOutputDir, 'index.js'),
-      "module.exports = require('./fallback-entry.wasi.cjs')\n",
-    ),
-    writeFile(join(tmpDir, 'index.js'), nativeIndex),
-  ])
+  await writeMixedPackage(tmpDir, {
+    binaryName: 'fallback-entry',
+    packageFields: { main: './gone.js' },
+    loader: wasiLoader('index.js'),
+    files: {
+      'build-output/index.js':
+        "module.exports = require('./fallback-entry.wasi.cjs')\n",
+      'index.js': nativeIndex,
+    },
+  })
 
   await collectArtifacts({
     cwd: tmpDir,
@@ -1551,54 +871,21 @@ test('an unresolvable main falls back to the package-root index.js', async (t) =
 
 test('a shared root entry absent everywhere falls back to the WASI loader', async (t) => {
   const { tmpDir } = t.context
-  const binaryName = 'fallback-shared'
-  const packageName = '@napi-rs/fallback-shared'
-  const artifactsDir = join(tmpDir, 'artifacts')
-  const buildOutputDir = join(tmpDir, 'build-output')
 
   // `main: "index.js"` shares its name with the declared root entry, but
   // no native loader and no package-root copy of `index.js` exist. The
   // WASI fallback below publishes the loader-generated copy instead of
   // failing collection.
-  await mkdir(artifactsDir, { recursive: true })
-  await mkdir(buildOutputDir, { recursive: true })
-  await writeFile(
-    join(tmpDir, 'package.json'),
-    JSON.stringify({
-      name: packageName,
-      version: '0.0.0',
-      main: 'index.js',
-      napi: {
-        binaryName,
-        targets: ['x86_64-unknown-linux-gnu', 'wasm32-wasip1-threads'],
-      },
-    }),
-  )
-
-  const loader = `${WASI_ARTIFACT_METADATA_PREFIX}${JSON.stringify({
-    version: 2,
-    rootEntry: 'index.js',
-    exports: ['create'],
-    managedRootEntries: ['browser.js', 'index.js'],
-  })}\nmodule.exports = {}\n`
   const wasiIndex = "module.exports = require('./fallback-shared.wasi.cjs')\n"
 
-  await Promise.all([
-    writeFile(join(artifactsDir, `${binaryName}.linux-x64-gnu.node`), 'bin'),
-    writeFile(join(artifactsDir, `${binaryName}.wasm32-wasi.wasm`), 'wasm'),
-    writeFile(join(buildOutputDir, `${binaryName}.wasi.cjs`), loader),
-    writeFile(
-      join(buildOutputDir, `${binaryName}.wasi.d.cts`),
-      'declare const _default: {}\nexport = _default\n',
-    ),
-    writeFile(
-      join(buildOutputDir, `${binaryName}.wasi-browser.js`),
-      'export {}\n',
-    ),
-    writeFile(join(buildOutputDir, 'wasi-worker.mjs'), 'export {}\n'),
-    writeFile(join(buildOutputDir, 'wasi-worker-browser.mjs'), 'export {}\n'),
-    writeFile(join(buildOutputDir, 'index.js'), wasiIndex),
-  ])
+  await writeMixedPackage(tmpDir, {
+    binaryName: 'fallback-shared',
+    packageFields: { main: 'index.js' },
+    loader: wasiLoader('index.js'),
+    files: {
+      'build-output/index.js': wasiIndex,
+    },
+  })
 
   await collectArtifacts({
     cwd: tmpDir,
@@ -1610,89 +897,28 @@ test('a shared root entry absent everywhere falls back to the WASI loader', asyn
 
 test('conflicting WASI root entry declarations are rejected', async (t) => {
   const { tmpDir } = t.context
-  const binaryName = 'skewed-entry'
-  const packageName = '@napi-rs/skewed-entry'
-  const nativeDir = join(tmpDir, 'artifacts', 'native')
-  const threadlessDir = join(tmpDir, 'artifacts', 'wasip1')
-  const threadsDir = join(tmpDir, 'artifacts', 'threads')
 
   // The flavors were built with different `--js` names, so their root-entry
   // contracts cannot be spliced into one coherent package. Splicing would
   // let a stale same-named file in the preferred source satisfy a contract
   // it never declared.
-  await Promise.all([
-    mkdir(nativeDir, { recursive: true }),
-    mkdir(threadlessDir, { recursive: true }),
-    mkdir(threadsDir, { recursive: true }),
-  ])
-  await writeFile(
-    join(tmpDir, 'package.json'),
-    JSON.stringify({
-      name: packageName,
-      version: '0.0.0',
-      main: 'index.js',
-      napi: {
-        binaryName,
-        targets: [
-          'x86_64-unknown-linux-gnu',
-          'wasm32-wasip1',
-          'wasm32-wasip1-threads',
-        ],
-      },
-    }),
-  )
-
-  const loaderFor = (rootEntry: string) =>
-    `${WASI_ARTIFACT_METADATA_PREFIX}${JSON.stringify({
-      version: 2,
-      rootEntry,
-      exports: ['create'],
-      managedRootEntries: ['browser.js', rootEntry],
-    })}\nmodule.exports = {}\n`
-
-  await Promise.all([
-    writeFile(join(nativeDir, `${binaryName}.linux-x64-gnu.node`), 'bin'),
-    writeFile(
-      join(threadsDir, `${binaryName}.wasm32-wasi.wasm`),
-      'threads wasm',
-    ),
-    writeFile(
-      join(threadsDir, `${binaryName}.wasi.cjs`),
-      loaderFor('binding.js'),
-    ),
-    writeFile(
-      join(threadsDir, `${binaryName}.wasi.d.cts`),
-      'declare const _default: {}\nexport = _default\n',
-    ),
-    writeFile(join(threadsDir, `${binaryName}.wasi-browser.js`), 'export {}\n'),
-    writeFile(join(threadsDir, 'wasi-worker.mjs'), 'export {}\n'),
-    writeFile(join(threadsDir, 'wasi-worker-browser.mjs'), 'export {}\n'),
-    writeFile(
-      join(threadlessDir, `${binaryName}.wasm32-wasip1.wasm`),
-      'threadless wasm',
-    ),
-    writeFile(
-      join(threadlessDir, `${binaryName}.wasip1.cjs`),
-      loaderFor('index.js'),
-    ),
-    writeFile(
-      join(threadlessDir, `${binaryName}.wasip1.d.cts`),
-      'declare const _default: {}\nexport = _default\n',
-    ),
-    writeFile(
-      join(threadlessDir, `${binaryName}.wasip1-browser.js`),
-      'export {}\n',
-    ),
-    writeFile(
-      join(threadlessDir, `${binaryName}.wasip1-deferred.js`),
-      'export {}\n',
-    ),
-    writeFile(
-      join(threadlessDir, `${binaryName}.wasip1-deferred.d.ts`),
-      'export {}\n',
-    ),
-    writeFile(join(tmpDir, 'index.js'), 'module.exports = { native: true }\n'),
-  ])
+  await writeFiles(tmpDir, {
+    'package.json': packageJson('skewed-entry', { main: 'index.js' }, [
+      'x86_64-unknown-linux-gnu',
+      'wasm32-wasip1',
+      'wasm32-wasip1-threads',
+    ]),
+    'index.js': 'module.exports = { native: true }\n',
+    'artifacts/native/skewed-entry.linux-x64-gnu.node': 'bin',
+  })
+  await writeFiles(join(tmpDir, 'artifacts', 'threads'), {
+    'skewed-entry.wasm32-wasi.wasm': 'threads wasm',
+    ...threadedLoaderFiles('skewed-entry', wasiLoader('binding.js')),
+  })
+  await writeFiles(join(tmpDir, 'artifacts', 'wasip1'), {
+    'skewed-entry.wasm32-wasip1.wasm': 'threadless wasm',
+    ...threadlessLoaderFiles('skewed-entry', wasiLoader('index.js')),
+  })
 
   await t.throwsAsync(collectArtifacts({ cwd: tmpDir }), {
     message: /conflicting root entries/,
@@ -1701,53 +927,19 @@ test('conflicting WASI root entry declarations are rejected', async (t) => {
 
 test('an explicit build output without the declared root entry is rejected', async (t) => {
   const { tmpDir } = t.context
-  const binaryName = 'strict-entry'
-  const packageName = '@napi-rs/strict-entry'
-  const artifactsDir = join(tmpDir, 'artifacts')
-  const buildOutputDir = join(tmpDir, 'build-output')
 
   // --build-output-dir makes the WASI output authoritative: its loader
   // metadata declares binding.js, the directory does not contain it, and a
   // stale package-root copy must not paper over the incomplete source.
-  await mkdir(artifactsDir, { recursive: true })
-  await mkdir(buildOutputDir, { recursive: true })
-  await writeFile(
-    join(tmpDir, 'package.json'),
-    JSON.stringify({
-      name: packageName,
-      version: '0.0.0',
-      main: 'index.js',
-      napi: {
-        binaryName,
-        targets: ['x86_64-unknown-linux-gnu', 'wasm32-wasip1-threads'],
-      },
-    }),
-  )
-
-  const loader = `${WASI_ARTIFACT_METADATA_PREFIX}${JSON.stringify({
-    version: 2,
-    rootEntry: 'binding.js',
-    exports: ['create'],
-    managedRootEntries: ['browser.js', 'binding.js'],
-  })}\nmodule.exports = {}\n`
-
-  await Promise.all([
-    writeFile(join(artifactsDir, `${binaryName}.linux-x64-gnu.node`), 'bin'),
-    writeFile(join(artifactsDir, `${binaryName}.wasm32-wasi.wasm`), 'wasm'),
-    writeFile(join(buildOutputDir, `${binaryName}.wasi.cjs`), loader),
-    writeFile(
-      join(buildOutputDir, `${binaryName}.wasi.d.cts`),
-      'declare const _default: {}\nexport = _default\n',
-    ),
-    writeFile(
-      join(buildOutputDir, `${binaryName}.wasi-browser.js`),
-      'export {}\n',
-    ),
-    writeFile(join(buildOutputDir, 'wasi-worker.mjs'), 'export {}\n'),
-    writeFile(join(buildOutputDir, 'wasi-worker-browser.mjs'), 'export {}\n'),
-    writeFile(join(tmpDir, 'binding.js'), 'module.exports = { stale: true }\n'),
-    writeFile(join(tmpDir, 'index.js'), 'module.exports = {}\n'),
-  ])
+  await writeMixedPackage(tmpDir, {
+    binaryName: 'strict-entry',
+    packageFields: { main: 'index.js' },
+    loader: wasiLoader('binding.js'),
+    files: {
+      'binding.js': 'module.exports = { stale: true }\n',
+      'index.js': 'module.exports = {}\n',
+    },
+  })
 
   await t.throwsAsync(
     collectArtifacts({ cwd: tmpDir, buildOutputDir: 'build-output' }),

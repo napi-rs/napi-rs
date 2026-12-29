@@ -1,11 +1,6 @@
 use std::cell::Cell;
-use std::collections::HashMap;
-use std::sync::{
-  atomic::{AtomicUsize, Ordering},
-  Mutex, OnceLock,
-};
 
-use napi_derive_backend::{bail_span, BindgenResult, Diagnostic};
+use napi_derive_backend::{bail_span, Diagnostic};
 use proc_macro2::{Delimiter, Ident, Span, TokenTree};
 use quote::ToTokens;
 use syn::parse::{Parse, ParseStream};
@@ -13,27 +8,6 @@ use syn::spanned::Spanned;
 use syn::{parse_quote, Attribute, Token};
 
 use crate::parser::AnyIdent;
-
-static ATTRS: OnceLock<AttributeParseState> = OnceLock::new();
-static STRUCTS: OnceLock<StructParseState> = OnceLock::new();
-
-#[derive(Default)]
-struct StructParseState {
-  parsed: Mutex<HashMap<String, ParsedStruct>>,
-}
-
-struct ParsedStruct {
-  js_name: String,
-  ctor_defined: bool,
-  disposable: bool,
-}
-
-#[derive(Default)]
-struct AttributeParseState {
-  parsed: AtomicUsize,
-  #[allow(unused)]
-  checks: AtomicUsize,
-}
 
 #[derive(Debug)]
 /// Parsed attributes from a `#[napi(..)]`.
@@ -47,7 +21,6 @@ pub struct BindgenAttrs {
 }
 
 // NOTE: borrowed from wasm-bindgen
-// some of them may useless in #[napi] macro
 macro_rules! attrgen {
   ($mac:ident) => {
     $mac! {
@@ -89,15 +62,7 @@ macro_rules! attrgen {
       (transparent, Transparent(Span)),
       (array, Array(Span)),
       (no_export, NoExport(Span)),
-
-      // impl later
-      // (inspectable, Inspectable(Span)),
-      // (typescript_custom_section, TypescriptCustomSection(Span)),
       (skip_typescript, SkipTypescript(Span)),
-      // (getter_with_clone, GetterWithClone(Span)),
-
-      // For testing purposes only.
-      // (assert_no_shim, AssertNoShim(Span)),
     }
   };
 }
@@ -109,10 +74,6 @@ macro_rules! methods {
     #[cfg(feature = "strict")]
     #[allow(unused)]
     pub fn check_used(&self) -> Result<(), Diagnostic> {
-      // Account for the fact this method was called
-      let attrs = ATTRS.get_or_init(|| AttributeParseState::default());
-      attrs.checks.fetch_add(1, Ordering::SeqCst);
-
       let mut errors = Vec::new();
       for (used, attr) in self.attrs.iter() {
         if used.get() {
@@ -129,9 +90,6 @@ macro_rules! methods {
     #[cfg(not(feature = "strict"))]
     #[allow(unused)]
     pub fn check_used(&self) -> Result<(), Diagnostic> {
-        // Account for the fact this method was called
-      let attrs = ATTRS.get_or_init(AttributeParseState::default);
-      attrs.checks.fetch_add(1, Ordering::SeqCst);
       Ok(())
     }
   };
@@ -183,22 +141,6 @@ macro_rules! methods {
         .next()
         .unwrap_or($default_value)
     }
-  };
-
-  (@method $name:ident, $variant:ident(Span, Vec<String>, Vec<Span>)) => {
-    #[allow(unused)]
-    pub fn $name(&self) -> Option<(&[String], &[Span])> {
-      self.attrs
-        .iter()
-        .filter_map(|a| match &a.1 {
-          BindgenAttr::$variant(_, ss, spans) => {
-            a.0.set(true);
-            Some((&ss[..], &spans[..]))
-          }
-          _ => None,
-        })
-        .next()
-      }
   };
 
   (@method $name:ident, $variant:ident(Span, $($other:tt)*)) => {
@@ -294,24 +236,7 @@ impl TryFrom<&Attribute> for BindgenAttrs {
     if is_napi {
       ret.exists = true;
       ret.span = attr.span();
-
-      let tts = attr.meta.to_token_stream().into_iter();
-      let group = match tts.last() {
-        // #[napi(xxx)]
-        //   ^^^^^^^^^
-        Some(TokenTree::Group(d)) => d,
-        // #[napi]
-        //   ^^^^
-        Some(TokenTree::Ident(_)) => parse_quote!(()),
-        _ => bail_span!(attr, "invalid #[napi] attribute"),
-      };
-
-      if group.delimiter() != Delimiter::Parenthesis {
-        bail_span!(attr, "malformed #[napi] attribute");
-      }
-
-      let mut attrs: BindgenAttrs = syn::parse2(group.stream())?;
-      ret.attrs.append(&mut attrs.attrs);
+      ret.attrs.append(&mut parse_napi_args(attr, &attr.meta)?);
     }
 
     if is_cfg_attr {
@@ -325,23 +250,7 @@ impl TryFrom<&Attribute> for BindgenAttrs {
         if arg.path().segments.last().map(|s| s.ident.to_string()) == Some("napi".to_string()) {
           ret.exists = true;
           ret.span = arg.span();
-          let tts = arg.to_token_stream().into_iter();
-          let group = match tts.last() {
-            // #[napi(xxx)]
-            //   ^^^^^^^^^
-            Some(TokenTree::Group(d)) => d,
-            // #[napi]
-            //   ^^^^
-            Some(TokenTree::Ident(_)) => parse_quote!(()),
-            _ => bail_span!(attr, "invalid #[napi] attribute"),
-          };
-
-          if group.delimiter() != Delimiter::Parenthesis {
-            bail_span!(attr, "malformed #[napi] attribute");
-          }
-
-          let mut attrs: BindgenAttrs = syn::parse2(group.stream())?;
-          ret.attrs.append(&mut attrs.attrs);
+          ret.attrs.append(&mut parse_napi_args(attr, &arg)?);
         }
       }
     }
@@ -350,13 +259,31 @@ impl TryFrom<&Attribute> for BindgenAttrs {
   }
 }
 
+/// Parses the arguments of `napi_meta`, which is the meta of `attr` or, when `attr` is a
+/// `cfg_attr`, its last argument. Errors about the shape point at the whole `attr`.
+fn parse_napi_args(
+  attr: &Attribute,
+  napi_meta: &syn::Meta,
+) -> Result<Vec<(Cell<bool>, BindgenAttr)>, Diagnostic> {
+  let group = match napi_meta.to_token_stream().into_iter().last() {
+    // #[napi(xxx)]
+    //   ^^^^^^^^^
+    Some(TokenTree::Group(d)) => d,
+    // #[napi]
+    //   ^^^^
+    Some(TokenTree::Ident(_)) => parse_quote!(()),
+    _ => bail_span!(attr, "invalid #[napi] attribute"),
+  };
+
+  if group.delimiter() != Delimiter::Parenthesis {
+    bail_span!(attr, "malformed #[napi] attribute");
+  }
+
+  Ok(syn::parse2::<BindgenAttrs>(group.stream())?.attrs)
+}
+
 impl Default for BindgenAttrs {
   fn default() -> BindgenAttrs {
-    // Add 1 to the list of parsed attribute sets. We'll use this counter to
-    // sanity check that we call `check_used` an appropriate number of
-    // times.
-    let attrs = ATTRS.get_or_init(AttributeParseState::default);
-    attrs.parsed.fetch_add(1, Ordering::SeqCst);
     BindgenAttrs {
       span: Span::call_site(),
       attrs: Vec::new(),
@@ -377,56 +304,6 @@ macro_rules! gen_bindgen_attr {
 }
 
 attrgen!(gen_bindgen_attr);
-
-pub fn record_struct(ident: &Ident, js_name: String, opts: &BindgenAttrs) {
-  let state = STRUCTS.get_or_init(StructParseState::default);
-  let mut map = state.parsed.lock().unwrap();
-  let struct_name = ident.to_string();
-
-  map.insert(
-    struct_name,
-    ParsedStruct {
-      js_name,
-      ctor_defined: opts.constructor().is_some(),
-      disposable: opts.disposable().is_some(),
-    },
-  );
-}
-
-pub fn is_recorded_struct_disposable(ident: &Ident) -> bool {
-  let state = STRUCTS.get_or_init(StructParseState::default);
-  let map = state.parsed.lock().unwrap();
-  map
-    .get(&ident.to_string())
-    .is_some_and(|parsed| parsed.disposable)
-}
-
-pub fn check_recorded_struct_for_impl(ident: &Ident, opts: &BindgenAttrs) -> BindgenResult<String> {
-  let state = STRUCTS.get_or_init(StructParseState::default);
-  let mut map = state.parsed.lock().unwrap();
-  let struct_name = ident.to_string();
-  if let Some(parsed) = map.get_mut(&struct_name) {
-    if opts.constructor().is_some() && !cfg!(debug_assertions) {
-      if parsed.ctor_defined {
-        bail_span!(
-          ident,
-          "Constructor has already been defined for struct `{}`",
-          &struct_name
-        );
-      } else {
-        parsed.ctor_defined = true;
-      }
-    }
-
-    Ok(parsed.js_name.clone())
-  } else {
-    bail_span!(
-      ident,
-      "Did not find struct `{}` parsed before expand #[napi] for impl",
-      &struct_name,
-    )
-  }
-}
 
 impl Parse for BindgenAttrs {
   fn parse(input: ParseStream) -> syn::Result<Self> {
@@ -604,12 +481,6 @@ impl Parse for BindgenAttr {
         return Ok(BindgenAttr::$variant(attr_span));
       });
 
-      (@parser $variant:ident(Span, Ident)) => ({
-        input.parse::<Token![=]>()?;
-        let ident = input.parse::<AnyIdent>()?.0;
-        return Ok(BindgenAttr::$variant(attr_span, ident))
-      });
-
       (@parser $variant:ident(Span, Option<Ident>)) => ({
         if input.parse::<Token![=]>().is_ok() {
           let ident = input.parse::<AnyIdent>()?.0;
@@ -618,16 +489,6 @@ impl Parse for BindgenAttr {
           return Ok(BindgenAttr::$variant(attr_span, None));
         }
       });
-
-        (@parser $variant:ident(Span, syn::Path)) => ({
-            input.parse::<Token![=]>()?;
-            return Ok(BindgenAttr::$variant(attr_span, input.parse()?));
-        });
-
-        (@parser $variant:ident(Span, syn::Expr)) => ({
-            input.parse::<Token![=]>()?;
-            return Ok(BindgenAttr::$variant(attr_span, input.parse()?));
-        });
 
         (@parser $variant:ident(Span, String, Span)) => ({
           input.parse::<Token![=]>()?;
@@ -669,35 +530,6 @@ impl Parse for BindgenAttr {
           } else {
             return Ok(BindgenAttr::$variant(attr_span, Some($default_value)))
           }
-        });
-
-        (@parser $variant:ident(Span, Vec<String>, Vec<Span>)) => ({
-          input.parse::<Token![=]>()?;
-          let (vals, spans) = match input.parse::<syn::ExprArray>() {
-            Ok(exprs) => {
-              let mut vals = vec![];
-              let mut spans = vec![];
-
-              for expr in exprs.elems.iter() {
-                if let syn::Expr::Lit(syn::ExprLit {
-                  lit: syn::Lit::Str(ref str),
-                  ..
-                }) = expr {
-                  vals.push(str.value());
-                  spans.push(str.span());
-                } else {
-                  return Err(syn::Error::new(expr.span(), "expected string literals"));
-                }
-              }
-
-              (vals, spans)
-            },
-            Err(_) => {
-              let ident = input.parse::<AnyIdent>()?.0;
-              (vec![ident.to_string()], vec![ident.span()])
-            }
-          };
-          return Ok(BindgenAttr::$variant(attr_span, vals, spans))
         });
       }
 

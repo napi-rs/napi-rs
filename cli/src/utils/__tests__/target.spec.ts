@@ -235,6 +235,7 @@ async function withFakeRustc(
     } else {
       process.env[envVar] = previous
     }
+    await rm(dir, { recursive: true, force: true })
   }
 }
 

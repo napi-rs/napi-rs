@@ -38,6 +38,8 @@ import {
   toWorkspaceRelativePath,
 } from '../build.js'
 
+import { overrideEnv } from './_helpers.js'
+
 const registryManifest = join(
   '/home/dev/.cargo/registry/src/index.crates.io-0000/serde-1.0.0',
   'Cargo.toml',
@@ -578,11 +580,11 @@ test.serial(
     const tmp = await mkdtemp(join(tmpdir(), 'napi-target-dir-prec-'))
     const cargoTargetDir = join(tmp, 'from-cargo-target-dir')
     const cargoBuildTargetDir = join(tmp, 'from-cargo-build-target-dir')
-    const origTargetDir = process.env.CARGO_TARGET_DIR
-    const origBuildTargetDir = process.env.CARGO_BUILD_TARGET_DIR
+    const restoreEnv = overrideEnv({
+      CARGO_TARGET_DIR: cargoTargetDir,
+      CARGO_BUILD_TARGET_DIR: cargoBuildTargetDir,
+    })
     try {
-      process.env.CARGO_TARGET_DIR = cargoTargetDir
-      process.env.CARGO_BUILD_TARGET_DIR = cargoBuildTargetDir
       const metadata = await parseMetadata(
         join(FIXTURE_WORKSPACE, 'main-crate', 'Cargo.toml'),
       )
@@ -592,16 +594,7 @@ test.serial(
       })
       t.is(resolved, cargoTargetDir)
     } finally {
-      if (origTargetDir === undefined) {
-        delete process.env.CARGO_TARGET_DIR
-      } else {
-        process.env.CARGO_TARGET_DIR = origTargetDir
-      }
-      if (origBuildTargetDir === undefined) {
-        delete process.env.CARGO_BUILD_TARGET_DIR
-      } else {
-        process.env.CARGO_BUILD_TARGET_DIR = origBuildTargetDir
-      }
+      restoreEnv()
       await rm(tmp, { recursive: true, force: true })
     }
   },
@@ -921,29 +914,14 @@ if (mode.trapSigtermDelayMs) {
     return calls
   }
 
-  const origCargo = process.env.CARGO
-  const origTargetDir = process.env.CARGO_TARGET_DIR
-  const origBuildTargetDir = process.env.CARGO_BUILD_TARGET_DIR
-  process.env.CARGO = fakeCargoSh
-  delete process.env.CARGO_TARGET_DIR
-  delete process.env.CARGO_BUILD_TARGET_DIR
+  const restoreEnv = overrideEnv({
+    CARGO: fakeCargoSh,
+    CARGO_TARGET_DIR: undefined,
+    CARGO_BUILD_TARGET_DIR: undefined,
+  })
 
   const cleanup = async () => {
-    if (origCargo === undefined) {
-      delete process.env.CARGO
-    } else {
-      process.env.CARGO = origCargo
-    }
-    if (origTargetDir === undefined) {
-      delete process.env.CARGO_TARGET_DIR
-    } else {
-      process.env.CARGO_TARGET_DIR = origTargetDir
-    }
-    if (origBuildTargetDir === undefined) {
-      delete process.env.CARGO_BUILD_TARGET_DIR
-    } else {
-      process.env.CARGO_BUILD_TARGET_DIR = origBuildTargetDir
-    }
+    restoreEnv()
     await rm(root, { recursive: true, force: true })
   }
 
@@ -967,8 +945,7 @@ posixSerial(
   'CLI-LOCK-2 + RUST-1: force-build token persists across builds (zero Build-2 transition) and respects user overrides & legacy caches',
   async (t) => {
     const h = await setupFakeCargoHarness()
-    const origForce = process.env.NAPI_FORCE_BUILD_FAKE_ADDON
-    delete process.env.NAPI_FORCE_BUILD_FAKE_ADDON
+    const restoreEnv = overrideEnv({ NAPI_FORCE_BUILD_FAKE_ADDON: undefined })
     try {
       const defLine = `${JSON.stringify({ kind: 'fn', name: 'sum', def: 'function sum(a: number): number' })}\n`
 
@@ -1031,11 +1008,7 @@ posixSerial(
       t.is(calls[4].env.NAPI_FORCE_BUILD_FAKE_ADDON, undefined)
       t.false(existsSync(join(folder, '.napi-force-build.json')))
     } finally {
-      if (origForce === undefined) {
-        delete process.env.NAPI_FORCE_BUILD_FAKE_ADDON
-      } else {
-        process.env.NAPI_FORCE_BUILD_FAKE_ADDON = origForce
-      }
+      restoreEnv()
       await h.cleanup()
     }
   },
@@ -1207,8 +1180,7 @@ posixSerial(
   'CLI-LOCK-3: ephemeral --no-dts-cache folder is cleaned up on success, Cargo failure, and setup failure',
   async (t) => {
     const h = await setupFakeCargoHarness()
-    const origNdk = process.env.ANDROID_NDK_LATEST_HOME
-    delete process.env.ANDROID_NDK_LATEST_HOME
+    const restoreEnv = overrideEnv({ ANDROID_NDK_LATEST_HOME: undefined })
     try {
       // 1. Success
       await h.setMode({ writeFiles: {} })
@@ -1262,11 +1234,7 @@ posixSerial(
         : []
       t.deepEqual(afterEntries, beforeEntries)
     } finally {
-      if (origNdk === undefined) {
-        delete process.env.ANDROID_NDK_LATEST_HOME
-      } else {
-        process.env.ANDROID_NDK_LATEST_HOME = origNdk
-      }
+      restoreEnv()
       await h.cleanup()
     }
   },
@@ -1372,14 +1340,14 @@ posixSerial(
   async (t) => {
     const tmp = await mkdtemp(join(tmpdir(), 'napi-key6-'))
     const origPath = process.env.PATH
-    const origTarget = process.env.CARGO_BUILD_TARGET
-    const origCargo = process.env.CARGO
+    const emptyPath = join(tmp, 'empty-path')
+    await mkdir(emptyPath)
+    const restoreEnv = overrideEnv({
+      PATH: emptyPath,
+      CARGO_BUILD_TARGET: undefined,
+    })
     try {
       // 1. Missing manifestPath fails before invoking rustc -vV even when PATH is empty
-      const emptyPath = join(tmp, 'empty-path')
-      await mkdir(emptyPath)
-      process.env.PATH = emptyPath
-      delete process.env.CARGO_BUILD_TARGET
       await t.throwsAsync(() => buildProject({ cwd: tmp }), {
         message: /No crate found in manifest/,
       })
@@ -1429,7 +1397,6 @@ PATH="${origPath}" exec rustc "$@"
         await chmod(rustcShim, 0o755)
 
         process.env.PATH = `${shimBinDir}:${origPath}`
-        delete process.env.CARGO_BUILD_TARGET
         await h.setMode({ writeFiles: {} })
         await (
           await buildProject({ cwd: h.crateDir, outputDir: 'dist' })
@@ -1449,21 +1416,7 @@ PATH="${origPath}" exec rustc "$@"
         await h.cleanup()
       }
     } finally {
-      if (origPath === undefined) {
-        delete process.env.PATH
-      } else {
-        process.env.PATH = origPath
-      }
-      if (origTarget === undefined) {
-        delete process.env.CARGO_BUILD_TARGET
-      } else {
-        process.env.CARGO_BUILD_TARGET = origTarget
-      }
-      if (origCargo === undefined) {
-        delete process.env.CARGO
-      } else {
-        process.env.CARGO = origCargo
-      }
+      restoreEnv()
       await rm(tmp, { recursive: true, force: true })
     }
   },
@@ -1503,10 +1456,10 @@ posixSerial(
       transitiveHelper: true,
       alsoDirectDerive: true,
     })
-    const origAddon = process.env.NAPI_FORCE_BUILD_FAKE_ADDON
-    const origHelper = process.env.NAPI_FORCE_BUILD_HELPER_CRATE
-    delete process.env.NAPI_FORCE_BUILD_FAKE_ADDON
-    delete process.env.NAPI_FORCE_BUILD_HELPER_CRATE
+    const restoreEnv = overrideEnv({
+      NAPI_FORCE_BUILD_FAKE_ADDON: undefined,
+      NAPI_FORCE_BUILD_HELPER_CRATE: undefined,
+    })
     try {
       const helperV1 = `${JSON.stringify({ kind: 'fn', name: 'helperV1', def: 'function helperV1(): void' })}\n`
       const helperV2 = `${JSON.stringify({ kind: 'fn', name: 'helperV2', def: 'function helperV2(): void' })}\n`
@@ -1577,16 +1530,7 @@ posixSerial(
       t.is(calls[3].env.NAPI_FORCE_BUILD_HELPER_CRATE, helperToken2)
       t.is(calls[3].env.NAPI_FORCE_BUILD_FAKE_ADDON, addonToken1)
     } finally {
-      if (origAddon === undefined) {
-        delete process.env.NAPI_FORCE_BUILD_FAKE_ADDON
-      } else {
-        process.env.NAPI_FORCE_BUILD_FAKE_ADDON = origAddon
-      }
-      if (origHelper === undefined) {
-        delete process.env.NAPI_FORCE_BUILD_HELPER_CRATE
-      } else {
-        process.env.NAPI_FORCE_BUILD_HELPER_CRATE = origHelper
-      }
+      restoreEnv()
       await h.cleanup()
     }
   },
@@ -1804,8 +1748,9 @@ posixSerial(
   '--bin build strips inherited NAPI_TYPE_DEF_TMP_FOLDER from child Cargo env',
   async (t) => {
     const h = await setupFakeCargoHarness({ withBinTarget: true })
-    const origInherited = process.env.NAPI_TYPE_DEF_TMP_FOLDER
-    process.env.NAPI_TYPE_DEF_TMP_FOLDER = '/tmp/should-not-leak'
+    const restoreEnv = overrideEnv({
+      NAPI_TYPE_DEF_TMP_FOLDER: '/tmp/should-not-leak',
+    })
     try {
       await h.setMode({
         artifactPath: join(
@@ -1826,11 +1771,7 @@ posixSerial(
       const calls = await h.readCalls()
       t.is(calls[0].env.NAPI_TYPE_DEF_TMP_FOLDER, undefined)
     } finally {
-      if (origInherited === undefined) {
-        delete process.env.NAPI_TYPE_DEF_TMP_FOLDER
-      } else {
-        process.env.NAPI_TYPE_DEF_TMP_FOLDER = origInherited
-      }
+      restoreEnv()
       await h.cleanup()
     }
   },

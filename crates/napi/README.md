@@ -189,7 +189,7 @@ On `wasm32-wasip1-threads`, `napi` takes one lock around every call into wasi-li
 
 ## Testing
 
-Because libraries that depend on this crate must be loaded into a Node executable in order to resolve symbols, all tests are written in JavaScript in the `test_module` subdirectory.
+Because libraries that depend on this crate must be loaded into a Node executable in order to resolve symbols, most tests are written in TypeScript in [`examples/napi`](https://github.com/napi-rs/napi-rs/tree/main/examples/napi).
 
 To run tests:
 

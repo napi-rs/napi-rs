@@ -9,10 +9,6 @@ export type Platform =
   | 'emscripten'
   | 'openharmony'
 
-export const UNIVERSAL_TARGETS = {
-  'universal-apple-darwin': ['aarch64-apple-darwin', 'x86_64-apple-darwin'],
-} as const
-
 const SUB_SYSTEMS = new Set(['android', 'ohos'])
 
 export const AVAILABLE_TARGETS = [
@@ -100,16 +96,6 @@ const CpuToNodeArch: Record<string, NodeJSArch> = {
   // Node.js reports big-endian powerpc64 as `ppc64` too, so a native build
   // on such a host is named the way the generated loader looks it up.
   powerpc64: 'ppc64',
-}
-
-export const NodeArchToCpu: Record<string, string> = {
-  x64: 'x86_64',
-  arm64: 'aarch64',
-  ia32: 'i686',
-  arm: 'armv7',
-  loong64: 'loongarch64',
-  riscv64: 'riscv64gc',
-  ppc64: 'powerpc64le',
 }
 
 const SysToNodePlatform: Record<string, Platform> = {
@@ -228,6 +214,9 @@ export function wasiPackageCpu(
     ? undefined
     : ['wasm32']
 }
+
+/** The `buffer` range of a WASI package whose loaders import `buffer`. */
+export const WASI_BUFFER_DEPENDENCY = '^6.0.3'
 
 function readTextFileOrNull(path: string): string | null {
   try {
@@ -506,6 +495,67 @@ export function wasiLoaderSuffix(platformArchABI: string): string {
 }
 
 /**
+ * The files of a WASI package and its `exports`. Only the threaded loaders
+ * reference the worker scripts. The deferred loader, which is safe for
+ * workerd, exists only without threads, and only that package has `exports`.
+ */
+export function wasiPackageLayout(
+  binaryName: string,
+  platformArchABI: string,
+  hasThreads: boolean,
+) {
+  const loaderStem = `${binaryName}.${wasiLoaderSuffix(platformArchABI)}`
+  const wasm = `${binaryName}.${platformArchABI}.wasm`
+  const wasmTypeDef = `${wasm}.d.ts`
+  const loader = `${loaderStem}.cjs`
+  const loaderTypeDef = `${loaderStem}.d.cts`
+  const browser = `${loaderStem}-browser.js`
+  const deferred = `${loaderStem}-deferred.js`
+  const deferredTypeDef = `${loaderStem}-deferred.d.ts`
+  /** What `napi build` writes next to the `.wasm`. */
+  const loaderFiles = [
+    loader,
+    loaderTypeDef,
+    browser,
+    ...(hasThreads
+      ? ['wasi-worker.mjs', 'wasi-worker-browser.mjs']
+      : [deferred, deferredTypeDef]),
+  ]
+  return {
+    wasm,
+    wasmTypeDef: hasThreads ? undefined : wasmTypeDef,
+    loader,
+    loaderTypeDef,
+    browser,
+    loaderFiles,
+    packageFiles: [wasm, ...loaderFiles, ...(hasThreads ? [] : [wasmTypeDef])],
+    exports: hasThreads
+      ? undefined
+      : {
+          '.': {
+            types: `./${loaderTypeDef}`,
+            browser: `./${browser}`,
+            require: `./${loader}`,
+            default: `./${loader}`,
+          },
+          './workerd': {
+            types: `./${deferredTypeDef}`,
+            default: `./${deferred}`,
+          },
+          './wasm': {
+            types: `./${wasmTypeDef}`,
+            default: `./${wasm}`,
+          },
+          './wasm.wasm': {
+            types: `./${wasmTypeDef}`,
+            default: `./${wasm}`,
+          },
+          './package.json': './package.json',
+        },
+  }
+}
+
+/**
  * The files of a `wasm32-unknown-emscripten` package and its `exports`.
  * `build`, `artifacts`, `create-npm-dirs` and `pre-publish` all take the
  * names from here. The browser loader exists only when `supportsBrowser`.
@@ -566,6 +616,17 @@ export function emscriptenPackageLayout(
       './package.json': './package.json',
     },
   }
+}
+
+/**
+ * The README `create-npm-dirs` writes for a target package. `create-npm-dirs`
+ * and `rename` compare a README with this text to tell whether they own it.
+ */
+export function targetPackageReadme(packageName: string, target: Target) {
+  return `# \`${packageName}-${target.platformArchABI}\`
+
+This is the **${target.triple}** binary for \`${packageName}\`
+`
 }
 
 export function targetToEnvVar(target: string): string {

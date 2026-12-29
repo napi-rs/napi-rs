@@ -1,8 +1,6 @@
 import { createHook } from 'node:async_hooks'
-import { spawnSync } from 'node:child_process'
+import { constants } from 'node:buffer'
 import { EventEmitter, getEventListeners } from 'node:events'
-import { dirname, join } from 'node:path'
-import { fileURLToPath } from 'node:url'
 
 import test from 'ava'
 
@@ -22,25 +20,23 @@ import {
   asyncTaskPromiseSettleMode,
   asyncTaskSettleCounters,
   asyncTaskThrowInResolve,
+  asyncTaskUnbuildable,
   panicInAsync,
+  rejectDeferredWithLongMessage,
+  resolveDeferredWithEmptyHandle,
   spawnAsyncTask,
   throwAsyncError,
 } from '../index.cjs'
 
+import { assertExit, readReport, runChild } from './child-process-helpers.js'
 import {
   LOAD_IN_WORKER,
   loadedAddon,
   runInWorker,
 } from './multi-env-helpers.js'
-
-const __dirname = dirname(fileURLToPath(import.meta.url))
+import { noTokioAsync } from './test-env.js'
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
-
-// wasm32-unknown-emscripten: a built-in Tokio `async fn` rejects without the
-// hosted event loop.
-const noTokioAsync =
-  Boolean(process.env.EMSCRIPTEN_TEST) && !process.env.EMSCRIPTEN_HOSTED_TOKIO
 
 // A promise that never settles must fail the test, not hang it until the ava timeout.
 function settledWithin<T>(promise: Promise<T>, ms = 5000) {
@@ -121,9 +117,65 @@ for (const [kind, error] of [
   )
 }
 
+test.serial(
+  'a JsDeferred whose value has no JavaScript handle rejects',
+  async (t) => {
+    await t.throwsAsync(settledWithin(resolveDeferredWithEmptyHandle()), {
+      message: 'Resolve deferred value failed',
+      code: 'InvalidArg',
+    })
+  },
+)
+
+// napi cannot build this rejection. The long timeout is for a debug build, where one scan of the
+// message takes seconds.
+const TOO_LONG = constants.MAX_STRING_LENGTH + 1
+for (const [what, callbackThrows, message] of [
+  ['a fallback error', false, 'Rejection failed'],
+  [
+    'what the settle-time callback threw',
+    true,
+    'thrown by the settle-time callback',
+  ],
+] as const) {
+  test.serial(
+    `a rejection that cannot be built rejects with ${what}`,
+    async (t) => {
+      await t.throwsAsync(
+        settledWithin(
+          rejectDeferredWithLongMessage(TOO_LONG, callbackThrows),
+          60_000,
+        ),
+        { message },
+      )
+    },
+  )
+}
+
+for (const [what, messageLength, message] of [
+  [
+    'value has no JavaScript handle',
+    undefined,
+    'Settle async task promise failed',
+  ],
+  ['error cannot be built', TOO_LONG, 'Rejection failed'],
+] as const) {
+  test.serial(
+    `an AsyncTask whose ${what} rejects, and finally still runs`,
+    async (t) => {
+      const before = asyncTaskSettleCounters()
+      await t.throwsAsync(
+        settledWithin(asyncTaskUnbuildable(messageLength), 60_000),
+        { message },
+      )
+      t.is(asyncTaskSettleCounters().finallyCalls - before.finallyCalls, 1)
+    },
+  )
+}
+
 // The same in a worker, which settles through the thenable.
 test.skipIf(Boolean(process.env.WASI_TEST))(
-  'a worker async fn rejects with what was thrown while its result is converted',
+  'a worker rejects a promise whose value or rejection cannot be built',
   async (t) => {
     const result = await runInWorker(`
       ${LOAD_IN_WORKER}
@@ -131,7 +183,7 @@ test.skipIf(Boolean(process.env.WASI_TEST))(
       const settled = (promise) => {
         let timer
         const pending = new Promise((resolve) => {
-          timer = setTimeout(resolve, 5000, 'pending')
+          timer = setTimeout(resolve, 60_000, 'pending')
         })
         return Promise.race([
           promise.then(() => 'fulfilled', (e) => (e instanceof Error ? e.message : e)),
@@ -141,9 +193,22 @@ test.skipIf(Boolean(process.env.WASI_TEST))(
       Promise.all([
         settled(native.asyncFnThrowInConversion(true)),
         settled(native.asyncFnThrowInConversion(false)),
+        settled(native.resolveDeferredWithEmptyHandle()),
+        settled(native.rejectDeferredWithLongMessage(${TOO_LONG}, false)),
+        settled(native.rejectDeferredWithLongMessage(${TOO_LONG}, true)),
+        settled(native.asyncTaskUnbuildable()),
+        settled(native.asyncTaskUnbuildable(${TOO_LONG})),
       ]).then((out) => parentPort.postMessage(out))
     `)
-    t.deepEqual(result, ['thrown in conversion', 'thrown in conversion'])
+    t.deepEqual(result, [
+      'thrown in conversion',
+      'thrown in conversion',
+      'Resolve deferred value failed',
+      'Rejection failed',
+      'thrown by the settle-time callback',
+      'Settle async task promise failed',
+      'Rejection failed',
+    ])
   },
 )
 
@@ -332,15 +397,10 @@ for (const mode of [
   test.skipIf(Boolean(process.env.WASI_TEST))(
     `reaching an aborted signal or task again is safe (${mode})`,
     (t) => {
-      const result = spawnSync(
-        process.execPath,
-        [join(__dirname, 'abort-reentrancy.js'), mode],
-        { encoding: 'utf8', env: process.env, timeout: 60_000 },
-      )
-      const output = `${result.stdout}\n${result.stderr}`
-      t.is(result.error, undefined, result.error?.stack)
-      t.is(result.signal, null, output)
-      t.is(result.status, 0, output)
+      const { result, output } = runChild('abort-reentrancy.js', [mode], {
+        timeout: 60_000,
+      })
+      assertExit(t, { result, output })
       t.true(result.stdout.includes(`abort re-entrancy ok (${mode})`), output)
     },
   )
@@ -861,20 +921,15 @@ for (const [variant, expected] of [
   test.skipIf(Boolean(process.env.WASI_TEST))(
     `the settle mode follows process.versions (${variant})`,
     (t) => {
-      const result = spawnSync(
-        process.execPath,
-        [join(__dirname, 'async-task-settle-mode.js'), variant, loadedAddon()],
-        { encoding: 'utf8', env: process.env, timeout: 60_000 },
+      const { result, output } = runChild(
+        'async-task-settle-mode.js',
+        [variant, loadedAddon()],
+        { timeout: 60_000 },
       )
-      const output = `${result.stdout}\n${result.stderr}`
-      t.is(result.error, undefined, result.error?.stack)
-      t.is(result.signal, null, output)
-      t.is(result.status, 0, output)
-      const line = result.stdout
-        .split('\n')
-        .find((text) => text.startsWith('settle-mode '))
-      t.truthy(line, output)
-      t.deepEqual(JSON.parse(line!.slice('settle-mode '.length)), {
+      assertExit(t, { result, output })
+      const report = readReport(result, 'settle-mode')
+      t.truthy(report, output)
+      t.deepEqual(report, {
         mode: expected,
         value: 0,
         versionsRead: variant !== 'control' && variant !== 'deleted-bun',
@@ -895,15 +950,12 @@ for (const mode of ['proxy', 'throwing', 'constructor', 'then-accessors']) {
     test.skipIf(Boolean(process.env.WASI_TEST))(
       `AsyncTask promises ignore ${mode} Promise tampering (${thread})`,
       (t) => {
-        const result = spawnSync(
-          process.execPath,
-          [join(__dirname, 'async-task-wrapped-promise.js'), mode, thread],
-          { encoding: 'utf8', env: process.env, timeout: 60_000 },
+        const { result, output } = runChild(
+          'async-task-wrapped-promise.js',
+          [mode, thread],
+          { timeout: 60_000 },
         )
-        const output = `${result.stdout}\n${result.stderr}`
-        t.is(result.error, undefined, result.error?.stack)
-        t.is(result.signal, null, output)
-        t.is(result.status, 0, output)
+        assertExit(t, { result, output })
         t.regex(
           result.stdout,
           new RegExp(
@@ -924,15 +976,12 @@ for (const mode of ['blocked', 'then-ran']) {
   test.skipIf(Boolean(process.env.WASI_TEST))(
     `terminating a Worker with queued AsyncTasks drops every task and frees its promise state (${mode})`,
     (t) => {
-      const result = spawnSync(
-        process.execPath,
-        [join(__dirname, 'async-task-settle-terminate.js'), mode],
-        { encoding: 'utf8', env: process.env, timeout: 120_000 },
+      const { result, output } = runChild(
+        'async-task-settle-terminate.js',
+        [mode],
+        { timeout: 120_000 },
       )
-      const output = `${result.stdout}\n${result.stderr}`
-      t.is(result.error, undefined, result.error?.stack)
-      t.is(result.signal, null, output)
-      t.is(result.status, 0, output)
+      assertExit(t, { result, output })
       t.true(
         result.stdout.includes(
           `dropped every AsyncTask and freed its promise state on worker terminate (${mode})`,
@@ -951,15 +1000,10 @@ for (const mode of ['settled', 'inflight', 'queued', 'blocked']) {
   test.skipIf(Boolean(process.env.WASI_TEST))(
     `terminating a Worker with async fns ${mode} frees every promise state`,
     (t) => {
-      const result = spawnSync(
-        process.execPath,
-        [join(__dirname, 'async-fn-terminate.js'), mode],
-        { encoding: 'utf8', env: process.env, timeout: 120_000 },
-      )
-      const output = `${result.stdout}\n${result.stderr}`
-      t.is(result.error, undefined, result.error?.stack)
-      t.is(result.signal, null, output)
-      t.is(result.status, 0, output)
+      const { result, output } = runChild('async-fn-terminate.js', [mode], {
+        timeout: 120_000,
+      })
+      assertExit(t, { result, output })
       t.true(
         result.stdout.includes(
           `freed every async fn promise state on worker terminate (${mode})`,

@@ -233,7 +233,6 @@ const decodeValue = (memfs, payload, type) => {
  * @param {import('memfs').IFs} fs
  * @returns {(e: { data: { __fs__: { sab: Int32Array, type: keyof import('memfs').IFs, payload: any[], token?: number, cancel?: boolean } } }) => void}
  */
-// oxlint-disable-next-line no-unused-vars -- fixed in an upcoming release
 export const createOnMessage = (fs) => {
   /**
    * Responses that did not fit into the buffer provided by the caller.

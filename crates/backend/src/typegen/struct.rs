@@ -1,9 +1,7 @@
-use std::collections::HashMap;
-use std::vec::Vec;
-use std::{cell::RefCell, iter};
+use std::{cell::RefCell, collections::HashMap, iter};
 
 use super::{
-  add_alias, format_js_property_name, ts_type_or_infer, ty_to_ts_type, with_type_refs, ToTypeDef,
+  add_type, format_js_property_name, ts_type_or_infer, ty_to_ts_type, with_type_refs, ToTypeDef,
   TypeDef, TypeRefs,
 };
 use crate::{typegen::JSDoc, util::to_case, NapiImpl, NapiStruct, NapiStructField, NapiStructKind};
@@ -11,48 +9,12 @@ use crate::{typegen::JSDoc, util::to_case, NapiImpl, NapiStruct, NapiStructField
 thread_local! {
   /// A `Task`'s output type text, plus the `#[napi]` type references it holds
   /// so a function returning `AsyncTask<T>` records them too.
-  pub(crate) static TASK_STRUCTS: RefCell<HashMap<String, (String, TypeRefs)>> = Default::default();
-  pub(crate) static CLASS_STRUCTS: RefCell<HashMap<String, ClassStructRef>> = Default::default();
-}
-
-/// A registered `#[napi]` class's JS name plus the namespace it was declared
-/// in, so lookups elsewhere (cross-references to the class from other type
-/// positions) can rebuild a namespace-qualified reference instead of the
-/// bare `js_name`, which would be ambiguous or dangling once two classes in
-/// different namespaces share a `js_name`.
-#[derive(Clone)]
-pub(crate) struct ClassStructRef {
-  pub(crate) js_name: String,
-  pub(crate) js_mod: Option<String>,
-}
-
-impl ClassStructRef {
-  /// Renders the class's JS name qualified by its namespace (`{js_mod}.{js_name}`),
-  /// or the bare `js_name` when it has none.
-  pub(crate) fn qualified_name(&self) -> String {
-    match &self.js_mod {
-      Some(js_mod) => format!("{js_mod}.{}", self.js_name),
-      None => self.js_name.clone(),
-    }
-  }
+  pub(super) static TASK_STRUCTS: RefCell<HashMap<String, (String, TypeRefs)>> = Default::default();
 }
 
 impl ToTypeDef for NapiStruct {
   fn to_type_def(&self) -> Option<TypeDef> {
-    CLASS_STRUCTS.with(|c| {
-      c.borrow_mut().insert(
-        self.name.to_string(),
-        ClassStructRef {
-          js_name: self.js_name.clone(),
-          js_mod: self.js_mod.clone(),
-        },
-      );
-    });
-    add_alias(
-      self.name.to_string(),
-      self.js_name.to_string(),
-      self.js_mod.as_deref(),
-    );
+    add_type(&self.name, &self.js_name, self.js_mod.as_deref(), true);
 
     let mut js_doc = JSDoc::new(&self.comments);
     if self.is_generator {
@@ -99,6 +61,22 @@ fn js_string_output(ty: &syn::Type) -> String {
   ty_to_ts_type(ty, false, true, false).0
 }
 
+/// The `TReturn` of a sync or async iterator.
+fn iterator_return_type(ty: &Option<syn::Type>) -> String {
+  let Some(ty) = ty else {
+    return "void".to_owned();
+  };
+  // `next()` and `return()` results share this slot and JavaScript reads
+  // them, so `PathBuf` and `OsString` stay strings.
+  let _path_form = super::PathJsFormGuard::set(super::PathJsForm::JsString);
+  let ty = ty_to_ts_type(ty, false, false, false).0;
+  if ty == "undefined" {
+    "void".to_owned()
+  } else {
+    ty
+  }
+}
+
 impl ToTypeDef for NapiImpl {
   fn to_type_def(&self) -> Option<TypeDef> {
     if let Some(output_type) = &self.task_output_type {
@@ -125,37 +103,20 @@ impl ToTypeDef for NapiImpl {
       });
     }
 
-    if let Some(output_type) = &self.iterator_yield_type {
+    let (kind, def) = if let Some(output_type) = &self.iterator_yield_type {
       let next_type = if let Some(ref ty) = self.iterator_next_type {
         ty_to_ts_type(ty, false, false, false).0
       } else {
         "void".to_owned()
       };
-      let return_type = if let Some(ref ty) = self.iterator_return_type {
-        // `next()` and `return()` results share this slot and JavaScript reads
-        // them, so `PathBuf` and `OsString` stay strings.
-        let _path_form = super::PathJsFormGuard::set(super::PathJsForm::JsString);
-        let ty = ty_to_ts_type(ty, false, false, false).0;
-        if ty == "undefined" {
-          "void".to_owned()
-        } else {
-          ty
-        }
-      } else {
-        "void".to_owned()
-      };
-      Some(TypeDef {
-        kind: "extends".to_owned(),
-        name: self.js_name.to_owned(),
-        original_name: None,
-        def: format!(
+      let return_type = iterator_return_type(&self.iterator_return_type);
+      (
+        "extends",
+        format!(
           "Iterator<{yield_type}, {return_type}, {next_type}>",
           yield_type = js_string_output(output_type),
         ),
-        js_mod: self.js_mod.to_owned(),
-        js_doc: JSDoc::new::<Vec<String>, String>(Vec::default()),
-        type_refs: Default::default(),
-      })
+      )
     } else if let Some(output_type) = &self.async_iterator_yield_type {
       let yield_type = js_string_output(output_type);
       let next_type = if let Some(ref ty) = self.async_iterator_next_type {
@@ -168,38 +129,20 @@ impl ToTypeDef for NapiImpl {
       } else {
         "undefined".to_owned()
       };
-      let return_type = if let Some(ref ty) = self.async_iterator_return_type {
-        // Read by JavaScript, like the sync iterator's return slot above.
-        let _path_form = super::PathJsFormGuard::set(super::PathJsForm::JsString);
-        let ty = ty_to_ts_type(ty, false, false, false).0;
-        if ty == "undefined" {
-          "void".to_owned()
-        } else {
-          ty
-        }
-      } else {
-        "void".to_owned()
-      };
+      let return_type = iterator_return_type(&self.async_iterator_return_type);
       // Use "impl" kind to add the [Symbol.asyncIterator]() method to the class
       // instead of "extends AsyncGenerator" which is not valid TypeScript
-      Some(TypeDef {
-        kind: "impl".to_owned(),
-        name: self.js_name.to_owned(),
-        original_name: None,
-        def: format!(
+      (
+        "impl",
+        format!(
           "[Symbol.asyncIterator](): AsyncGenerator<{}, {}, {}>",
           yield_type, return_type, next_type,
         ),
-        js_mod: self.js_mod.to_owned(),
-        js_doc: JSDoc::new::<Vec<String>, String>(Vec::default()),
-        type_refs: Default::default(),
-      })
+      )
     } else {
-      Some(TypeDef {
-        kind: "impl".to_owned(),
-        name: self.js_name.to_owned(),
-        original_name: None,
-        def: self
+      (
+        "impl",
+        self
           .items
           .iter()
           .filter_map(|f| {
@@ -216,11 +159,18 @@ impl ToTypeDef for NapiImpl {
           })
           .collect::<Vec<_>>()
           .join("\n"),
-        js_mod: self.js_mod.to_owned(),
-        js_doc: JSDoc::new::<Vec<String>, String>(Vec::default()),
-        type_refs: Default::default(),
-      })
-    }
+      )
+    };
+
+    Some(TypeDef {
+      kind: kind.to_owned(),
+      name: self.js_name.to_owned(),
+      original_name: None,
+      def,
+      js_mod: self.js_mod.to_owned(),
+      js_doc: JSDoc::default(),
+      type_refs: Default::default(),
+    })
   }
 }
 

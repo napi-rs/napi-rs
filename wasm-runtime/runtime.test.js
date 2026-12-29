@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
-import { cp, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
 import { createRequire } from 'node:module'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
+
+import { copyRuntimeEntries, linkRuntimePackage } from './fixtures/helpers.mjs'
 
 const runtimeDirectory = dirname(fileURLToPath(import.meta.url))
 const execFileAsync = promisify(execFile)
@@ -60,38 +62,7 @@ const createRuntimeFixture = async (
       join(fixtureDirectory, 'package.json'),
       JSON.stringify({ type: 'module' }),
     ),
-    cp(
-      join(runtimeDirectory, 'runtime.cjs'),
-      join(fixtureDirectory, 'runtime.cjs'),
-    ),
-    cp(
-      join(runtimeDirectory, 'runtime.js'),
-      join(fixtureDirectory, 'runtime.js'),
-    ),
-    cp(
-      join(runtimeDirectory, 'runtime-node.js'),
-      join(fixtureDirectory, 'runtime-node.js'),
-    ),
-    cp(
-      join(runtimeDirectory, 'emnapi-instantiate.js'),
-      join(fixtureDirectory, 'emnapi-instantiate.js'),
-    ),
-    cp(
-      join(runtimeDirectory, 'dist', 'emnapi-pairing.cjs'),
-      join(fixtureDirectory, 'dist', 'emnapi-pairing.cjs'),
-    ),
-    cp(
-      join(runtimeDirectory, 'dist', 'emnapi-pairing.js'),
-      join(fixtureDirectory, 'dist', 'emnapi-pairing.js'),
-    ),
-    cp(
-      join(runtimeDirectory, 'dist', 'emnapi-plugins.cjs'),
-      join(fixtureDirectory, 'dist', 'emnapi-plugins.cjs'),
-    ),
-    cp(
-      join(runtimeDirectory, 'dist', 'emnapi-plugins.js'),
-      join(fixtureDirectory, 'dist', 'emnapi-plugins.js'),
-    ),
+    copyRuntimeEntries(runtimeDirectory, fixtureDirectory),
     writeFile(
       join(fixtureDirectory, 'fs-proxy.js'),
       `export const createFsProxy = () => 'fs-proxy-${generation}'
@@ -314,14 +285,7 @@ test('bundling a dynamic-import wasi-worker.mjs with rolldown leaves zero bare @
     join(tmpdir(), 'napi-rs-wasm-runtime-bundle-'),
   )
   t.after(() => rm(fixtureDirectory, { force: true, recursive: true }))
-  await mkdir(join(fixtureDirectory, 'node_modules', '@napi-rs'), {
-    recursive: true,
-  })
-  await symlink(
-    runtimeDirectory,
-    join(fixtureDirectory, 'node_modules', '@napi-rs', 'wasm-runtime'),
-    'dir',
-  )
+  await linkRuntimePackage(runtimeDirectory, fixtureDirectory)
   const workerEntry = join(fixtureDirectory, 'wasi-worker.mjs')
   await writeFile(
     workerEntry,
@@ -387,14 +351,7 @@ test('an esbuild CommonJS bundle of an ESM import loads on Node', async (t) => {
     join(tmpdir(), 'napi-rs-wasm-runtime-esbuild-cjs-'),
   )
   t.after(() => rm(fixtureDirectory, { force: true, recursive: true }))
-  await mkdir(join(fixtureDirectory, 'node_modules', '@napi-rs'), {
-    recursive: true,
-  })
-  await symlink(
-    runtimeDirectory,
-    join(fixtureDirectory, 'node_modules', '@napi-rs', 'wasm-runtime'),
-    'dir',
-  )
+  await linkRuntimePackage(runtimeDirectory, fixtureDirectory)
   const entry = join(fixtureDirectory, 'entry.mjs')
   await writeFile(
     entry,
@@ -470,14 +427,7 @@ for (const [bundler, bundle] of Object.entries(bundlers)) {
       join(tmpdir(), 'napi-rs-wasm-runtime-bundled-plugins-'),
     )
     t.after(() => rm(fixtureDirectory, { force: true, recursive: true }))
-    await mkdir(join(fixtureDirectory, 'node_modules', '@napi-rs'), {
-      recursive: true,
-    })
-    await symlink(
-      runtimeDirectory,
-      join(fixtureDirectory, 'node_modules', '@napi-rs', 'wasm-runtime'),
-      'dir',
-    )
+    await linkRuntimePackage(runtimeDirectory, fixtureDirectory)
     const appDirectory = join(fixtureDirectory, 'app')
     const foreignVersion = '2.0.0-beta.3'
     await writeModulePackage(

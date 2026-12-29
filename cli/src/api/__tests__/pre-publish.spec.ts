@@ -20,6 +20,8 @@ import {
 import { createNpmDirs } from '../create-npm-dirs.js'
 import { parseTriple } from '../../utils/index.js'
 
+import { overrideEnv } from './_helpers.js'
+
 const PACKAGE_NAME = '@scope/pkg'
 const VERSION = '1.2.3'
 
@@ -146,20 +148,11 @@ const PNPM_HINT =
   ' This ran under pnpm, which replaces "exports" with "publishConfig.exports" when it packs: if pnpm also publishes the root package, set napi.rootPublisher to "pnpm" (or pass --root-publisher pnpm) to validate the publish-effective export map instead.'
 
 function withNpmUserAgent<T>(agent: string | undefined, fn: () => T): T {
-  const previous = process.env.npm_config_user_agent
-  if (agent === undefined) {
-    delete process.env.npm_config_user_agent
-  } else {
-    process.env.npm_config_user_agent = agent
-  }
+  const restoreEnv = overrideEnv({ npm_config_user_agent: agent })
   try {
     return fn()
   } finally {
-    if (previous === undefined) {
-      delete process.env.npm_config_user_agent
-    } else {
-      process.env.npm_config_user_agent = previous
-    }
+    restoreEnv()
   }
 }
 

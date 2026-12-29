@@ -23,6 +23,7 @@ pub struct NapiFn {
   pub parent_js_name: Option<String>,
   pub strict: bool,
   pub return_if_invalid: bool,
+  /// The namespace. For a method, that of its class.
   pub js_mod: Option<String>,
   pub ts_generic_types: Option<String>,
   pub ts_type: Option<String>,

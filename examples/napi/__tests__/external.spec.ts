@@ -32,12 +32,8 @@ import {
   tsfnReturnExternal,
 } from '../index.cjs'
 
+import { noTokioAsync } from './test-env.js'
 import { test } from './test.framework.js'
-
-// wasm32-unknown-emscripten: a built-in Tokio `async fn` rejects without the
-// hosted event loop.
-const noTokioAsync =
-  Boolean(process.env.EMSCRIPTEN_TEST) && !process.env.EMSCRIPTEN_HOSTED_TOKIO
 
 const BORROW_CONFLICT_MSG =
   /The same native value cannot be borrowed mutably while another borrow is active/
@@ -241,79 +237,77 @@ test('re-entrant callbacks and in-body object getters obey External<T> borrow ru
   t.is(getExternal(h), 55)
 })
 
-test('closure trampoline, Promise, and ThreadsafeFunction reject borrowed External<T>', async (t) => {
-  if (noTokioAsync) {
-    t.pass()
-    return
-  }
-  const h = createExternal(12)
-  const readInClosure = createClosureReadingExternal()
+test.skipIf(noTokioAsync)(
+  'closure trampoline, Promise, and ThreadsafeFunction reject borrowed External<T>',
+  async (t) => {
+    const h = createExternal(12)
+    const readInClosure = createClosureReadingExternal()
 
-  t.throws(() => readInClosure(h), {
-    code: 'InvalidArg',
-    message: SCOPE_BARRIER_MSG,
-  })
+    t.throws(() => readInClosure(h), {
+      code: 'InvalidArg',
+      message: SCOPE_BARRIER_MSG,
+    })
 
-  // Re-entering a closure trampoline during outer argument conversion must not
-  // hijack the outer NativeBorrowScope.
-  const arrayWithGetter: number[] = []
-  Object.defineProperty(arrayWithGetter, '0', {
-    enumerable: true,
-    get() {
-      t.throws(() => readInClosure(h), {
-        code: 'InvalidArg',
-        message: SCOPE_BARRIER_MSG,
-      })
-      return 7
-    },
-  })
-  t.is(reenterDuringExternalArgConversion(arrayWithGetter, h), 19)
+    // Re-entering a closure trampoline during outer argument conversion must not
+    // hijack the outer NativeBorrowScope.
+    const arrayWithGetter: number[] = []
+    Object.defineProperty(arrayWithGetter, '0', {
+      enumerable: true,
+      get() {
+        t.throws(() => readInClosure(h), {
+          code: 'InvalidArg',
+          message: SCOPE_BARRIER_MSG,
+        })
+        return 7
+      },
+    })
+    t.is(reenterDuringExternalArgConversion(arrayWithGetter, h), 19)
 
-  // Async Promise resolution cannot hand out an unguarded &mut External<T>.
-  await t.throwsAsync(() => acceptPromiseExternal(Promise.resolve(h)), {
-    code: 'InvalidArg',
-    message: SCOPE_BARRIER_MSG,
-  })
+    // Async Promise resolution cannot hand out an unguarded &mut External<T>.
+    await t.throwsAsync(() => acceptPromiseExternal(Promise.resolve(h)), {
+      code: 'InvalidArg',
+      message: SCOPE_BARRIER_MSG,
+    })
 
-  // Synchronous thenable during outer arg conversion cannot hijack the outer scope.
-  const syncThenable = {
-    // oxlint-disable-next-line unicorn/no-thenable
-    then(resolve: (value: unknown) => void) {
-      resolve(h)
-    },
-  } as unknown as Promise<typeof h>
-  t.throws(() => acceptPromiseExternal(syncThenable), {
-    code: 'InvalidArg',
-    message: SCOPE_BARRIER_MSG,
-  })
+    // Synchronous thenable during outer arg conversion cannot hijack the outer scope.
+    const syncThenable = {
+      // oxlint-disable-next-line unicorn/no-thenable
+      then(resolve: (value: unknown) => void) {
+        resolve(h)
+      },
+    } as unknown as Promise<typeof h>
+    t.throws(() => acceptPromiseExternal(syncThenable), {
+      code: 'InvalidArg',
+      message: SCOPE_BARRIER_MSG,
+    })
 
-  // ThreadsafeFunction return conversion cannot hand out an unguarded &mut External<T>.
-  await t.throwsAsync(() => tsfnReturnExternal((_err, _arg) => h), {
-    code: 'InvalidArg',
-    message: SCOPE_BARRIER_MSG,
-  })
+    // ThreadsafeFunction return conversion cannot hand out an unguarded &mut External<T>.
+    await t.throwsAsync(() => tsfnReturnExternal((_err, _arg) => h), {
+      code: 'InvalidArg',
+      message: SCOPE_BARRIER_MSG,
+    })
 
-  mutateExternal(h, 88)
-  t.is(getExternal(h), 88)
-})
+    mutateExternal(h, 88)
+    t.is(getExternal(h), 88)
+  },
+)
 
-test('borrowed External<T> AsyncTask and async fn settle and release borrow guard', async (t) => {
-  if (noTokioAsync) {
-    t.pass()
-    return
-  }
-  const gate = 40
-  openBorrowGate(gate)
-  closeBorrowGate(gate)
+test.skipIf(noTokioAsync)(
+  'borrowed External<T> AsyncTask and async fn settle and release borrow guard',
+  async (t) => {
+    const gate = 40
+    openBorrowGate(gate)
+    closeBorrowGate(gate)
 
-  const h = createExternal(33)
-  t.is(await readBorrowedExternalTask(h, gate), 33)
-  t.is(await readBorrowedExternalAsyncFn(h, gate), 33)
+    const h = createExternal(33)
+    t.is(await readBorrowedExternalTask(h, gate), 33)
+    t.is(await readBorrowedExternalAsyncFn(h, gate), 33)
 
-  const hs = createExternalString('hello-external')
-  t.is(await readOptionalExternalAsyncFn(hs, gate), 'hello-external')
-  t.is(await readOptionalExternalAsyncFn(null, gate), null)
+    const hs = createExternalString('hello-external')
+    t.is(await readOptionalExternalAsyncFn(hs, gate), 'hello-external')
+    t.is(await readOptionalExternalAsyncFn(null, gate), null)
 
-  mutateExternal(h, 44)
-  t.is(getExternal(h), 44)
-})
+    mutateExternal(h, 44)
+    t.is(getExternal(h), 44)
+  },
+)

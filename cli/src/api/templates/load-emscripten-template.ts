@@ -1,19 +1,13 @@
 import {
+  ASYNC_RUNTIME_BOOTSTRAP_IMPORT,
+  ASYNC_RUNTIME_DEFERRED_IMPORT,
+} from './async-runtime-imports.js'
+import {
   assertBindingTargetIdentFree,
   BINDING_TARGET_STAMP_HELPER,
   NAPI_BINDING_TARGET_EXPORT,
   NAPI_BINDING_TARGET_STAMP_FN,
 } from './binding-target.js'
-
-const ASYNC_RUNTIME_BOOTSTRAP_IMPORT = `import { installCurrentThreadHosts as __installCurrentThreadHosts } from '@napi-rs/async-runtime'\n`
-
-// Deferred loaders create N instances per realm, so they use the per-instance
-// workerd hosts (no realm-global dedup), like the WASI deferred loader.
-const ASYNC_RUNTIME_DEFERRED_IMPORT = `import {
-  registerWorkerdCurrentThreadTaskHost as __registerWorkerdCurrentThreadTaskHost,
-  registerWorkerdTimerHost as __registerWorkerdTimerHost,
-} from '@napi-rs/async-runtime/workerd'
-`
 
 /**
  * The eager loaders' own export names. Addon exports are exported through

@@ -7,6 +7,7 @@ use std::ptr;
 use std::rc::Rc;
 
 use crate::bindgen_runtime::JsObjectValue;
+use crate::raw::non_empty;
 use crate::{
   bindgen_runtime::{NativeBorrowLease, PromiseRaw, ToNapiValue},
   check_status, sys, Env, Error, JsError, Result, ScopedTask, Status,
@@ -22,8 +23,6 @@ pub(crate) use promise::release_deferred_pending;
   any(feature = "napi3", not(target_family = "wasm"))
 ))]
 pub(crate) use promise::release_env_promise_states;
-#[cfg(feature = "napi4")]
-pub(crate) use promise::take_pending_exception;
 #[doc(hidden)]
 pub use promise::{
   async_task_promise_resolvers_released, async_task_promise_settle_mode,
@@ -47,7 +46,7 @@ struct AsyncWork<'task, T: ScopedTask<'task>> {
   borrow_lease: Option<NativeBorrowLease>,
   /// Settles the promise handed to JavaScript. Dropped with the box on every path: a thenable
   /// settler releases the promise's resolving functions whether or not it settled; a deferred
-  /// settler holds nothing to release (a deferred nobody settled stays with the env, as before).
+  /// settler holds nothing to release (a deferred nobody settled stays with the env).
   settler: PromiseSettler,
   value: mem::MaybeUninit<Result<T::Output>>,
   napi_async_work: sys::napi_async_work,
@@ -102,7 +101,7 @@ static OUTSTANDING_ASYNC_WORK: std::sync::Mutex<Vec<(usize, usize)>> =
   std::sync::Mutex::new(Vec::new());
 
 /// A lock this addon poisoned is not worth aborting a teardown over: the registry only ever
-/// makes disposal wait *longer*, so a failure to read it degrades to today's behavior.
+/// makes disposal wait *longer*, so a failure to read it only means that disposal does not wait.
 #[cfg(all(target_family = "wasm", not(feature = "noop")))]
 fn register_outstanding_async_work(env: sys::napi_env, work: sys::napi_async_work) {
   if let Ok(mut outstanding) = OUTSTANDING_ASYNC_WORK.lock() {
@@ -248,16 +247,7 @@ pub fn run<'task, T: ScopedTask<'task>>(
     },
     "Create async work failed in async_work::run"
   ) {
-    // `env` is live on the owner thread here, so the lease releases its roots directly
-    // instead of leaking them on builds without the custom-GC delegate.
-    let borrow_lease = result.borrow_lease.take();
-    let mut work = unsafe { Box::from_raw(result) };
-    // The promise was never handed out: end its settle state, so its deferred is freed.
-    work.settler.discard();
-    drop(work);
-    if let Some(borrow_lease) = borrow_lease {
-      borrow_lease.release(env);
-    }
+    discard_unqueued(env, unsafe { Box::from_raw(result) });
     return Err(err);
   }
   // Read the status only now, right before the queue. JavaScript can abort the signal until
@@ -271,14 +261,7 @@ pub fn run<'task, T: ScopedTask<'task>>(
     "Queue async work failed in async_work::run"
   ) {
     unsafe { sys::napi_delete_async_work(env, result.napi_async_work) };
-    let borrow_lease = result.borrow_lease.take();
-    let mut work = unsafe { Box::from_raw(result) };
-    // The promise was never handed out: end its settle state, so its deferred is freed.
-    work.settler.discard();
-    drop(work);
-    if let Some(borrow_lease) = borrow_lease {
-      borrow_lease.release(env);
-    }
+    discard_unqueued(env, unsafe { Box::from_raw(result) });
     return Err(err);
   }
   let napi_async_work = result.napi_async_work;
@@ -299,6 +282,21 @@ pub fn run<'task, T: ScopedTask<'task>>(
     status: task_status,
     _phantom: PhantomData,
   })
+}
+
+/// Drops a work that was never queued. `env` is live on the owner thread here, so the lease
+/// releases its roots directly instead of leaking them on builds without the custom-GC delegate.
+fn discard_unqueued<'task, T: ScopedTask<'task>>(
+  env: sys::napi_env,
+  mut work: Box<AsyncWork<'task, T>>,
+) {
+  let borrow_lease = work.borrow_lease.take();
+  // The promise was never handed out: end its settle state, so its deferred is freed.
+  work.settler.discard();
+  drop(work);
+  if let Some(borrow_lease) = borrow_lease {
+    borrow_lease.release(env);
+  }
 }
 
 unsafe impl<'task, T: ScopedTask<'task> + Send> Send for AsyncWork<'task, T> {}
@@ -381,6 +379,7 @@ fn settle<'task, T: ScopedTask<'task>>(
     let settlement = match check_status!(status)
       .and_then(move |_| value)
       .and_then(|v| unsafe { ToNapiValue::to_napi_value(env, v) })
+      .and_then(|v| non_empty(v, "Settle async task promise failed"))
     {
       Ok(v) => Ok(Settlement::Fulfill(v)),
       // `ToNapiValue for Error` hands the retained value back verbatim —
@@ -395,16 +394,18 @@ fn settle<'task, T: ScopedTask<'task>>(
       // rejecting with a retained primitive or plain object — same
       // contract as the promise settlement path — would settle with a
       // synthesized `Error` instead of the captured value.
-      Err(e) => unsafe { ToNapiValue::to_napi_value(env, e) }.map(Settlement::Reject),
+      Err(e) => unsafe { ToNapiValue::to_napi_value(env, e) }
+        .and_then(|e| non_empty(e, "Build the rejection failed"))
+        .map(Settlement::Reject),
     };
     return promise::conclude(env, &mut work.settler, settlement);
   }
   // The work was cancelled through `AsyncWorkPromise`/`AbortSignal` and still completed with
   // `napi_ok`. Both reset the status when the cancellation is refused, so only a host that
   // reports success for a cancellation and then completes the work anyway gets here. The
-  // promise is deliberately left alone, as before: a thenable settler releases its references
-  // when the box drops, a deferred settler leaves the deferred to the env. Settlement ran its
-  // course, so `finally` still applies.
+  // promise is deliberately left alone: a thenable settler releases its references when the box
+  // drops, a deferred settler leaves the deferred to the env. Settlement ran its course, so
+  // `finally` still applies.
   Ok(true)
 }
 
@@ -443,9 +444,9 @@ fn complete_impl<'task, T: ScopedTask<'task>>(
   // `AsyncWorkPromise::cancel` only refrain from `napi_cancel_async_work` once
   // it reads 1, and a stale status would send them to freed memory.
   work.status.set(1);
-  // `finally` runs only when settlement ran — an error or a dead env skips it,
-  // same as before. Dropping the box below releases the promise's settle state
-  // on every one of these paths.
+  // `finally` runs only when settlement ran — an error or a dead env skips it.
+  // Dropping the box below releases the promise's settle state on every one of
+  // these paths.
   let result = match settle_result {
     Ok(true) => work
       .inner_task

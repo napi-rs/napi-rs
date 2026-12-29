@@ -26,6 +26,7 @@ import {
   shutdownRuntime,
   waitForBorrowGateWaiters,
 } from '../index.cjs'
+import { getGc } from './gc-helpers.js'
 
 // Regression coverage for napi-rs/napi-rs#3583: a synchronous `#[napi]`
 // callback returning `AsyncTask` lets the task capture a `&T`/`&self` borrow
@@ -49,15 +50,6 @@ const poolTest = isWasi ? test.serial.skip : test.serial
 test.after(() => {
   shutdownRuntime()
 })
-
-async function getGc(): Promise<(() => void) | undefined> {
-  const { setFlagsFromString } = await import('node:v8')
-  const { runInNewContext } = await import('node:vm')
-  // setFlagsFromString does not update the current context's global; the
-  // exposed gc must be pulled out of a freshly created context.
-  setFlagsFromString('--expose-gc')
-  return runInNewContext('gc') as undefined | (() => void)
-}
 
 async function collect(gc: () => void, times = 10): Promise<void> {
   for (let i = 0; i < times; i++) {

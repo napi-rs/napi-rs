@@ -5,9 +5,14 @@ use quote::ToTokens;
 use syn::{Member, Pat, PathArguments, PathSegment};
 
 use super::{
-  r#struct::CLASS_STRUCTS, record_ts_override, ts_type_or_infer, ty_to_ts_type, ToTypeDef, TypeDef,
+  named_types::is_root_type, record_ts_override, ts_type_or_infer, ty_to_ts_type,
+  type_refs::record_path_ref, ToTypeDef, TypeDef,
 };
-use crate::{typegen::JSDoc, util::to_case, CallbackArg, FnKind, NapiFn};
+use crate::{
+  typegen::JSDoc,
+  util::{is_env_type, to_case},
+  CallbackArg, FnKind, NapiFn, NapiFnArgKind,
+};
 
 pub(crate) struct FnArg {
   pub(crate) arg: String,
@@ -215,127 +220,106 @@ fn gen_ts_func_arg(pat: &Pat) -> String {
   }
 }
 
+/// `A` in `Reference<A>` or `This<A>`.
+fn first_generic_type(segment: &PathSegment) -> Option<&syn::Type> {
+  let PathArguments::AngleBracketed(arguments) = &segment.arguments else {
+    return None;
+  };
+  match arguments.args.first()? {
+    syn::GenericArgument::Type(ty) => Some(ty),
+    _ => None,
+  }
+}
+
 impl NapiFn {
   fn gen_ts_func_args(&self) -> String {
-    format!(
-      "{}",
-      self
-        .args
-        .iter()
-        .filter_map(|arg| match &arg.kind {
-          crate::NapiFnArgKind::PatType(path) => {
-            if let syn::Type::Path(syn::TypePath {
-              qself: None,
-              path: syn::Path { segments, .. },
-              ..
-            }) = path.ty.as_ref()
-            {
-              if segments.last().is_some_and(|s| s.ident == "Env") {
-                return None;
-              }
-            }
-            if let syn::Type::Reference(syn::TypeReference { elem, .. }) = &*path.ty {
-              if let syn::Type::Path(syn::TypePath {
-                qself: None, path, ..
-              }) = elem.as_ref()
-              {
-                if let Some(PathSegment { ident, .. }) = path.segments.last() {
-                  if ident == "Env" {
-                    return None;
-                  }
-                }
-              }
-            }
-            if let syn::Type::Path(path) = path.ty.as_ref() {
-              if let Some(PathSegment { ident, arguments }) = path.path.segments.last() {
-                if ident == "Reference" || ident == "WeakReference" {
-                  if let Some(parent) = &self.parent {
-                    if let PathArguments::AngleBracketed(syn::AngleBracketedGenericArguments {
-                      args: angle_bracketed_args,
-                      ..
-                    }) = arguments
-                    {
-                      if let Some(syn::GenericArgument::Type(syn::Type::Path(syn::TypePath {
-                        path,
-                        ..
-                      }))) = angle_bracketed_args.first()
-                      {
-                        if let Some(segment) = path.segments.first() {
-                          if *parent == segment.ident {
-                            // If we have a Reference<A> in an impl A block, it shouldn't be an arg
-                            return None;
-                          }
-                        }
-                      }
-                    }
-                  }
-                }
-                if ident == "This" || ident == "this" {
-                  if self.kind != FnKind::Normal {
-                    return None;
-                  }
-                  if let PathArguments::AngleBracketed(syn::AngleBracketedGenericArguments {
-                    args: angle_bracketed_args,
-                    ..
-                  }) = arguments
-                  {
-                    if let Some(syn::GenericArgument::Type(ty)) = angle_bracketed_args.first() {
-                      let (ts_type, _) = ts_type_or_infer(arg.ts_arg_type.as_deref(), || {
-                        ty_to_ts_type(ty, false, false, false)
-                      });
-                      return Some(FnArg {
-                        arg: "this".to_owned(),
-                        ts_type,
-                        is_optional: false,
-                      });
-                    }
-                  } else {
-                    return Some(FnArg {
-                      arg: "this".to_owned(),
-                      ts_type: ts_type_or_infer(arg.ts_arg_type.as_deref(), || {
-                        ("this".to_owned(), false)
-                      })
-                      .0,
-                      is_optional: false,
-                    });
-                  }
-                  return None;
-                }
-              }
-            }
-
-            let mut path = path.clone();
-            // remove mutability from PatIdent
-            if let Pat::Ident(i) = path.pat.as_mut() {
-              i.mutability = None;
-            }
-
-            let (ts_type, is_optional) = ts_type_or_infer(arg.ts_arg_type.as_deref(), || {
-              ty_to_ts_type(&path.ty, false, false, false)
-            });
-            let arg = gen_ts_func_arg(&path.pat);
+    self
+      .args
+      .iter()
+      .filter_map(|arg| {
+        let ts_arg_type = arg.ts_arg_type.as_deref();
+        match &arg.kind {
+          NapiFnArgKind::PatType(pat_type) => self.gen_ts_pat_arg(pat_type, ts_arg_type),
+          NapiFnArgKind::Callback(cb) => {
+            let (ts_type, _) = ts_type_or_infer(ts_arg_type, || (gen_callback_type(cb), false));
             Some(FnArg {
-              arg,
-              ts_type,
-              is_optional,
-            })
-          }
-          crate::NapiFnArgKind::Callback(cb) => {
-            let (ts_type, _) = ts_type_or_infer(arg.ts_arg_type.as_deref(), || {
-              (gen_callback_type(cb), false)
-            });
-            let arg = to_case(cb.pat.to_token_stream().to_string(), Case::Camel);
-
-            Some(FnArg {
-              arg,
+              arg: to_case(cb.pat.to_token_stream().to_string(), Case::Camel),
               ts_type,
               is_optional: false,
             })
           }
-        })
-        .collect::<FnArgList>()
-        .with_setter_context(matches!(self.kind, FnKind::Setter))
-    )
+        }
+      })
+      .collect::<FnArgList>()
+      .with_setter_context(matches!(self.kind, FnKind::Setter))
+      .to_string()
+  }
+
+  /// `None` for a parameter that napi-rs fills in itself.
+  fn gen_ts_pat_arg(&self, pat_type: &syn::PatType, ts_arg_type: Option<&str>) -> Option<FnArg> {
+    let referenced_type = match &*pat_type.ty {
+      syn::Type::Reference(reference) => &*reference.elem,
+      ty => ty,
+    };
+    if is_env_type(referenced_type) {
+      return None;
+    }
+    if let syn::Type::Path(path) = &*pat_type.ty {
+      if let Some(segment) = path.path.segments.last() {
+        if self.is_parent_reference(segment) {
+          return None;
+        }
+        if segment.ident == "This" || segment.ident == "this" {
+          return self.gen_ts_this_arg(segment, ts_arg_type);
+        }
+      }
+    }
+
+    let mut pat = pat_type.pat.clone();
+    // remove mutability from PatIdent
+    if let Pat::Ident(i) = pat.as_mut() {
+      i.mutability = None;
+    }
+    let (ts_type, is_optional) = ts_type_or_infer(ts_arg_type, || {
+      ty_to_ts_type(&pat_type.ty, false, false, false)
+    });
+    Some(FnArg {
+      arg: gen_ts_func_arg(&pat),
+      ts_type,
+      is_optional,
+    })
+  }
+
+  /// Whether `segment` is `Reference<A>` or `WeakReference<A>` in an `impl A` block.
+  fn is_parent_reference(&self, segment: &PathSegment) -> bool {
+    if segment.ident != "Reference" && segment.ident != "WeakReference" {
+      return false;
+    }
+    let (Some(parent), Some(syn::Type::Path(ty))) = (&self.parent, first_generic_type(segment))
+    else {
+      return false;
+    };
+    ty.path
+      .segments
+      .first()
+      .is_some_and(|segment| *parent == segment.ident)
+  }
+
+  fn gen_ts_this_arg(&self, segment: &PathSegment, ts_arg_type: Option<&str>) -> Option<FnArg> {
+    if self.kind != FnKind::Normal {
+      return None;
+    }
+    let (ts_type, _) = if let PathArguments::AngleBracketed(_) = segment.arguments {
+      let ty = first_generic_type(segment)?;
+      ts_type_or_infer(ts_arg_type, || ty_to_ts_type(ty, false, false, false))
+    } else {
+      ts_type_or_infer(ts_arg_type, || ("this".to_owned(), false))
+    };
+    Some(FnArg {
+      arg: "this".to_owned(),
+      ts_type,
+      is_optional: false,
+    })
   }
 
   fn gen_ts_func_prefix(&self) -> &'static str {
@@ -355,18 +339,29 @@ impl NapiFn {
     }
   }
 
+  fn parent_ts_name(&self) -> Option<String> {
+    let parent = self.parent.as_ref()?;
+    let name = self
+      .parent_js_name
+      .clone()
+      .unwrap_or_else(|| to_case(parent.to_string(), Case::Pascal));
+    match &self.js_mod {
+      // When the class refers to the root type too, the CLI replaces the name everywhere in it.
+      Some(js_mod) if is_root_type(&name) => {
+        let path = format!("{js_mod}.{name}");
+        record_path_ref(&path, true);
+        Some(path)
+      }
+      _ => Some(name),
+    }
+  }
+
   fn gen_ts_func_ret(&self) -> String {
     match self.kind {
       FnKind::Constructor | FnKind::Setter => "".to_owned(),
       FnKind::Factory => self
-        .parent
-        .clone()
-        .map(|i| {
-          let origin_name = i.to_string();
-          let parent = CLASS_STRUCTS
-            .with_borrow(|c| c.get(&origin_name).map(|c| c.js_name.clone()))
-            .unwrap_or_else(|| to_case(origin_name, Case::Pascal));
-
+        .parent_ts_name()
+        .map(|parent| {
           if self.is_async {
             format!(": Promise<{parent}>")
           } else {
@@ -380,7 +375,11 @@ impl NapiFn {
           if ts_type == "undefined" {
             "void".to_owned()
           } else if ts_type == "Self" {
-            "this".to_owned()
+            // TypeScript has no `this` type in a static method.
+            self
+              .parent_ts_name()
+              .filter(|_| self.fn_self.is_none())
+              .unwrap_or_else(|| "this".to_owned())
           } else {
             ts_type
           }

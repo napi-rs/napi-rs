@@ -52,6 +52,9 @@ interface Outcome {
  * Copy a committed loader beside its `.wasm` — the browser loader resolves the
  * artifact against `import.meta.url` — optionally with a host hook that claims
  * the marker, then run `body` against it in a child.
+ *
+ * `body` must not call `process.exit()`: Node.js can hang in it while V8 still
+ * compiles in the background (nodejs/node#64274).
  */
 const withLoader = async (
   t: { true: (value: boolean, message?: string) => void },
@@ -126,8 +129,7 @@ try {
 } catch (error) {
   outcome.push({ code: (error && error.code) || (error && error.message) })
 }
-console.log(JSON.stringify(outcome))
-process.exit(0)`
+console.log(JSON.stringify(outcome))`
 
 /** Two attempts: a rolled-back failure must not leave a usable instance behind. */
 const DEFERRED_BODY = (loaderUrl: string) => `
@@ -149,8 +151,7 @@ for (let index = 0; index < 2; index += 1) {
     outcome.push({ code: (error && error.code) || (error && error.message) })
   }
 }
-console.log(JSON.stringify(outcome))
-process.exit(0)`
+console.log(JSON.stringify(outcome))`
 
 test.skipIf(!runnable)(
   'the browser loader rejects a host installation that claims the binding target',

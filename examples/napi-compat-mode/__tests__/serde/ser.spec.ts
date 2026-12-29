@@ -1,7 +1,5 @@
 import test from 'ava'
 
-import { napiVersion } from '../napi-version'
-
 // @ts-expect-error
 import bindings from '../../index.node'
 
@@ -14,12 +12,9 @@ const testFunc = [
   'make_obj',
   'make_map',
   'make_bytes_struct',
-]
-
-if (napiVersion >= 6) {
   // bigint inside
-  testFunc.push('make_object')
-}
+  'make_object',
+]
 
 for (const func of testFunc) {
   test(`serialize ${func} from bindings`, (t) => {

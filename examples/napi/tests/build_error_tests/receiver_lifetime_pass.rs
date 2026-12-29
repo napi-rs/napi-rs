@@ -223,6 +223,23 @@ impl ReceiverCases {
     self.count
   }
 
+  #[napi]
+  pub async fn async_return_self_ref(&self) -> &Self {
+    self
+  }
+
+  #[napi]
+  pub async unsafe fn async_return_mut_self_ref(&mut self) -> &mut Self {
+    self
+  }
+
+  #[napi]
+  pub async fn async_return_self_ref_result(
+    &self,
+  ) -> std::result::Result<&Self, ParametricErr<'_>> {
+    Ok(self)
+  }
+
   #[napi(getter)]
   pub async fn async_getter(&self) -> u32 {
     self.count
@@ -427,6 +444,11 @@ impl<'a> GenericLabel<'a> {
   pub async fn async_borrow_inner(&'a self) -> u32 {
     self.value.len() as u32
   }
+
+  #[napi]
+  pub async fn async_return_self_ref(&self) -> &Self {
+    self
+  }
 }
 
 #[napi]
@@ -447,10 +469,27 @@ impl<'a: 'static> OutlivesLabel<'a> {
   }
 }
 
+// An `impl` can have static methods on a type that is not a `#[napi]` class.
+pub struct NotAClass;
+
+#[napi]
+impl NotAClass {
+  #[napi]
+  pub fn return_field(holder: &NotAClassHolder) -> &Self {
+    &holder.field
+  }
+}
+
+#[napi]
+pub struct NotAClassHolder {
+  field: NotAClass,
+}
+
 fn main() {
   let _ = ReceiverCases::new(1, "hello".to_owned());
   let _ = async_this_cases::AsyncThisHolder { count: 1 };
   let _ = StaticLabel { value: "static" };
   let _ = GenericLabel { value: "generic" };
   let _ = OutlivesLabel { value: "outlives" };
+  let _ = NotAClassHolder { field: NotAClass };
 }

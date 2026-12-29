@@ -53,3 +53,43 @@ test('should be able to mutate buffer', (t) => {
   bindings.mutateBuffer(fixture)
   t.is(fixture[1], 42)
 })
+
+for (const asArrayBuffer of [false, true]) {
+  const kind = asArrayBuffer ? 'ArrayBuffer' : 'Buffer'
+
+  for (const oversized of [false, true]) {
+    test.serial(
+      `should release ${oversized ? 'oversized ' : ''}borrowed bytes once when no ${kind} can be created`,
+      (t) => {
+        const before = bindings.borrowedBytesReleased()
+        t.throws(
+          () => bindings.refuseBorrowedBytes(asArrayBuffer, oversized),
+          oversized ? undefined : { message: 'already pending' },
+        )
+        t.is(bindings.borrowedBytesReleased(), before + 1)
+      },
+    )
+  }
+
+  // Electron, where the bytes are copied, does the same in `examples/napi/electron.cjs`.
+  test(`should write to the bytes of a Vec converted to a ${kind}`, (t) => {
+    const value = bindings.convertVec(asArrayBuffer, 3, false)
+    t.deepEqual([...new Uint8Array(value)], [42, 7, 7])
+    t.throws(() => bindings.convertVec(asArrayBuffer, 3, true), {
+      message: 'already pending',
+    })
+  })
+
+  test.serial(
+    `should free the allocation of an empty Vec converted to a ${kind}`,
+    (t) => {
+      const before = process.memoryUsage().rss
+      for (let i = 0; i < 64; i++) {
+        const value = bindings.convertClearedVec(asArrayBuffer, 8 * 1024 * 1024)
+        t.is(value.byteLength, 0)
+      }
+      // Far below the 512 MiB of a leak, above the 256 MiB that ASan keeps.
+      t.true(process.memoryUsage().rss - before < 384 * 1024 * 1024)
+    },
+  )
+}

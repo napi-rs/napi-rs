@@ -1,3 +1,5 @@
+use napi::Either;
+
 #[napi_derive::napi]
 mod xxh3 {
   use napi::bindgen_prelude::{BigInt, Buffer};
@@ -134,4 +136,61 @@ impl DeepRight {
 #[napi(namespace = "deep.right.DeepRight")]
 pub fn describe() -> String {
   "DeepRight".to_owned()
+}
+
+/// The namespace `imperial` has a class of the same name.
+#[napi]
+pub struct Temperature {
+  pub degrees: f64,
+}
+
+#[napi]
+mod imperial {
+  #[napi(disposable)]
+  pub struct Temperature {
+    pub degrees: f64,
+  }
+
+  #[napi]
+  impl Temperature {
+    #[napi(constructor)]
+    pub fn new(degrees: f64) -> Self {
+      Self { degrees }
+    }
+
+    #[napi]
+    pub fn to_celsius(&self) -> super::Temperature {
+      super::Temperature::new((self.degrees - 32.0) / 1.8)
+    }
+  }
+}
+
+// The position of the macro is inside of the attribute here.
+#[cfg_attr(not(feature = "cfg_attr_napi"), napi)]
+impl Temperature {
+  #[napi(constructor)]
+  pub fn new(degrees: f64) -> Self {
+    Self { degrees }
+  }
+
+  #[napi]
+  pub fn to_fahrenheit(&self) -> imperial::Temperature {
+    imperial::Temperature::new(self.degrees * 1.8 + 32.0)
+  }
+
+  #[napi]
+  pub fn is_celsius(value: Either<&Temperature, &imperial::Temperature>) -> bool {
+    matches!(value, Either::A(_))
+  }
+
+  #[napi]
+  pub fn first(values: Vec<&Temperature>) -> &Self {
+    values[0]
+  }
+
+  /// Written by hand, unlike in `imperial`, where `disposable` generates it.
+  #[napi(well_known_symbol = "dispose")]
+  pub fn dispose(&mut self) {
+    self.degrees = f64::NAN;
+  }
 }

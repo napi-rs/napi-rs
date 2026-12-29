@@ -37,6 +37,11 @@ async fn panic_in_async() {
   panic!("panic in async function");
 }
 
+#[napi]
+async fn panic_in_async_with_formatted_message(value: u32) {
+  panic!("panic in async function: {value}");
+}
+
 #[napi(async_runtime)]
 pub fn within_async_runtime_if_available() {
   tokio::spawn(async {

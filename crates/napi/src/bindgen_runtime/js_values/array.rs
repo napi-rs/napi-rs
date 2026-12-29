@@ -164,28 +164,33 @@ impl<'env> ValidateNapiValue for Array<'env> {
   }
 }
 
+/// Creates an `Array` that holds `items` in order.
+#[inline]
+fn collect_array<'env, T: ToNapiValue>(
+  env: sys::napi_env,
+  items: impl ExactSizeIterator<Item = T>,
+) -> Result<Array<'env>> {
+  let mut arr = Array::new(env, items.len() as u32)?;
+
+  for (i, v) in items.enumerate() {
+    arr.set(i as u32, v)?;
+  }
+
+  Ok(arr)
+}
+
 impl Array<'_> {
   /// Create `Array` from `Vec<T>`
   pub fn from_vec<T>(env: &Env, value: Vec<T>) -> Result<Self>
   where
     T: ToNapiValue,
   {
-    let mut arr = Array::new(env.0, value.len() as u32)?;
-    value.into_iter().enumerate().try_for_each(|(index, val)| {
-      arr.set(index as u32, val)?;
-      Ok::<(), Error>(())
-    })?;
-    Ok(arr)
+    collect_array(env.0, value.into_iter())
   }
 
   /// Create `Array` from `&Vec<String>`
   pub fn from_ref_vec_string(env: &Env, value: &[String]) -> Result<Self> {
-    let mut arr = Array::new(env.0, value.len() as u32)?;
-    value.iter().enumerate().try_for_each(|(index, val)| {
-      arr.set(index as u32, val.as_str())?;
-      Ok::<(), Error>(())
-    })?;
-    Ok(arr)
+    collect_array(env.0, value.iter().map(String::as_str))
   }
 
   /// Create `Array` from `&Vec<T: Copy + ToNapiValue>`
@@ -193,12 +198,7 @@ impl Array<'_> {
   where
     T: ToNapiValue + Copy,
   {
-    let mut arr = Array::new(env.0, value.len() as u32)?;
-    value.iter().enumerate().try_for_each(|(index, val)| {
-      arr.set(index as u32, *val)?;
-      Ok::<(), Error>(())
-    })?;
-    Ok(arr)
+    collect_array(env.0, value.iter().copied())
   }
 }
 
@@ -217,13 +217,7 @@ where
   T: ToNapiValue + Copy,
 {
   unsafe fn to_napi_value(env: sys::napi_env, val: Self) -> Result<sys::napi_value> {
-    let mut arr = Array::new(env, val.len() as u32)?;
-
-    for (i, v) in val.into_iter().enumerate() {
-      arr.set(i as u32, v)?;
-    }
-
-    unsafe { Array::to_napi_value(env, arr) }
+    unsafe { Array::to_napi_value(env, collect_array(env, val.into_iter())?) }
   }
 }
 
@@ -232,13 +226,7 @@ where
   for<'a> &'a T: ToNapiValue,
 {
   unsafe fn to_napi_value(env: sys::napi_env, val: Self) -> Result<sys::napi_value> {
-    let mut arr = Array::new(env, val.len() as u32)?;
-
-    for (i, v) in val.iter().enumerate() {
-      arr.set(i as u32, v)?;
-    }
-
-    unsafe { Array::to_napi_value(env, arr) }
+    unsafe { Array::to_napi_value(env, collect_array(env, val.iter())?) }
   }
 }
 
@@ -247,13 +235,7 @@ where
   T: ToNapiValue,
 {
   unsafe fn to_napi_value(env: sys::napi_env, val: Self) -> Result<sys::napi_value> {
-    let mut arr = Array::new(env, val.len() as u32)?;
-
-    for (i, v) in val.into_iter().enumerate() {
-      arr.set(i as u32, v)?;
-    }
-
-    unsafe { Array::to_napi_value(env, arr) }
+    unsafe { Array::to_napi_value(env, collect_array(env, val.into_iter())?) }
   }
 }
 
@@ -262,13 +244,7 @@ where
   for<'a> &'a T: ToNapiValue,
 {
   unsafe fn to_napi_value(env: sys::napi_env, val: Self) -> Result<sys::napi_value> {
-    let mut arr = Array::new(env, val.len() as u32)?;
-
-    for (i, v) in val.iter().enumerate() {
-      arr.set(i as u32, v)?;
-    }
-
-    unsafe { Array::to_napi_value(env, arr) }
+    unsafe { Array::to_napi_value(env, collect_array(env, val.iter())?) }
   }
 }
 
@@ -309,18 +285,7 @@ where
   T: FromNapiValue,
 {
   unsafe fn validate(env: sys::napi_env, napi_val: sys::napi_value) -> Result<sys::napi_value> {
-    let mut is_array = false;
-    check_status!(
-      unsafe { sys::napi_is_array(env, napi_val, &mut is_array) },
-      "Failed to check given napi value is array"
-    )?;
-    if !is_array {
-      return Err(Error::new(
-        Status::InvalidArg,
-        "Expected an array".to_owned(),
-      ));
-    }
-    Ok(ptr::null_mut())
+    unsafe { Array::validate(env, napi_val) }
   }
 }
 

@@ -8,24 +8,16 @@ mod windows;
 /// The build-script lines for the napi cfgs the calling crate can test, and the
 /// one that gives it `cfg(napi_wasi_threads)`.
 ///
-/// The `rustc-check-cfg` line is unconditional, so the cfg is a *known* cfg on
-/// every target and `#[cfg(napi_wasi_threads)]` never trips the
-/// `unexpected_cfgs` lint. The `rustc-cfg` line is emitted only for the
-/// threaded WASI target, matched as an exact triple — the same gate
-/// `crates/napi/build.rs` and `crates/async-runtime/build.rs` use, because the
-/// addon and `napi` have to agree on what the cfg means.
+/// The `rustc-check-cfg` lines are unconditional, so that testing the cfgs never
+/// trips the `unexpected_cfgs` lint. `napi_wasi_threads` is set for the exact
+/// threaded WASI triple only. `crates/napi/build.rs` and
+/// `crates/async-runtime/build.rs` use the same gate, because the addon and
+/// `napi` have to agree on what the cfg means.
 ///
-/// `cargo::` rather than the legacy `cargo:` form: the double-colon syntax
-/// needs Cargo 1.77 and this crate's `rust-version` is 1.88, so a toolchain
-/// old enough to misread it cannot compile `napi-build` in the first place.
-/// Both napi build scripts already emit their cfgs this way.
-///
-/// `napi_wasi_no_heap_sync` is only declared, never set: an addon turns it on
-/// with `--cfg napi_wasi_no_heap_sync` in its target rustflags to opt out of the
-/// allocator wrap (see `wasi.rs`), and the declaration lets its own code test
-/// the cfg without tripping `unexpected_cfgs`. `napi_unstable_emscripten_tokio`
-/// is declared the same way: it turns on the hosted Tokio event loop on
-/// Emscripten.
+/// The other two are never set here. An addon sets them in its target rustflags:
+/// `--cfg napi_wasi_no_heap_sync` opts out of the allocator wrap (see `wasi.rs`),
+/// and `--cfg napi_unstable_emscripten_tokio` turns on the hosted Tokio event
+/// loop on Emscripten.
 fn napi_cfg_lines(target: &str) -> Vec<&'static str> {
   let mut lines = vec![
     "cargo::rustc-check-cfg=cfg(napi_wasi_threads)",

@@ -1,7 +1,10 @@
 use proc_macro2::{Ident, Literal, Span, TokenStream};
 use quote::ToTokens;
 
-use crate::{codegen::js_mod_to_token_stream, BindgenResult, NapiEnum, TryToTokens};
+use crate::{
+  codegen::{gen_field_name_c_string, gen_named_property_descriptor, js_mod_to_token_stream},
+  BindgenResult, NapiEnum, TryToTokens,
+};
 
 impl TryToTokens for NapiEnum {
   fn try_to_tokens(&self, tokens: &mut TokenStream) -> BindgenResult<()> {
@@ -74,63 +77,51 @@ impl NapiEnum {
     }
 
     let name_str = self.name.to_string();
-    if self.variants.is_empty() {
-      return quote! {
-        impl napi::bindgen_prelude::FromNapiValue for #name {
-          unsafe fn from_napi_value(
-            env: napi::bindgen_prelude::sys::napi_env,
-            napi_val: napi::bindgen_prelude::sys::napi_value
-          ) -> napi::bindgen_prelude::Result<Self> {
+    let body = if self.variants.is_empty() {
+      quote! {
+        Err(napi::bindgen_prelude::error!(
+          napi::bindgen_prelude::Status::InvalidArg,
+          "enum `{}` has no variants",
+          #name_str
+        ))
+      }
+    } else {
+      let (val_type, match_val) = if self.is_string_enum {
+        (quote! { : String }, quote! { val.as_str() })
+      } else {
+        (quote! {}, quote! { val })
+      };
+      quote! {
+        let val #val_type = napi::bindgen_prelude::FromNapiValue::from_napi_value(env, napi_val).map_err(|e| {
+          napi::bindgen_prelude::error!(
+            e.status,
+            "Failed to convert napi value into enum `{}`. {}",
+            #name_str,
+            e,
+          )
+        })?;
+
+        match #match_val {
+          #(#from_napi_branches,)*
+          _ => {
             Err(napi::bindgen_prelude::error!(
               napi::bindgen_prelude::Status::InvalidArg,
-              "enum `{}` has no variants",
+              "value `{:?}` does not match any variant of enum `{}`",
+              val,
               #name_str
             ))
           }
         }
-      };
-    }
+      }
+    };
 
-    let from_napi_value = if self.is_string_enum {
-      quote! {
-        let val: String = napi::bindgen_prelude::FromNapiValue::from_napi_value(env, napi_val)
-      }
-    } else {
-      quote! {
-        let val = napi::bindgen_prelude::FromNapiValue::from_napi_value(env, napi_val)
-      }
-    };
-    let match_val = if self.is_string_enum {
-      quote! { val.as_str() }
-    } else {
-      quote! { val }
-    };
     quote! {
       impl napi::bindgen_prelude::FromNapiValue for #name {
         unsafe fn from_napi_value(
           env: napi::bindgen_prelude::sys::napi_env,
           napi_val: napi::bindgen_prelude::sys::napi_value
         ) -> napi::bindgen_prelude::Result<Self> {
-          #from_napi_value.map_err(|e| {
-            napi::bindgen_prelude::error!(
-              e.status,
-              "Failed to convert napi value into enum `{}`. {}",
-              #name_str,
-              e,
-            )
-          })?;
-
-          match #match_val {
-            #(#from_napi_branches,)*
-            _ => {
-              Err(napi::bindgen_prelude::error!(
-                napi::bindgen_prelude::Status::InvalidArg,
-                "value `{:?}` does not match any variant of enum `{}`",
-                val,
-                #name_str
-              ))
-            }
-          }
+          #body
         }
       }
     }
@@ -141,77 +132,33 @@ impl NapiEnum {
       return quote! {};
     }
 
-    if self.variants.is_empty() {
-      return quote! {
-        impl napi::bindgen_prelude::ToNapiValue for #name {
-          unsafe fn to_napi_value(
-            env: napi::bindgen_prelude::sys::napi_env,
-            val: Self
-          ) -> napi::bindgen_prelude::Result<napi::bindgen_prelude::sys::napi_value> {
-            napi::bindgen_prelude::ToNapiValue::to_napi_value(env, ())
+    let body = if self.variants.is_empty() {
+      quote! { napi::bindgen_prelude::ToNapiValue::to_napi_value(env, ()) }
+    } else {
+      quote! {
+        let val = match val {
+          #(#to_napi_branches,)*
+        };
+
+        napi::bindgen_prelude::ToNapiValue::to_napi_value(env, val)
+      }
+    };
+
+    [quote! { #name }, quote! { &#name }, quote! { &mut #name }]
+      .into_iter()
+      .map(|self_ty| {
+        quote! {
+          impl napi::bindgen_prelude::ToNapiValue for #self_ty {
+            unsafe fn to_napi_value(
+              env: napi::bindgen_prelude::sys::napi_env,
+              val: Self
+            ) -> napi::bindgen_prelude::Result<napi::bindgen_prelude::sys::napi_value> {
+              #body
+            }
           }
         }
-
-        impl napi::bindgen_prelude::ToNapiValue for &#name {
-          unsafe fn to_napi_value(
-            env: napi::bindgen_prelude::sys::napi_env,
-            val: Self
-          ) -> napi::bindgen_prelude::Result<napi::bindgen_prelude::sys::napi_value> {
-            napi::bindgen_prelude::ToNapiValue::to_napi_value(env, ())
-          }
-        }
-
-        impl napi::bindgen_prelude::ToNapiValue for &mut #name {
-          unsafe fn to_napi_value(
-            env: napi::bindgen_prelude::sys::napi_env,
-            val: Self
-          ) -> napi::bindgen_prelude::Result<napi::bindgen_prelude::sys::napi_value> {
-            napi::bindgen_prelude::ToNapiValue::to_napi_value(env, ())
-          }
-        }
-      };
-    }
-
-    quote! {
-      impl napi::bindgen_prelude::ToNapiValue for #name {
-        unsafe fn to_napi_value(
-          env: napi::bindgen_prelude::sys::napi_env,
-          val: Self
-        ) -> napi::bindgen_prelude::Result<napi::bindgen_prelude::sys::napi_value> {
-          let val = match val {
-            #(#to_napi_branches,)*
-          };
-
-          napi::bindgen_prelude::ToNapiValue::to_napi_value(env, val)
-        }
-      }
-
-      impl napi::bindgen_prelude::ToNapiValue for &#name {
-        unsafe fn to_napi_value(
-          env: napi::bindgen_prelude::sys::napi_env,
-          val: Self
-        ) -> napi::bindgen_prelude::Result<napi::bindgen_prelude::sys::napi_value> {
-          let val = match val {
-            #(#to_napi_branches,)*
-          };
-
-          napi::bindgen_prelude::ToNapiValue::to_napi_value(env, val)
-        }
-      }
-
-      impl napi::bindgen_prelude::ToNapiValue for &mut #name {
-        unsafe fn to_napi_value(
-          env: napi::bindgen_prelude::sys::napi_env,
-          val: Self
-        ) -> napi::bindgen_prelude::Result<napi::bindgen_prelude::sys::napi_value> {
-          let val = match val {
-            #(#to_napi_branches,)*
-          };
-
-          napi::bindgen_prelude::ToNapiValue::to_napi_value(env, val)
-        }
-      }
-    }
+      })
+      .collect()
   }
 
   fn gen_module_register(&self) -> TokenStream {
@@ -225,14 +172,11 @@ impl NapiEnum {
 
     let mut value_conversions = vec![];
     let mut property_descriptors = vec![];
-    let mut value_names = vec![];
 
     for (idx, variant) in self.variants.iter().enumerate() {
-      let name_lit = Literal::string(&format!("{}\0", variant.name));
+      let name_c_string = gen_field_name_c_string(&variant.name.to_string());
       let val_lit: Literal = (&variant.val).into();
       let value_var = Ident::new(&format!("__enum_value_{}", idx), Span::call_site());
-
-      value_names.push(value_var.clone());
 
       // Convert the value first
       value_conversions.push(quote! {
@@ -240,20 +184,7 @@ impl NapiEnum {
       });
 
       // Create property descriptor using the pre-computed value
-      property_descriptors.push(quote! {
-        napi::bindgen_prelude::sys::napi_property_descriptor {
-          utf8name: std::ffi::CStr::from_bytes_with_nul_unchecked(#name_lit.as_bytes()).as_ptr(),
-          name: std::ptr::null_mut(),
-          method: None,
-          getter: None,
-          setter: None,
-          value: #value_var,
-          attributes: napi::bindgen_prelude::sys::PropertyAttributes::writable
-            | napi::bindgen_prelude::sys::PropertyAttributes::enumerable
-            | napi::bindgen_prelude::sys::PropertyAttributes::configurable,
-          data: std::ptr::null_mut(),
-        }
-      });
+      property_descriptors.push(gen_named_property_descriptor(&name_c_string, &value_var));
     }
 
     let callback_name = Ident::new(

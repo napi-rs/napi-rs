@@ -1,24 +1,14 @@
 const ownCore = require('@emnapi/core')
-// Single-threaded (non-shared-memory) WASI builds link an emnapi archive
-// without the C async-work and threadsafe-function implementations (they are
-// unconditional `napi_generic_failure` stubs without threads), so the
-// generated loaders provide the JavaScript implementations through these
-// plugins instead. Raw `instantiateNapiModule(Sync)` callers instantiating a
-// single-threaded napi-rs wasm must pass them too:
-// `plugins: [emnapiAsyncWorkPlugin, emnapiTSFNPlugin]` — without them
+// Raw `instantiateNapiModule(Sync)` callers must pass these plugins for a
+// single-threaded addon, as the generated loaders do:
+// `plugins: [emnapiAsyncWorkPlugin, emnapiTSFNPlugin]`. Such an addon imports
+// async work and threadsafe functions from JavaScript, so without the plugins
 // instantiation fails with a LinkError naming the missing import. Threaded
-// (shared-memory) builds link the C implementations and need no plugins;
-// this mirrors the upstream @emnapi/core v2 plugin split (v1 bundled these
-// implementations in the core runtime). The plugins are bundled into this
-// package so loading the runtime with @emnapi/core v1 does not resolve the
-// v2-only `@emnapi/core/plugins` package export. v1 ignores the plugins
-// option. The bundled plugins come from one v2 release and depend on private
-// core context fields; `emnapi-plugins.js` maps the 2.0.0-alpha context
-// (`napiModule`) to the beta name (`addonModule`), and gives cores before
-// 2.0.0-beta.6 the `GET_HEAP_DATA_VIEW` helper the plugins read. When the
-// core that runs the module is v2, the `instantiateNapiModule(Sync)` that
-// `createPairedRuntime` returns passes that core's own `@emnapi/core/plugins`
-// in their place (see `pluginsOf` in emnapi-pairing.js).
+// addons link the C implementations, and @emnapi/core v1 ignores the option.
+//
+// They are bundled because v1 has no `@emnapi/core/plugins` export to resolve.
+// `emnapi-plugins.js` adapts them to older v2 cores, and `createPairedRuntime`
+// replaces them with the plugins of the v2 core that runs the module.
 const { createPairedRuntime } = require('./dist/emnapi-pairing.cjs')
 const {
   emnapiAsyncWorkPlugin,

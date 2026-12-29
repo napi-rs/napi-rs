@@ -1,6 +1,5 @@
 import { existsSync } from 'node:fs'
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { join as posixJoin, sep as posixSep } from 'node:path/posix'
 import { sep as win32Sep } from 'node:path/win32'
@@ -14,6 +13,8 @@ import {
   WASI_ARTIFACT_METADATA_PREFIX,
 } from '../build.js'
 
+import { createTempDir, overrideEnv } from './_helpers.js'
+
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..')
 
 const test = ava as TestFn<{
@@ -23,11 +24,7 @@ const test = ava as TestFn<{
 }>
 
 test.beforeEach(async (t) => {
-  const tmpDir = join(
-    tmpdir(),
-    'napi-rs-test',
-    `build-regressions-${Date.now()}-${Math.random().toString(36).slice(2)}`,
-  )
+  const tmpDir = await createTempDir('build-regressions')
   const projectDir = join(tmpDir, 'project')
   const typeDefDir = join(projectDir, 'type-def')
 
@@ -36,9 +33,7 @@ test.beforeEach(async (t) => {
 })
 
 test.afterEach.always(async (t) => {
-  if (existsSync(t.context.tmpDir)) {
-    await rm(t.context.tmpDir, { recursive: true, force: true })
-  }
+  await rm(t.context.tmpDir, { recursive: true, force: true })
 })
 
 async function writeMixedTargetProject(projectDir: string) {
@@ -76,25 +71,15 @@ test.serial(
     const { projectDir } = t.context
     await writeMixedTargetProject(projectDir)
 
-    const outputs = await (async () => {
-      const originalCargo = process.env.CARGO
-      delete process.env.CARGO
-      try {
-        return await (
-          await buildProject({
-            cwd: projectDir,
-            bin: 'selected-bin',
-            outputDir: 'dist',
-          })
-        ).task
-      } finally {
-        if (originalCargo === undefined) {
-          delete process.env.CARGO
-        } else {
-          process.env.CARGO = originalCargo
-        }
-      }
-    })()
+    t.teardown(overrideEnv({ CARGO: undefined }))
+
+    const outputs = await (
+      await buildProject({
+        cwd: projectDir,
+        bin: 'selected-bin',
+        outputDir: 'dist',
+      })
+    ).task
 
     const executableName =
       process.platform === 'win32' ? 'selected-bin.exe' : 'selected-bin'
@@ -150,19 +135,10 @@ export declare function sum(a: number, b: number): number
       ),
     ])
 
-    const originalCargo = process.env.CARGO
-    delete process.env.CARGO
-    try {
-      await (
-        await buildProject({ cwd: projectDir, outputDir: 'dist' })
-      ).task
-    } finally {
-      if (originalCargo === undefined) {
-        delete process.env.CARGO
-      } else {
-        process.env.CARGO = originalCargo
-      }
-    }
+    t.teardown(overrideEnv({ CARGO: undefined }))
+    await (
+      await buildProject({ cwd: projectDir, outputDir: 'dist' })
+    ).task
 
     const [loader, declaration] = await Promise.all([
       readFile(loaderPath, 'utf8'),
@@ -252,36 +228,25 @@ test.serial(
       }),
     )
 
-    const [outputs, emptyOutputs] = await (async () => {
-      const originalCargo = process.env.CARGO
-      delete process.env.CARGO
-      try {
-        const declarationOutputs = await (
-          await buildProject({
-            cwd: projectDir,
-            outputDir: 'dist',
-            platform: true,
-          })
-        ).task
-        // the same crate with nothing to declare: no root loader (`--platform`
-        // writes it) and no WASI fallback, so typegen writes an empty file, and
-        // an empty file is not an output anyone should be asked to post-process
-        await writeFile(
-          join(projectDir, 'package.json'),
-          declarationOnlyPackageJson({ binaryName: 'declaration-only' }),
-        )
-        const emptyDeclarationOutputs = await (
-          await buildProject({ cwd: projectDir, outputDir: 'empty' })
-        ).task
-        return [declarationOutputs, emptyDeclarationOutputs] as const
-      } finally {
-        if (originalCargo === undefined) {
-          delete process.env.CARGO
-        } else {
-          process.env.CARGO = originalCargo
-        }
-      }
-    })()
+    t.teardown(overrideEnv({ CARGO: undefined }))
+
+    const outputs = await (
+      await buildProject({
+        cwd: projectDir,
+        outputDir: 'dist',
+        platform: true,
+      })
+    ).task
+    // the same crate with nothing to declare: no root loader (`--platform`
+    // writes it) and no WASI fallback, so typegen writes an empty file, and
+    // an empty file is not an output anyone should be asked to post-process
+    await writeFile(
+      join(projectDir, 'package.json'),
+      declarationOnlyPackageJson({ binaryName: 'declaration-only' }),
+    )
+    const emptyOutputs = await (
+      await buildProject({ cwd: projectDir, outputDir: 'empty' })
+    ).task
 
     const declarationPath = join(projectDir, 'dist', 'index.d.ts')
     // `--pipe` and the `NapiCli.build` return value only ever see registered

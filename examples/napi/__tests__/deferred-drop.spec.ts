@@ -1,14 +1,9 @@
-import { spawnSync } from 'node:child_process'
-import { dirname, join } from 'node:path'
-import { fileURLToPath } from 'node:url'
-
 import test from 'ava'
 
 // Imported for its side effect: it loads the addon that `loadedAddon` finds.
 import '../index.cjs'
+import { assertExit, readReport, runChild } from './child-process-helpers.js'
 import { loadedAddon } from './multi-env-helpers.js'
-
-const __dirname = dirname(fileURLToPath(import.meta.url))
 
 // A `JsDeferred` dropped without being settled used to keep its threadsafe function (ref'd, one
 // thread count) for ever: the thread that made it never exited. Now:
@@ -18,32 +13,13 @@ const __dirname = dirname(fileURLToPath(import.meta.url))
 // * the promise of an `async fn` whose task is dropped (a runtime shutdown) is rejected.
 // Each case runs in a child process, because a runtime shutdown stops the async runtime of the
 // whole process.
-function run(
-  kase: string,
-  where: string,
-  n: number,
-  env: NodeJS.ProcessEnv = process.env,
-) {
-  const result = spawnSync(
-    process.execPath,
-    [
-      join(__dirname, 'deferred-drop.js'),
-      loadedAddon(),
-      kase,
-      where,
-      String(n),
-    ],
-    { encoding: 'utf8', env, timeout: 60_000 },
+function run(kase: string, where: string, n: number, env?: NodeJS.ProcessEnv) {
+  const child = runChild(
+    'deferred-drop.js',
+    [loadedAddon(), kase, where, String(n)],
+    { env, timeout: 60_000 },
   )
-  const output = `${result.stdout}\n${result.stderr}`
-  const line = result.stdout
-    .split('\n')
-    .find((text) => text.startsWith('deferred-drop '))
-  return {
-    result,
-    output,
-    report: line ? JSON.parse(line.slice('deferred-drop '.length)) : undefined,
-  }
+  return { ...child, report: readReport(child.result, 'deferred-drop') }
 }
 
 const N = 100
@@ -136,9 +112,7 @@ for (const [kase, fields] of Object.entries(CASES)) {
       `a dropped deferred is cleaned up or rejected, and its thread exits by itself: ${kase} (${where})`,
       (t) => {
         const { result, output, report } = run(kase, where, N)
-        t.is(result.error, undefined, result.error?.stack)
-        t.is(result.signal, null, output)
-        t.is(result.status, 0, output)
+        assertExit(t, { result, output })
         t.deepEqual(report, expected(where, N, fields(where)), output)
       },
     )
@@ -350,9 +324,7 @@ for (const where of ['main', 'worker'] as const) {
     (t) => {
       const n = 12
       const { result, output, report } = run('late-drop-live', where, n)
-      t.is(result.error, undefined, result.error?.stack)
-      t.is(result.signal, null, output)
-      t.is(result.status, 0, output)
+      assertExit(t, { result, output })
       t.deepEqual(
         report,
         expected(where, n, {
@@ -376,9 +348,7 @@ test.skipIf(Boolean(process.env.WASI_TEST))(
   (t) => {
     const n = 12
     const { result, output, report } = run('late-drop-busy', 'terminate', n)
-    t.is(result.error, undefined, result.error?.stack)
-    t.is(result.signal, null, output)
-    t.is(result.status, 0, output)
+    assertExit(t, { result, output })
     t.deepEqual(
       report,
       {

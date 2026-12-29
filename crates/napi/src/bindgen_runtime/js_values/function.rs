@@ -2,14 +2,17 @@ use std::ptr;
 
 use super::{Either, FromNapiValue, ToNapiValue, TypeName, Unknown, ValidateNapiValue};
 
-#[cfg(feature = "napi4")]
-use crate::threadsafe_function::{ThreadsafeCallContext, ThreadsafeFunction};
 #[cfg(feature = "compat-mode")]
 #[allow(deprecated)]
 pub use crate::JsFunction;
 use crate::{
   bindgen_runtime::JsObjectValue, check_pending_exception, check_status, sys, Env, JsValue, Result,
-  Status, ValueType,
+  ValueType,
+};
+#[cfg(feature = "napi4")]
+use crate::{
+  threadsafe_function::{ThreadsafeCallContext, ThreadsafeFunction},
+  Status,
 };
 
 pub trait JsValuesTupleIntoVec {
@@ -458,14 +461,11 @@ impl<
 pub struct FunctionRef<Args: JsValuesTupleIntoVec, Return> {
   pub(crate) inner: sys::napi_ref,
   pub(crate) env: sys::napi_env,
-  // The owning env's custom-GC handle, captured on the owning JS thread when
-  // `inner` is created. A `napi_ref` is thread-affine, so `napi_delete_reference`
-  // must run on the owning JS thread; releasing it elsewhere mutates V8's
-  // `GlobalHandles` concurrently with the JS thread and corrupts the heap. When
-  // the last drop happens off-thread (e.g. a rejected/cancelled `ReadableStream`
-  // pull future dropping its resolver — which owns the `enqueue`/`close`
-  // `FunctionRef`s — on a Tokio worker), the release is routed back through this
-  // TSFN instead, exactly like `Buffer`/`TypedArray`/`Error` refs.
+  // The custom-GC handle of the env that owns `inner`, captured when `inner` is created.
+  // `napi_delete_reference` must run on that env's JS thread: on another thread it changes
+  // V8's `GlobalHandles` under the JS thread and corrupts the heap. The last drop can happen
+  // on another thread (a cancelled `ReadableStream` pull future drops its `FunctionRef`s on a
+  // Tokio worker), so the release goes back through this handle.
   #[cfg(all(feature = "napi4", not(feature = "noop")))]
   custom_gc: Option<std::sync::Arc<crate::bindgen_prelude::CustomGcHandle>>,
   _args: std::marker::PhantomData<Args>,
@@ -494,26 +494,22 @@ impl<Args: JsValuesTupleIntoVec, Return> FunctionRef<Args, Return> {
 
 impl<Args: JsValuesTupleIntoVec, Return> Drop for FunctionRef<Args, Return> {
   fn drop(&mut self) {
-    // Release on the owning JS thread directly, or route through the env's
-    // custom-GC TSFN when this last drop lands on another thread — otherwise
-    // `napi_delete_reference` mutates V8's `GlobalHandles` off-thread and
-    // corrupts the heap (surfaces later as a SIGSEGV/SIGBUS inside V8/napi).
+    let env = self.env;
+    let inner = self.inner;
+    let delete = || {
+      let status = unsafe { sys::napi_delete_reference(env, inner) };
+      debug_assert_eq!(status, sys::Status::napi_ok, "Drop FunctionRef failed");
+    };
     #[cfg(all(feature = "napi4", not(feature = "noop")))]
     if let Some(handle) = self.custom_gc.take() {
-      let env = self.env;
-      let inner = self.inner;
       // On the env's JS thread while the env runs: delete now. Anywhere else, the
       // handle keeps the reference for the JS thread to delete.
-      crate::bindgen_prelude::CustomGcHandle::release_ref(&handle, inner, || {
-        let status = unsafe { sys::napi_delete_reference(env, inner) };
-        debug_assert_eq!(status, sys::Status::napi_ok, "Drop FunctionRef failed");
-      });
+      crate::bindgen_prelude::CustomGcHandle::release_ref(&handle, inner, delete);
       return;
     }
-    // No custom-GC handle captured (pre-napi4 / noop build, or the ref was created
-    // before module registration): previous behavior, correct on the owning thread.
-    let status = unsafe { sys::napi_delete_reference(self.env, self.inner) };
-    debug_assert_eq!(status, sys::Status::napi_ok, "Drop FunctionRef failed");
+    // No custom-GC handle (no `napi4`, `noop`, or created before module registration): this
+    // is only correct on the owning thread.
+    delete();
   }
 }
 
@@ -635,27 +631,7 @@ macro_rules! impl_call_apply {
       &self,
       $($ident: $ident),*
     ) -> Result<Return> {
-      let raw_this = unsafe { ToNapiValue::to_napi_value(self.0.env, ()) }?;
-
-      let raw_args = vec![
-        $(
-          unsafe { $ident::to_napi_value(self.0.env, $ident) }?
-        ),*
-      ];
-
-      let mut return_value = ptr::null_mut();
-      check_pending_exception!(self.0.env, unsafe {
-        sys::napi_call_function(
-          self.0.env,
-          raw_this,
-          self.0.value,
-          raw_args.len(),
-          raw_args.as_ptr(),
-          &mut return_value,
-        )
-      })?;
-
-      unsafe { Return::from_napi_value(self.0.env, return_value) }
+      self.$fn_apply_name((), $($ident),*)
     }
 
     #[allow(non_snake_case, deprecated, clippy::too_many_arguments)]
@@ -714,21 +690,7 @@ impl JsFunction {
   }
 
   pub fn call0<Return: FromNapiValue>(&self) -> Result<Return> {
-    let raw_this = unsafe { ToNapiValue::to_napi_value(self.0.env, ()) }?;
-
-    let mut return_value = ptr::null_mut();
-    check_pending_exception!(self.0.env, unsafe {
-      sys::napi_call_function(
-        self.0.env,
-        raw_this,
-        self.0.value,
-        0,
-        ptr::null_mut(),
-        &mut return_value,
-      )
-    })?;
-
-    unsafe { Return::from_napi_value(self.0.env, return_value) }
+    self.apply0(())
   }
 
   impl_call_apply!(call1, apply1, Arg1);

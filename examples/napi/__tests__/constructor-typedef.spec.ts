@@ -23,11 +23,10 @@ const program = ts.createProgram([declarationFile], {
   types: ['node'],
 })
 
-test('generated constructors have no required parameter after an optional one', (t) => {
-  const errors = ts
+function declarationErrors(code: number) {
+  return ts
     .getPreEmitDiagnostics(program)
-    // TS1016: A required parameter cannot follow an optional parameter.
-    .filter((diagnostic) => diagnostic.code === 1016)
+    .filter((diagnostic) => diagnostic.code === code)
     .map((diagnostic) => {
       const { line } = diagnostic.file!.getLineAndCharacterOfPosition(
         diagnostic.start!,
@@ -35,7 +34,16 @@ test('generated constructors have no required parameter after an optional one', 
       const text = diagnostic.file!.text.split('\n')[line].trim()
       return `index.d.cts:${line + 1}: ${text}`
     })
-  t.deepEqual(errors, [])
+}
+
+test('generated constructors have no required parameter after an optional one', (t) => {
+  // TS1016: A required parameter cannot follow an optional parameter.
+  t.deepEqual(declarationErrors(1016), [])
+})
+
+test('generated static methods do not use the `this` type', (t) => {
+  // TS2526: A 'this' type is available only in a non-static member of a class or interface.
+  t.deepEqual(declarationErrors(2526), [])
 })
 
 test('an optional constructor argument before a required one accepts undefined', (t) => {

@@ -1,7 +1,3 @@
-import { spawnSync } from 'node:child_process'
-import { dirname, join } from 'node:path'
-import { fileURLToPath } from 'node:url'
-
 import test from 'ava'
 
 import {
@@ -15,24 +11,13 @@ import {
   stashPropertyValue,
   stashPropertyValueDuringPendingException,
 } from '../index.cjs'
+import { assertExit, runChild } from './child-process-helpers.js'
 import { LOAD_IN_WORKER, runInWorker } from './multi-env-helpers.js'
-
-const __dirname = dirname(fileURLToPath(import.meta.url))
 
 test.after(() => {
   clearStashedProperties()
   shutdownRuntime()
 })
-
-function runChild(scenario: string) {
-  const result = spawnSync(
-    process.execPath,
-    [join(__dirname, 'property-retention.js'), scenario],
-    { encoding: 'utf8', env: process.env, timeout: 120_000 },
-  )
-  const output = `${result.stdout}\n${result.stderr}`
-  return { result, output }
-}
 
 test('issue #3697: stashed Property::with_value survives across HandleScopes and slot churn', (t) => {
   stashPropertyValue('stashed value')
@@ -118,10 +103,10 @@ test.skipIf(Boolean(process.env.WASI_TEST))(
   'stashed Property left in thread_local survives worker exit and process exit cleanly',
   (t) => {
     for (const scenario of ['worker-exit', 'process-exit']) {
-      const { result, output } = runChild(scenario)
-      t.is(result.error, undefined, result.error?.stack)
-      t.is(result.signal, null, `${scenario}: ${output}`)
-      t.is(result.status, 0, `${scenario}: ${output}`)
+      const { result, output } = runChild('property-retention.js', [scenario], {
+        timeout: 120_000,
+      })
+      assertExit(t, { result, output: `${scenario}: ${output}` })
       t.regex(result.stdout, new RegExp(`${scenario} ok`), output)
     }
   },

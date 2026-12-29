@@ -1,6 +1,8 @@
 const assert = require('node:assert')
-const { readFileSync } = require('node:fs')
-const { basename } = require('node:path')
+const { existsSync, readFileSync } = require('node:fs')
+const { basename, join } = require('node:path')
+const { setFlagsFromString } = require('node:v8')
+const { runInNewContext } = require('node:vm')
 
 const { app, BrowserWindow, ipcMain } = require('electron')
 
@@ -165,6 +167,65 @@ async function main() {
   assert(Buffer.from(uint8ArrayFromExternal()).toString('utf8'), 'Hello world')
 }
 
+// Electron refuses every external buffer, so napi-rs copies the bytes and releases the source. It
+// must also release it once when it cannot copy.
+function checkRefusedExternalBuffers() {
+  const {
+    externalTypedArraysReleased,
+    refuseBorrowedBytes,
+    refuseOwnedBytes,
+  } = require('./index.cjs')
+  const MIB = 1024 * 1024
+  setFlagsFromString('--expose-gc')
+  const gc = runInNewContext('gc')
+
+  const checkReleasedOnce = (refuse, released) => {
+    for (const [asArrayBuffer, oversized, message] of [
+      // No copy is tried with an exception pending.
+      [false, false, /already pending/],
+      [true, false, /already pending/],
+      // The copy fails.
+      [false, true, /Cannot create a Buffer larger than/],
+    ]) {
+      const before = released()
+      assert.throws(() => refuse(asArrayBuffer, oversized), message)
+      assert.strictEqual(released(), before + 1)
+    }
+  }
+  // Far below the 512 MiB of a leak.
+  const checkFreed = (convert) => {
+    const before = process.memoryUsage().rss
+    for (let i = 0; i < 64; i++) {
+      convert(8 * MIB)
+      gc()
+    }
+    assert(process.memoryUsage().rss - before < 384 * MIB)
+  }
+  const checkFreedOnError = (convert) =>
+    checkFreed((length) => {
+      assert.throws(() => convert(length), /already pending/)
+    })
+
+  checkReleasedOnce(refuseBorrowedBytes, externalTypedArraysReleased)
+  checkFreedOnError((length) => refuseOwnedBytes(length, false))
+  checkFreedOnError((length) => refuseOwnedBytes(length, true))
+
+  const compat = join(__dirname, '../napi-compat-mode/index.node')
+  if (!existsSync(compat)) {
+    console.info('skipped the deprecated buffer constructors: not built')
+    return
+  }
+  const { borrowedBytesReleased, convertVec, ...deprecated } = require(compat)
+  checkReleasedOnce(deprecated.refuseBorrowedBytes, borrowedBytesReleased)
+  for (const asArrayBuffer of [false, true]) {
+    checkFreedOnError((length) => convertVec(asArrayBuffer, length, true))
+    checkFreed((length) => convertVec(asArrayBuffer, length, false))
+    // A write from Rust reaches the copy.
+    const value = new Uint8Array(convertVec(asArrayBuffer, 3, false))
+    assert.deepStrictEqual([...value], [42, 7, 7])
+  }
+}
+
 // The binding that index.cjs loaded, not any binding in the folder.
 function loadedAddon() {
   const addons = Object.keys(require.cache).filter((file) =>
@@ -215,6 +276,7 @@ const checkFailedReloadInNewEnv = async () => {
 }
 
 Promise.all([main(), createWindowAndReload()])
+  .then(checkRefusedExternalBuffers)
   .then(checkFailedReloadInNewEnv)
   .then(() => {
     process.exit(0)

@@ -1,12 +1,13 @@
 use std::convert::TryFrom;
-#[cfg(all(feature = "napi10", not(target_family = "wasm")))]
+#[cfg(feature = "napi10")]
 use std::ffi::c_void;
 use std::ops::Deref;
 
-use crate::{bindgen_runtime::ToNapiValue, sys, Error, JsString, Result, Status};
-
+#[cfg(feature = "napi10")]
+use super::external::{self, Parts, StringUnit};
 #[cfg(feature = "napi10")]
 use crate::Env;
+use crate::{bindgen_runtime::ToNapiValue, sys, Error, JsString, Result, Status};
 
 pub struct JsStringUtf16<'env> {
   pub(crate) inner: JsString<'env>,
@@ -26,7 +27,58 @@ pub struct JsStringUtf16<'env> {
   pub(crate) _inner_buf: Vec<u16>,
 }
 
+#[cfg(feature = "napi10")]
+impl StringUnit for u16 {
+  #[cfg(target_family = "wasm")]
+  const CREATE_ERROR: &'static str = "Failed to create utf16 string";
+  const CREATE_EXTERNAL_ERROR: &'static str = "Failed to create external string utf16";
+  const TOO_LONG_ERROR: &'static str = "Data length exceeds isize::MAX / sizeof(u16)";
+
+  #[cfg(target_family = "wasm")]
+  #[inline]
+  unsafe fn create(
+    env: sys::napi_env,
+    data: *const Self,
+    len: isize,
+    result: *mut sys::napi_value,
+  ) -> sys::napi_status {
+    unsafe { sys::napi_create_string_utf16(env, data, len, result) }
+  }
+
+  #[inline]
+  unsafe fn create_external(
+    env: sys::napi_env,
+    data: *const Self,
+    len: isize,
+    finalize_cb: sys::node_api_basic_finalize,
+    finalize_hint: *mut c_void,
+    result: *mut sys::napi_value,
+    copied: *mut bool,
+  ) -> sys::napi_status {
+    unsafe {
+      sys::node_api_create_external_string_utf16(
+        env,
+        data,
+        len,
+        finalize_cb,
+        finalize_hint,
+        result,
+        copied,
+      )
+    }
+  }
+}
+
 impl<'env> JsStringUtf16<'env> {
+  #[cfg(feature = "napi10")]
+  fn from_parts((inner, buf, _inner_buf): Parts<'env, u16>) -> Self {
+    Self {
+      inner,
+      buf,
+      _inner_buf,
+    }
+  }
+
   #[cfg(feature = "napi10")]
   /// Try to create a new JavaScript utf16 string from a Rust `Vec<u16>` without copying the data.
   ///
@@ -69,104 +121,7 @@ impl<'env> JsStringUtf16<'env> {
   /// returns `&[]`; recover the units via [`JsString::into_utf16`] on
   /// [`Self::into_value`] if needed.
   pub fn from_data(env: &'env Env, data: Vec<u16>) -> Result<JsStringUtf16<'env>> {
-    use std::ptr;
-
-    use crate::{check_status, Value, ValueType};
-
-    if data.is_empty() {
-      return Err(Error::new(
-        Status::InvalidArg,
-        "Cannot create external string from empty data".to_owned(),
-      ));
-    }
-
-    #[cfg(target_family = "wasm")]
-    {
-      // emnapi always copies into the JS heap, so skip the external-string
-      // API entirely and just call the regular one. Then keep the source Vec
-      // alive in `_inner_buf` so `buf` stays valid for the wrapper's
-      // accessors.
-      let mut raw_value = ptr::null_mut();
-      let data_ptr = data.as_ptr();
-      let len = data.len();
-      check_status!(
-        unsafe { sys::napi_create_string_utf16(env.0, data_ptr, len as isize, &mut raw_value) },
-        "Failed to create utf16 string"
-      )?;
-      Ok(Self {
-        inner: JsString(
-          Value {
-            env: env.0,
-            value: raw_value,
-            value_type: ValueType::String,
-          },
-          std::marker::PhantomData,
-        ),
-        buf: unsafe { std::slice::from_raw_parts(data_ptr, len) },
-        _inner_buf: data,
-      })
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    {
-      use std::mem::ManuallyDrop;
-
-      // Transfer ownership of the Vec to V8 via the finalizer; Rust must not
-      // drop it. The finalizer reconstructs the Vec from (ptr, len, cap) and
-      // drops it — synchronously when V8 copies, or on GC when V8 keeps the
-      // external reference.
-      let mut data = ManuallyDrop::new(data);
-      let data_ptr = data.as_ptr();
-      let len = data.len();
-      let cap = data.capacity();
-      let finalize_hint = Box::into_raw(Box::new((len, cap)));
-      let mut raw_value = ptr::null_mut();
-      let mut copied = false;
-
-      let status = unsafe {
-        sys::node_api_create_external_string_utf16(
-          env.0,
-          data_ptr,
-          len as isize,
-          Some(drop_utf16_string),
-          finalize_hint.cast(),
-          &mut raw_value,
-          &mut copied,
-        )
-      };
-
-      // On error V8 never invokes the finalizer; release both the hint Box
-      // and the Vec ourselves. On success the finalizer owns them.
-      if status != sys::Status::napi_ok {
-        unsafe {
-          drop(Box::from_raw(finalize_hint));
-          ManuallyDrop::drop(&mut data);
-        }
-      }
-      check_status!(status, "Failed to create external string utf16")?;
-
-      // If V8 copied the units, the finalizer already freed our buffer
-      // synchronously and exposing a slice into it would be use-after-free.
-      // Report an empty view in that case.
-      let buf: &'env [u16] = if copied {
-        &[]
-      } else {
-        unsafe { std::slice::from_raw_parts(data_ptr, len) }
-      };
-
-      Ok(Self {
-        inner: JsString(
-          Value {
-            env: env.0,
-            value: raw_value,
-            value_type: ValueType::String,
-          },
-          std::marker::PhantomData,
-        ),
-        buf,
-        _inner_buf: vec![],
-      })
-    }
+    external::from_data(env, data).map(Self::from_parts)
   }
 
   #[cfg(feature = "napi10")]
@@ -236,162 +191,21 @@ impl<'env> JsStringUtf16<'env> {
     finalize_hint: T,
     finalize_callback: F,
   ) -> Result<JsStringUtf16<'env>> {
-    use std::mem::size_of;
-    use std::ptr;
-
-    use crate::{check_status, Value, ValueType};
-
-    // Validation failures below are caller bugs: we cannot safely interact
-    // with the buffer at `data + len`, and we have no contractually safe way
-    // to invoke the caller's `finalize_callback`. The callback is dropped
-    // without being invoked in these cases; the caller is responsible for
-    // their own cleanup before passing invalid arguments.
-    if data.is_null() {
-      return Err(Error::new(
-        Status::InvalidArg,
-        "Data pointer should not be null".to_owned(),
-      ));
-    }
-    if len > isize::MAX as usize / size_of::<u16>() {
-      return Err(Error::new(
-        Status::InvalidArg,
-        "Data length exceeds isize::MAX / sizeof(u16)".to_owned(),
-      ));
-    }
-
-    #[cfg(target_family = "wasm")]
-    {
-      // emnapi always copies, so use the plain create_string entry point and
-      // copy the caller's units into our own buffer (so `buf` stays valid
-      // after the caller's finalize_callback releases the source). The
-      // caller's callback runs exactly once, here, regardless of whether
-      // create succeeds — on WASM the engine never delegates finalization.
-      let buffer = if len == 0 {
-        Vec::new()
-      } else {
-        unsafe { std::slice::from_raw_parts(data, len) }.to_vec()
-      };
-      let buf_ptr = buffer.as_ptr();
-      let buf_len = buffer.len();
-      let mut raw_value = ptr::null_mut();
-      let status =
-        unsafe { sys::napi_create_string_utf16(env.0, buf_ptr, buf_len as isize, &mut raw_value) };
-
-      finalize_callback(*env, finalize_hint);
-
-      check_status!(status, "Failed to create utf16 string")?;
-
-      Ok(Self {
-        inner: JsString(
-          Value {
-            env: env.0,
-            value: raw_value,
-            value_type: ValueType::String,
-          },
-          std::marker::PhantomData,
-        ),
-        buf: unsafe { std::slice::from_raw_parts(buf_ptr, buf_len) },
-        _inner_buf: buffer,
-      })
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    {
-      let hint_ptr = Box::into_raw(Box::new((finalize_hint, finalize_callback)));
-      let mut raw_value = ptr::null_mut();
-      let mut copied = false;
-
-      let status = unsafe {
-        sys::node_api_create_external_string_utf16(
-          env.0,
-          data,
-          len as isize,
-          Some(finalize_with_custom_callback::<T, F>),
-          hint_ptr.cast(),
-          &mut raw_value,
-          &mut copied,
-        )
-      };
-
-      // V8 only invokes `finalize_with_custom_callback` on success. On
-      // failure we still own the hint Box; reconstruct and invoke the
-      // caller's callback to release their buffer, otherwise it leaks.
-      // On success (copied = true or false), V8 owns the hint and will
-      // invoke the callback itself — we must not call it again here.
-      if status != sys::Status::napi_ok {
-        let (hint, callback) = *unsafe { Box::from_raw(hint_ptr) };
-        callback(*env, hint);
-      }
-      check_status!(status, "Failed to create external string utf16")?;
-
-      // If V8 copied the units, the caller's `finalize_callback` already
-      // ran synchronously and the buffer at `data` may be freed. Exposing
-      // a slice into it would be use-after-free, so report an empty view
-      // in that case.
-      let buf: &'env [u16] = if copied {
-        &[]
-      } else {
-        unsafe { std::slice::from_raw_parts(data, len) }
-      };
-
-      Ok(Self {
-        inner: JsString(
-          Value {
-            env: env.0,
-            value: raw_value,
-            value_type: ValueType::String,
-          },
-          std::marker::PhantomData,
-        ),
-        buf,
-        _inner_buf: vec![],
-      })
+    unsafe {
+      external::from_external(env, data, len, finalize_hint, finalize_callback)
+        .map(Self::from_parts)
     }
   }
 
   #[cfg(feature = "napi10")]
   pub fn from_static(env: &'env Env, data: &'static [u16]) -> Result<JsStringUtf16<'env>> {
-    use std::ptr;
-
-    use crate::{check_status, Value, ValueType};
-
     if data.is_empty() {
       return Err(Error::new(
         Status::InvalidArg,
         "Data should not be empty".to_owned(),
       ));
     }
-
-    let mut raw_value = ptr::null_mut();
-    let mut copied = false;
-
-    check_status!(
-      unsafe {
-        sys::node_api_create_external_string_utf16(
-          env.0,
-          data.as_ptr(),
-          data.len() as isize,
-          None,
-          ptr::null_mut(),
-          &mut raw_value,
-          &mut copied,
-        )
-      },
-      "Failed to create external string utf16"
-    )?;
-
-    Ok(Self {
-      inner: JsString(
-        Value {
-          env: env.0,
-          value: raw_value,
-          value_type: ValueType::String,
-        },
-        std::marker::PhantomData,
-      ),
-      buf: data,
-      _inner_buf: vec![],
-    })
+    external::from_static(env, data).map(Self::from_parts)
   }
 
   pub fn as_str(&self) -> Result<String> {
@@ -451,28 +265,4 @@ impl ToNapiValue for JsStringUtf16<'_> {
   unsafe fn to_napi_value(_: sys::napi_env, val: JsStringUtf16) -> Result<sys::napi_value> {
     Ok(val.inner.0.value)
   }
-}
-
-#[cfg(all(feature = "napi10", not(target_family = "wasm")))]
-extern "C" fn drop_utf16_string(
-  _: sys::node_api_basic_env,
-  finalize_data: *mut c_void,
-  finalize_hint: *mut c_void,
-) {
-  let (size, capacity): (usize, usize) = unsafe { *Box::from_raw(finalize_hint.cast()) };
-  if size == 0 || finalize_data.is_null() {
-    return;
-  }
-  let data: Vec<u16> = unsafe { Vec::from_raw_parts(finalize_data.cast(), size, capacity) };
-  drop(data);
-}
-
-#[cfg(all(feature = "napi10", not(target_family = "wasm")))]
-extern "C" fn finalize_with_custom_callback<T, F: FnOnce(Env, T)>(
-  env: sys::node_api_basic_env,
-  _finalize_data: *mut c_void,
-  finalize_hint: *mut c_void,
-) {
-  let (hint, callback) = unsafe { *Box::from_raw(finalize_hint as *mut (T, F)) };
-  callback(Env(env.cast()), hint);
 }

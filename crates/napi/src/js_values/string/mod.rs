@@ -12,6 +12,8 @@ pub use utf8::JsStringUtf8;
 
 use super::JsValue;
 
+#[cfg(feature = "napi10")]
+mod external;
 mod latin1;
 mod utf16;
 mod utf8;
@@ -39,14 +41,7 @@ impl<'env> JsValue<'env> for JsString<'env> {
 
 impl FromNapiValue for JsString<'_> {
   unsafe fn from_napi_value(env: sys::napi_env, napi_val: sys::napi_value) -> Result<Self> {
-    Ok(JsString(
-      Value {
-        env,
-        value: napi_val,
-        value_type: ValueType::String,
-      },
-      PhantomData,
-    ))
+    Ok(JsString::from_raw(env, napi_val))
   }
 }
 
@@ -57,7 +52,6 @@ impl ToNapiValue for &JsString<'_> {
 }
 
 impl<'env> JsString<'env> {
-  #[cfg(feature = "serde-json")]
   pub(crate) fn from_raw(env: sys::napi_env, value: sys::napi_value) -> Self {
     JsString(
       Value {

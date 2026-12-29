@@ -139,6 +139,18 @@ export type JsAssets = Assets
  *
  * @see https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Iteration_protocols#the_async_iterator_and_async_iterable_protocols
  */
+export declare class AsyncCountdown {
+  remaining: number
+  constructor(remaining: number)
+  [globalThis.Symbol.asyncIterator](): globalThis.__NapiRsAsyncGenerator<AsyncCountdown, number, void, undefined>
+}
+
+/**
+ * This type implements JavaScript's async iterable protocol.
+ * It can be used with `for await...of` loops.
+ *
+ * @see https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Iteration_protocols#the_async_iterator_and_async_iterable_protocols
+ */
 export declare class AsyncDataSource {
   /** Creates an async data source that yields each item with a simulated I/O delay */
   static fromData(data: Array<string>, delayMs: number): AsyncDataSource
@@ -202,12 +214,36 @@ export declare class ClassInArray {
 
 export declare class ClassReturnInPromise {}
 
+/** The getter and the constructor have the same property name, and the constructor wins. */
+export declare class ClassWithConstructorGetter {
+  value: number
+  constructor(value: number)
+}
+
 export declare class ClassWithFactory {
   name: string
   static withName(name: string): ClassWithFactory
   static with4Name(name: string): Promise<ClassWithFactory>
   static with4NameResult(name: string): Promise<ClassWithFactory>
   setName(name: string): this
+  appendName(suffix: string): this
+  appendNonEmptyName(suffix: string): this
+  appendShortName(suffix: string): this
+  flush(): Promise<this>
+  appendNameLater(suffix: string): Promise<this>
+  static pick(value: ClassWithFactory): ClassWithFactory
+  static rename(value: ClassWithFactory, name: string): ClassWithFactory
+  static pickLast(values: Array<ClassWithFactory>): ClassWithFactory
+  static pickLater(value: ClassWithFactory): Promise<ClassWithFactory>
+  static pickFromPair(pair: ClassWithFactoryPair, second: boolean): ClassWithFactory
+}
+
+/**
+ * Holds two `ClassWithFactory` that have no JavaScript object. One of them has the address of
+ * the pair itself.
+ */
+export declare class ClassWithFactoryPair {
+  constructor(first: string, second: string)
 }
 
 export declare class ClassWithLifetime {
@@ -743,6 +779,17 @@ export declare class Reader {
   read(): Buffer
 }
 
+/** The constructor is on the struct, and the factories are in the `impl`. */
+export declare class Rectangle {
+  width: number
+  height: number
+  constructor(width: number, height: number)
+  static square(size: number): Rectangle
+  static squareLater(size: number): Promise<Rectangle>
+  area(): number
+  static unitLater(): Promise<Rectangle>
+}
+
 /**
  * Regression fixture for issue #3378. `Vec` conversion reads JavaScript array
  * elements, so an indexed getter can synchronously reenter before conversion
@@ -823,6 +870,17 @@ export declare class SymbolNamedClass {
 export declare class SymbolNamedFields {
   label: string
   constructor(value: number, label: string)
+}
+
+/** The namespace `imperial` has a class of the same name. */
+export declare class Temperature {
+  degrees: number
+  constructor(degrees: number)
+  toFahrenheit(): imperial.Temperature
+  static isCelsius(value: Temperature | imperial.Temperature): boolean
+  static first(values: Array<Temperature>): Temperature
+  /** Written by hand, unlike in `imperial`, where `disposable` generates it. */
+  [globalThis.Symbol.dispose](): void
 }
 
 export declare class Thing {}
@@ -1197,6 +1255,13 @@ export declare function asyncTaskSignalWhenExecutingReject(durationMs: number): 
 /** A task whose `resolve` leaves an exception pending: the promise must reject with it. */
 export declare function asyncTaskThrowInResolve(): Promise<number>
 
+/**
+ * A task that fails with a message of `message_length` NUL characters (see
+ * `rejectDeferredWithLongMessage`), or else resolves with a value that has no JavaScript handle.
+ * Its promise must reject.
+ */
+export declare function asyncTaskUnbuildable(messageLength?: number | undefined | null): Promise<void>
+
 export declare function asyncTaskVoidReturn(): Promise<void>
 
 export declare function awaitCopyPointPromise(promise: Promise<CopyPoint>): Promise<number>
@@ -1478,11 +1543,22 @@ export declare function concatUtf16(s: string): string
 
 export declare function contains(source: string, target: string): boolean
 
+/**
+ * Converts an external `Uint8Array` by value or through `&mut`. With `exception_pending`
+ * the conversion fails.
+ */
+export declare function convertExternalTypedArray(length: number, byMutRef: boolean, exceptionPending: boolean): Uint8Array
+
+/** Too long for any runtime, so the conversion always fails. */
+export declare function convertOversizedExternalTypedArray(byMutRef: boolean): Uint8Array
+
 export declare function convertU32Array(input: Uint32Array): Array<number>
 
 export declare function copyThenAdd(delta: CopyPoint, point: CopyPoint): number
 
 export declare function createArraybuffer(): ArrayBuffer
+
+export declare function createAsyncFibInstance(): AsyncFib
 
 export declare function createBigInt(): bigint
 
@@ -1548,6 +1624,8 @@ export declare function createExternalString(content: string): ExternalObject<st
 export declare function createExternalTypedArray(): Uint32Array
 
 export declare function createExternalUtf16String(): string
+
+export declare function createFib2Instance(seed: number): Fib2
 
 /**
  * Create a `napi_external` whose payload is a foreign 1-byte allocation — not
@@ -1840,6 +1918,9 @@ export declare function dropHeldFunctionRefsAtTeardown(): void
  */
 export declare function dropKeptDeferreds(): number
 
+/** Reports each reference on stderr, because `unref` was not called on it. */
+export declare function dropRefsWithoutUnref(object: object, symbol: symbol, unknown: unknown): void
+
 /** Drops the stashed cancel handle, on the calling thread. */
 export declare function dropStashedCancelHandle(): void
 
@@ -1885,6 +1966,8 @@ export declare function extendsJavascriptError(errorClass: any): void
 export type ExternalLinterLoadPluginCb = ((arg: string) => PluginLoadResult)
 
 export type ExternalLinterLoadPluginCb2 = ((arg: string) => PluginLoadResult)
+
+export declare function externalTypedArraysReleased(): number
 
 export declare function f32ArrayToArray(input: Float32Array): Array<number>
 
@@ -2347,6 +2430,8 @@ export declare function panic(): void
 
 export declare function panicInAsync(): Promise<void>
 
+export declare function panicInAsyncWithFormattedMessage(value: number): Promise<void>
+
 export declare function passSetToJs(): Set<string>
 
 export declare function passSetToRust(set: Set<string>): void
@@ -2586,6 +2671,22 @@ export declare function reflectRefsDeletedAtTeardown(): number
 
 export declare function refThenCopy(point: CopyPoint, delta: CopyPoint): number
 
+/**
+ * Creates a `Buffer` or an `ArrayBuffer` over external bytes. The runtime refuses them, because
+ * an exception is pending or because the length is too long for any runtime.
+ */
+export declare function refuseBorrowedBytes(asArrayBuffer: boolean, oversized: boolean): void
+
+/** Converts a `Vec` to a JS `Buffer` while an exception is pending, so that it fails. */
+export declare function refuseOwnedBytes(length: number, asSlice: boolean): void
+
+/**
+ * Rejects a deferred with a message of `length` NUL characters. napi cannot build the rejection
+ * when that is longer than a JavaScript string can be. The settle-time callback leaves an
+ * exception pending when `callback_throws` is set.
+ */
+export declare function rejectDeferredWithLongMessage(length: number, callbackThrows: boolean): Promise<void>
+
 export declare function releaseDisposableAsyncGate(gateId: number): void
 
 export declare function removeWrappedObjectAsU8Rejected(obj: object): boolean
@@ -2594,6 +2695,9 @@ export interface RequestInit {
   method?: string
   headers?: Record<string, string>
 }
+
+/** Resolves a deferred with a value that has no JavaScript handle: the promise must reject. */
+export declare function resolveDeferredWithEmptyHandle(): Promise<void>
 
 export declare function returnCString(): string
 
@@ -3085,6 +3189,15 @@ export declare namespace deep.right.DeepRight {
   export function describe(): string
 }
 
+export declare namespace imperial {
+  export class Temperature {
+    degrees: number
+    [globalThis.Symbol.dispose](): void
+    constructor(degrees: number)
+    toCelsius(): __NapiRsRoot_Temperature
+  }
+}
+
 export declare namespace xxh2 {
   export function xxh2Plus(a: number, b: number): number
   export function xxh3Xxh64Alias(input: Buffer): bigint
@@ -3122,3 +3235,5 @@ export declare class ComplexClass {
 export interface Shared {
   value: number
 }
+
+type __NapiRsRoot_Temperature = Temperature

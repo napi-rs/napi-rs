@@ -1,11 +1,12 @@
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { Worker } from 'node:worker_threads'
+import { Worker, type WorkerOptions } from 'node:worker_threads'
 import { setTimeout } from 'node:timers/promises'
 
 import test from 'ava'
 
 import { Animal, Kind, DEFAULT_COST, shutdownRuntime } from '../index.cjs'
+import { isEmscripten, noTokioAsync } from './test-env.js'
 
 const __dirname = join(fileURLToPath(import.meta.url), '..')
 
@@ -26,15 +27,37 @@ const concurrency =
     ? 20
     : 1
 
-// Every worker below passes `execArgv: []` so it does not inherit ava's
+// Sends one message to a new worker and resolves with that worker, still
+// running, once `check` got the reply.
+//
+// `execArgv: []` keeps the worker from inheriting ava's
 // `--import @oxc-node/core/register`: `worker.js` is plain JS, and a second
 // Node-API addon (the oxc-node loader) torn down with each worker hits a Node.js
 // use-after-free in the N-API finalizer immediate (`Unref()` deletes the env,
 // then `DrainFinalizerQueue()` reads it), which segfaults on musl.
-// wasm32-unknown-emscripten has no threads, and a built-in Tokio `async fn`
-// rejects there without the hosted event loop.
-const isEmscripten = Boolean(process.env.EMSCRIPTEN_TEST)
-const noTokioAsync = isEmscripten && !process.env.EMSCRIPTEN_HOSTED_TOKIO
+function runWorkerTask(
+  type: string,
+  check: (msg: unknown) => void,
+  options: WorkerOptions = { env: process.env },
+) {
+  return new Promise<Worker>((resolve, reject) => {
+    const w = new Worker(join(__dirname, 'worker.js'), {
+      ...options,
+      execArgv: [],
+    })
+    w.postMessage({ type })
+    w.on('message', (msg) => {
+      check(msg)
+      resolve(w)
+    })
+    w.on('error', reject)
+  })
+}
+
+async function terminateAfterDelay(w: Worker) {
+  await setTimeout(100)
+  return w.terminate()
+}
 
 test.after(() => {
   if (process.platform !== 'win32') {
@@ -44,74 +67,25 @@ test.after(() => {
 
 test('should be able to require in worker thread', async (t) => {
   await Promise.all(
-    Array.from({ length: concurrency }).map(() => {
-      const w = new Worker(join(__dirname, 'worker.js'), {
-        env: process.env,
-        execArgv: [],
-      })
-      return new Promise<void>((resolve, reject) => {
-        w.postMessage({ type: 'require' })
-        w.on('message', (msg) => {
-          t.is(msg, Animal.withKind(Kind.Cat).whoami() + DEFAULT_COST)
-          resolve()
-        })
-        w.on('error', (err) => {
-          reject(err)
-        })
-      })
-        .then(() => setTimeout(100))
-        .then(() => w.terminate())
+    Array.from({ length: concurrency }).map(() =>
+      runWorkerTask('require', (msg) =>
+        t.is(msg, Animal.withKind(Kind.Cat).whoami() + DEFAULT_COST),
+      )
+        .then(terminateAfterDelay)
         .then(() => {
           t.pass()
-        })
-    }),
+        }),
+    ),
   )
 })
 
-test('custom GC works on worker_threads', async (t) => {
-  if (noTokioAsync) {
-    t.pass()
-    return
-  }
+test.skipIf(noTokioAsync)('custom GC works on worker_threads', async (t) => {
+  const done = (msg: unknown) => t.is(msg, 'done')
   await Promise.all(
     Array.from({ length: concurrency }).map(() =>
       Promise.all([
-        new Promise<Worker>((resolve, reject) => {
-          const w = new Worker(join(__dirname, 'worker.js'), {
-            env: process.env,
-            execArgv: [],
-          })
-          w.postMessage({
-            type: 'async:buffer',
-          })
-          w.on('message', (msg) => {
-            t.is(msg, 'done')
-            resolve(w)
-          })
-          w.on('error', (err) => {
-            reject(err)
-          })
-        }).then((w) => {
-          return w.terminate()
-        }),
-        new Promise<Worker>((resolve, reject) => {
-          const w = new Worker(join(__dirname, 'worker.js'), {
-            execArgv: [],
-          })
-          w.postMessage({
-            type: 'async:arraybuffer',
-          })
-          w.on('message', (msg) => {
-            t.is(msg, 'done')
-            resolve(w)
-          })
-          w.on('error', (err) => {
-            reject(err)
-          })
-        }).then(async (w) => {
-          await setTimeout(100)
-          return w.terminate()
-        }),
+        runWorkerTask('async:buffer', done).then((w) => w.terminate()),
+        runWorkerTask('async:arraybuffer', done, {}).then(terminateAfterDelay),
       ]),
     ),
   )
@@ -119,42 +93,24 @@ test('custom GC works on worker_threads', async (t) => {
 
 // (A) off-thread cross-isolate drop. buffer sub-worker: env:process.env + IMMEDIATE terminate
 // (F2/F3 owner-teardown stress). arraybuffer sub-worker: execArgv:[] + setTimeout(100) then terminate.
-test('custom GC cross-isolate off-thread drop (napi-rs#3357)', async (t) => {
-  if (noTokioAsync) {
-    t.pass()
-    return
-  }
-  await Promise.all(
-    Array.from({ length: concurrency }).map(() =>
-      Promise.all([
-        new Promise<Worker>((resolve, reject) => {
-          const w = new Worker(join(__dirname, 'worker.js'), {
-            env: process.env,
-            execArgv: [],
-          })
-          w.postMessage({ type: 'async:buffer:consume' })
-          w.on('message', (msg) => {
-            t.is(msg, 'done')
-            resolve(w)
-          })
-          w.on('error', reject)
-        }).then((w) => w.terminate()),
-        new Promise<Worker>((resolve, reject) => {
-          const w = new Worker(join(__dirname, 'worker.js'), { execArgv: [] })
-          w.postMessage({ type: 'async:arraybuffer:consume' })
-          w.on('message', (msg) => {
-            t.is(msg, 'done')
-            resolve(w)
-          })
-          w.on('error', reject)
-        }).then(async (w) => {
-          await setTimeout(100)
-          return w.terminate()
-        }),
-      ]),
-    ),
-  )
-})
+test.skipIf(noTokioAsync)(
+  'custom GC cross-isolate off-thread drop (napi-rs#3357)',
+  async (t) => {
+    const done = (msg: unknown) => t.is(msg, 'done')
+    await Promise.all(
+      Array.from({ length: concurrency }).map(() =>
+        Promise.all([
+          runWorkerTask('async:buffer:consume', done).then((w) =>
+            w.terminate(),
+          ),
+          runWorkerTask('async:arraybuffer:consume', done, {}).then(
+            terminateAfterDelay,
+          ),
+        ]),
+      ),
+    )
+  },
+)
 
 // (B) same-thread post-teardown drop (guards must_fix #1). Worker stashes JS-origin Buffers in a
 // Rust thread_local on its OWN JS thread; on terminate the env tears down (aborted=true), then the
@@ -164,18 +120,9 @@ test('custom GC same-thread post-teardown drop (napi-rs#3357 must_fix #1)', asyn
     Array.from({ length: concurrency }).map(() =>
       Promise.all(
         ['stash:buffer:teardown', 'stash:arraybuffer:teardown'].map((type) =>
-          new Promise<Worker>((resolve, reject) => {
-            const w = new Worker(join(__dirname, 'worker.js'), {
-              env: process.env,
-              execArgv: [],
-            })
-            w.postMessage({ type })
-            w.on('message', (msg) => {
-              t.is(msg, 'done')
-              resolve(w)
-            })
-            w.on('error', reject)
-          }).then((w) => w.terminate()),
+          runWorkerTask(type, (msg) => t.is(msg, 'done')).then((w) =>
+            w.terminate(),
+          ),
         ),
       ),
     ),
@@ -186,80 +133,47 @@ test('custom GC same-thread post-teardown drop (napi-rs#3357 must_fix #1)', asyn
 // routed through the custom GC like buffers (napi-rs#3368). Each worker interleaves
 // off-thread Error drops (spawned thread / async-runtime rejection / try_clone
 // siblings) with JS-thread GlobalHandles churn.
-test('JS-derived Error released off-thread (napi-rs#3368)', async (t) => {
-  if (isEmscripten) {
-    t.pass()
-    return
-  }
-  await Promise.all(
-    Array.from({ length: concurrency }).map(() =>
-      Promise.all(
-        [
-          'error:value:offthread',
-          'error:reject:offthread',
-          'error:clone:threads',
-        ].map((type) =>
-          new Promise<Worker>((resolve, reject) => {
-            const w = new Worker(join(__dirname, 'worker.js'), {
-              env: process.env,
-              execArgv: [],
-            })
-            w.postMessage({ type })
-            w.on('message', (msg) => {
-              t.is(msg, 'done')
-              resolve(w)
-            })
-            w.on('error', reject)
-          }).then((w) => w.terminate()),
+test.skipIf(isEmscripten)(
+  'JS-derived Error released off-thread (napi-rs#3368)',
+  async (t) => {
+    await Promise.all(
+      Array.from({ length: concurrency }).map(() =>
+        Promise.all(
+          [
+            'error:value:offthread',
+            'error:reject:offthread',
+            'error:clone:threads',
+          ].map((type) =>
+            runWorkerTask(type, (msg) => t.is(msg, 'done')).then((w) =>
+              w.terminate(),
+            ),
+          ),
         ),
       ),
-    ),
-  )
-})
+    )
+  },
+)
 
 // (D) same-thread post-teardown Error drop: stashed on the worker's own JS thread,
 // dropped at thread-exit after env teardown -> aborted (leak) path (napi-rs#3368).
 test('JS-derived Error same-thread post-teardown drop (napi-rs#3368)', async (t) => {
   await Promise.all(
     Array.from({ length: concurrency }).map(() =>
-      new Promise<Worker>((resolve, reject) => {
-        const w = new Worker(join(__dirname, 'worker.js'), {
-          env: process.env,
-          execArgv: [],
-        })
-        w.postMessage({ type: 'stash:error:teardown' })
-        w.on('message', (msg) => {
-          t.is(msg, 'done')
-          resolve(w)
-        })
-        w.on('error', reject)
-      }).then((w) => w.terminate()),
+      runWorkerTask('stash:error:teardown', (msg) => t.is(msg, 'done')).then(
+        (w) => w.terminate(),
+      ),
     ),
   )
 })
 
 test('should be able to new Class in worker thread concurrently', async (t) => {
   await Promise.all(
-    Array.from({ length: concurrency }).map(() => {
-      const w = new Worker(join(__dirname, 'worker.js'), {
-        env: process.env,
-        execArgv: [],
-      })
-      return new Promise<void>((resolve, reject) => {
-        w.postMessage({ type: 'constructor' })
-        w.on('message', (msg) => {
-          t.is(msg, 'Ellie')
-          resolve()
-        })
-        w.on('error', (err) => {
-          reject(err)
-        })
-      })
-        .then(() => setTimeout(100))
-        .then(() => w.terminate())
+    Array.from({ length: concurrency }).map(() =>
+      runWorkerTask('constructor', (msg) => t.is(msg, 'Ellie'))
+        .then(terminateAfterDelay)
         .then(() => {
           t.pass()
-        })
-    }),
+        }),
+    ),
   )
 })

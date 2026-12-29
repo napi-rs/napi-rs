@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "napi-raw build --no-js --features latest",
+    "build": "napi-raw build --no-js --no-root-dts --features latest",
     "test": "ava reset-cache && node --import @oxc-node/core/register ../../node_modules/ava/entrypoints/cli.js"
   },
   "devDependencies": {

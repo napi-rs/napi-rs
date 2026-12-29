@@ -73,19 +73,14 @@ export interface CargoWorkspaceMetadata {
   } | null
 }
 
-// Crates that will actually compile `napi-derive` with its `type-def` feature in
-// this build, and are therefore expected to emit a type-def intermediate file.
-// Prefer the resolved dependency graph: a crate whose `napi-derive` dependency is
-// optional and stays disabled, dev/build-only, or lacks `type-def` never emits a
-// type-def file, so force-building it would invalidate cargo's fingerprint on
-// every build without ever satisfying the type-def check. When `rootPackageId` is
-// given, restrict to crates reachable from it via normal dependency edges so
-// unrelated workspace members are ignored. Fall back to declared dependencies
-// when the resolve graph is unavailable.
 export interface FeatureSelection {
   features?: string[]
   allFeatures?: boolean
   noDefaultFeatures?: boolean
+}
+
+function splitFeatureList(value: string): string[] {
+  return value.split(/[,\s]+/).filter(Boolean)
 }
 
 export function collectFeatureSelection(options: {
@@ -94,9 +89,7 @@ export function collectFeatureSelection(options: {
   noDefaultFeatures?: boolean
   cargoOptions?: string[]
 }): Required<FeatureSelection> {
-  const collected = (options.features ?? []).flatMap((feature) =>
-    feature.split(/[,\s]+/).filter(Boolean),
-  )
+  const collected = (options.features ?? []).flatMap(splitFeatureList)
   let allFeatures = options.allFeatures === true
   let noDefaultFeatures = options.noDefaultFeatures === true
   const cargoOptions = options.cargoOptions ?? []
@@ -108,23 +101,13 @@ export function collectFeatureSelection(options: {
     if (option === '--features' || option === '-F') {
       const value = cargoOptions[index + 1]
       if (value !== undefined) {
-        collected.push(...value.split(/[,\s]+/).filter(Boolean))
+        collected.push(...splitFeatureList(value))
         index += 1
       }
     } else if (option.startsWith('--features=') || option.startsWith('-F=')) {
-      collected.push(
-        ...option
-          .slice(option.indexOf('=') + 1)
-          .split(/[,\s]+/)
-          .filter(Boolean),
-      )
+      collected.push(...splitFeatureList(option.slice(option.indexOf('=') + 1)))
     } else if (option.startsWith('-F') && option.length > 2) {
-      collected.push(
-        ...option
-          .slice(2)
-          .split(/[,\s]+/)
-          .filter(Boolean),
-      )
+      collected.push(...splitFeatureList(option.slice(2)))
     } else if (option === '--all-features') {
       allFeatures = true
     } else if (option === '--no-default-features') {
@@ -138,13 +121,15 @@ export function collectFeatureSelection(options: {
   }
 }
 
-export function collectRequestedFeatures(
-  features?: string[],
-  cargoOptions?: string[],
-): string[] {
-  return collectFeatureSelection({ features, cargoOptions }).features
-}
-
+// Crates that will actually compile `napi-derive` with its `type-def` feature in
+// this build, and are therefore expected to emit a type-def intermediate file.
+// Prefer the resolved dependency graph: a crate whose `napi-derive` dependency is
+// optional and stays disabled, dev/build-only, or lacks `type-def` never emits a
+// type-def file, so force-building it would invalidate cargo's fingerprint on
+// every build without ever satisfying the type-def check. When `rootPackageId` is
+// given, restrict to crates reachable from it via normal dependency edges so
+// unrelated workspace members are ignored. Fall back to declared dependencies
+// when the resolve graph is unavailable.
 export function getNapiDeriveDependentCrates(
   metadata: CargoWorkspaceMetadata,
   rootPackageId?: string,
@@ -152,165 +137,141 @@ export function getNapiDeriveDependentCrates(
 ): Crate[] {
   const resolveNodes = metadata.resolve?.nodes
   if (!resolveNodes) {
-    let candidatePackages = metadata.packages
-    if (rootPackageId) {
-      const packagesById = new Map(metadata.packages.map((p) => [p.id, p]))
-      const packagesByName = new Map<string, Crate[]>()
-      for (const pkg of metadata.packages) {
-        const list = packagesByName.get(pkg.name) ?? []
-        list.push(pkg)
-        packagesByName.set(pkg.name, list)
+    return dependentCratesFromDeclarations(metadata, rootPackageId)
+  }
+  if (!rootPackageId) {
+    return dependentCratesFromResolveGraph(metadata, resolveNodes)
+  }
+  return dependentCratesFromRoot(
+    metadata,
+    resolveNodes,
+    rootPackageId,
+    Array.isArray(featureSelection)
+      ? { features: featureSelection }
+      : featureSelection,
+  )
+}
+
+function isNormalDeclaration(dep: Crate['dependencies'][number]) {
+  return dep.kind === null || dep.kind === undefined
+}
+
+function isNormalDependency(dep: CargoResolveNode['deps'][number]) {
+  return !dep.dep_kinds?.length || dep.dep_kinds.some((k) => k.kind === null)
+}
+
+function dependentCratesFromDeclarations(
+  metadata: CargoWorkspaceMetadata,
+  rootPackageId: string | undefined,
+): Crate[] {
+  let candidatePackages = metadata.packages
+  if (rootPackageId) {
+    const packagesById = new Map(metadata.packages.map((p) => [p.id, p]))
+    const packagesByName = new Map<string, Crate[]>()
+    for (const pkg of metadata.packages) {
+      const list = packagesByName.get(pkg.name) ?? []
+      list.push(pkg)
+      packagesByName.set(pkg.name, list)
+    }
+    const reachable = new Set<string>()
+    const pending = [rootPackageId]
+    while (pending.length > 0) {
+      const id = pending.pop()!
+      if (reachable.has(id)) {
+        continue
       }
-      const reachable = new Set<string>()
-      const pending = [rootPackageId]
-      while (pending.length > 0) {
-        const id = pending.pop()!
-        if (reachable.has(id)) {
-          continue
-        }
-        const pkg = packagesById.get(id)
-        if (!pkg) {
-          continue
-        }
-        reachable.add(id)
-        for (const dep of pkg.dependencies) {
-          if (dep.kind === null || dep.kind === undefined) {
-            for (const depPkg of packagesByName.get(dep.name) ?? []) {
-              pending.push(depPkg.id)
-            }
+      const pkg = packagesById.get(id)
+      if (!pkg) {
+        continue
+      }
+      reachable.add(id)
+      for (const dep of pkg.dependencies) {
+        if (isNormalDeclaration(dep)) {
+          for (const depPkg of packagesByName.get(dep.name) ?? []) {
+            pending.push(depPkg.id)
           }
         }
       }
-      candidatePackages = metadata.packages.filter((crate) =>
-        reachable.has(crate.id),
-      )
     }
-    return candidatePackages.filter((crate) =>
-      crate.dependencies.some(
-        (d) =>
-          d.name === 'napi-derive' &&
-          (d.kind === null || d.kind === undefined) &&
-          (d.uses_default_features || d.features.includes('type-def')),
-      ),
+    candidatePackages = metadata.packages.filter((crate) =>
+      reachable.has(crate.id),
     )
   }
+  return candidatePackages.filter((crate) =>
+    crate.dependencies.some(
+      (d) =>
+        d.name === 'napi-derive' &&
+        isNormalDeclaration(d) &&
+        (d.uses_default_features || d.features.includes('type-def')),
+    ),
+  )
+}
 
-  const isNormalDependency = (dep: CargoResolveNode['deps'][number]) =>
-    !dep.dep_kinds?.length || dep.dep_kinds.some((k) => k.kind === null)
+function dependentCratesFromResolveGraph(
+  metadata: CargoWorkspaceMetadata,
+  resolveNodes: CargoResolveNode[],
+): Crate[] {
+  const nodesById = new Map(resolveNodes.map((node) => [node.id, node]))
+  const napiDerivePackageIds = new Set<string>()
+  for (const pkg of metadata.packages) {
+    if (pkg.name !== 'napi-derive') {
+      continue
+    }
+    const node = nodesById.get(pkg.id)
+    if (!node) {
+      continue
+    }
+    const typeDefEnabled =
+      pkg.features && 'type-def' in pkg.features
+        ? node.features.includes('type-def') && !node.features.includes('noop')
+        : true
+    if (typeDefEnabled) {
+      napiDerivePackageIds.add(pkg.id)
+    }
+  }
 
+  const dependentPackageIds = new Set(
+    resolveNodes
+      .filter((node) =>
+        node.deps.some(
+          (dep) => isNormalDependency(dep) && napiDerivePackageIds.has(dep.pkg),
+        ),
+      )
+      .map((node) => node.id),
+  )
+  return metadata.packages.filter((crate) => dependentPackageIds.has(crate.id))
+}
+
+// `cargo metadata` unifies features across the entire workspace, so
+// `metadata.resolve` can report `napi-derive/type-def` (or an optional
+// dependency on a shared helper crate) enabled solely because an unrelated
+// workspace member requested it. Propagate normal dependencies and features
+// strictly from `rootPackageId` so addons that opt out (e.g.
+// `default-features = false, features = ["compat-mode"]`) are not falsely
+// treated as emitting type-defs.
+function dependentCratesFromRoot(
+  metadata: CargoWorkspaceMetadata,
+  resolveNodes: CargoResolveNode[],
+  rootPackageId: string,
+  selection: FeatureSelection | undefined,
+): Crate[] {
   const packagesById = new Map(metadata.packages.map((pkg) => [pkg.id, pkg]))
   const nodesById = new Map(resolveNodes.map((node) => [node.id, node]))
-
-  if (!rootPackageId) {
-    const napiDerivePackageIds = new Set<string>()
-    for (const pkg of metadata.packages) {
-      if (pkg.name !== 'napi-derive') {
-        continue
-      }
-      const node = nodesById.get(pkg.id)
-      if (!node) {
-        continue
-      }
-      const typeDefEnabled =
-        pkg.features && 'type-def' in pkg.features
-          ? node.features.includes('type-def') &&
-            !node.features.includes('noop')
-          : true
-      if (typeDefEnabled) {
-        napiDerivePackageIds.add(pkg.id)
-      }
-    }
-
-    const dependentPackageIds = new Set(
-      resolveNodes
-        .filter((node) =>
-          node.deps.some(
-            (dep) =>
-              isNormalDependency(dep) && napiDerivePackageIds.has(dep.pkg),
-          ),
-        )
-        .map((node) => node.id),
-    )
-    return metadata.packages.filter((crate) =>
-      dependentPackageIds.has(crate.id),
-    )
-  }
-
-  // `cargo metadata` unifies features across the entire workspace, so
-  // `metadata.resolve` can report `napi-derive/type-def` (or an optional
-  // dependency on a shared helper crate) enabled solely because an unrelated
-  // workspace member requested it. Propagate normal dependencies and features
-  // strictly from `rootPackageId` so addons that opt out (e.g.
-  // `default-features = false, features = ["compat-mode"]`) are not falsely
-  // treated as emitting type-defs.
   const rootNode = nodesById.get(rootPackageId)
   if (!rootNode) {
     return []
   }
 
-  const normalizedSelection: FeatureSelection | undefined = Array.isArray(
-    featureSelection,
-  )
-    ? { features: featureSelection }
-    : featureSelection
-  const requestedFeatures = normalizedSelection?.features ?? []
-  const rootPkg = packagesById.get(rootPackageId)
-  const initialRootFeatures = new Set<string>()
-  if (normalizedSelection && rootPkg?.features) {
-    if (normalizedSelection.allFeatures) {
-      for (const feature of Object.keys(rootPkg.features)) {
-        initialRootFeatures.add(feature)
-      }
-    } else if (
-      !normalizedSelection.noDefaultFeatures &&
-      'default' in rootPkg.features
-    ) {
-      initialRootFeatures.add('default')
-    }
-    for (const spec of requestedFeatures) {
-      if (!spec.includes('/')) {
-        if (spec in rootPkg.features) {
-          initialRootFeatures.add(spec)
-        }
-      } else if (spec.startsWith(`${rootPkg.name}/`)) {
-        const feat = spec.slice(rootPkg.name.length + 1)
-        if (feat in rootPkg.features) {
-          initialRootFeatures.add(feat)
-        }
-      }
-    }
-  } else {
-    for (const feature of rootNode.features) {
-      initialRootFeatures.add(feature)
-    }
-  }
-
   const activatedFeatures = new Map<string, Set<string>>([
-    [rootPackageId, initialRootFeatures],
+    [
+      rootPackageId,
+      initialRootFeatures(packagesById.get(rootPackageId), rootNode, selection),
+    ],
   ])
   const activeNormalDepsByPkg = new Map<string, Set<string>>()
-
-  // Explicit CLI `--features dep/feat` (or `dep?/feat` or `<workspace-member>/<feat>`)
-  // requests activate features on a dependency directly without adding an entry
-  // to `rootNode.features`.
-  const explicitDepFeatures: Array<{
-    targetKey: string
-    feat: string
-    weak: boolean
-  }> = []
-  for (const spec of requestedFeatures) {
-    const slash = spec.indexOf('/')
-    if (slash <= 0 || slash === spec.length - 1) {
-      continue
-    }
-    const rawTarget = spec.slice(0, slash)
-    const feat = spec.slice(slash + 1)
-    const weak = rawTarget.endsWith('?')
-    const targetKey = weak ? rawTarget.slice(0, -1) : rawTarget
-    if (targetKey.length > 0 && feat.length > 0) {
-      explicitDepFeatures.push({ targetKey, feat, weak })
-    }
-  }
+  const explicitDepFeatures = explicitDependencyFeatures(
+    selection?.features ?? [],
+  )
 
   const isOptionalDepActivated = (
     pkg: Crate,
@@ -381,32 +342,7 @@ export function getNapiDeriveDependentCrates(
         if (!targetPkg) {
           continue
         }
-        const activeTargets = new Set(
-          (resolveDep.dep_kinds ?? [])
-            .filter((k) => k.kind === null)
-            .map((k) => k.target),
-        )
-        const targetLibName = (
-          targetPkg.targets?.find((t) =>
-            t.kind?.some(
-              (k) =>
-                k === 'lib' ||
-                k === 'rlib' ||
-                k === 'proc-macro' ||
-                k === 'dylib' ||
-                k === 'cdylib',
-            ),
-          )?.name ?? targetPkg.name
-        ).replace(/-/g, '_')
-        const matchingDecls = (pkg.dependencies ?? []).filter(
-          (d) =>
-            d.name === targetPkg.name &&
-            (d.kind === null || d.kind === undefined) &&
-            (activeTargets.size === 0 || activeTargets.has(d.target)) &&
-            (!resolveDep.name ||
-              (d.rename ? d.rename.replace(/-/g, '_') : targetLibName) ===
-                resolveDep.name),
-        )
+        const matchingDecls = matchingDeclarations(pkg, targetPkg, resolveDep)
 
         // Synthetic unit-test fixtures may omit `dependencies` entries while
         // still populating `resolve.nodes`; treat such edges as active.
@@ -526,6 +462,99 @@ export function getNapiDeriveDependentCrates(
   return metadata.packages.filter((crate) => dependentPackageIds.has(crate.id))
 }
 
+function initialRootFeatures(
+  rootPkg: Crate | undefined,
+  rootNode: CargoResolveNode,
+  selection: FeatureSelection | undefined,
+): Set<string> {
+  const activated = new Set<string>()
+  if (selection && rootPkg?.features) {
+    if (selection.allFeatures) {
+      for (const feature of Object.keys(rootPkg.features)) {
+        activated.add(feature)
+      }
+    } else if (!selection.noDefaultFeatures && 'default' in rootPkg.features) {
+      activated.add('default')
+    }
+    for (const spec of selection.features ?? []) {
+      if (!spec.includes('/')) {
+        if (spec in rootPkg.features) {
+          activated.add(spec)
+        }
+      } else if (spec.startsWith(`${rootPkg.name}/`)) {
+        const feat = spec.slice(rootPkg.name.length + 1)
+        if (feat in rootPkg.features) {
+          activated.add(feat)
+        }
+      }
+    }
+  } else {
+    for (const feature of rootNode.features) {
+      activated.add(feature)
+    }
+  }
+  return activated
+}
+
+// Explicit CLI `--features dep/feat` (or `dep?/feat` or `<workspace-member>/<feat>`)
+// requests activate features on a dependency directly without adding an entry
+// to `rootNode.features`.
+function explicitDependencyFeatures(requestedFeatures: string[]) {
+  const explicitDepFeatures: Array<{
+    targetKey: string
+    feat: string
+    weak: boolean
+  }> = []
+  for (const spec of requestedFeatures) {
+    const slash = spec.indexOf('/')
+    if (slash <= 0 || slash === spec.length - 1) {
+      continue
+    }
+    const rawTarget = spec.slice(0, slash)
+    const feat = spec.slice(slash + 1)
+    const weak = rawTarget.endsWith('?')
+    const targetKey = weak ? rawTarget.slice(0, -1) : rawTarget
+    if (targetKey.length > 0 && feat.length > 0) {
+      explicitDepFeatures.push({ targetKey, feat, weak })
+    }
+  }
+  return explicitDepFeatures
+}
+
+/** The declarations in `pkg` that the resolved edge `resolveDep` can come from. */
+function matchingDeclarations(
+  pkg: Crate,
+  targetPkg: Crate,
+  resolveDep: CargoResolveNode['deps'][number],
+) {
+  const activeTargets = new Set(
+    (resolveDep.dep_kinds ?? [])
+      .filter((k) => k.kind === null)
+      .map((k) => k.target),
+  )
+  const targetLibName = (
+    targetPkg.targets?.find((t) =>
+      t.kind?.some(
+        (k) =>
+          k === 'lib' ||
+          k === 'rlib' ||
+          k === 'proc-macro' ||
+          k === 'dylib' ||
+          k === 'cdylib',
+      ),
+    )?.name ?? targetPkg.name
+  ).replace(/-/g, '_')
+  return (pkg.dependencies ?? []).filter(
+    (d) =>
+      d.name === targetPkg.name &&
+      isNormalDeclaration(d) &&
+      (activeTargets.size === 0 || activeTargets.has(d.target)) &&
+      (!resolveDep.name ||
+        (d.rename ? d.rename.replace(/-/g, '_') : targetLibName) ===
+          resolveDep.name),
+  )
+}
+
 interface ParseMetadataOptions {
   allFeatures?: boolean
   cargoOptions?: string[]
@@ -604,10 +633,10 @@ export function createCargoMetadataInvocation(
 
   return {
     // Deliberately NOT `process.env.CARGO ?? 'cargo'`: `$CARGO` only overrides
-    // the cargo/cross binary spawned for the actual build (see the Builder in
-    // api/build.ts) — tests poison `$CARGO` with a nonexistent path to assert
-    // no real build is spawned, and `cross metadata` is not a thing either.
-    // Metadata always comes from the host `cargo`.
+    // the cargo/cross binary spawned for the actual build (see
+    // api/build/builder.ts). Tests poison `$CARGO` with a nonexistent path to
+    // assert that no real build is spawned, and `cross metadata` does not
+    // exist.
     command: 'cargo',
     args: [...globalArgs, ...metadataArgs],
     cwd: resolve(options.cwd ?? dirname(manifestPath)),

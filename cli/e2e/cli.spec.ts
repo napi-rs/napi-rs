@@ -124,28 +124,12 @@ test('should throw error when duplicate targets are provided', async (t) => {
     },
   })
   const bin = join(context, 'node_modules', '.bin')
-  let errMsg = ''
-  const cp = exec(
-    `${bin}/napi build`,
-    {
-      encoding: 'utf8',
-      cwd: context,
-      env: {
-        ...process.env,
-        FORCE_COLOR: '0',
-      },
-    },
-    (_, stdout) => {
-      errMsg += stdout
-    },
-  )
-  await new Promise<void>((resolve) => {
-    cp.on('close', () => {
-      resolve()
-    })
+  const { stdout } = await execResult(`${bin}/napi build`, {
+    cwd: context,
+    env: { ...process.env, FORCE_COLOR: '0' },
   })
   t.truthy(
-    errMsg
+    stdout
       .trim()
       .startsWith(
         'Internal Error: Duplicate targets are not allowed: aarch64-apple-darwin',

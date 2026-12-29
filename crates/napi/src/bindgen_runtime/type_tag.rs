@@ -312,18 +312,6 @@ mod tests {
     );
   }
 
-  /// The same identity string always maps to the same tag (pure arithmetic on
-  /// the content string — required since a class's tag must be stable across
-  /// reload / dual-load and stamp and check use the same derivation).
-  #[test]
-  fn same_ident_is_deterministic() {
-    assert_eq!(
-      type_tag_from_ident("a::Foo"),
-      type_tag_from_ident("a::Foo"),
-      "same identity string must map to the same tag on repeat",
-    );
-  }
-
   /// Golden known-vector: locks the FNV-1a tag derivation so the wire value can
   /// never silently drift across releases (a drift would break already-tagged
   /// objects surviving a reload). If this fails, the hash arithmetic changed —

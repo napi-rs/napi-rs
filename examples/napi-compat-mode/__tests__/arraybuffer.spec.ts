@@ -1,11 +1,7 @@
-import ava from 'ava'
-
-import { napiVersion } from './napi-version'
+import test from 'ava'
 
 // @ts-expect-error
 import bindings from '../index.node'
-
-const test = napiVersion >= 6 ? ava : ava.skip
 
 test('should get arraybuffer length', (t) => {
   const fixture = Buffer.from('wow, hello')

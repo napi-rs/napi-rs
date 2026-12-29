@@ -33,6 +33,18 @@ test('should handle errors', (t) => {
   )
 })
 
+test('should convert an unknown value to a JsFunction', (t) => {
+  let called = 0
+  function named() {
+    called++
+  }
+  t.is(bindings.testCallUnknownAsFunction(named), 'named')
+  t.is(called, 1)
+  t.throws(() => bindings.testCallUnknownAsFunction({}), {
+    message: 'expect Function, got: Object',
+  })
+})
+
 test('should be able to create function from closure', (t) => {
   for (let i = 0; i < 100; i++) {
     t.is(

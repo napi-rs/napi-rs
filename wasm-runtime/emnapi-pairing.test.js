@@ -10,6 +10,8 @@ import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { Worker } from 'node:worker_threads'
 
+import { copyRuntimeEntries, linkRuntimePackage } from './fixtures/helpers.mjs'
+
 const execFileAsync = promisify(execFile)
 
 // CI points this at the installed tarball, so the fixtures run the packed
@@ -127,38 +129,7 @@ const writeRuntimePackage = async (nodeModules) => {
         },
       }),
     ),
-    cp(
-      join(runtimeDirectory, 'runtime.cjs'),
-      join(runtimePackage, 'runtime.cjs'),
-    ),
-    cp(
-      join(runtimeDirectory, 'runtime.js'),
-      join(runtimePackage, 'runtime.js'),
-    ),
-    cp(
-      join(runtimeDirectory, 'runtime-node.js'),
-      join(runtimePackage, 'runtime-node.js'),
-    ),
-    cp(
-      join(runtimeDirectory, 'emnapi-instantiate.js'),
-      join(runtimePackage, 'emnapi-instantiate.js'),
-    ),
-    cp(
-      join(runtimeDirectory, 'dist', 'emnapi-pairing.cjs'),
-      join(runtimePackage, 'dist', 'emnapi-pairing.cjs'),
-    ),
-    cp(
-      join(runtimeDirectory, 'dist', 'emnapi-pairing.js'),
-      join(runtimePackage, 'dist', 'emnapi-pairing.js'),
-    ),
-    cp(
-      join(runtimeDirectory, 'dist', 'emnapi-plugins.cjs'),
-      join(runtimePackage, 'dist', 'emnapi-plugins.cjs'),
-    ),
-    cp(
-      join(runtimeDirectory, 'dist', 'emnapi-plugins.js'),
-      join(runtimePackage, 'dist', 'emnapi-plugins.js'),
-    ),
+    copyRuntimeEntries(runtimeDirectory, runtimePackage),
     writeFile(
       join(runtimePackage, 'fs-proxy.js'),
       'export function createFsProxy() {}\nexport function createOnMessage() {}\n',
@@ -177,6 +148,30 @@ const writeRuntimePackage = async (nodeModules) => {
     ),
   ])
 }
+
+// What a generated worker does with the runtime once it is loaded.
+const workerBody = `const handler = new runtime.MessageHandler({ onLoad() {} })
+const context = runtime.getDefaultContext()
+const instantiated = runtime.instantiateNapiModuleSync('wasm', {
+  childThread: true,
+  context,
+  plugins: [runtime.emnapiAsyncWorkPlugin, runtime.emnapiTSFNPlugin],
+})
+parentPort.postMessage({
+  handler: handler.copy,
+  context: context.copy,
+  instantiated: instantiated.copy,
+  plugins: instantiated.options.plugins.map((plugin) => plugin.copy ?? null),
+})
+`
+
+// The message such a worker posts when it runs on one emnapi copy.
+const expectedWorker = (copy, plugins = [copy, copy]) => ({
+  handler: copy,
+  context: copy,
+  instantiated: copy,
+  plugins,
+})
 
 // A package that calls the runtime the way generated loaders and workers do.
 // `loader.cjs` makes its no-context calls while it is being loaded, like a
@@ -219,40 +214,14 @@ module.exports = {
 import { parentPort } from 'node:worker_threads'
 const require = createRequire(import.meta.url)
 const runtime = require('@napi-rs/wasm-runtime')
-const handler = new runtime.MessageHandler({ onLoad() {} })
-const context = runtime.getDefaultContext()
-const instantiated = runtime.instantiateNapiModuleSync('wasm', {
-  childThread: true,
-  context,
-  plugins: [runtime.emnapiAsyncWorkPlugin, runtime.emnapiTSFNPlugin],
-})
-parentPort.postMessage({
-  handler: handler.copy,
-  context: context.copy,
-  instantiated: instantiated.copy,
-  plugins: instantiated.options.plugins.map((plugin) => plugin.copy ?? null),
-})
-`,
+${workerBody}`,
   )
   // A generated worker loading the runtime through dynamic ESM import.
   await writeFile(
     join(directory, 'worker-esm.mjs'),
     `import { parentPort } from 'node:worker_threads'
 const runtime = await import('@napi-rs/wasm-runtime')
-const handler = new runtime.MessageHandler({ onLoad() {} })
-const context = runtime.getDefaultContext()
-const instantiated = runtime.instantiateNapiModuleSync('wasm', {
-  childThread: true,
-  context,
-  plugins: [runtime.emnapiAsyncWorkPlugin, runtime.emnapiTSFNPlugin],
-})
-parentPort.postMessage({
-  handler: handler.copy,
-  context: context.copy,
-  instantiated: instantiated.copy,
-  plugins: instantiated.options.plugins.map((plugin) => plugin.copy ?? null),
-})
-`,
+${workerBody}`,
   )
 }
 
@@ -360,12 +329,10 @@ for (const { rootVersion, bindingVersion } of [
     assert.equal(loader.atLoad.handler.copy, own)
     assert.equal(loader.atLoad.noContext.copy, own)
     for (const workerFile of ['worker.mjs', 'worker-esm.mjs']) {
-      assert.deepEqual(await runWorker(join(binding, workerFile)), {
-        handler: own,
-        context: own,
-        instantiated: own,
-        plugins: [own, own],
-      })
+      assert.deepEqual(
+        await runWorker(join(binding, workerFile)),
+        expectedWorker(own),
+      )
     }
 
     // A binding whose loader left no trace in `require.cache`: its core is
@@ -520,19 +487,15 @@ test('frozen options still get the paired plugins', async (t) => {
 test('a worker of a binding runs on the binding copy', async (t) => {
   const { binding, plain } = await createNpmFixture(t)
   for (const workerFile of ['worker.mjs', 'worker-esm.mjs']) {
-    assert.deepEqual(await runWorker(join(binding, workerFile)), {
-      handler: `${BETA} binding`,
-      context: `${BETA} binding`,
-      instantiated: `${BETA} binding`,
-      plugins: [`${BETA} binding`, `${BETA} binding`],
-    })
+    assert.deepEqual(
+      await runWorker(join(binding, workerFile)),
+      expectedWorker(`${BETA} binding`),
+    )
     // A worker of a package without its own emnapi keeps the runtime's peers.
-    assert.deepEqual(await runWorker(join(plain, workerFile)), {
-      handler: '1.11.3 root',
-      context: '1.11.3 root',
-      instantiated: '1.11.3 root',
-      plugins: [null, null],
-    })
+    assert.deepEqual(
+      await runWorker(join(plain, workerFile)),
+      expectedWorker('1.11.3 root', [null, null]),
+    )
   }
 })
 
@@ -616,12 +579,7 @@ test('pnpm: the core comes from the binding, not from the runtime store director
   for (const workerFile of ['worker.mjs', 'worker-esm.mjs']) {
     assert.deepEqual(
       await runWorker(join(root, 'node_modules', 'binding', workerFile)),
-      {
-        handler: `${BETA} binding`,
-        context: `${BETA} binding`,
-        instantiated: `${BETA} binding`,
-        plugins: [`${BETA} binding`, `${BETA} binding`],
-      },
+      expectedWorker(`${BETA} binding`),
     )
   }
 })
@@ -719,12 +677,7 @@ test('a context from another emnapi generation is a clear error', async (t) => {
 
 test('Node ESM entry imports cleanly under --no-experimental-require-module', async (t) => {
   const root = await tempRoot(t)
-  await mkdir(join(root, 'node_modules', '@napi-rs'), { recursive: true })
-  await symlink(
-    runtimeDirectory,
-    join(root, 'node_modules', '@napi-rs', 'wasm-runtime'),
-    'dir',
-  )
+  await linkRuntimePackage(runtimeDirectory, root)
   const { stdout } = await execFileAsync(
     process.execPath,
     [

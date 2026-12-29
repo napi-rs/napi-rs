@@ -5,6 +5,8 @@
 //! `pub use napi_async_runtime::*;` and compile unmodified.
 
 #![allow(unused_imports)]
+// The signatures are the contract, so they are spelled out.
+#![allow(clippy::type_complexity)]
 
 use std::{future::Future, pin::Pin, sync::Arc, time::Instant};
 

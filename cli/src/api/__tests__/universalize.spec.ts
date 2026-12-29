@@ -1,11 +1,12 @@
 import { existsSync } from 'node:fs'
 import { mkdir, rm, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import ava, { type TestFn } from 'ava'
 
 import { universalizeBinaries } from '../universalize.js'
+
+import { createTempDir } from './_helpers.js'
 
 const test = ava as TestFn<{
   tmpDir: string
@@ -14,13 +15,7 @@ const test = ava as TestFn<{
 }>
 
 test.beforeEach(async (t) => {
-  const timestamp = Date.now()
-  const random = Math.random().toString(36).substring(7)
-  const tmpDir = join(
-    tmpdir(),
-    'napi-rs-test',
-    `universalize-${timestamp}-${random}`,
-  )
+  const tmpDir = await createTempDir('universalize')
   const cwd = join(tmpDir, 'cwd')
   const packageJsonDir = join(tmpDir, 'pkg')
   const packageJsonPath = join(packageJsonDir, 'package.json')
@@ -36,9 +31,7 @@ test.beforeEach(async (t) => {
 })
 
 test.afterEach.always(async (t) => {
-  if (existsSync(t.context.tmpDir)) {
-    await rm(t.context.tmpDir, { recursive: true, force: true })
-  }
+  await rm(t.context.tmpDir, { recursive: true, force: true })
 })
 
 test('resolves an absolute packageJsonPath instead of joining it with cwd', async (t) => {

@@ -3,8 +3,8 @@
   "private": true,
   "version": "0.0.0",
   "type": "module",
-  "main": "./index.js",
-  "types": "./index.d.ts",
+  "main": "./index.cjs",
+  "types": "./index.d.cts",
   "scripts": {
     "browser": "vite",
     "build": "node build.mjs",

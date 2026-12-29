@@ -1,7 +1,5 @@
 import test from 'ava'
 
-import { napiVersion } from '../napi-version'
-
 // @ts-expect-error
 import bindings from '../../index.node'
 
@@ -10,11 +8,7 @@ import bindings from '../../index.node'
 // `get_instance_data` instead of being dereferenced.
 
 test('should throw if instance data was set by foreign code', (t) => {
-  if (napiVersion >= 6) {
-    bindings.setForeignInstanceData()
-    t.throws(bindings.getInstanceData)
-    t.throws(bindings.getWrongTypeInstanceData)
-  } else {
-    t.is(bindings.setForeignInstanceData, undefined)
-  }
+  bindings.setForeignInstanceData()
+  t.throws(bindings.getInstanceData)
+  t.throws(bindings.getWrongTypeInstanceData)
 })
