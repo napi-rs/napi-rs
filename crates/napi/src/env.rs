@@ -23,6 +23,8 @@ use serde::Serialize;
 
 #[cfg(feature = "napi8")]
 use crate::async_cleanup_hook::AsyncCleanupHook;
+#[cfg(feature = "compat-mode")]
+use crate::bindgen_runtime::lent_memory;
 #[cfg(all(feature = "napi6", feature = "compat-mode"))]
 use crate::bindgen_runtime::u128_with_sign_to_napi_value;
 #[cfg(feature = "napi6")]
@@ -351,6 +353,9 @@ impl Env {
           data = Vec::from_raw_parts(dest_data_ptr.cast(), length, length);
           status
         } else {
+          if status == sys::Status::napi_ok {
+            lent_memory::lend(data_ptr.cast(), length);
+          }
           status
         }
       }
@@ -552,6 +557,7 @@ impl Env {
         }
       } else {
         check_status!(status, "Failed to create arraybuffer")?;
+        lent_memory::lend(data_ptr.cast(), length);
       }
     }
 
@@ -1672,7 +1678,8 @@ unsafe extern "C" fn drop_buffer(
   if length == 0 || finalize_data.is_null() {
     return;
   }
-  mem::drop(unsafe { Vec::from_raw_parts(finalize_data as *mut u8, length, cap) });
+  let data = unsafe { Vec::from_raw_parts(finalize_data as *mut u8, length, cap) };
+  lent_memory::finalize(finalize_data, data);
 }
 
 pub(crate) unsafe extern "C" fn raw_finalize<T>(

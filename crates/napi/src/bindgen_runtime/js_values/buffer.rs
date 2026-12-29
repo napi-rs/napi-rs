@@ -15,7 +15,11 @@ use std::sync::Mutex;
 #[cfg(all(feature = "napi4", not(feature = "noop")))]
 use crate::bindgen_prelude::{custom_gc_handle_for_env, CustomGcHandle};
 use crate::{
-  bindgen_prelude::*, check_status, env::EMPTY_VEC, sys, JsValue, Result, Value, ValueType,
+  bindgen_prelude::*,
+  bindgen_runtime::lent_memory::{self, LentShare},
+  check_status,
+  env::EMPTY_VEC,
+  sys, JsValue, Result, Value, ValueType,
 };
 
 #[cfg(all(debug_assertions, not(windows), not(target_family = "wasm")))]
@@ -230,6 +234,9 @@ impl<'env> BufferSlice<'env> {
       mem::forget(data);
     }
     check_status!(status, "Failed to create buffer slice from data")?;
+    if !copied {
+      lent_memory::lend(inner_ptr.cast(), len);
+    }
 
     // `inner` must point at the bytes, not at `buf` (the `napi_value`): the
     // `Vec` the buffer is an external view over, or the engine-owned copy.
@@ -261,6 +268,8 @@ impl<'env> BufferSlice<'env> {
   /// The caller must ensure that:
   /// - The data pointer is valid for the lifetime of the buffer and points to a memory region of at least `len` bytes
   /// - The finalize callback properly cleans up the data
+  /// - No owned `Buffer` or typed array over the data is used after the finalize callback freed it. At env teardown
+  ///   the callback runs even while Rust holds one. `from_data` doesn't have this requirement.
   ///
   /// ### Notes
   ///
@@ -499,6 +508,9 @@ pub struct Buffer {
   raw: Option<(sys::napi_ref, sys::napi_env)>,
   #[cfg(all(feature = "napi4", not(feature = "noop")))]
   custom_gc_handle: Option<std::sync::Arc<CustomGcHandle>>,
+  /// Set when `inner` points into memory that this addon lent to JavaScript: `raw` alone doesn't
+  /// keep it at env teardown.
+  _lent: Option<LentShare>,
 }
 
 impl Drop for Buffer {
@@ -598,6 +610,7 @@ impl From<Vec<u8>> for Buffer {
       raw: None,
       #[cfg(all(feature = "napi4", not(feature = "noop")))]
       custom_gc_handle: None,
+      _lent: None,
     }
   }
 }
@@ -697,6 +710,7 @@ impl FromNapiValue for Buffer {
       raw: Some((ref_, env)),
       #[cfg(all(feature = "napi4", not(feature = "noop")))]
       custom_gc_handle: custom_gc_handle_for_env(env),
+      _lent: lent_memory::share(inner.as_ptr().cast()),
     })
   }
 }
@@ -750,6 +764,8 @@ impl ToNapiValue for Buffer {
               &mut ret,
             )
           };
+        } else if status == sys::Status::napi_ok {
+          lent_memory::lend(value_ptr.cast(), len);
         }
         status
       },
