@@ -10,6 +10,10 @@ use crate::{
   bindgen_prelude::{
     FromNapiValue, JsObjectValue, JsValue, This, ToNapiValue, TypeName, ValidateNapiValue,
   },
+  bindgen_runtime::{
+    lent_memory::{self, DropOnThisThread, LentShare},
+    native_borrow::keep_lent_memory_in_async_scope,
+  },
   check_status, sys, Env, Error, Result, Status, Value, ValueType,
 };
 
@@ -263,6 +267,7 @@ impl<'env> ArrayBuffer<'env> {
     } else {
       check_status!(status, "Failed to create arraybuffer")?;
       mem::forget(data);
+      lent_memory::lend(inner_ptr.cast(), len);
     }
     Ok(Self {
       value: Value {
@@ -288,6 +293,8 @@ impl<'env> ArrayBuffer<'env> {
   /// The caller must ensure that:
   /// - The data pointer is valid for the lifetime of the buffer and points to a memory region of at least `len` bytes
   /// - The finalize callback properly cleans up the data
+  /// - No owned `Buffer` or typed array over the data is used after the finalize callback freed it. At env teardown
+  ///   the callback runs even while Rust holds one. `from_data` doesn't have this requirement.
   ///
   /// ### Notes
   ///
@@ -555,6 +562,9 @@ macro_rules! impl_typed_array {
       #[cfg(all(feature = "napi4", not(feature = "noop")))]
       custom_gc_handle: Option<std::sync::Arc<CustomGcHandle>>,
       finalizer_notify: *mut dyn FnOnce(*mut $rust_type, usize),
+      /// Set when `data` points into memory that this addon lent to JavaScript: `raw` alone
+      /// doesn't keep it at env teardown.
+      _lent: Option<LentShare>,
     }
 
     /// SAFETY: This is undefined behavior, as the JS side may always modify the underlying buffer,
@@ -706,6 +716,7 @@ macro_rules! impl_typed_array {
           #[cfg(all(feature = "napi4", not(feature = "noop")))]
           custom_gc_handle: None,
           finalizer_notify: ptr::null_mut::<fn(*mut $rust_type, usize)>(),
+          _lent: None,
         };
         mem::forget(data);
         ret
@@ -725,6 +736,7 @@ macro_rules! impl_typed_array {
           #[cfg(all(feature = "napi4", not(feature = "noop")))]
           custom_gc_handle: None,
           byte_offset: 0,
+          _lent: None,
         };
         mem::forget(data_copied);
         ret
@@ -733,6 +745,10 @@ macro_rules! impl_typed_array {
       /// # Safety
       ///
       /// The caller will be notified when the data is deallocated by vm
+      ///
+      /// While Rust holds an owned value over the data that JavaScript passed back, `notify` waits
+      /// for it to drop. If JavaScript let go of the data first (at the latest when the env is torn
+      /// down) and that value then drops on another thread, `notify` never runs.
       pub unsafe fn with_external_data<F>(data: *mut $rust_type, length: usize, notify: F) -> Self
       where
         F: 'static + FnOnce(*mut $rust_type, usize),
@@ -746,6 +762,7 @@ macro_rules! impl_typed_array {
           #[cfg(all(feature = "napi4", not(feature = "noop")))]
           custom_gc_handle: None,
           byte_offset: 0,
+          _lent: None,
         }
       }
 
@@ -856,6 +873,7 @@ macro_rules! impl_typed_array {
           #[cfg(all(feature = "napi4", not(feature = "noop")))]
           custom_gc_handle: custom_gc_handle_for_env(env),
           finalizer_notify: ptr::null_mut::<fn(*mut $rust_type, usize)>(),
+          _lent: lent_memory::share(data),
         })
       }
     }
@@ -919,6 +937,7 @@ macro_rules! impl_typed_array {
             }
           } else {
             check_status!(status, "Create external arraybuffer failed")?;
+            lent_memory::lend(val_data.cast(), length);
           }
         }
         let mut napi_val = ptr::null_mut();
@@ -977,6 +996,7 @@ macro_rules! impl_typed_array {
             #[cfg(all(feature = "napi4", not(feature = "noop")))]
             custom_gc_handle: None,
             finalizer_notify: val.finalizer_notify,
+            _lent: None,
           };
           let hint_ref: &mut $name = Box::leak(Box::new(val_copy));
           let hint_ptr = hint_ref as *mut $name;
@@ -1019,6 +1039,7 @@ macro_rules! impl_typed_array {
             }
           } else {
             check_status!(status, "Create external arraybuffer failed")?;
+            lent_memory::lend(val_data.cast(), length);
           }
         }
         let mut napi_val = ptr::null_mut();
@@ -1126,6 +1147,7 @@ macro_rules! impl_from_slice {
         } else {
           check_status!(status, "Failed to create buffer slice from data")?;
           mem::forget(data);
+          lent_memory::lend(inner_ptr.cast(), array_buffer_len);
         }
 
         let mut napi_val = ptr::null_mut();
@@ -1168,6 +1190,8 @@ macro_rules! impl_from_slice {
       #[doc = "The caller must ensure that:"]
       #[doc = "- The data pointer is valid for the lifetime of the buffer and points to a memory region of at least `len` elements"]
       #[doc = "- The finalize callback properly cleans up the data"]
+      #[doc = "- No owned `Buffer` or typed array over the data is used after the finalize callback freed it. At env teardown"]
+      #[doc = "  the callback runs even while Rust holds one. `from_data` doesn't have this requirement."]
       #[doc = ""]
       #[doc = "### Notes"]
       #[doc = ""]
@@ -1500,6 +1524,7 @@ macro_rules! impl_from_slice {
           ));
         }
         let data = view_data_ptr::<$rust_type>(data, length, stringify!($name))?;
+        keep_lent_memory_in_async_scope(data.as_ptr().cast());
         Ok(unsafe { core::slice::from_raw_parts_mut(data.as_ptr(), length) })
       }
     }
@@ -1532,6 +1557,7 @@ macro_rules! impl_from_slice {
           ));
         }
         let data = view_data_ptr::<$rust_type>(data, length, stringify!($name))?;
+        keep_lent_memory_in_async_scope(data.as_ptr().cast());
         Ok(unsafe { core::slice::from_raw_parts(data.as_ptr(), length) })
       }
     }
@@ -1592,16 +1618,24 @@ macro_rules! impl_from_slice {
   };
 }
 
-unsafe extern "C" fn finalizer<Data, T: Finalizer<RustType = Data> + AsRef<[Data]>>(
+unsafe extern "C" fn finalizer<
+  Data,
+  T: Finalizer<RustType = Data> + AsRef<[Data]> + Send + 'static,
+>(
   _env: sys::napi_env,
-  _finalize_data: *mut c_void,
+  finalize_data: *mut c_void,
   finalize_hint: *mut c_void,
 ) {
   let data = unsafe { *Box::from_raw(finalize_hint as *mut T) };
-  drop(data);
+  if data.finalizer_notify().is_null() {
+    lent_memory::finalize(finalize_data, data);
+  } else {
+    // The callback given to `with_external_data` isn't `Send`.
+    lent_memory::finalize(finalize_data, DropOnThisThread::new(data));
+  }
 }
 
-unsafe extern "C" fn finalize_slice<Data>(
+unsafe extern "C" fn finalize_slice<Data: Send + 'static>(
   _env: sys::napi_env,
   finalize_data: *mut c_void,
   finalize_hint: *mut c_void,
@@ -1611,7 +1645,8 @@ unsafe extern "C" fn finalize_slice<Data>(
   if finalize_data.is_null() {
     return;
   }
-  unsafe { Vec::from_raw_parts(finalize_data as *mut Data, length, capacity) };
+  let data = unsafe { Vec::from_raw_parts(finalize_data as *mut Data, length, capacity) };
+  lent_memory::finalize(finalize_data, data);
 }
 
 impl_typed_array!(Int8Array, i8, TypedArrayType::Int8);
@@ -1662,23 +1697,19 @@ impl_from_slice!(
 
 impl Uint8Array {
   /// Create a new JavaScript `Uint8Array` from a Rust `String` without copying the underlying data.
-  pub fn from_string(mut s: String) -> Self {
-    let len = s.len();
-    let cap = s.capacity();
-    let ret = Self {
-      data: s.as_mut_ptr(),
-      length: len,
-      capacity: cap,
-      finalizer_notify: Box::into_raw(Box::new(move |data, _| {
-        drop(unsafe { String::from_raw_parts(data, len, cap) });
-      })),
+  pub fn from_string(s: String) -> Self {
+    let mut data = mem::ManuallyDrop::new(s.into_bytes());
+    Self {
+      data: data.as_mut_ptr(),
+      length: data.len(),
+      capacity: data.capacity(),
+      finalizer_notify: ptr::null_mut::<fn(*mut u8, usize)>(),
       byte_offset: 0,
       raw: None,
       #[cfg(all(feature = "napi4", not(feature = "noop")))]
       custom_gc_handle: None,
-    };
-    mem::forget(s);
-    ret
+      _lent: None,
+    }
   }
 }
 
@@ -1829,6 +1860,7 @@ impl<'env> Uint8ClampedSlice<'env> {
     } else {
       check_status!(status, "Failed to create arraybuffer")?;
       mem::forget(data);
+      lent_memory::lend(inner_ptr.cast(), len);
     }
 
     let mut napi_val = ptr::null_mut();
@@ -1869,6 +1901,8 @@ impl<'env> Uint8ClampedSlice<'env> {
   /// The caller must ensure that:
   /// - The data pointer is valid for the lifetime of the buffer and points to a memory region of at least `len` bytes
   /// - The finalize callback properly cleans up the data
+  /// - No owned `Buffer` or typed array over the data is used after the finalize callback freed it. At env teardown
+  ///   the callback runs even while Rust holds one. `from_data` doesn't have this requirement.
   ///
   /// ### Notes
   ///

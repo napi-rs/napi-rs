@@ -33,6 +33,7 @@ pub(crate) mod env_registration;
 mod error;
 pub mod iterator;
 pub(crate) mod js_values;
+pub(crate) mod lent_memory;
 mod module_register;
 mod native_borrow;
 mod type_tag;
@@ -516,7 +517,7 @@ pub(crate) unsafe extern "C" fn raw_finalize_unchecked<T: ObjectFinalize>(
 #[doc(hidden)]
 pub unsafe extern "C" fn drop_buffer(
   _env: sys::napi_env,
-  #[allow(unused)] finalize_data: *mut c_void,
+  finalize_data: *mut c_void,
   finalize_hint: *mut c_void,
 ) {
   #[cfg(all(debug_assertions, not(windows), not(target_family = "wasm")))]
@@ -526,9 +527,8 @@ pub unsafe extern "C" fn drop_buffer(
       buffer.remove(&(finalize_data as *mut u8));
     });
   }
-  unsafe {
-    drop(Box::from_raw(finalize_hint as *mut Buffer));
-  }
+  let buffer = unsafe { *Box::from_raw(finalize_hint as *mut Buffer) };
+  lent_memory::finalize(finalize_data, buffer);
 }
 
 /// # Safety
@@ -551,9 +551,8 @@ pub unsafe extern "C" fn drop_buffer_slice(
   if finalize_data.is_null() {
     return;
   }
-  unsafe {
-    drop(Vec::from_raw_parts(finalize_data, len, cap));
-  }
+  let data = unsafe { Vec::from_raw_parts(finalize_data.cast::<u8>(), len, cap) };
+  lent_memory::finalize(finalize_data, data);
 }
 
 /// Create an object with properties

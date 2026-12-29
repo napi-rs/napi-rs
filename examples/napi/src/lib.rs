@@ -126,6 +126,7 @@ mod issue_3608;
 mod issue_3655;
 mod issue_3748;
 mod js_mod;
+mod lent_memory;
 mod lifetime;
 mod map;
 mod nullable;
