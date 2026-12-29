@@ -1472,6 +1472,15 @@ export declare function concatUtf16(s: string): string
 
 export declare function contains(source: string, target: string): boolean
 
+/**
+ * Converts an external `Uint8Array` by value or through `&mut`. With `exception_pending`
+ * the conversion fails.
+ */
+export declare function convertExternalTypedArray(length: number, byMutRef: boolean, exceptionPending: boolean): Uint8Array
+
+/** Too long for any runtime, so the conversion always fails. */
+export declare function convertOversizedExternalTypedArray(byMutRef: boolean): Uint8Array
+
 export declare function convertU32Array(input: Uint32Array): Array<number>
 
 export declare function copyThenAdd(delta: CopyPoint, point: CopyPoint): number
@@ -1879,6 +1888,8 @@ export declare function extendsJavascriptError(errorClass: any): void
 export type ExternalLinterLoadPluginCb = ((arg: string) => PluginLoadResult)
 
 export type ExternalLinterLoadPluginCb2 = ((arg: string) => PluginLoadResult)
+
+export declare function externalTypedArraysReleased(): number
 
 export declare function f32ArrayToArray(input: Float32Array): Array<number>
 
