@@ -37,11 +37,15 @@ fn read<T>(view: &[T]) {
   READ.fetch_add(1, Ordering::SeqCst);
 }
 
-/// Reads `view` once the env is gone.
+/// Reads `view` once the env is gone. If that takes too long, `view` isn't read, and the count shows
+/// it.
 fn read_after_env(view: &[u8]) {
   VIEWED.store(true, Ordering::SeqCst);
   let deadline = Instant::now() + DEADLINE;
-  while !ENV_GONE.load(Ordering::SeqCst) && Instant::now() < deadline {
+  while !ENV_GONE.load(Ordering::SeqCst) {
+    if Instant::now() >= deadline {
+      return;
+    }
     thread::sleep(Duration::from_millis(1));
   }
   read(view);
