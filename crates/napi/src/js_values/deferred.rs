@@ -130,44 +130,6 @@ pub(crate) fn in_wasm_env_cleanup() -> bool {
   WASM_ENV_CLEANUP_DEPTH.with(|depth| depth.get() != 0)
 }
 
-/// A `napi_handle_scope` held for the duration of a settle that the host is not dispatching.
-///
-/// The threadsafe-function dispatch opens one around the callback; a settle delivered straight
-/// out of `napi_prepare_wasm_env_cleanup` has to open its own, because that export is entered
-/// from JavaScript as a bare wasm function with no napi machinery around it. On native, the
-/// cleanup of a `JsDeferred` dropped on its JavaScript thread opens one too: that `Drop` can run
-/// outside any napi callback (an env cleanup hook, where Node has no `HandleScope` and aborts
-/// the process on the first handle made without one; a thread-local destructor).
-struct DeferredHandleScope {
-  env: sys::napi_env,
-  scope: sys::napi_handle_scope,
-}
-
-impl DeferredHandleScope {
-  fn open(env: sys::napi_env) -> Option<Self> {
-    let mut scope = ptr::null_mut();
-    let status = unsafe { sys::napi_open_handle_scope(env, &mut scope) };
-    // Not on native: there this runs inside a `Drop`, which must not panic, and a caller that
-    // gets `None` makes no handle.
-    #[cfg(target_family = "wasm")]
-    debug_assert!(
-      status == sys::Status::napi_ok,
-      "Open handle scope in JsDeferred failed"
-    );
-    (status == sys::Status::napi_ok).then_some(Self { env, scope })
-  }
-}
-
-impl Drop for DeferredHandleScope {
-  fn drop(&mut self) {
-    let status = unsafe { sys::napi_close_handle_scope(self.env, self.scope) };
-    debug_assert!(
-      status == sys::Status::napi_ok,
-      "Close handle scope in JsDeferred failed"
-    );
-  }
-}
-
 /// Raise the wasm environment cleanup barrier on *this* thread: from here until the matching
 /// [`leave_wasm_env_cleanup_barrier`], a `JsDeferred` settled on this thread delivers instead
 /// of queueing.
@@ -244,7 +206,7 @@ pub(crate) fn reset_wasm_env_cleanup_barrier() {
 #[cfg(feature = "deferred_trace")]
 use crate::JsValue;
 use crate::{
-  bindgen_runtime::{Object, ToNapiValue},
+  bindgen_runtime::{HandleScopeGuard, Object, ToNapiValue},
   check_status, sys, Env, Error, Result,
 };
 
@@ -1019,7 +981,9 @@ impl<Data: ToNapiValue, Resolver: FnOnce(Env) -> Result<Data>> JsDeferred<Data, 
       // not through a napi entry point, so — unlike the threadsafe-function dispatch that
       // normally runs the settle — there is no handle scope open. Settling creates
       // `napi_value`s, so open the scope the dispatcher would have opened.
-      match DeferredHandleScope::open(env) {
+      let scope = HandleScopeGuard::open(env);
+      debug_assert!(scope.is_some(), "Open handle scope in JsDeferred failed");
+      match scope {
         Some(_scope) => {
           drop(pending);
           // Unlike the dispatch, nothing here clears the exception state before or after the
@@ -1266,7 +1230,7 @@ fn abandon_on_js_thread(
 ) {
   if let SettleTarget::Deferred(deferred) = target {
     let scope = if open_scope {
-      DeferredHandleScope::open(env)
+      HandleScopeGuard::open(env)
     } else {
       None
     };
@@ -1382,7 +1346,7 @@ unsafe extern "C" fn deferred_env_teardown_cb(data: *mut c_void) {
     // release of the borrows runs the `ObjectFinalize::finalize` of a class instance disposed
     // while borrowed (`[Symbol.dispose]()` during the call), and throws the error it returns.
     // One scope for the whole cancel: the future's drop, the release and the waker.
-    let _scope = DeferredHandleScope::open(env);
+    let _scope = HandleScopeGuard::open(env);
     cancel.cancel_on_teardown(env);
   }
 }
