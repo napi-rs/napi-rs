@@ -1082,8 +1082,11 @@ impl<Data: ToNapiValue, Resolver: FnOnce(Env) -> Result<Data>> JsDeferred<Data, 
     }
     // Unlock before `self` drops: its `DeferredInner` takes this lock (and finds the slot empty).
     drop(pending);
+    // On wasm no teardown hook empties the slot first, so a task cancelled while its env is
+    // destroyed can find the threadsafe function closing.
     debug_assert!(
-      status == sys::Status::napi_ok,
+      status == sys::Status::napi_ok
+        || (cfg!(target_family = "wasm") && status == sys::Status::napi_closing),
       "Call threadsafe function in JsDeferred failed"
     );
   }
