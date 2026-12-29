@@ -23,11 +23,13 @@ const PARALLEL = 4
 
 async function terminateWhileReading(addon, delay) {
   const worker = new Worker(new URL(import.meta.url), { workerData: addon })
-  const exited = new Promise((resolve) => worker.once('exit', resolve))
-  await new Promise((resolve, reject) => {
-    worker.once('message', resolve)
+  // Also rejects when the worker throws after it started to read.
+  const exited = new Promise((resolve, reject) => {
+    worker.once('exit', resolve)
     worker.once('error', reject)
   })
+  const reading = new Promise((resolve) => worker.once('message', resolve))
+  await Promise.race([reading, exited])
   await setTimeout(delay)
   await worker.terminate()
   await exited
