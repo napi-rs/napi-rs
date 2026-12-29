@@ -23,9 +23,9 @@ use std::sync::mpsc;
 
 use futures::task::{waker_ref, ArcWake};
 use napi::bindgen_prelude::{
-  register_async_runtime, shutdown_async_runtime, start_async_runtime, AsyncGenerator,
-  AsyncRuntime, AsyncRuntimeGuard, AsyncRuntimeRejection, AsyncRuntimeTask, Buffer, Env, Error,
-  JsValue, Object, PromiseRaw, Result, Status, Unknown,
+  register_async_runtime, shutdown_async_runtime, start_async_runtime, AsyncBlock,
+  AsyncBlockBuilder, AsyncGenerator, AsyncRuntime, AsyncRuntimeGuard, AsyncRuntimeRejection,
+  AsyncRuntimeTask, Buffer, Env, Error, JsValue, Object, PromiseRaw, Result, Status, Unknown,
 };
 // `set_named_property` on the global object; only the wasm-only
 // registration-failure hook needs it.
@@ -1749,6 +1749,54 @@ pub fn spawn_future<'env>(env: &'env Env, value: u32) -> Result<PromiseRaw<'env,
     yield_once().await;
     Ok(value + 1)
   })
+}
+
+static DISPOSE_EVENTS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+
+/// What the `dispose` of [`spawn_with_dispose`] captures. Not `Send`: it must drop on the thread
+/// that made it, not on the one that drops the task.
+struct DisposeCapture(
+  std::thread::ThreadId,
+  std::marker::PhantomData<std::rc::Rc<()>>,
+);
+
+impl DisposeCapture {
+  fn record(&self, here: &'static str, elsewhere: &'static str) {
+    let same = std::thread::current().id() == self.0;
+    lock(&DISPOSE_EVENTS).push(if same { here } else { elsewhere });
+  }
+}
+
+impl Drop for DisposeCapture {
+  fn drop(&mut self) {
+    self.record("dropped", "dropped on another thread");
+  }
+}
+
+/// Fails, or never completes.
+#[napi]
+pub fn spawn_with_dispose(env: &Env, never: bool) -> Result<AsyncBlock<u32>> {
+  let capture = DisposeCapture(std::thread::current().id(), std::marker::PhantomData);
+  AsyncBlockBuilder::with(async move {
+    yield_once().await;
+    if never {
+      std::future::pending::<()>().await;
+    }
+    Err(Error::from_reason("custom runtime dispose error"))
+  })
+  .with_dispose(move |_| {
+    capture.record("disposed", "disposed on another thread");
+    Ok(())
+  })
+  .build(env)
+}
+
+#[napi]
+pub fn take_dispose_events() -> Vec<String> {
+  std::mem::take(&mut *lock(&DISPOSE_EVENTS))
+    .into_iter()
+    .map(Into::into)
+    .collect()
 }
 
 #[napi(async_runtime)]

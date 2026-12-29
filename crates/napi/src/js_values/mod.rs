@@ -82,6 +82,12 @@ pub(crate) use deferred::CancelOnTeardown;
   feature = "napi4"
 ))]
 pub(crate) use deferred::FinalizeCallback;
+#[cfg(all(
+  any(feature = "tokio_rt", feature = "async-runtime"),
+  feature = "napi4",
+  not(feature = "noop")
+))]
+pub(crate) use deferred::WaitingCallback;
 #[cfg(feature = "napi4")]
 pub use deferred::*;
 pub use either::Either;

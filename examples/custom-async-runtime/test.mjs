@@ -283,8 +283,20 @@ await assert.rejects(binding.asyncDouble(1), (error) => {
   return true
 })
 
+// `dispose` runs, and drops its captures, on the JavaScript thread when the
+// future fails and when the backend declines the task.
+await assert.rejects(
+  binding.spawnWithDispose(false),
+  /custom runtime dispose error/,
+)
+assert.deepEqual(binding.takeDisposeEvents(), ['disposed', 'dropped'])
+binding.rejectNextSpawn()
+await assert.rejects(binding.spawnWithDispose(false), { code: 'QueueFull' })
+assert.deepEqual(binding.takeDisposeEvents(), ['disposed', 'dropped'])
+
 const beforeLifecycle = binding.getRuntimeMetrics()
 const cancelled = binding.asyncNever()
+const cancelledWithDispose = binding.spawnWithDispose(true)
 let cancelledIteratorCoercions = 0
 const cancelledIterator = new binding.RuntimeAsyncIterator()[
   Symbol.asyncIterator
@@ -297,6 +309,9 @@ const cancelledIteratorRequest = cancelledIterator.throw({
 })
 binding.shutdownRuntime()
 await assert.rejects(cancelled, /cancel/i)
+// So it does when the backend drops the task.
+await assert.rejects(cancelledWithDispose, /cancel/i)
+assert.deepEqual(binding.takeDisposeEvents(), ['disposed', 'dropped'])
 // On the minimal SPI there is no admission gate: the throw hook was already
 // admitted (and its argument coerced) synchronously when `.throw()` ran on
 // the JavaScript thread, so the request settles normally.
