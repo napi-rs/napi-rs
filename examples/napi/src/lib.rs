@@ -117,6 +117,7 @@ mod fn_return_if_invalid;
 mod fn_strict;
 mod fn_ts_override;
 mod function;
+mod future_callback;
 mod generator;
 mod issue_3427;
 mod issue_3583;

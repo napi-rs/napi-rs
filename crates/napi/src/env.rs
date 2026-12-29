@@ -1320,6 +1320,9 @@ impl Env {
   /// Spawn a future with a callback
   /// So you can access the `Env` and resolved value after the future completed
   ///
+  /// The callback runs on the JavaScript thread. When the promise is rejected instead, it is
+  /// dropped there without running, so it does not have to be `Send`.
+  ///
   /// A task dropped before it completed rejects the promise, as in [`Env::spawn_future`].
   pub fn spawn_future_with_callback<
     'env,
