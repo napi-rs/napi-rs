@@ -54,12 +54,19 @@ use syn::{parse_macro_input, ItemFn};
 /// - Statics and factories are not inherited, and `Dog` does not extend
 ///   `Animal` as a class. TypeScript declarations emit
 ///   `interface Dog extends Animal {}`, not `class Dog extends Animal`.
-/// - Methods taking `Reference<Self>` or a typed `This<T>`, and functions
+/// - Methods taking a `Reference<Animal>` or a typed `This<T>`, and functions
 ///   taking `&Animal` (or a `#[napi(copy)]` `Animal` by value), still require an
 ///   exact `Animal`. When `Animal` has such methods, the declaration is
 ///   `interface Dog extends globalThis.Omit<Animal, ...> {}`
-///   so they are left out of `Dog`'s type. Note that `x instanceof Animal` narrows a `Dog` to
-///   `Animal` in TypeScript, including those exact-only members.
+///   so they are left out of `Dog`'s type. A property whose setter is
+///   exact-only but whose getter is not stays on `Dog` as `readonly`. A
+///   `Reference` to another class is an ordinary argument and does not make a
+///   method exact-only. In every class, a method with a receiver rejects a
+///   `Reference` argument that is the receiver itself. This covers an argument
+///   whose type is a `Reference` directly, not one inside an `Option`, a
+///   container or a type alias.
+///   Note that `x instanceof Animal` narrows a `Dog` to `Animal` in
+///   TypeScript, including those exact-only members.
 /// - Known limitation: TypeScript does not always see that rule. Unless a member
 ///   is missing from `Dog`'s type or redeclared with an incompatible one, a `Dog`
 ///   is assignable to `Animal`, so passing it where a function takes `&Animal` or

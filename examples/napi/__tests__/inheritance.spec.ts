@@ -8,6 +8,8 @@ import {
   InheritanceCopyChild,
   InheritanceGrandchild,
   InheritanceOverride,
+  InheritanceReadonlyBase,
+  InheritanceReadonlyChild,
   InheritanceSibling,
   inheritanceCopyChildSum,
   inheritanceDropCounts,
@@ -17,7 +19,7 @@ import { LOAD_IN_WORKER, runInWorker } from './multi-env-helpers.js'
 
 // `#[napi(extends = Parent)]` v1: instance prototype chains and inherited
 // borrowed (`&self` / `&mut self`) members. Constructors and statics are not
-// inherited, and ownership-sensitive paths (`Reference<Self>`, `&Parent`
+// inherited, and ownership-sensitive paths (a `Reference` to the class itself, `&Parent`
 // arguments) keep exact-class checks.
 
 test('instance prototype chains are wired parent-first', (t) => {
@@ -85,7 +87,7 @@ test('a child overrides members of its parent and grandparent', (t) => {
 test('exact-only members reject descendants', (t) => {
   const child = InheritanceChild.create(3, 7)
   const base = new InheritanceBase(4)
-  // `Reference<Self>` methods stay bound to the exact class.
+  // Methods taking a `Reference` to their own class stay bound to it.
   t.is(base.exactValue(), 4)
   // Native: V8's method signature (`Illegal invocation`). wasm: the exact
   // class-identity check in the callback.
@@ -98,6 +100,62 @@ test('exact-only members reject descendants', (t) => {
   t.throws(() => inheritanceExactArgument(child as any), {
     message: /not an instance of class `InheritanceRoot`/,
   })
+})
+
+test('a method taking a `Reference` to another class is inherited', (t) => {
+  const other = new InheritanceCopyBase(10)
+  t.is(new InheritanceBase(4).addOther(other), 14)
+  t.is(InheritanceChild.create(3, 7).addOther(other), 13)
+  t.is(InheritanceGrandchild.create(1, 2, 9).addOther(other), 11)
+  // The argument itself still has to be the class it names.
+  t.throws(
+    () => new InheritanceBase(4).addOther(new InheritanceBase(1) as any),
+    { message: /not an instance of class `.*InheritanceCopyBase`/ },
+  )
+})
+
+test('a `Reference` argument cannot be its own receiver', (t) => {
+  const child = InheritanceChild.create(3, 7)
+  t.is(new InheritanceBase(1).absorb(child), 8)
+  t.is(child.absorb(InheritanceChild.create(0, 5)), 8)
+  t.throws(() => child.absorb(child), {
+    message: /cannot be the receiver/,
+  })
+  t.is(child.value, 8)
+  // A wrong class is reported as such, not as an alias of the receiver.
+  const base = new InheritanceBase(1)
+  t.throws(() => base.absorb(base as any), {
+    message: /not an instance of class `.*InheritanceChild`/,
+  })
+  // A shared receiver is rejected too: `Reference` hands out `&mut T`.
+  t.throws(() => child.peek(child), { message: /cannot be the receiver/ })
+  t.is(child.peek(InheritanceChild.create(0, 1)), 9)
+  // The accessor path is guarded the same way.
+  t.throws(
+    () => {
+      child.absorbed = child
+    },
+    { message: /cannot be the receiver/ },
+  )
+  t.is(child.value, 8)
+  child.absorbed = InheritanceChild.create(0, 2)
+  t.is(child.value, 10)
+})
+
+test('an exact-only setter leaves the inherited getter readable', (t) => {
+  const base = new InheritanceReadonlyBase(1)
+  base.amount = 2
+  t.is(base.amount, 2)
+
+  const child = InheritanceReadonlyChild.create(3)
+  t.is(child.amount, 3)
+  t.throws(
+    () => {
+      ;(child as any).amount = 4
+    },
+    { message: /not an instance of class `InheritanceReadonlyBase`/ },
+  )
+  t.is(child.amount, 3)
 })
 
 test('receivers outside the hierarchy are rejected', (t) => {

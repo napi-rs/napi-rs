@@ -76,6 +76,11 @@ interface TypeDefLine {
    * omitted from its type. A symbol member is named by its computed key.
    */
   exact_methods?: string[]
+  /**
+   * Names in `exact_methods` a descendant can still read: an exact-only
+   * setter whose getter is inherited. They stay on its type as `readonly`.
+   */
+  readonly_members?: string[]
   asyncIterator?: [yieldType: string, returnType: string, nextType: string]
   js_doc?: string
   js_mod?: string
@@ -952,24 +957,36 @@ function resolveNapiTypeReferences(
       })
     }
   }
-  /** The `Parent` of `extends Parent` or `extends globalThis.Omit<Parent, ...>`. */
+  /**
+   * The `Parent` of `extends Parent`, `extends globalThis.Omit<Parent, ...>`,
+   * or `globalThis.Readonly<globalThis.Pick<Parent, ...>>`: the type itself or
+   * the first type argument, at any depth.
+   */
   const resolveInstanceParent = (
     declaration: import('typescript').InterfaceDeclaration,
     path: string,
   ) => {
+    const visitParent = (
+      name: Node,
+      typeArguments?: import('typescript').NodeArray<
+        import('typescript').TypeNode
+      >,
+    ) => {
+      if (name.getText(sourceFile) === path) {
+        replaceName(name, path, spellRootPath(path, name, false))
+        return
+      }
+      const first = typeArguments?.[0]
+      if (first && typeScript.isTypeReferenceNode(first)) {
+        visitParent(first.typeName, first.typeArguments)
+      }
+    }
     for (const {
       expression,
       typeArguments,
     } of declaration.heritageClauses?.flatMap((clause) => [...clause.types]) ??
       []) {
-      const omitted = typeArguments?.[0]
-      const name =
-        omitted && typeScript.isTypeReferenceNode(omitted)
-          ? omitted.typeName
-          : expression
-      if (name.getText(sourceFile) === path) {
-        replaceName(name, path, spellRootPath(path, name, false))
-      }
+      visitParent(expression, typeArguments)
     }
   }
   /** Respells a type reference that napi-derive recorded for declaration `key`. */
@@ -2690,10 +2707,12 @@ function preprocessTypeDef(defs: TypeDefLine[]): Map<string, TypeDefLine[]> {
       // merge `impl` into class definition
       const classDef = classDefs.get(classKey)
       if (classDef) {
-        classDef.exact_methods = [
-          ...(classDef.exact_methods ?? []),
-          ...(def.exact_methods ?? []),
-        ]
+        if (def.exact_methods?.length) {
+          ;(classDef.exact_methods ??= []).push(...def.exact_methods)
+        }
+        if (def.readonly_members?.length) {
+          ;(classDef.readonly_members ??= []).push(...def.readonly_members)
+        }
         const asyncIterator = parseAsyncGeneratorImpl(def.def)
         if (asyncIterator) {
           classDef.asyncIterator = asyncIterator
@@ -2728,6 +2747,8 @@ function preprocessTypeDef(defs: TypeDefLine[]): Map<string, TypeDefLine[]> {
  * Members the child cannot take from the parent's type are omitted from it: the
  * parent's exact-only methods, and every inherited member the child declares
  * itself, which TypeScript would otherwise require to have a compatible type.
+ * An exact-only setter whose getter is inherited leaves the property readable,
+ * so it is picked back from the parent as `readonly`.
  *
  * Returns the parent's path from the module root for every namespaced child,
  * keyed like `resolveNapiTypeReferences` keys declarations: only there can a
@@ -2744,9 +2765,12 @@ function resolveInstanceParents(
   const namespacedParents = new Map<string, string>()
   const visiting = new Set<TypeDefLine>()
   const resolved = new Set<TypeDefLine>()
-  /** The `keyof` types of each class's instance members, inherited ones included. */
-  const memberKeys = new Map<TypeDefLine, Set<string>>()
-  const memberKeysOf = (def: TypeDefLine): Set<string> => {
+  /**
+   * Each class's instance members, inherited ones included, by property
+   * identity (see `instanceMemberKeys`) to the `keyof` type spelling them.
+   */
+  const memberKeys = new Map<TypeDefLine, Map<string, string>>()
+  const memberKeysOf = (def: TypeDefLine): Map<string, string> => {
     const keys = memberKeys.get(def) ?? instanceMemberKeys(def)
     memberKeys.set(def, keys)
     return keys
@@ -2776,23 +2800,36 @@ function resolveInstanceParents(
     const parentName = parent.js_mod
       ? `${parent.js_mod}.${parent.name}`
       : parent.name
-    const omitted = new Set(
-      parent.exact_methods?.map((name) =>
-        name.startsWith('[')
-          ? `typeof ${name.slice(1, -1)}`
-          : JSON.stringify(name),
-      ),
-    )
     // `parent` is resolved, so its keys include those of its own ancestors.
+    const parentKeys = memberKeysOf(parent)
+    const omitted = new Set(parent.exact_methods?.map(memberIdentity))
+    const readable = new Set(parent.readonly_members?.map(memberIdentity))
+    const readonly = new Set<string>()
     const childKeys = memberKeysOf(child)
-    for (const key of memberKeysOf(parent)) {
-      if (omitted.has(key)) continue
-      if (childKeys.has(key)) omitted.add(key)
-      else childKeys.add(key)
+    for (const [identity, key] of parentKeys) {
+      if (omitted.has(identity)) {
+        // The child's own declaration wins over the readonly copy.
+        if (readable.has(identity) && !childKeys.has(identity)) {
+          readonly.add(identity)
+          childKeys.set(identity, key)
+        }
+        continue
+      }
+      if (childKeys.has(identity)) omitted.add(identity)
+      else childKeys.set(identity, key)
     }
+    /** The parent's `keyof` spelling of each member, as `Omit` and `Pick` need. */
+    const sorted = (identities: Set<string>) =>
+      [...identities]
+        .map((identity) => parentKeys.get(identity) ?? identity)
+        .sort()
+        .join(' | ')
     child.instanceParentType = omitted.size
-      ? `globalThis.Omit<${parentName}, ${[...omitted].sort().join(' | ')}>`
+      ? `globalThis.Omit<${parentName}, ${sorted(omitted)}>`
       : parentName
+    if (readonly.size) {
+      child.instanceParentType += `, globalThis.Readonly<globalThis.Pick<${parentName}, ${sorted(readonly)}>>`
+    }
     if (child.js_mod) {
       namespacedParents.set(
         declarationKey(child.js_mod, child.name),
@@ -2807,13 +2844,26 @@ function resolveInstanceParents(
 }
 
 /**
- * The `keyof` type of every instance member a class declares itself, such as
- * `"value"` or `typeof globalThis.Symbol.toPrimitive`.
+ * The identity of a member napi-derive names `name`: a quoted property name,
+ * or `typeof` its computed symbol key.
  */
-function instanceMemberKeys(def: TypeDefLine): Set<string> {
+function memberIdentity(name: string): string {
+  return name.startsWith('[')
+    ? `typeof ${name.slice(1, -1)}`
+    : JSON.stringify(name)
+}
+
+/**
+ * Every instance member a class declares itself, by identity (as
+ * `memberIdentity` spells it) to its `keyof` type, such as `"value"`, `0` for
+ * `get 0()`, or `typeof globalThis.Symbol.toPrimitive`. `get 0()` and a field
+ * `"0"` are the same property, but `keyof` spells one as `0` and the other
+ * as `"0"`.
+ */
+function instanceMemberKeys(def: TypeDefLine): Map<string, string> {
   const typeScript = loadTypeScript()
   const sourceFile = parseDeclarationFile(`declare class _ {\n${def.def}\n}`)
-  const keys = new Set<string>()
+  const keys = new Map<string, string>()
   for (const statement of sourceFile.statements) {
     if (!typeScript.isClassDeclaration(statement)) continue
     for (const member of statement.members) {
@@ -2822,11 +2872,16 @@ function instanceMemberKeys(def: TypeDefLine): Set<string> {
         typeScript.getCombinedModifierFlags(member) &
         typeScript.ModifierFlags.Static
       if (!name || isStatic) continue
-      keys.add(
-        typeScript.isComputedPropertyName(name)
-          ? `typeof ${name.expression.getText(sourceFile)}`
-          : JSON.stringify(name.text),
-      )
+      if (typeScript.isComputedPropertyName(name)) {
+        const key = `typeof ${name.expression.getText(sourceFile)}`
+        keys.set(key, key)
+      } else {
+        const identity = JSON.stringify(name.text)
+        keys.set(
+          identity,
+          typeScript.isNumericLiteral(name) ? name.text : identity,
+        )
+      }
     }
   }
   return keys

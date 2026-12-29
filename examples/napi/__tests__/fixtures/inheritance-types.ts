@@ -7,6 +7,8 @@ import {
   InheritanceCopyChild,
   InheritanceGrandchild,
   InheritanceOverride,
+  InheritanceReadonlyBase,
+  InheritanceReadonlyChild,
   InheritanceSibling,
   inheritanceExactArgument,
 } from '../../index.cjs'
@@ -21,6 +23,16 @@ child.amount = 4
 export const own: number =
   grandchild.ownValue() + grandchild.doubled() + grandchild.leaf
 
+// A `Reference` to another class does not make a method exact-only.
+export const withOther: number = child.addOther(new InheritanceCopyBase(1))
+
+// An exact-only setter leaves the property readable on a child.
+new InheritanceReadonlyBase(1).amount = 2
+const readonlyChild = InheritanceReadonlyChild.create(1)
+export const readable: number = readonlyChild.amount
+// @ts-expect-error the setter takes its own class's `Reference`, so it is exact-only.
+readonlyChild.amount = 2
+
 // A child is assignable to its parent's instance type, minus exact-only members.
 export const asChild: InheritanceChild = grandchild
 export const asBase: Omit<InheritanceBase, 'exactValue' | 'thisValue'> = child
@@ -33,7 +45,7 @@ export const kept: number = override.amount + override.extra
 // @ts-expect-error the root's `doubled()` signature is replaced, not overloaded.
 override.doubled()
 
-// @ts-expect-error `Reference<Self>` methods are exact-only.
+// @ts-expect-error methods taking their own class's `Reference` are exact-only.
 child.exactValue()
 // @ts-expect-error typed `This<&Parent>` methods are exact-only.
 child.thisValue()

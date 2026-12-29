@@ -38,13 +38,20 @@ async function processInlineTypeDef(
   }
 }
 
-/** Every error `tsc --strict` reports in `dts`, checked with the real lib files. */
-async function typeCheck(dts: string): Promise<string[]> {
+/**
+ * Every error `tsc --strict` reports in `dts`, checked with the real lib files,
+ * and in `usage`, a module importing it, if given.
+ */
+async function typeCheck(dts: string, usage?: string): Promise<string[]> {
   const dir = await mkdtemp(join(tmpdir(), 'napi-typegen-'))
-  const file = join(dir, 'index.d.ts')
-  await writeFile(file, dts)
   try {
-    const program = ts.createProgram([file], {
+    const files = [join(dir, 'index.d.ts')]
+    await writeFile(files[0]!, dts)
+    if (usage !== undefined) {
+      files.push(join(dir, 'usage.ts'))
+      await writeFile(files[1]!, usage)
+    }
+    const program = ts.createProgram(files, {
       noEmit: true,
       strict: true,
       target: ts.ScriptTarget.ESNext,
@@ -1248,6 +1255,161 @@ test('extends omits a grandparent member the child overrides', async (t) => {
   t.true(
     dts.includes(
       'export interface Leaf extends globalThis.Omit<Child, "value"> {}',
+    ),
+  )
+  t.deepEqual(await typeCheck(dts), [])
+})
+
+/** `Base` whose `amount` setter is exact-only but whose getter is not. */
+const readonlyBase = classDef('Base', '', {
+  methods: [
+    'get amount(): number',
+    'set amount(value: number)',
+    'exact(): number',
+  ].join('\n'),
+}).map((def) =>
+  def.kind === 'impl'
+    ? {
+        ...def,
+        exact_methods: ['amount', 'exact'],
+        readonly_members: ['amount'],
+      }
+    : def,
+)
+
+test('extends keeps a property readable when only its setter is exact-only', async (t) => {
+  const { dts } = await processInlineTypeDef([
+    ...readonlyBase,
+    ...classDef('Child', '', { parent: 'Base' }),
+    ...classDef('Leaf', '', { parent: 'Child' }),
+  ])
+  t.true(
+    dts.includes(
+      'export interface Child extends globalThis.Omit<Base, "amount" | "exact">, globalThis.Readonly<globalThis.Pick<Base, "amount">> {}',
+    ),
+  )
+  t.true(dts.includes('export interface Leaf extends Child {}'))
+  t.deepEqual(
+    await typeCheck(
+      dts,
+      [
+        "import { Base, Child, Leaf } from './index.js'",
+        'declare const base: Base',
+        'declare const child: Child',
+        'declare const leaf: Leaf',
+        'base.amount = 1',
+        'export const read: number = child.amount + leaf.amount',
+        '// @ts-expect-error the setter is exact-only',
+        'child.amount = 1',
+        '// @ts-expect-error the setter is exact-only',
+        'leaf.amount = 1',
+        '// @ts-expect-error the method is exact-only',
+        'child.exact()',
+      ].join('\n'),
+    ),
+    [],
+  )
+})
+
+test('extends lets a descendant override a readonly inherited property', async (t) => {
+  const { dts } = await processInlineTypeDef([
+    ...readonlyBase,
+    ...classDef('Child', 'amount: string', { parent: 'Base' }),
+    ...classDef('Middle', '', { parent: 'Base' }),
+    ...classDef('Leaf', '', {
+      parent: 'Middle',
+      methods: 'get amount(): boolean\nset amount(value: boolean)',
+    }),
+  ])
+  t.true(
+    dts.includes(
+      'export interface Child extends globalThis.Omit<Base, "amount" | "exact"> {}',
+    ),
+  )
+  t.true(
+    dts.includes(
+      'export interface Leaf extends globalThis.Omit<Middle, "amount"> {}',
+    ),
+  )
+  t.deepEqual(await typeCheck(dts), [])
+})
+
+test('extends keeps a numeric property readable by its number key', async (t) => {
+  const { dts } = await processInlineTypeDef([
+    ...classDef('Base', '', {
+      methods: 'get 0(): number\nset 0(value: number)\nget 1(): number',
+    }).map((def) =>
+      def.kind === 'impl'
+        ? { ...def, exact_methods: ['0'], readonly_members: ['0'] }
+        : def,
+    ),
+    ...classDef('Child', '', { parent: 'Base' }),
+  ])
+  t.true(
+    dts.includes(
+      'export interface Child extends globalThis.Omit<Base, 0>, globalThis.Readonly<globalThis.Pick<Base, 0>> {}',
+    ),
+  )
+  t.deepEqual(
+    await typeCheck(
+      dts,
+      [
+        "import { Child } from './index.js'",
+        'declare const child: Child',
+        'export const read: number = child[0] + child[1]',
+        '// @ts-expect-error the setter is exact-only',
+        'child[0] = 1',
+      ].join('\n'),
+    ),
+    [],
+  )
+})
+
+test('extends matches a quoted numeric override with a numeric accessor', async (t) => {
+  const { dts } = await processInlineTypeDef([
+    ...classDef('Base', '', {
+      methods: 'get 0(): number\nset 0(value: number)',
+    }).map((def) =>
+      def.kind === 'impl'
+        ? { ...def, exact_methods: ['0'], readonly_members: ['0'] }
+        : def,
+    ),
+    ...classDef('Child', '"0": string', { parent: 'Base' }),
+    ...classDef('Middle', '', { parent: 'Base' }),
+    ...classDef('Leaf', '"0": boolean', { parent: 'Middle' }),
+  ])
+  t.true(
+    dts.includes('export interface Child extends globalThis.Omit<Base, 0> {}'),
+  )
+  t.true(
+    dts.includes('export interface Leaf extends globalThis.Omit<Middle, 0> {}'),
+  )
+  t.deepEqual(await typeCheck(dts), [])
+})
+
+test('extends spells a readonly parent from a namespace by its root path', async (t) => {
+  const { dts } = await processInlineTypeDef([
+    ...readonlyBase.map((def) => ({ ...def, js_mod: 'b' })),
+    // Inside `namespace x.b`, `b.Base` is `x.b.Base`.
+    {
+      kind: 'struct',
+      name: 'Base',
+      original_name: 'Other',
+      def: '',
+      js_mod: 'x.b',
+    },
+    {
+      kind: 'struct',
+      name: 'Child',
+      original_name: 'Child',
+      def: '',
+      js_mod: 'x.b',
+      instance_parent: 'Base',
+    },
+  ])
+  t.true(
+    dts.includes(
+      'export interface Child extends globalThis.Omit<__NapiRsRoot_b.Base, "amount" | "exact">, globalThis.Readonly<globalThis.Pick<__NapiRsRoot_b.Base, "amount">> {}',
     ),
   )
   t.deepEqual(await typeCheck(dts), [])

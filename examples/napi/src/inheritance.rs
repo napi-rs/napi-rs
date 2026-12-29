@@ -58,10 +58,40 @@ impl InheritanceRoot {
     self.value = value;
   }
 
-  /// `Reference<Self>` needs the exact class, so a child cannot call this.
+  /// A `Reference` to its own class needs the exact class, so a child cannot
+  /// call this.
   #[napi]
   pub fn exact_value(&self, _reference: Reference<InheritanceRoot>) -> i32 {
     self.value
+  }
+
+  /// A `Reference` to another class is an ordinary argument, not the
+  /// receiver, so a child can call this.
+  #[napi]
+  pub fn add_other(&self, other: Reference<InheritanceCopyBase>) -> i32 {
+    self.value + other.x
+  }
+
+  /// Adds `other.extra` to this value. `other` cannot be the receiver itself,
+  /// which `&mut self` already borrows, so `child.absorb(child)` throws.
+  #[napi]
+  pub fn absorb(&mut self, other: Reference<InheritanceChild>) -> i32 {
+    self.value += other.extra;
+    self.value
+  }
+
+  /// Reads `other`, which cannot be the receiver either: a `Reference` could
+  /// still write through it while `&self` is live.
+  #[napi]
+  pub fn peek(&self, other: Reference<InheritanceChild>) -> i32 {
+    self.value + other.extra
+  }
+
+  /// A setter takes the accessor path, and its `other` cannot be the
+  /// receiver either, so `child.absorbed = child` throws.
+  #[napi(setter)]
+  pub fn set_absorbed(&mut self, other: Reference<InheritanceChild>) {
+    self.value += other.extra;
   }
 
   /// A typed `This` converts with the exact-class check, so this stays exact.
@@ -265,6 +295,52 @@ impl InheritanceNamespaced {
   pub fn create(value: i32) -> Self {
     Self {
       parent: InheritanceRoot { value },
+    }
+  }
+}
+
+/// A parent whose `amount` a descendant can read but only it can write.
+#[napi]
+pub struct InheritanceReadonlyBase {
+  amount: i32,
+}
+
+#[napi]
+impl InheritanceReadonlyBase {
+  /// Creates a base holding `amount`.
+  #[napi(constructor)]
+  pub fn new(amount: i32) -> Self {
+    Self { amount }
+  }
+
+  /// Inherited by descendants.
+  #[napi(getter)]
+  pub fn get_amount(&self) -> i32 {
+    self.amount
+  }
+
+  /// A `Reference` to its own class needs the exact class, so a descendant
+  /// cannot write.
+  #[napi(setter)]
+  pub fn set_amount(&mut self, _reference: Reference<InheritanceReadonlyBase>, amount: i32) {
+    self.amount = amount;
+  }
+}
+
+/// Inherits `amount` as a readonly property.
+#[napi(extends = InheritanceReadonlyBase)]
+#[repr(C)]
+pub struct InheritanceReadonlyChild {
+  parent: InheritanceReadonlyBase,
+}
+
+#[napi]
+impl InheritanceReadonlyChild {
+  /// Creates a child around a new base holding `amount`.
+  #[napi(factory)]
+  pub fn create(amount: i32) -> Self {
+    Self {
+      parent: InheritanceReadonlyBase { amount },
     }
   }
 }

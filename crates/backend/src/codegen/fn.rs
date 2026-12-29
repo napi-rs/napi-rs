@@ -558,6 +558,47 @@ impl NapiFn {
             }
             let (arg_conversion, arg_type, async_check_arg) =
               self.gen_ty_arg_conversion(&ident, i, pat_type)?;
+            // A `Reference` converted from JS (the injected one was handled above)
+            // does not register a borrow, and it hands out `&mut T`. When it is
+            // the receiver object itself, it would alias `&self` or `&mut self`:
+            // through a descendant, the receiver is the same allocation, with the
+            // parent embedded at offset zero. A method taking a `Reference` to
+            // another class is inherited, so this is reachable from a child. The
+            // check applies to every class. It runs after the argument and the
+            // receiver are converted, so a wrong class reports its own error first.
+            //
+            // Matched by the last path segment, like `has_exact_arg`, so a
+            // qualified spelling that the exact-only rule now lets through is
+            // guarded as well.
+            //
+            // Not covered: `Option<Reference<T>>`, `ClassInstance<T>`, handles in
+            // a container or an `Either`, ones behind a type alias, and one to an
+            // object another callback up the stack borrows. None of these take
+            // part in borrow tracking either.
+            if matches!(self.fn_self, Some(FnSelf::Ref | FnSelf::MutRef))
+              && is_reference_type(&pat_type.ty)
+            {
+              receiver_dependent_conversions.push(quote! {
+                {
+                  let mut __napi_is_receiver = false;
+                  napi::bindgen_prelude::check_status!(
+                    napi::bindgen_prelude::sys::napi_strict_equals(
+                      env,
+                      cb.this(),
+                      cb.get_arg(#i),
+                      &mut __napi_is_receiver,
+                    ),
+                    "Failed to compare an argument with the receiver"
+                  )?;
+                  if __napi_is_receiver {
+                    Err(napi::Error::new(
+                      napi::Status::InvalidArg,
+                      "A `Reference` argument cannot be the receiver of the method it is passed to",
+                    ))?;
+                  }
+                }
+              });
+            }
             if NapiArgType::MutRef == arg_type {
               mut_ref_spans.push(pat_type.ty.span());
             }
@@ -1344,6 +1385,20 @@ fn hidden_ty_lifetime(ty: &mut syn::Type) -> BindgenResult<()> {
   Ok(())
 }
 
+/// Whether `ty` is a `Reference<T>`.
+/// A qualified path such as `<H as Handles>::Reference<T>` counts too, as
+/// `has_exact_arg` reads its last segment the same way. An unqualified path
+/// needs its type argument, so a user class named `Reference` does not count.
+fn is_reference_type(ty: &Type) -> bool {
+  let Type::Path(TypePath { qself, path, .. }) = ty else {
+    return false;
+  };
+  path.segments.last().is_some_and(|segment| {
+    segment.ident == "Reference"
+      && (qself.is_some() || matches!(segment.arguments, syn::PathArguments::AngleBracketed(_)))
+  })
+}
+
 fn make_ref(input: TokenStream) -> TokenStream {
   quote! {
     _napi_native_borrow_scope.root_value(env, #input)?;
@@ -1373,5 +1428,33 @@ enum NapiArgType {
 impl NapiArgType {
   fn is_ref(&self) -> bool {
     matches!(self, NapiArgType::Ref | NapiArgType::MutRef)
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::is_reference_type;
+
+  #[test]
+  fn receiver_guard_matches_reference_spellings() {
+    let guarded = [
+      "Reference<Child>",
+      "napi::bindgen_prelude::Reference<Child>",
+      "<H as Handles>::Reference<Child>",
+    ];
+    for ty in guarded {
+      let ty: syn::Type = syn::parse_str(ty).unwrap();
+      assert!(is_reference_type(&ty), "{}", quote::quote!(#ty));
+    }
+    let ordinary = [
+      "Reference",
+      "Option<Reference<Child>>",
+      "&Reference<Child>",
+      "ClassInstance<Child>",
+    ];
+    for ty in ordinary {
+      let ty: syn::Type = syn::parse_str(ty).unwrap();
+      assert!(!is_reference_type(&ty), "{}", quote::quote!(#ty));
+    }
   }
 }

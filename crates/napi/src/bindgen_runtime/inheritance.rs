@@ -18,9 +18,14 @@
 //!   enforce no method signature for any class, so they rely on this callback
 //!   check alone. On wasm it checks the class identity recorded at wrap time
 //!   instead of a type tag.
-//! - Exact-only: methods taking `Reference<Self>` or a typed `This<T>`, and
+//! - Exact-only: methods taking a `Reference<Parent>` or a typed `This<T>`, and
 //!   `&Parent` arguments. Generated declarations `Omit` such methods from the
 //!   child, but TypeScript may still accept a child as a `&Parent` argument.
+//!   A property with an exact-only setter and an inherited getter stays on the
+//!   child's type as `readonly`. A `Reference` to another class is an ordinary
+//!   argument, so it does not make a method exact-only. In every class, a
+//!   method with a receiver rejects a `Reference` argument that is the
+//!   receiver itself.
 //! - A parent cannot use `custom_finalize`: a child is finalized as the child,
 //!   so the parent's `ObjectFinalize::finalize` would never run.
 //! - A parent cannot be `disposable`, because `[Symbol.dispose]()` only accepts

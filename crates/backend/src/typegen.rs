@@ -25,6 +25,10 @@ pub struct TypeDef {
   /// Names, as declared, of the members of an `impl` that reject a descendant as
   /// `this`. A symbol member is named by its computed key.
   pub exact_methods: Vec<String>,
+  /// The names in `exact_methods` that a descendant can still read: properties
+  /// whose setter is exact-only but whose getter is inherited. The CLI keeps
+  /// them on a descendant's type as `readonly`.
+  pub readonly_members: Vec<String>,
   pub kind: String,
   pub name: String,
   pub original_name: Option<String>,
@@ -466,10 +470,11 @@ impl Display for TypeDef {
       .map(|parent| format!(", \"instance_parent\": \"{}\"", escape_json(parent)))
       .unwrap_or_default();
     let exact_methods = json_list("exact_methods", &self.exact_methods);
+    let readonly_members = json_list("readonly_members", &self.readonly_members);
 
     write!(
       f,
-      r#"{{"kind": "{}", "name": "{}", "js_doc": "{}", "def": "{}"{}{}{}{}{}{}{}{}}}"#,
+      r#"{{"kind": "{}", "name": "{}", "js_doc": "{}", "def": "{}"{}{}{}{}{}{}{}{}{}}}"#,
       escape_json(&self.kind),
       escape_json(&self.name),
       escape_json(&self.js_doc.to_string()),
@@ -482,6 +487,7 @@ impl Display for TypeDef {
       ts_override_names,
       instance_parent,
       exact_methods,
+      readonly_members,
     )
   }
 }
@@ -1294,6 +1300,7 @@ mod tests {
       },
       instance_parent: Some("Parent\"\\".to_owned()),
       exact_methods: vec!["exact".to_owned(), "a\"b".to_owned()],
+      readonly_members: vec!["c\"d".to_owned()],
     };
 
     let parsed: serde_json::Value =
@@ -1320,6 +1327,7 @@ mod tests {
     );
     assert_eq!(parsed["exact_methods"][0].as_str(), Some("exact"));
     assert_eq!(parsed["exact_methods"][1].as_str(), Some("a\"b"));
+    assert_eq!(parsed["readonly_members"][0].as_str(), Some("c\"d"));
   }
 
   #[test]
@@ -1697,6 +1705,99 @@ mod tests {
         "[globalThis.Symbol.toPrimitive]"
       ]
     );
+  }
+
+  fn test_impl(items: Vec<crate::NapiFn>) -> crate::NapiImpl {
+    crate::NapiImpl {
+      name: syn::Ident::new("OvHolder", proc_macro2::Span::call_site()),
+      js_name: "Holder".to_owned(),
+      has_lifetime: false,
+      items,
+      task_output_type: None,
+      iterator_yield_type: None,
+      iterator_next_type: None,
+      iterator_return_type: None,
+      async_iterator_yield_type: None,
+      async_iterator_next_type: None,
+      async_iterator_return_type: None,
+      js_mod: None,
+      comments: vec![],
+      register_name: syn::Ident::new("ov_holder", proc_macro2::Span::call_site()),
+    }
+  }
+
+  /// Only a `Reference` that codegen injects as `this` (spelled with the
+  /// class's Rust name) makes a method exact-only. A `Reference` to another
+  /// class is an ordinary argument, so the method stays inherited.
+  #[test]
+  fn only_a_reference_to_the_class_itself_is_exact() {
+    let exact = [
+      "fn f(r: Reference<OvHolder>)",
+      "fn f(r: napi::bindgen_prelude::Reference<OvHolder>, n: u32)",
+    ];
+    let inherited = [
+      "fn f(r: Reference<OvOther>)",
+      "fn f(r: napi::bindgen_prelude::Reference<OvOther>, n: u32)",
+      "fn f(r: Reference<crate::OvOther>)",
+      // Not injected by codegen either: `crate::OvHolder` is converted from JS.
+      "fn f(r: Reference<crate::OvHolder>)",
+    ];
+    for signature in exact {
+      let method = test_fn("m", signature, &[]);
+      assert!(!method.has_inherited_receiver(), "{signature}");
+      assert!(method.is_exact_only(), "{signature}");
+    }
+    for signature in inherited {
+      let method = test_fn("m", signature, &[]);
+      assert!(method.has_inherited_receiver(), "{signature}");
+      assert!(!method.is_exact_only(), "{signature}");
+    }
+
+    let def = test_impl(vec![
+      test_fn("withSelf", exact[0], &[]),
+      test_fn("withOther", inherited[0], &[]),
+    ])
+    .to_type_def()
+    .expect("type def");
+    assert_eq!(def.exact_methods, ["withSelf"]);
+  }
+
+  /// A property whose setter is exact-only stays readable on a descendant when
+  /// its getter is inherited. Other accessor pairs are not listed.
+  #[test]
+  fn an_exact_setter_with_an_inherited_getter_is_readonly() {
+    use crate::FnKind::{Getter, Setter};
+
+    let accessor = |name: &str, kind, signature: &str| {
+      let mut accessor = test_fn(name, signature, &[]);
+      accessor.kind = kind;
+      accessor
+    };
+    let exact = "fn f(r: Reference<OvHolder>, v: i32)";
+    let mut hidden = accessor("hidden", Getter, "fn f() -> i32");
+    hidden.skip_typescript = true;
+
+    let def = test_impl(vec![
+      accessor("amount", Getter, "fn f() -> i32"),
+      accessor("amount", Setter, exact),
+      accessor("both", Getter, "fn f(r: Reference<OvHolder>) -> i32"),
+      accessor("both", Setter, exact),
+      accessor("writable", Getter, "fn f(r: Reference<OvHolder>) -> i32"),
+      accessor("writable", Setter, "fn f(v: i32)"),
+      accessor("setterOnly", Setter, exact),
+      hidden,
+      accessor("hidden", Setter, exact),
+      accessor("open", Getter, "fn f() -> i32"),
+      accessor("open", Setter, "fn f(v: i32)"),
+    ])
+    .to_type_def()
+    .expect("type def");
+
+    assert_eq!(
+      def.exact_methods,
+      ["amount", "both", "both", "writable", "setterOnly", "hidden"]
+    );
+    assert_eq!(def.readonly_members, ["amount"]);
   }
 
   #[test]

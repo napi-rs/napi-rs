@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::vec::Vec;
 use std::{cell::RefCell, iter};
 
@@ -6,7 +6,9 @@ use super::{
   add_alias, format_js_property_name, ts_type_or_infer, ty_to_ts_type, with_type_refs, ToTypeDef,
   TypeDef, TypeRefs,
 };
-use crate::{typegen::JSDoc, util::to_case, NapiImpl, NapiStruct, NapiStructField, NapiStructKind};
+use crate::{
+  typegen::JSDoc, util::to_case, FnKind, NapiImpl, NapiStruct, NapiStructField, NapiStructKind,
+};
 
 thread_local! {
   /// A `Task`'s output type text, plus the `#[napi]` type references it holds
@@ -86,6 +88,7 @@ impl ToTypeDef for NapiStruct {
         _ => None,
       },
       exact_methods: Vec::new(),
+      readonly_members: Vec::new(),
       kind: String::from(match self.kind {
         NapiStructKind::Transparent(_) => "type",
         NapiStructKind::Class(_) => "struct",
@@ -160,6 +163,7 @@ impl ToTypeDef for NapiImpl {
       Some(TypeDef {
         instance_parent: None,
         exact_methods: Vec::new(),
+        readonly_members: Vec::new(),
         kind: "extends".to_owned(),
         name: self.js_name.to_owned(),
         original_name: None,
@@ -200,6 +204,7 @@ impl ToTypeDef for NapiImpl {
       Some(TypeDef {
         instance_parent: None,
         exact_methods: Vec::new(),
+        readonly_members: Vec::new(),
         kind: "impl".to_owned(),
         name: self.js_name.to_owned(),
         original_name: None,
@@ -221,6 +226,7 @@ impl ToTypeDef for NapiImpl {
           .filter(|f| f.is_exact_only() && f.symbol_for.is_none())
           .map(|f| f.ts_name())
           .collect(),
+        readonly_members: self.readonly_members(),
         kind: "impl".to_owned(),
         name: self.js_name.to_owned(),
         original_name: None,
@@ -246,6 +252,40 @@ impl ToTypeDef for NapiImpl {
         type_refs: Default::default(),
       })
     }
+  }
+}
+
+impl NapiImpl {
+  /// The exact-only members a descendant can still read: an exact-only setter
+  /// whose getter, declared in the same `impl`, is inherited. Each one is also
+  /// in `exact_methods`, and the CLI keeps it on a descendant as `readonly`.
+  ///
+  /// TypeScript has no write-only property, so the opposite case, an exact-only
+  /// getter with an inherited setter, stays omitted altogether.
+  fn readonly_members(&self) -> Vec<String> {
+    let inherited_getters: HashSet<String> = self
+      .items
+      .iter()
+      .filter(|getter| {
+        getter.kind == FnKind::Getter
+          && !getter.is_exact_only()
+          && !getter.skip_typescript
+          && getter.symbol_for.is_none()
+      })
+      .map(|getter| getter.ts_name())
+      .collect();
+    if inherited_getters.is_empty() {
+      return Vec::new();
+    }
+    self
+      .items
+      .iter()
+      .filter(|setter| {
+        setter.kind == FnKind::Setter && setter.is_exact_only() && setter.symbol_for.is_none()
+      })
+      .map(|setter| setter.ts_name())
+      .filter(|name| inherited_getters.contains(name))
+      .collect()
   }
 }
 

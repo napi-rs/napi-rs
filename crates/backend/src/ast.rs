@@ -51,7 +51,7 @@ pub struct CallbackArg {
 impl NapiFn {
   /// Whether a descendant may be this method's receiver.
   ///
-  /// `Reference<Self>` owns bookkeeping for the concrete allocation and cannot
+  /// The class's own `Reference` owns bookkeeping for the concrete allocation and cannot
   /// be reconstructed for an embedded parent, and a typed `This<T>` converts
   /// `this` with the exact-class `FromNapiValue`/`FromNapiRef` check. Methods
   /// taking either remain exact-only. An untyped `This` is a plain object.
@@ -72,12 +72,15 @@ impl NapiFn {
     }
   }
 
-  /// Whether an argument is a `Reference<T>` or a typed `This<T>`.
+  /// Whether an argument is the receiver's own `Reference` or a typed `This<T>`.
+  ///
+  /// A `Reference<T>` to any other class is an ordinary argument converted
+  /// from JavaScript, so it says nothing about the receiver.
   fn has_exact_arg(&self) -> bool {
     self.args.iter().any(|arg| match &arg.kind {
       NapiFnArgKind::PatType(arg) => match arg.ty.as_ref() {
         syn::Type::Path(ty) => ty.path.segments.last().is_some_and(|s| {
-          s.ident == "Reference"
+          (s.ident == "Reference" && self.is_self_reference(&s.arguments))
             || (s.ident == "This"
               && matches!(&s.arguments, syn::PathArguments::AngleBracketed(args)
                 if args.args.iter().any(|a| matches!(a, syn::GenericArgument::Type(_)))))
@@ -86,6 +89,25 @@ impl NapiFn {
       },
       _ => false,
     })
+  }
+
+  /// Whether the `<T>` of a `Reference<T>` argument is this class, so codegen
+  /// injects `this` for it instead of converting a JS argument.
+  ///
+  /// This is the check `codegen/fn.rs` makes: the first path segment of `T`
+  /// is the class's Rust name. A literal `Reference<Self>` is not covered,
+  /// because it does not compile as a `#[napi]` argument (E0411).
+  fn is_self_reference(&self, arguments: &syn::PathArguments) -> bool {
+    let syn::PathArguments::AngleBracketed(arguments) = arguments else {
+      return false;
+    };
+    let Some(syn::GenericArgument::Type(syn::Type::Path(ty))) = arguments.args.first() else {
+      return false;
+    };
+    ty.path
+      .segments
+      .first()
+      .is_some_and(|s| self.parent.as_ref() == Some(&s.ident))
   }
 }
 
