@@ -48,6 +48,69 @@ pub struct CallbackArg {
   pub ret: Option<syn::Type>,
 }
 
+impl NapiFn {
+  /// Whether a descendant may be this method's receiver.
+  ///
+  /// The class's own `Reference` owns bookkeeping for the concrete allocation and cannot
+  /// be reconstructed for an embedded parent, and a typed `This<T>` converts
+  /// `this` with the exact-class `FromNapiValue`/`FromNapiRef` check. Methods
+  /// taking either remain exact-only. An untyped `This` is a plain object.
+  ///
+  /// The macro cannot tell whether `T` is a class, so this is conservative:
+  /// `This<Object>` or `This<JsObject>` would accept a descendant but are
+  /// also kept exact-only. Narrowing it is a possible later refinement.
+  pub fn has_inherited_receiver(&self) -> bool {
+    matches!(self.fn_self, Some(FnSelf::Ref | FnSelf::MutRef)) && !self.has_exact_arg()
+  }
+
+  /// Whether this instance member rejects a descendant as `this`. A getter or
+  /// setter is an instance member even without a Rust receiver.
+  pub fn is_exact_only(&self) -> bool {
+    match self.fn_self {
+      Some(_) => !self.has_inherited_receiver(),
+      None => matches!(self.kind, FnKind::Getter | FnKind::Setter) && self.has_exact_arg(),
+    }
+  }
+
+  /// Whether an argument is the receiver's own `Reference` or a typed `This<T>`.
+  ///
+  /// A `Reference<T>` to any other class is an ordinary argument converted
+  /// from JavaScript, so it says nothing about the receiver.
+  fn has_exact_arg(&self) -> bool {
+    self.args.iter().any(|arg| match &arg.kind {
+      NapiFnArgKind::PatType(arg) => match arg.ty.as_ref() {
+        syn::Type::Path(ty) => ty.path.segments.last().is_some_and(|s| {
+          (s.ident == "Reference" && self.is_self_reference(&s.arguments))
+            || (s.ident == "This"
+              && matches!(&s.arguments, syn::PathArguments::AngleBracketed(args)
+                if args.args.iter().any(|a| matches!(a, syn::GenericArgument::Type(_)))))
+        }),
+        _ => false,
+      },
+      _ => false,
+    })
+  }
+
+  /// Whether the `<T>` of a `Reference<T>` argument is this class, so codegen
+  /// injects `this` for it instead of converting a JS argument.
+  ///
+  /// This is the check `codegen/fn.rs` makes: the first path segment of `T`
+  /// is the class's Rust name. A literal `Reference<Self>` is not covered,
+  /// because it does not compile as a `#[napi]` argument (E0411).
+  fn is_self_reference(&self, arguments: &syn::PathArguments) -> bool {
+    let syn::PathArguments::AngleBracketed(arguments) = arguments else {
+      return false;
+    };
+    let Some(syn::GenericArgument::Type(syn::Type::Path(ty))) = arguments.args.first() else {
+      return false;
+    };
+    ty.path
+      .segments
+      .first()
+      .is_some_and(|s| self.parent.as_ref() == Some(&s.ident))
+  }
+}
+
 #[derive(Debug, Clone)]
 pub struct NapiFnArg {
   pub kind: NapiFnArgKind,
@@ -121,6 +184,7 @@ pub struct NapiTransparent {
   pub object_to_js: bool,
 }
 
+/// A `#[napi]` struct exposed as a JavaScript class.
 #[derive(Debug, Clone)]
 pub struct NapiClass {
   pub fields: Vec<NapiStructField>,
@@ -131,6 +195,22 @@ pub struct NapiClass {
   pub use_custom_finalize: bool,
   pub disposable: bool,
   pub copy: bool,
+  /// Path of the parent class given by `#[napi(extends = Parent)]`.
+  pub extends: Option<syn::Path>,
+  /// The first field and its type, set only with `extends`. Codegen asserts
+  /// that it is exactly the parent, at offset zero.
+  pub parent_field: Option<(syn::Member, syn::Type)>,
+}
+
+impl NapiClass {
+  /// Whether `member` is the embedded `#[napi(extends)]` parent field, which
+  /// never gets a JavaScript accessor.
+  pub fn is_parent_field(&self, member: &syn::Member) -> bool {
+    self
+      .parent_field
+      .as_ref()
+      .is_some_and(|(field, _)| field == member)
+  }
 }
 
 #[derive(Debug, Clone)]

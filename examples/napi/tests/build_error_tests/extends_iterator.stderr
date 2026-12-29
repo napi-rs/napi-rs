@@ -1,0 +1,10 @@
+error: #[napi(extends = ...)] cannot be combined with #[napi(iterator)] or #[napi(async_iterator)]
+  --> tests/build_error_tests/extends_iterator.rs:9:1
+   |
+ 9 | / /// Rejected: a child cannot be an iterator.
+10 | | #[napi(iterator, extends = Parent)]
+11 | | #[repr(C)]
+12 | | pub struct Child {
+13 | |   parent: Parent,
+14 | | }
+   | |_^

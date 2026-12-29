@@ -1,0 +1,8 @@
+error: #[napi(extends = ...)] requires the embedded parent as its first field
+  --> tests/build_error_tests/extends_empty.rs:9:1
+   |
+ 9 | / /// Rejected: there is no first field to hold the parent.
+10 | | #[napi(extends = Parent)]
+11 | | #[repr(C)]
+12 | | pub struct Child {}
+   | |___________________^

@@ -173,6 +173,7 @@ jobs:
           export NODE_OPTIONS='--max-old-space-size=8192' &&
           npm i -g corepack && corepack enable &&
           yarn tsc -p examples/napi/tsconfig.json &&
+          cp examples/napi/__tests__/fixtures/inheritance-types.ts examples/napi/dist/__tests__/fixtures/ &&
           rm -rf examples/napi/__tests__ &&
           mv examples/napi/dist/__tests__ examples/napi/ &&
           yarn workspace @examples/napi test -s --verbose"

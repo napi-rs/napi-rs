@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::vec::Vec;
 use std::{cell::RefCell, iter};
 
@@ -6,7 +6,9 @@ use super::{
   add_alias, format_js_property_name, ts_type_or_infer, ty_to_ts_type, with_type_refs, ToTypeDef,
   TypeDef, TypeRefs,
 };
-use crate::{typegen::JSDoc, util::to_case, NapiImpl, NapiStruct, NapiStructField, NapiStructKind};
+use crate::{
+  typegen::JSDoc, util::to_case, FnKind, NapiImpl, NapiStruct, NapiStructField, NapiStructKind,
+};
 
 thread_local! {
   /// A `Task`'s output type text, plus the `#[napi]` type references it holds
@@ -38,6 +40,8 @@ impl ClassStructRef {
 }
 
 impl ToTypeDef for NapiStruct {
+  /// Records the struct for later references and describes its fields. A child
+  /// names its parent by Rust name only, because the parent may not be known yet.
   fn to_type_def(&self) -> Option<TypeDef> {
     CLASS_STRUCTS.with(|c| {
       c.borrow_mut().insert(
@@ -75,6 +79,16 @@ impl ToTypeDef for NapiStruct {
     }
 
     Some(TypeDef {
+      instance_parent: match &self.kind {
+        NapiStructKind::Class(class) => class
+          .extends
+          .as_ref()
+          .and_then(|path| path.segments.last())
+          .map(|s| s.ident.to_string()),
+        _ => None,
+      },
+      exact_methods: Vec::new(),
+      readonly_members: Vec::new(),
       kind: String::from(match self.kind {
         NapiStructKind::Transparent(_) => "type",
         NapiStructKind::Class(_) => "struct",
@@ -100,6 +114,8 @@ fn js_string_output(ty: &syn::Type) -> String {
 }
 
 impl ToTypeDef for NapiImpl {
+  /// Describes the methods of an `impl` block, or the base type of a task or
+  /// iterator. Lists the methods a descendant cannot call in `exact_methods`.
   fn to_type_def(&self) -> Option<TypeDef> {
     if let Some(output_type) = &self.task_output_type {
       TASK_STRUCTS.with(|t| {
@@ -145,6 +161,9 @@ impl ToTypeDef for NapiImpl {
         "void".to_owned()
       };
       Some(TypeDef {
+        instance_parent: None,
+        exact_methods: Vec::new(),
+        readonly_members: Vec::new(),
         kind: "extends".to_owned(),
         name: self.js_name.to_owned(),
         original_name: None,
@@ -183,6 +202,9 @@ impl ToTypeDef for NapiImpl {
       // Use "impl" kind to add the [Symbol.asyncIterator]() method to the class
       // instead of "extends AsyncGenerator" which is not valid TypeScript
       Some(TypeDef {
+        instance_parent: None,
+        exact_methods: Vec::new(),
+        readonly_members: Vec::new(),
         kind: "impl".to_owned(),
         name: self.js_name.to_owned(),
         original_name: None,
@@ -196,6 +218,15 @@ impl ToTypeDef for NapiImpl {
       })
     } else {
       Some(TypeDef {
+        instance_parent: None,
+        exact_methods: self
+          .items
+          .iter()
+          // `symbol_for` members are not declared, so there is nothing to omit.
+          .filter(|f| f.is_exact_only() && f.symbol_for.is_none())
+          .map(|f| f.ts_name())
+          .collect(),
+        readonly_members: self.readonly_members(),
         kind: "impl".to_owned(),
         name: self.js_name.to_owned(),
         original_name: None,
@@ -221,6 +252,40 @@ impl ToTypeDef for NapiImpl {
         type_refs: Default::default(),
       })
     }
+  }
+}
+
+impl NapiImpl {
+  /// The exact-only members a descendant can still read: an exact-only setter
+  /// whose getter, declared in the same `impl`, is inherited. Each one is also
+  /// in `exact_methods`, and the CLI keeps it on a descendant as `readonly`.
+  ///
+  /// TypeScript has no write-only property, so the opposite case, an exact-only
+  /// getter with an inherited setter, stays omitted altogether.
+  fn readonly_members(&self) -> Vec<String> {
+    let inherited_getters: HashSet<String> = self
+      .items
+      .iter()
+      .filter(|getter| {
+        getter.kind == FnKind::Getter
+          && !getter.is_exact_only()
+          && !getter.skip_typescript
+          && getter.symbol_for.is_none()
+      })
+      .map(|getter| getter.ts_name())
+      .collect();
+    if inherited_getters.is_empty() {
+      return Vec::new();
+    }
+    self
+      .items
+      .iter()
+      .filter(|setter| {
+        setter.kind == FnKind::Setter && setter.is_exact_only() && setter.symbol_for.is_none()
+      })
+      .map(|setter| setter.ts_name())
+      .filter(|name| inherited_getters.contains(name))
+      .collect()
   }
 }
 
@@ -302,6 +367,7 @@ impl NapiStruct {
     Some((field_str, arg, required_arg))
   }
 
+  /// The declaration body: a type, a tuple, or the members of a class or object.
   fn gen_ts_class(&self) -> String {
     match &self.kind {
       NapiStructKind::Transparent(transparent) => {
@@ -322,6 +388,7 @@ impl NapiStruct {
         let mut lines = class
           .fields
           .iter()
+          .filter(|f| !class.is_parent_field(&f.name))
           .filter(|f| f.getter)
           .filter_map(|f| {
             self.gen_field(f).and_then(|(field, arg, required_arg)| {

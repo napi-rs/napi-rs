@@ -1,0 +1,24 @@
+error[E0277]: `Parent` cannot be a #[napi(extends)] parent
+  --> tests/build_error_tests/extends_custom_finalize.rs:18:18
+   |
+18 | #[napi(extends = Parent)]
+   |                  ^^^^^^ this class uses #[napi(custom_finalize)] or #[napi(disposable)], or is not a #[napi] class
+   |
+help: the trait `napi::__private::ExtendableClass` is not implemented for `Parent`
+  --> tests/build_error_tests/extends_custom_finalize.rs:6:1
+   |
+ 6 | pub struct Parent {
+   | ^^^^^^^^^^^^^^^^^
+   = note: a child is finalized as the child, so the parent's `ObjectFinalize::finalize` would never run
+   = note: `[Symbol.dispose]()` only accepts the exact class, so a child cannot inherit it
+help: the trait `napi::__private::ExtendableClass` is implemented for `Child`
+  --> tests/build_error_tests/extends_custom_finalize.rs:18:1
+   |
+18 | #[napi(extends = Parent)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^
+note: required by a bound in `parent_is_extendable`
+  --> tests/build_error_tests/extends_custom_finalize.rs:18:1
+   |
+18 | #[napi(extends = Parent)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `parent_is_extendable`
+   = note: this error originates in the attribute macro `napi` (in Nightly builds, run with -Z macro-backtrace for more info)

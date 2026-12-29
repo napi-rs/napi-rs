@@ -1,0 +1,9 @@
+error: #[napi(extends = ...)] requires #[repr(C)]
+  --> tests/build_error_tests/extends_missing_repr.rs:9:1
+   |
+ 9 | / /// Rejected: without `#[repr(C)]` the parent may not be at offset zero.
+10 | | #[napi(extends = Parent)]
+11 | | pub struct Child {
+12 | |   parent: Parent,
+13 | | }
+   | |_^

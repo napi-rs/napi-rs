@@ -573,6 +573,140 @@ export declare class GetterSetterWithClosures {
   constructor()
 }
 
+/** The root of the hierarchy, renamed in JS so parents must resolve by Rust name. */
+export declare class InheritanceBase {
+  value: number
+  /** Not inherited: a child is created by its own factory. */
+  constructor(value: number)
+  /** A static member, so not inherited either. */
+  static fromValue(value: number): InheritanceBase
+  /** Inherited through a shared borrow of the embedded base. */
+  doubled(): number
+  /** Inherited through an exclusive borrow of the embedded base. */
+  increment(): void
+  /** The receiver stays rooted and borrowed until the promise settles. */
+  doubledLater(): Promise<number>
+  /** Accessors are inherited like methods. */
+  get amount(): number
+  /** Writes to the embedded base when called on a child. */
+  set amount(value: number)
+  /**
+   * A `Reference` to its own class needs the exact class, so a child cannot
+   * call this.
+   */
+  exactValue(): number
+  /**
+   * A `Reference` to another class is an ordinary argument, not the
+   * receiver, so a child can call this.
+   */
+  addOther(other: InheritanceCopyBase): number
+  /**
+   * Adds `other.extra` to this value. `other` cannot be the receiver itself,
+   * which `&mut self` already borrows, so `child.absorb(child)` throws.
+   */
+  absorb(other: InheritanceChild): number
+  /**
+   * Reads `other`, which cannot be the receiver either: a `Reference` could
+   * still write through it while `&self` is live.
+   */
+  peek(other: InheritanceChild): number
+  /**
+   * A setter takes the accessor path, and its `other` cannot be the
+   * receiver either, so `child.absorbed = child` throws.
+   */
+  set absorbed(other: InheritanceChild)
+  /** A typed `This` converts with the exact-class check, so this stays exact. */
+  thisValue(this: InheritanceBase): number
+  /** An untyped `This` is the receiver object itself, which is fine to inherit. */
+  sameObject(): this
+  /** A symbol-keyed method, inherited like a named one. */
+  [globalThis.Symbol.toPrimitive](hint: string): number
+  /** Runs `callback` while the receiver is exclusively borrowed. */
+  reenter(callback: () => void): void
+}
+export type InheritanceRoot = InheritanceBase
+
+/** A child with a field and a method of its own. */
+export declare class InheritanceChild {
+  extra: number
+  /** Creates a child around a new base holding `value`. */
+  static create(value: number, extra: number): InheritanceChild
+  /** Defined on the child only. */
+  ownValue(): number
+}
+
+export interface InheritanceChild extends globalThis.Omit<InheritanceBase, "exactValue" | "thisValue"> {}
+
+/** A `copy` class used as a parent. */
+export declare class InheritanceCopyBase {
+  x: number
+  /** Creates a base at `x`. */
+  constructor(x: number)
+  /** Any descendant can be the receiver, but `other` must be an exact base. */
+  addAssign(other: InheritanceCopyBase): void
+}
+
+/** A `copy` child, whose parent must be `Copy` too. */
+export declare class InheritanceCopyChild {
+  y: number
+  /** Creates a child around a new base at `x`. */
+  static create(x: number, y: number): InheritanceCopyChild
+}
+
+export interface InheritanceCopyChild extends InheritanceCopyBase {}
+
+/** Two levels below the base, with its parent given as a full path. */
+export declare class InheritanceGrandchild {
+  leaf: number
+  /** Creates a grandchild around a new `InheritanceChild`. */
+  static create(value: number, extra: number, leaf: number): InheritanceGrandchild
+}
+
+export interface InheritanceGrandchild extends InheritanceChild {}
+
+/** Redeclares members of its parent and grandparent with other types. */
+export declare class InheritanceOverride {
+  /** Hides the root's numeric `value`, which inherited methods still use. */
+  value: string
+  /** Creates a child whose own `value` is `label`. */
+  static create(value: number, extra: number, label: string): InheritanceOverride
+  /** Overrides the root's method with another signature. */
+  doubled(separator: string): string
+  /** Overrides the direct parent's method with another return type. */
+  ownValue(): string
+}
+
+export interface InheritanceOverride extends globalThis.Omit<InheritanceChild, "doubled" | "ownValue" | "value"> {}
+
+/** A parent whose `amount` a descendant can read but only it can write. */
+export declare class InheritanceReadonlyBase {
+  /** Creates a base holding `amount`. */
+  constructor(amount: number)
+  /** Inherited by descendants. */
+  get amount(): number
+  /**
+   * A `Reference` to its own class needs the exact class, so a descendant
+   * cannot write.
+   */
+  set amount(amount: number)
+}
+
+/** Inherits `amount` as a readonly property. */
+export declare class InheritanceReadonlyChild {
+  /** Creates a child around a new base holding `amount`. */
+  static create(amount: number): InheritanceReadonlyChild
+}
+
+export interface InheritanceReadonlyChild extends globalThis.Omit<InheritanceReadonlyBase, "amount">, globalThis.Readonly<globalThis.Pick<InheritanceReadonlyBase, "amount">> {}
+
+/** Shares the base with `InheritanceChild`, but neither accepts the other. */
+export declare class InheritanceSibling {
+  /** Creates a sibling around a new base holding `value`. */
+  static create(value: number): InheritanceSibling
+}
+
+export interface InheritanceSibling extends globalThis.Omit<InheritanceBase, "exactValue" | "thisValue"> {}
+
 export declare class Issue3600Empty {}
 
 export declare class Issue3600Tracked {
@@ -2018,6 +2152,15 @@ export declare function indexSetToJs(): Set<string>
 
 export declare function indexSetToRust(set: Set<string>): void
 
+/** Takes the child by value, embedded base included. */
+export declare function inheritanceCopyChildSum(value: InheritanceCopyChild): number
+
+/** The number of dropped `InheritanceRoot`s and `InheritanceChild`s. */
+export declare function inheritanceDropCounts(): Array<number>
+
+/** A `&Parent` argument keeps the exact-class check and rejects a child. */
+export declare function inheritanceExactArgument(value: InheritanceBase): number
+
 export declare function intoInstanceDisposedInCallback(id: number, value: number, cb: (arg: object) => void): number
 
 export declare function intoTwoDisposableFinalizeCallbacks(firstId: number, secondId: number, secondCb: () => void, cb: (arg0: object, arg1: object) => void, firstCb?: (() => void) | undefined | null): void
@@ -3094,6 +3237,16 @@ export declare namespace deep.right {
 export declare namespace deep.right.DeepRight {
   /** Set on the `DeepRight` class, next to its statics. */
   export function describe(): string
+}
+
+export declare namespace inheritance.nested {
+  /** A child in a dotted namespace that its parent is not part of. */
+  export class InheritanceNamespaced {
+    /** Creates a namespaced child around a new base holding `value`. */
+    static create(value: number): InheritanceNamespaced
+  }
+
+  export interface InheritanceNamespaced extends globalThis.Omit<InheritanceBase, "exactValue" | "thisValue"> {}
 }
 
 export declare namespace xxh2 {

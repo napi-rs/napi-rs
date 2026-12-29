@@ -1311,6 +1311,26 @@ pub unsafe fn register_native_borrow_with_value<T>(
   unsafe { register_native_borrow_with_value_in_scope(env, napi_val, value, mutable) }
 }
 
+/// Registers a receiver already validated by `unwrap_inherited_receiver`.
+///
+/// Unlike `register_native_borrow_with_value` this does not repeat the class
+/// check: without type tags that check is exact and would reject a descendant.
+/// The borrow is keyed by address, and the parent sits at offset zero, so a
+/// borrow taken through any ancestor conflicts with one taken through the child.
+///
+/// # Safety
+/// `value` must be the pointer `unwrap_inherited_receiver` returned for `napi_val`
+/// in this callback. It is borrowed only; the child stays owned by its finalizer.
+#[doc(hidden)]
+pub unsafe fn register_inherited_borrow_with_value<T>(
+  env: sys::napi_env,
+  napi_val: sys::napi_value,
+  value: *mut T,
+  mutable: bool,
+) -> Result<()> {
+  unsafe { register_native_borrow_with_value_in_scope(env, napi_val, value, mutable) }
+}
+
 /// Registers a native borrow when a generated scope is active, while keeping legacy callbacks
 /// (compat-mode `#[js_function]` and older `napi-derive` output without a scope) working.
 ///

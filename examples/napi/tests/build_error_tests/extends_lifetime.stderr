@@ -1,0 +1,5 @@
+error: #[napi(extends = ...)] does not support generic or lifetime parameters
+  --> tests/build_error_tests/extends_lifetime.rs:12:17
+   |
+12 | pub struct Child<'a> {
+   |                 ^^^^

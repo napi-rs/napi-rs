@@ -1,0 +1,8 @@
+error[E0119]: conflicting implementations of trait `napi::__private::ExtendsClassCannotDeclareAConstructor<ConstructorMarker>` for type `Child`
+  --> tests/build_error_tests/extends_impl_constructor.rs:20:10
+   |
+10 | #[napi(extends = Parent)]
+   | ------------------------- first implementation here
+...
+20 |   pub fn new() -> Self {
+   |          ^^^ conflicting implementation for `Child`

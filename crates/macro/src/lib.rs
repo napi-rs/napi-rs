@@ -23,6 +23,63 @@ use syn::{parse_macro_input, ItemFn};
 ///   "hello" + name
 /// }
 /// ```
+///
+/// # Class inheritance: `#[napi(extends = Parent)]`
+///
+/// A class can extend one other `#[napi]` class by embedding it, by value, as
+/// its first field of a `#[repr(C)]` struct:
+///
+/// ```ignore
+/// #[napi]
+/// pub struct Animal { pub name: String }
+///
+/// #[napi(extends = Animal)]
+/// #[repr(C)]
+/// pub struct Dog { parent: Animal, pub breed: String }
+///
+/// #[napi]
+/// impl Dog {
+///   #[napi(factory)]
+///   pub fn create(name: String, breed: String) -> Self {
+///     Self { parent: Animal { name }, breed }
+///   }
+/// }
+/// ```
+///
+/// `Dog.prototype` inherits from `Animal.prototype`, so `dog instanceof Animal`
+/// holds and a `Dog` gets `Animal`'s fields, getters/setters and `&self` /
+/// `&mut self` methods. Only instances inherit:
+///
+/// - The child cannot have a constructor; create it with a `factory`.
+/// - Statics and factories are not inherited, and `Dog` does not extend
+///   `Animal` as a class. TypeScript declarations emit
+///   `interface Dog extends Animal {}`, not `class Dog extends Animal`.
+/// - Methods taking a `Reference<Animal>` or a typed `This<T>`, and functions
+///   taking `&Animal` (or a `#[napi(copy)]` `Animal` by value), still require an
+///   exact `Animal`. When `Animal` has such methods, the declaration is
+///   `interface Dog extends globalThis.Omit<Animal, ...> {}`
+///   so they are left out of `Dog`'s type. A property whose setter is
+///   exact-only but whose getter is not stays on `Dog` as `readonly`. A
+///   `Reference` to another class is an ordinary argument and does not make a
+///   method exact-only. In every class, a method with a receiver rejects a
+///   `Reference` argument that is the receiver itself. This covers an argument
+///   whose type is a `Reference` directly, not one inside an `Option`, a
+///   container or a type alias.
+///   Note that `x instanceof Animal` narrows a `Dog` to `Animal` in
+///   TypeScript, including those exact-only members.
+/// - Known limitation: TypeScript does not always see that rule. Unless a member
+///   is missing from `Dog`'s type or redeclared with an incompatible one, a `Dog`
+///   is assignable to `Animal`, so passing it where a function takes `&Animal` or
+///   a `copy` `Animal` by value type-checks but throws at runtime.
+/// - A `Dog` member replaces the inherited one of the same name, whatever its
+///   type; it is added to the `Omit` list too.
+/// - The parent cannot use `custom_finalize`, and the child cannot be generic,
+///   packed, an iterator, or an `object`. Neither can be `disposable` or have a
+///   lifetime.
+/// - The parent cannot be an iterator either, but that is only detected when the
+///   addon is loaded, which then throws.
+/// - Either can be `copy`, on its own terms: a `copy` child needs a `Copy` parent.
+/// - Requires the `napi8` feature on native targets.
 #[proc_macro_attribute]
 pub fn napi(attr: TokenStream, input: TokenStream) -> TokenStream {
   match expand::expand(attr.into(), input.into()) {
