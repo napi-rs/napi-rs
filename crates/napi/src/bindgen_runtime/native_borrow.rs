@@ -7,6 +7,7 @@ use std::{
   thread::{self, ThreadId},
 };
 
+use crate::bindgen_runtime::lent_memory::{self, LentShare};
 #[cfg(all(feature = "napi4", not(feature = "noop")))]
 use crate::bindgen_runtime::module_register::{
   custom_gc_handle_for_env, CustomGcHandle, DeferredDisposeItem,
@@ -201,6 +202,9 @@ struct NativeBorrowStorage {
   /// `napi_delete_reference` off-thread or leaking unconditionally.
   #[cfg(all(feature = "napi4", not(feature = "noop")))]
   custom_gc: Option<Arc<CustomGcHandle>>,
+  /// The memory that this addon lent to JavaScript and an async callback got back as `&[T]`.
+  /// A root alone doesn't keep it at env teardown.
+  lent: Vec<LentShare>,
 }
 
 // Send + Sync so `Arc<Mutex<NativeBorrowStorage>>` can travel between the deferring
@@ -254,6 +258,7 @@ enum ReleaseMode {
 struct TakenReleaseWork {
   roots: Vec<NativeBorrowRoot>,
   pending_disposals: Vec<PendingDispose>,
+  lent: Vec<LentShare>,
   owner_thread: Option<ThreadId>,
   #[cfg(all(feature = "napi4", not(feature = "noop")))]
   custom_gc: Option<Arc<CustomGcHandle>>,
@@ -314,6 +319,8 @@ fn complete_pending_dispose(
 }
 
 fn finish_release_work(work: TakenReleaseWork, mode: ReleaseMode) {
+  // Frees the memory whose finalizer has run already.
+  drop(work.lent);
   if work.roots.is_empty() && work.pending_disposals.is_empty() {
     return;
   }
@@ -399,7 +406,11 @@ impl NativeBorrowStorage {
   /// then costs no more than dropping its guards.
   fn take_release_work(&mut self) -> Option<TakenReleaseWork> {
     self.borrowed_values.clear();
-    if self.guards.is_empty() && self.dispose_pins.is_empty() && self.roots.is_empty() {
+    if self.guards.is_empty()
+      && self.dispose_pins.is_empty()
+      && self.roots.is_empty()
+      && self.lent.is_empty()
+    {
       return None;
     }
     let mut pending_disposals = Vec::new();
@@ -415,13 +426,14 @@ impl NativeBorrowStorage {
         }
       }
     }
-    if pending_disposals.is_empty() && self.roots.is_empty() {
+    if pending_disposals.is_empty() && self.roots.is_empty() && self.lent.is_empty() {
       return None;
     }
     let roots = std::mem::take(&mut self.roots);
     Some(TakenReleaseWork {
       roots,
       pending_disposals,
+      lent: std::mem::take(&mut self.lent),
       owner_thread: self.owner_thread,
       #[cfg(all(feature = "napi4", not(feature = "noop")))]
       custom_gc: self.custom_gc.clone(),
@@ -1395,6 +1407,20 @@ unsafe fn register_native_borrow_with_value_in_scope<T>(
   Ok(())
 }
 
+/// Keeps the memory at `data` until the current scope is released, when it belongs to an async
+/// callback and this addon lent that memory to JavaScript. A synchronous callback returns before
+/// the memory can be finalized.
+pub(crate) fn keep_lent_memory_in_async_scope(data: *const c_void) {
+  NATIVE_BORROW_SCOPES.with(|scopes| {
+    if let Some(ScopeEntry::Collecting(Some(storage))) = scopes.borrow().last() {
+      let mut storage = lock_storage(storage);
+      if storage.root_values {
+        storage.lent.extend(lent_memory::share(data));
+      }
+    }
+  });
+}
+
 /// Copies a `#[napi(copy)]` class instance without entering a `NativeBorrowScope`.
 ///
 /// Verifies class identity (and rejects disposed sentinels), ensures `value` is
@@ -2294,6 +2320,35 @@ mod tests {
     drop(guard);
     drop(lease);
     assert!(acquire_native_borrow(&mut value, true).is_ok());
+  }
+
+  #[test]
+  fn async_scopes_keep_lent_memory_until_release() {
+    let bytes = vec![7u8; 8];
+    let data: *const c_void = bytes.as_ptr().cast();
+    lent_memory::lend(data, bytes.len());
+    let owner = Arc::new(bytes);
+    let alive = Arc::downgrade(&owner);
+
+    // Not a synchronous one, nor one behind a barrier.
+    let sync = unsafe { NativeBorrowScope::new() };
+    keep_lent_memory_in_async_scope(data);
+    assert!(lock_storage(&sync.collecting_storage()).lent.is_empty());
+    drop(sync);
+
+    let scope = unsafe { NativeBorrowScope::new_async() };
+    {
+      let _barrier = NativeBorrowBarrier::new();
+      keep_lent_memory_in_async_scope(data);
+    }
+    assert!(lock_storage(&scope.collecting_storage()).lent.is_empty());
+    keep_lent_memory_in_async_scope(data);
+    let scope = scope.finish_sendable();
+
+    lent_memory::finalize(data, owner);
+    assert!(alive.upgrade().is_some());
+    std::thread::spawn(move || drop(scope)).join().unwrap();
+    assert!(alive.upgrade().is_none());
   }
 
   /// Runs `f` on a new thread, so the thread-local storage pool starts empty.

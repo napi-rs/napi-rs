@@ -4,9 +4,8 @@ use std::marker::PhantomData;
 use std::os::raw::c_void;
 use std::ptr::{self, null_mut};
 use std::sync::{
-  self,
   atomic::{AtomicBool, AtomicPtr, Ordering},
-  Arc, RwLock, RwLockWriteGuard,
+  Arc, PoisonError, RwLock, RwLockWriteGuard,
 };
 
 use futures::channel::oneshot::channel;
@@ -44,7 +43,8 @@ impl From<ThreadsafeFunctionCallMode> for sys::napi_threadsafe_function_call_mod
 
 pub struct ThreadsafeFunctionHandle {
   raw: AtomicPtr<sys::napi_threadsafe_function__>,
-  aborted: RwLock<bool>,
+  /// Shared with the finalizer of the threadsafe function, see `create_raw`.
+  aborted: Arc<RwLock<bool>>,
   referred: AtomicBool,
 }
 
@@ -65,7 +65,7 @@ impl ThreadsafeFunctionHandle {
 
     Arc::new(Self {
       raw: AtomicPtr::new(raw),
-      aborted: RwLock::new(false),
+      aborted: Arc::new(RwLock::new(false)),
       referred: AtomicBool::new(true),
     })
   }
@@ -349,22 +349,32 @@ fn create_raw(
 
   let mut raw_tsfn = ptr::null_mut();
   let handle = ThreadsafeFunctionHandle::null();
+  // The finalizer gets the `aborted` lock itself and not a `Weak` to the handle. A `Weak` fails to
+  // upgrade as soon as the last `Arc` is being dropped, while that drop may still be inside
+  // `napi_release_threadsafe_function` on another thread. The finalizer has to wait for it: the
+  // runtime may free the threadsafe function once the finalizer returns.
+  let finalize_data = Arc::into_raw(Arc::clone(&handle.aborted));
+  let create_status = unsafe {
+    sys::napi_create_threadsafe_function(
+      env,
+      func,
+      ptr::null_mut(),
+      async_resource_name,
+      max_queue_size,
+      1,
+      finalize_data.cast_mut().cast(),
+      thread_finalize_cb,
+      callback_ptr,
+      call_js_cb,
+      &mut raw_tsfn,
+    )
+  };
+  if create_status != sys::Status::napi_ok {
+    // Nothing was created, so the finalizer never runs.
+    drop(unsafe { Arc::from_raw(finalize_data) });
+  }
   check_status!(
-    unsafe {
-      sys::napi_create_threadsafe_function(
-        env,
-        func,
-        ptr::null_mut(),
-        async_resource_name,
-        max_queue_size,
-        1,
-        Arc::downgrade(&handle).into_raw().cast_mut().cast(), // pass handler to thread_finalize_cb
-        thread_finalize_cb,
-        callback_ptr,
-        call_js_cb,
-        &mut raw_tsfn,
-      )
-    },
+    create_status,
     "Create threadsafe function in ThreadsafeFunction::create failed"
   )?;
   handle.set_raw(raw_tsfn);
@@ -763,6 +773,24 @@ impl<
   }
 }
 
+/// Non-generic core of [`thread_finalize_cb`].
+///
+/// The write lock waits for every handle that is using the threadsafe function under the read
+/// lock, the release in the last handle's drop included. A drop that comes later sees `true` and
+/// leaves the threadsafe function alone.
+///
+/// The lock isn't held on return: the callback that `thread_finalize_cb` drops next can own a
+/// handle, whose drop takes the read lock.
+///
+/// # Safety
+///
+/// `finalize_data` must be the pointer that `create_raw` made, and must not be used again.
+unsafe fn mark_aborted(finalize_data: *mut c_void) {
+  let aborted = unsafe { Arc::<RwLock<bool>>::from_raw(finalize_data.cast()) };
+  // A panic can't leave this function, so a poisoned lock is taken as it is.
+  *aborted.write().unwrap_or_else(PoisonError::into_inner) = true;
+}
+
 unsafe extern "C" fn thread_finalize_cb<T: 'static, V: 'static + JsValuesTupleIntoVec, R>(
   #[allow(unused_variables)] env: sys::napi_env,
   finalize_data: *mut c_void,
@@ -770,16 +798,7 @@ unsafe extern "C" fn thread_finalize_cb<T: 'static, V: 'static + JsValuesTupleIn
 ) where
   R: 'static + FnMut(ThreadsafeCallContext<T>) -> Result<V>,
 {
-  let handle_option: Option<Arc<ThreadsafeFunctionHandle>> =
-    unsafe { sync::Weak::from_raw(finalize_data.cast()).upgrade() };
-
-  if let Some(handle) = handle_option {
-    handle.with_write_aborted(|mut aborted_guard| {
-      if !*aborted_guard {
-        *aborted_guard = true;
-      }
-    });
-  }
+  unsafe { mark_aborted(finalize_data) };
 
   // cleanup
   drop(unsafe { Box::<R>::from_raw(finalize_hint.cast()) });
@@ -1051,5 +1070,51 @@ impl ValidateNapiValue for UnknownReturnValue {}
 impl FromNapiValue for UnknownReturnValue {
   unsafe fn from_napi_value(_env: sys::napi_env, _napi_val: sys::napi_value) -> Result<Self> {
     Ok(UnknownReturnValue)
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use std::sync::mpsc::{channel, RecvTimeoutError};
+  use std::thread;
+  use std::time::Duration;
+
+  use super::*;
+
+  // The state in which a native thread is inside the release of the last handle: no `Arc` of the
+  // handle is left, and the thread holds the read lock.
+  #[test]
+  fn finalizer_waits_for_the_release_of_the_last_handle() {
+    // `raw` is null, so the drop below doesn't release anything itself.
+    let handle = ThreadsafeFunctionHandle::null();
+    let aborted = Arc::clone(&handle.aborted);
+    let finalize_data = Arc::into_raw(Arc::clone(&handle.aborted)) as usize;
+    let releasing = aborted.read().unwrap();
+    drop(handle);
+
+    let (sender, receiver) = channel();
+    let finalizer = thread::spawn(move || {
+      unsafe { mark_aborted(finalize_data as *mut c_void) };
+      sender.send(()).unwrap();
+    });
+    assert_eq!(
+      receiver.recv_timeout(Duration::from_millis(100)),
+      Err(RecvTimeoutError::Timeout),
+      "the finalizer returned during the release"
+    );
+    assert!(!*releasing);
+
+    drop(releasing);
+    finalizer.join().unwrap();
+    assert!(*aborted.read().unwrap());
+    assert_eq!(Arc::strong_count(&aborted), 1);
+  }
+
+  #[test]
+  fn finalizer_marks_a_live_handle_aborted() {
+    let handle = ThreadsafeFunctionHandle::null();
+    let finalize_data = Arc::into_raw(Arc::clone(&handle.aborted));
+    unsafe { mark_aborted(finalize_data.cast_mut().cast()) };
+    assert!(handle.with_read_aborted(|aborted| aborted));
   }
 }

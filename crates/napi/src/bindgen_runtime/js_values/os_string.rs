@@ -2,7 +2,7 @@ use std::ffi::{CStr, OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::ptr;
 
-use crate::{bindgen_prelude::*, sys};
+use crate::{bindgen_prelude::*, sys, well_known_symbol};
 
 impl TypeName for OsString {
   fn type_name() -> &'static str {
@@ -41,9 +41,9 @@ impl ToNapiValue for OsString {
 impl FromNapiValue for OsString {
   unsafe fn from_napi_value(env: sys::napi_env, napi_val: sys::napi_value) -> Result<Self> {
     // `string | Buffer | URL`, the same three inputs Node's `PathLike` names.
-    // A WHATWG URL is handed to `node:url`'s `fileURLToPath` and then follows
-    // the string branch, which is what `fs` does in `toPathIfFileURL`. A URL
-    // that is not `file:` reaches `fileURLToPath` too, so Node's own
+    // The `href` of a WHATWG URL is handed to `node:url`'s `fileURLToPath` and
+    // the result follows the string branch, like `toPathIfFileURL` in `fs`. A
+    // URL that is not `file:` reaches `fileURLToPath` too, so Node's own
     // `ERR_INVALID_URL_SCHEME` is the error.
     match unsafe { value_type_of(env, napi_val)? } {
       ValueType::String => unsafe { os_string_from_js_string(env, napi_val) },
@@ -51,8 +51,8 @@ impl FromNapiValue for OsString {
         if unsafe { is_node_buffer(env, napi_val)? } {
           return unsafe { os_string_from_buffer(env, napi_val) };
         }
-        if unsafe { whatwg_url_protocol(env, napi_val)? }.is_some() {
-          let path = unsafe { call_file_url_to_path(env, napi_val)? };
+        if let Some(url) = unsafe { whatwg_url(env, napi_val)? } {
+          let path = unsafe { call_file_url_to_path(env, url.href)? };
           return unsafe { os_string_from_js_string(env, path) };
         }
         Err(invalid_path_arg(ValueType::Object))
@@ -179,19 +179,26 @@ unsafe fn check_js_status(
   if status == sys::Status::napi_ok {
     return Ok(());
   }
+  Err(
+    unsafe { take_pending_exception(env)? }
+      .unwrap_or_else(|| Error::new(Status::from(status), message())),
+  )
+}
+
+unsafe fn take_pending_exception(env: sys::napi_env) -> Result<Option<Error>> {
   let mut is_pending = false;
   let pending_status = unsafe { sys::napi_is_exception_pending(env, &mut is_pending) };
-  if pending_status == sys::Status::napi_ok && is_pending {
-    let mut exception = ptr::null_mut();
-    check_status!(
-      unsafe { sys::napi_get_and_clear_last_exception(env, &mut exception) },
-      "Failed to take the pending exception"
-    )?;
-    return Err(Error::from_unknown_without_coercion(unsafe {
-      Unknown::from_raw_unchecked(env, exception)
-    }));
+  if pending_status != sys::Status::napi_ok || !is_pending {
+    return Ok(None);
   }
-  Err(Error::new(Status::from(status), message()))
+  let mut exception = ptr::null_mut();
+  check_status!(
+    unsafe { sys::napi_get_and_clear_last_exception(env, &mut exception) },
+    "Failed to take the pending exception"
+  )?;
+  Ok(Some(Error::from_unknown_without_coercion(unsafe {
+    Unknown::from_raw_unchecked(env, exception)
+  })))
 }
 
 unsafe fn value_type_of(env: sys::napi_env, napi_val: sys::napi_value) -> Result<ValueType> {
@@ -241,13 +248,21 @@ unsafe fn is_node_buffer(env: sys::napi_env, napi_val: sys::napi_value) -> Resul
   Ok(is_instance)
 }
 
-/// Node's `isURL`: a WHATWG `URL` has `href` and `protocol`, and leaves the
-/// legacy `auth` and `path` properties undefined. A legacy `url.Url` has both.
-/// Returns the `protocol` string of a URL and `None` for anything else.
-unsafe fn whatwg_url_protocol(
-  env: sys::napi_env,
-  napi_val: sys::napi_value,
-) -> Result<Option<sys::napi_value>> {
+/// The strings read from a WHATWG `URL` object.
+struct WhatwgUrl {
+  href: sys::napi_value,
+  protocol: sys::napi_value,
+}
+
+/// Reads a WHATWG `URL`, and returns `None` for anything else.
+///
+/// The first part is Node's `isURL`: a `URL` has `href` and `protocol`, and
+/// leaves the legacy `auth` and `path` properties undefined. A legacy `url.Url`
+/// has both. That alone also accepts a plain object, so parsed JSON could pose
+/// as a URL. The class string is what JSON cannot carry: it is stored under a
+/// symbol, and Web IDL gives it to every `URL`. `instanceof URL` would reject
+/// the `URL` of another realm, such as jsdom's in a Jest test.
+unsafe fn whatwg_url(env: sys::napi_env, napi_val: sys::napi_value) -> Result<Option<WhatwgUrl>> {
   let href = unsafe { named_property(env, napi_val, c"href")? };
   if !unsafe { is_nonempty_string(env, href)? } {
     return Ok(None);
@@ -257,13 +272,35 @@ unsafe fn whatwg_url_protocol(
     return Ok(None);
   }
   let is_url = unsafe { property_is_undefined(env, napi_val, c"auth")? }
-    && unsafe { property_is_undefined(env, napi_val, c"path")? };
-  Ok(is_url.then_some(protocol))
+    && unsafe { property_is_undefined(env, napi_val, c"path")? }
+    && unsafe { has_url_class_string(env, napi_val)? };
+  Ok(is_url.then_some(WhatwgUrl { href, protocol }))
+}
+
+/// Whether `Object.prototype.toString` gives `[object URL]` for the object.
+unsafe fn has_url_class_string(env: sys::napi_env, napi_val: sys::napi_value) -> Result<bool> {
+  let to_string_tag = match well_known_symbol(env, "toStringTag") {
+    Ok(symbol) => symbol,
+    // A getter on `globalThis.Symbol` may have thrown.
+    Err(err) => return Err(unsafe { take_pending_exception(env)? }.unwrap_or(err)),
+  };
+  let mut tag = ptr::null_mut();
+  unsafe {
+    check_js_status(
+      env,
+      sys::napi_get_property(env, napi_val, to_string_tag, &mut tag),
+      || "Failed to read property `Symbol.toStringTag`".to_owned(),
+    )?
+  };
+  Ok(
+    unsafe { value_type_of(env, tag)? } == ValueType::String
+      && unsafe { String::from_napi_value(env, tag)? } == "URL",
+  )
 }
 
 unsafe fn is_file_url(env: sys::napi_env, napi_val: sys::napi_value) -> Result<bool> {
-  match unsafe { whatwg_url_protocol(env, napi_val)? } {
-    Some(protocol) => Ok(unsafe { String::from_napi_value(env, protocol)? } == "file:"),
+  match unsafe { whatwg_url(env, napi_val)? } {
+    Some(url) => Ok(unsafe { String::from_napi_value(env, url.protocol)? } == "file:"),
     None => Ok(false),
   }
 }
@@ -456,16 +493,20 @@ fn os_string_from_raw_bytes(bytes: Vec<u8>) -> Result<OsString> {
 /// `fs` turns a `file:` URL into a string with `fileURLToPath` before the
 /// native call. Reimplementing the Windows drive, UNC, and IDN rules here
 /// would drift from Node, so the builtin is called instead.
+///
+/// It gets the `href` string and parses that itself. Of an object it would
+/// trust `hostname` and `pathname`, and a `pathname` that is not a string can
+/// keep it in a loop forever.
 unsafe fn call_file_url_to_path(
   env: sys::napi_env,
-  napi_val: sys::napi_value,
+  href: sys::napi_value,
 ) -> Result<sys::napi_value> {
   let (recv, file_url_to_path) = unsafe { file_url_to_path_function(env)? };
   let mut path = ptr::null_mut();
   unsafe {
     check_js_status(
       env,
-      sys::napi_call_function(env, recv, file_url_to_path, 1, &napi_val, &mut path),
+      sys::napi_call_function(env, recv, file_url_to_path, 1, &href, &mut path),
       || "Failed to call `fileURLToPath`".to_owned(),
     )?
   };

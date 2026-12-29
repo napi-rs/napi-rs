@@ -613,7 +613,7 @@ impl Property {
 
 /// Reads `globalThis.Symbol[name]`, and fails instead of returning a value
 /// that is not a symbol, so a missing symbol is never used as a property key.
-fn well_known_symbol(env: sys::napi_env, name: &str) -> Result<sys::napi_value> {
+pub(crate) fn well_known_symbol(env: sys::napi_env, name: &str) -> Result<sys::napi_value> {
   let mut global = ptr::null_mut();
   crate::check_status!(
     unsafe { sys::napi_get_global(env, &mut global) },

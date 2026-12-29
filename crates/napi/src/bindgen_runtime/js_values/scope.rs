@@ -52,6 +52,39 @@ impl HandleScope {
   }
 }
 
+/// A `napi_handle_scope` that napi-rs opens around its own code when the host may have none open,
+/// closed on drop.
+///
+/// A napi callback, a finalizer and a threadsafe-function dispatch all run inside a scope of the
+/// host. Code that runs outside of them has to open its own before it makes a handle:
+/// * an env cleanup hook: Node runs it under a `SealHandleScope`, and aborts the process on the
+///   first handle made without a scope of its own;
+/// * the `Drop` of a value that such a hook, or a thread-local destructor, owns;
+/// * `napi_prepare_wasm_env_cleanup`, which JavaScript enters as a bare wasm function.
+pub(crate) struct HandleScopeGuard {
+  env: sys::napi_env,
+  scope: sys::napi_handle_scope,
+}
+
+impl HandleScopeGuard {
+  /// `None` when the scope cannot be opened: `env` is null, or there is no host.
+  pub(crate) fn open(env: sys::napi_env) -> Option<Self> {
+    let mut scope = ptr::null_mut();
+    let status = unsafe { sys::napi_open_handle_scope(env, &mut scope) };
+    (status == sys::Status::napi_ok).then_some(Self { env, scope })
+  }
+}
+
+impl Drop for HandleScopeGuard {
+  fn drop(&mut self) {
+    let status = unsafe { sys::napi_close_handle_scope(self.env, self.scope) };
+    debug_assert!(
+      status == sys::Status::napi_ok,
+      "Failed to close handle scope"
+    );
+  }
+}
+
 pub struct EscapableHandleScope<'env> {
   pub(crate) scope: sys::napi_escapable_handle_scope,
   pub(crate) env: sys::napi_env,
