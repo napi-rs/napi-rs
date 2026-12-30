@@ -29,7 +29,9 @@ use crate::{
     Object, PromiseRaw, ToNapiValue, TypeName, Undefined, Unknown, ValidateNapiValue,
     NAPI_AUTO_LENGTH,
   },
-  check_status, sys,
+  check_status,
+  error::coerced_reason,
+  sys,
   threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode},
   Env, Error, JsError, JsValue, Result, Status, Value, ValueType,
 };
@@ -1397,7 +1399,7 @@ fn rejection_message(value: Unknown) -> String {
   fn from_message_property(value: Unknown) -> Result<String> {
     let object = value.coerce_to_object()?;
     let message = object.get_named_property::<Unknown>("message")?;
-    message.coerce_to_string()?.into_utf8()?.into_owned()
+    coerced_reason(message)
   }
 
   let message = if matches!(value.get_type(), Ok(ValueType::Object)) {
@@ -1406,11 +1408,7 @@ fn rejection_message(value: Unknown) -> String {
     None
   }
   .unwrap_or_else(|| {
-    value
-      .coerce_to_string()
-      .and_then(|s| s.into_utf8())
-      .and_then(|s| s.into_owned())
-      .unwrap_or_else(|_| "ReadableStream read error".to_owned())
+    coerced_reason(value).unwrap_or_else(|_| "ReadableStream read error".to_owned())
   });
 
   // A throwing `message` getter or `toString` above leaves a pending JS exception on

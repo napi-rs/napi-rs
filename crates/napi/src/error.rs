@@ -15,7 +15,9 @@ use serde_json::Error as SerdeJSONError;
 #[cfg(target_family = "wasm")]
 use crate::bindgen_runtime::JsObjectValue;
 use crate::ValueType;
-use crate::{bindgen_runtime::ToNapiValue, sys, Env, JsValue, Status, Unknown};
+use crate::{
+  bindgen_runtime::ToNapiValue, check_status, sys, type_of, Env, JsValue, Status, Unknown,
+};
 
 pub type Result<T, S = Status> = std::result::Result<T, Error<S>>;
 
@@ -240,86 +242,94 @@ impl From<SerdeJSONError> for Error {
   }
 }
 
-#[cfg(not(target_family = "wasm"))]
 impl From<Unknown<'_>> for Error {
+  /// The reason is `value` coerced to a string, and the `cause` chain is captured with
+  /// the same conversion, up to eight links.
+  ///
+  /// The reason of an array that is nested or has more than 64 elements is
+  /// `[object Array]`: joining one can take forever or use up all memory, even when the
+  /// array came out of a few hundred bytes of data.
   fn from(value: Unknown) -> Self {
-    let mut result = std::ptr::null_mut();
-    let status = unsafe { sys::napi_create_reference(value.0.env, value.0.value, 1, &mut result) };
-    if status != sys::Status::napi_ok {
-      return Error::new(
-        Status::from(status),
-        "Create Error reference failed".to_owned(),
-      );
-    }
-    let maybe_env = value.0.env;
-    let maybe_error_message = value
-      .coerce_to_string()
-      .and_then(|a| a.into_utf8().and_then(|a| a.into_owned()));
-    let maybe_cause = extract_error_cause(value).unwrap_or(None);
-
-    if let Ok(error_message) = maybe_error_message {
-      return Self {
-        status: Status::GenericFailure,
-        reason: error_message,
-        cause: maybe_cause,
-        maybe_ref: Some(std::sync::Arc::new(ErrorRef::new(result, maybe_env))),
-      };
-    }
-
-    Self {
-      status: Status::GenericFailure,
-      reason: "".to_string(),
-      cause: maybe_cause,
-      maybe_ref: Some(std::sync::Arc::new(ErrorRef::new(result, maybe_env))),
-    }
+    error_from_unknown(value, MAX_CAUSE_DEPTH)
   }
 }
 
+/// `value` coerced to a string, except for an array that isn't cheap to join.
+pub(crate) fn coerced_reason(value: Unknown<'_>) -> Result<String> {
+  if is_expensive_to_join(value)? {
+    return Ok("[object Array]".to_owned());
+  }
+  value.coerce_to_string()?.into_utf8()?.into_owned()
+}
+
+/// Whether `value` is an array whose `toString` can do more work than a few primitives take.
+///
+/// `Array.prototype.toString` joins nested arrays recursively. One array that is
+/// referenced from several places is joined again for each of them, and a sparse one is
+/// as long as its `length` says, so the size of the data doesn't bound the work.
+fn is_expensive_to_join(value: Unknown<'_>) -> Result<bool> {
+  const MAX_JOINED_ELEMENTS: u32 = 64;
+
+  let (env, value) = (value.0.env, value.0.value);
+  let mut is_array = false;
+  check_status!(unsafe { sys::napi_is_array(env, value, &mut is_array) })?;
+  if !is_array {
+    return Ok(false);
+  }
+  let mut len = 0;
+  check_status!(unsafe { sys::napi_get_array_length(env, value, &mut len) })?;
+  if len > MAX_JOINED_ELEMENTS {
+    return Ok(true);
+  }
+  for index in 0..len {
+    let mut element = ptr::null_mut();
+    check_status!(unsafe { sys::napi_get_element(env, value, index, &mut element) })?;
+    if matches!(
+      type_of!(env, element)?,
+      ValueType::Object | ValueType::Function
+    ) {
+      return Ok(true);
+    }
+  }
+  Ok(false)
+}
+
+/// Body of [`From<Unknown>`], carrying how many more `cause` links to follow.
+#[cfg(not(target_family = "wasm"))]
+fn error_from_unknown(value: Unknown<'_>, cause_budget: usize) -> Error {
+  let env = value.0.env;
+  let mut result = ptr::null_mut();
+  let status = unsafe { sys::napi_create_reference(env, value.0.value, 1, &mut result) };
+  if status != sys::Status::napi_ok {
+    return Error::new(
+      Status::from(status),
+      "Create Error reference failed".to_owned(),
+    );
+  }
+  Error {
+    status: Status::GenericFailure,
+    reason: coerced_reason(value).unwrap_or_default(),
+    cause: extract_error_cause(value, cause_budget),
+    maybe_ref: Some(std::sync::Arc::new(ErrorRef::new(result, env))),
+  }
+}
+
+/// Body of [`From<Unknown>`], carrying how many more `cause` links to follow.
 #[cfg(target_family = "wasm")]
-impl From<Unknown<'_>> for Error {
-  fn from(value: Unknown) -> Self {
-    let value_type = value.get_type();
-
-    let maybe_error_message;
-
-    if let Ok(vt) = value_type {
-      if vt == ValueType::Object {
-        maybe_error_message = value
-          .coerce_to_object()
-          .and_then(|obj| obj.get_named_property::<Unknown>("message"))
-          .and_then(|message| {
-            message
-              .coerce_to_string()
-              .and_then(|message| message.into_utf8().and_then(|message| message.into_owned()))
-          });
-      } else {
-        maybe_error_message = value
-          .coerce_to_string()
-          .and_then(|a| a.into_utf8().and_then(|a| a.into_owned()));
-      }
-    } else {
-      maybe_error_message = value
-        .coerce_to_string()
-        .and_then(|a| a.into_utf8().and_then(|a| a.into_owned()));
-    };
-
-    let maybe_cause = extract_error_cause(value).unwrap_or(None);
-
-    if let Ok(error_message) = maybe_error_message {
-      return Self {
-        status: Status::GenericFailure,
-        reason: error_message,
-        cause: maybe_cause,
-        maybe_ref: None,
-      };
-    }
-
-    Self {
-      status: Status::GenericFailure,
-      reason: "".to_string(),
-      cause: maybe_cause,
-      maybe_ref: None,
-    }
+fn error_from_unknown(value: Unknown<'_>, cause_budget: usize) -> Error {
+  let reason = if matches!(value.get_type(), Ok(ValueType::Object)) {
+    value
+      .coerce_to_object()
+      .and_then(|obj| obj.get_named_property::<Unknown>("message"))
+      .and_then(coerced_reason)
+  } else {
+    coerced_reason(value)
+  };
+  Error {
+    status: Status::GenericFailure,
+    reason: reason.unwrap_or_default(),
+    cause: extract_error_cause(value, cause_budget),
+    maybe_ref: None,
   }
 }
 
@@ -429,8 +439,7 @@ impl Error {
   /// value is gone — has nothing but this chain to rebuild from, and
   /// `JsError::into_value` does set `cause` on the error it synthesizes. The
   /// depth limit is what keeps a cyclic chain (`a.cause = b; b.cause = a`) from
-  /// recursing forever; [`From<Unknown>`] overflows the stack on exactly that
-  /// input.
+  /// recursing forever.
   ///
   /// Use it wherever JavaScript decides the value and its identity must survive
   /// the round trip: `Promise` rejection handlers, `AsyncGenerator.throw()` and
@@ -443,7 +452,8 @@ impl Error {
   }
 }
 
-/// How many `cause` links [`Error::from_unknown_without_coercion`] follows.
+/// How many `cause` links [`Error::from_unknown_without_coercion`] and [`From<Unknown>`]
+/// follow.
 ///
 /// `cause` chains are user data and may be cyclic, so the walk has to be
 /// bounded. Eight links is far past anything a human writes and keeps the
@@ -1349,6 +1359,10 @@ impl<S: AsRef<str>> Error<S> {
 #[inline(never)]
 #[doc(hidden)]
 pub fn decorate_field_error(mut err: Error, struct_name: &str, field: &str) -> Error {
+  // Would only repeat the same few fields for every level of a value nested too deeply.
+  if crate::bindgen_runtime::conversion_limit_exceeded() {
+    return err;
+  }
   err.reason = format!("{} on {}.{}", err.reason, struct_name, field);
   err
 }
@@ -1776,23 +1790,34 @@ macro_rules! check_pending_exception {
   }};
 }
 
-pub(crate) fn extract_error_cause(value: Unknown<'_>) -> Result<Option<Box<Error>>> {
-  if value.get_type()? != ValueType::Object {
-    return Ok(None);
+/// The `cause` of `value`, converted like `value` itself.
+///
+/// `cause` chains are user data and may be cyclic or thousands of links long, so at most
+/// `budget` more links are followed.
+fn extract_error_cause(value: Unknown<'_>, budget: usize) -> Option<Box<Error>> {
+  if value.get_type().ok()? != ValueType::Object {
+    return None;
   }
 
   let env = value.0.env;
-  let key = c"cause";
+  // Coercing `value` runs its `toString`, which may have thrown.
+  clear_pending_exception(env);
+  if budget == 0 {
+    return None;
+  }
+
   let mut raw_cause = ptr::null_mut();
-  check_pending_exception!(
-    env,
-    unsafe { sys::napi_get_named_property(env, value.0.value, key.as_ptr(), &mut raw_cause) },
-    "get_named_property error"
-  )?;
+  let status =
+    unsafe { sys::napi_get_named_property(env, value.0.value, c"cause".as_ptr(), &mut raw_cause) };
+  if status != sys::Status::napi_ok {
+    // Don't convert what a throwing `cause` getter threw: it can have such a getter too.
+    clear_pending_exception(env);
+    return None;
+  }
 
   let cause = unsafe { Unknown::from_raw_unchecked(env, raw_cause) };
-  match cause.get_type()? {
-    ValueType::Undefined | ValueType::Null => Ok(None),
-    _ => Ok(Some(Box::new(cause.into()))),
+  match cause.get_type().ok()? {
+    ValueType::Undefined | ValueType::Null => None,
+    _ => Some(Box::new(error_from_unknown(cause, budget - 1))),
   }
 }

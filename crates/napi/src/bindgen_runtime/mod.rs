@@ -7,6 +7,8 @@ pub use class_accessor::*;
 pub(crate) use class_identity::{
   check_class_identity, check_class_identity_strict, class_id_of, ClassId,
 };
+pub(crate) use conversion_depth::conversion_limit_exceeded;
+pub use conversion_depth::{enter_conversion, ConversionGuard};
 pub use env::*;
 pub use env_registration::{
   env_teardown_class_refs_deleted, env_teardown_custom_gc_released,
@@ -28,6 +30,7 @@ pub use async_iterator::AsyncGenerator;
 mod callback_info;
 mod class_accessor;
 mod class_identity;
+mod conversion_depth;
 mod env;
 pub(crate) mod env_registration;
 mod error;
