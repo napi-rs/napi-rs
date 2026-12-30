@@ -404,6 +404,45 @@ function loadCjsBindingOn(
   return { exports: module.exports, attempted }
 }
 
+test('createCjsBinding prefers process.report over /usr/bin/ldd for libc detection', (t) => {
+  const code = createCjsBinding('test', '@scope/test', ['sum'])
+  const attempted: string[] = []
+  const fakeRequire = (id: string) => {
+    if (id === 'fs') {
+      return {
+        // A stale ldd from a different libc must not win over the running
+        // Node.js process report.
+        readFileSync: () => 'ldd (GNU libc) ... musl',
+      }
+    }
+    attempted.push(id)
+    if (id === './test.linux-x64-gnu.node') {
+      return { sum: () => 3 }
+    }
+    throw new Error(`Cannot find module '${id}'`)
+  }
+  const module = { exports: {} as Record<string, unknown> }
+  new Function('require', 'module', 'exports', 'process', code)(
+    fakeRequire,
+    module,
+    module.exports,
+    {
+      platform: 'linux',
+      arch: 'x64',
+      env: {},
+      report: {
+        excludeNetwork: false,
+        getReport: () => ({
+          header: { glibcVersionRuntime: '2.39' },
+          sharedObjects: [],
+        }),
+      },
+    },
+  )
+  t.deepEqual(attempted, ['./test.linux-x64-gnu.node'])
+  t.is((module.exports.sum as () => number)(), 3)
+})
+
 for (const arch of ['x64', 'arm64']) {
   const code = createCjsBinding('test', '@scope/test', ['sum'])
 
