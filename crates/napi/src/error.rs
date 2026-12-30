@@ -254,44 +254,51 @@ impl From<Unknown<'_>> for Error {
   }
 }
 
-/// `value` coerced to a string, except for an array that isn't cheap to join.
+/// `value` coerced to a string, except that an array is joined by [`join_primitives`].
 pub(crate) fn coerced_reason(value: Unknown<'_>) -> Result<String> {
-  if is_expensive_to_join(value)? {
-    return Ok("[object Array]".to_owned());
+  let mut is_array = false;
+  check_status!(unsafe { sys::napi_is_array(value.0.env, value.0.value, &mut is_array) })?;
+  if is_array {
+    return join_primitives(value);
   }
   value.coerce_to_string()?.into_utf8()?.into_owned()
 }
 
-/// Whether `value` is an array whose `toString` can do more work than a few primitives take.
+/// What `Array.prototype.toString` returns for a short array of primitives, and
+/// `[object Array]` for any other array.
 ///
 /// `Array.prototype.toString` joins nested arrays recursively. One array that is
 /// referenced from several places is joined again for each of them, and a sparse one is
 /// as long as its `length` says, so the size of the data doesn't bound the work.
-fn is_expensive_to_join(value: Unknown<'_>) -> Result<bool> {
+///
+/// Every element is read once, as a join does, because an element can be a getter.
+fn join_primitives(array: Unknown<'_>) -> Result<String> {
   const MAX_JOINED_ELEMENTS: u32 = 64;
+  const NOT_JOINED: &str = "[object Array]";
 
-  let (env, value) = (value.0.env, value.0.value);
-  let mut is_array = false;
-  check_status!(unsafe { sys::napi_is_array(env, value, &mut is_array) })?;
-  if !is_array {
-    return Ok(false);
-  }
+  let (env, array) = (array.0.env, array.0.value);
   let mut len = 0;
-  check_status!(unsafe { sys::napi_get_array_length(env, value, &mut len) })?;
+  check_status!(unsafe { sys::napi_get_array_length(env, array, &mut len) })?;
   if len > MAX_JOINED_ELEMENTS {
-    return Ok(true);
+    return Ok(NOT_JOINED.to_owned());
   }
+  let mut joined = String::new();
   for index in 0..len {
+    if index > 0 {
+      joined.push(',');
+    }
     let mut element = ptr::null_mut();
-    check_status!(unsafe { sys::napi_get_element(env, value, index, &mut element) })?;
-    if matches!(
-      type_of!(env, element)?,
-      ValueType::Object | ValueType::Function
-    ) {
-      return Ok(true);
+    check_status!(unsafe { sys::napi_get_element(env, array, index, &mut element) })?;
+    match type_of!(env, element)? {
+      ValueType::Undefined | ValueType::Null => {}
+      ValueType::Object | ValueType::Function => return Ok(NOT_JOINED.to_owned()),
+      _ => {
+        let element = unsafe { Unknown::from_raw_unchecked(env, element) };
+        joined.push_str(element.coerce_to_string()?.into_utf8()?.as_str()?);
+      }
     }
   }
-  Ok(false)
+  Ok(joined)
 }
 
 /// Body of [`From<Unknown>`], carrying how many more `cause` links to follow.

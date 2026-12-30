@@ -245,6 +245,12 @@ test('a thrown array is only joined when that is cheap', (t) => {
   sparse.length = 2 ** 32 - 1
   t.is(reason(sparse), '[object Array]')
 
+  // Like a join, reads every element once: a second read could return something else.
+  let reads = 0
+  const element = { get: () => (reads++ ? sharedArrays() : 'first') }
+  t.is(reason(Object.defineProperty([0, 1], 0, element)), 'first,1')
+  t.is(reads, 1)
+
   t.deepEqual(
     thrown({ toString: () => 'E: disk full', message: 'E: disk full' }),
     ['E: disk full'],
