@@ -15,7 +15,7 @@ use super::{FromNapiValue, ToNapiValue};
 /// and JavaScript values. Mirrors `serde_json`'s default recursion limit so a
 /// cyclic or deeply nested value fails with a catchable error instead of
 /// overflowing the native stack.
-const MAX_JSON_DEPTH: u32 = 128;
+pub(crate) const MAX_JSON_DEPTH: u32 = 128;
 
 /// Maximum number of `serde_json::Value` nodes produced or consumed by a
 /// single conversion. A depth limit alone cannot stop a shared-object DAG —
@@ -23,7 +23,7 @@ const MAX_JSON_DEPTH: u32 = 128;
 /// traversals — so the total work is budgeted too.
 const MAX_JSON_NODES: usize = 1_000_000;
 
-fn max_json_depth_error() -> Error {
+pub(crate) fn max_json_depth_error() -> Error {
   Error::new(
     Status::InvalidArg,
     "Exceeded maximum JSON nesting depth".to_owned(),

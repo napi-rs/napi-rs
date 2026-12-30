@@ -136,6 +136,11 @@ mod cleanup_env;
 mod env;
 mod error;
 mod js_values;
+#[cfg(all(
+  any(feature = "tokio_rt", feature = "async-runtime"),
+  feature = "napi4"
+))]
+mod settle_callback;
 mod status;
 mod task;
 #[cfg(all(

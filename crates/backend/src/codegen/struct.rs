@@ -998,6 +998,7 @@ impl NapiStruct {
             env: napi::bindgen_prelude::sys::napi_env,
             napi_val: napi::bindgen_prelude::sys::napi_value
           ) -> napi::bindgen_prelude::Result<#return_type> {
+            let _conversion_guard = napi::bindgen_prelude::enter_conversion()?;
             #[allow(unused_variables)]
             let env_wrapper = napi::bindgen_prelude::Env::from(env);
             #[allow(unused_mut)]
@@ -1576,6 +1577,7 @@ impl NapiStruct {
             env: napi::bindgen_prelude::sys::napi_env,
             napi_val: napi::bindgen_prelude::sys::napi_value
           ) -> napi::bindgen_prelude::Result<Self> {
+            let _conversion_guard = napi::bindgen_prelude::enter_conversion()?;
             #[allow(unused_variables)]
             let env_wrapper = napi::bindgen_prelude::Env::from(env);
             #[allow(unused_mut)]
@@ -1659,6 +1661,7 @@ impl NapiStruct {
             env: napi::bindgen_prelude::sys::napi_env,
             napi_val: napi::bindgen_prelude::sys::napi_value
           ) -> napi::bindgen_prelude::Result<Self> {
+            let _conversion_guard = napi::bindgen_prelude::enter_conversion()?;
             Ok(Self(<#inner_type>::from_napi_value(env, napi_val)?))
           }
         }
@@ -1817,6 +1820,7 @@ impl NapiStruct {
             env: napi::bindgen_prelude::sys::napi_env,
             napi_val: napi::bindgen_prelude::sys::napi_value
           ) -> napi::bindgen_prelude::Result<#return_type> {
+            let _conversion_guard = napi::bindgen_prelude::enter_conversion()?;
             #[allow(unused_variables)]
             let env_wrapper = napi::bindgen_prelude::Env::from(env);
             #[allow(unused_mut)]

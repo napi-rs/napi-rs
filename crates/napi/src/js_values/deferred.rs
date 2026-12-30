@@ -382,7 +382,7 @@ enum Outcome<Resolver> {
 }
 
 /// Why the promise of a `JsDeferred` dropped unsettled is rejected. A tag only: the item that
-/// carries it must own nothing user-owned (see [`queue_abandon`]).
+/// carries it must own nothing user-owned that it could do without (see [`queue_abandon`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(target_family = "wasm", allow(dead_code))]
 enum AbandonReason {
@@ -479,6 +479,8 @@ struct DeferredData<Data: ToNapiValue, Resolver: FnOnce(Env) -> Result<Data>> {
   trace: Option<DeferredTrace>,
   tsfn: sys::napi_threadsafe_function,
   finalize_callback: FinalizeCallback,
+  /// [`DeferredHandle::waiting_callback`]. The outcome is an error: the settle has it reject.
+  waiting_callback: Option<Arc<dyn WaitingCallback>>,
 }
 
 /// Shared between the deferred (and its clones) and the threadsafe function's env teardown hook
@@ -520,6 +522,32 @@ struct DeferredHandle {
   /// reads the slot; no `catch_unwind` caller can see a half-updated task through it.
   #[cfg(not(target_family = "wasm"))]
   teardown_cancel: std::sync::OnceLock<std::panic::AssertUnwindSafe<Arc<dyn CancelOnTeardown>>>,
+  /// The callback of the task's future, when it waits for the JavaScript thread (see
+  /// [`WaitingCallback`]). Set once, right after the deferred is made, like `teardown_cancel`,
+  /// and in `AssertUnwindSafe` for the same reason. Only the JavaScript thread takes the callback
+  /// out of it, in one step.
+  waiting_callback: std::sync::OnceLock<std::panic::AssertUnwindSafe<Arc<dyn WaitingCallback>>>,
+}
+
+impl DeferredHandle {
+  fn waiting_callback(&self) -> Option<Arc<dyn WaitingCallback>> {
+    self
+      .waiting_callback
+      .get()
+      .map(|callback| Arc::clone(&callback.0))
+  }
+}
+
+/// The callback a future's promise settles with, which only the env's JavaScript thread may call
+/// or drop: it is not `Send`, and may capture a `Reference<T>` or a raw `napi_ref`. A resolved
+/// future calls it through its resolver. Every other end of the promise comes here, on that
+/// thread. Both calls do nothing once the callback is gone, and keep its panics inside.
+pub(crate) trait WaitingCallback: Send + Sync {
+  /// The promise is rejected: lets the callback clean up, and drops it. May leave a JavaScript
+  /// exception pending.
+  fn reject(&self, env: sys::napi_env);
+  /// The promise will never settle: drops the callback uncalled.
+  fn discard(&self);
 }
 
 /// A task cancelled synchronously by its deferred's env teardown hook, on the env's JavaScript
@@ -644,10 +672,12 @@ unsafe impl Sync for DeferredHandle {}
 ///
 /// The settle-time callback (see [`JsDeferred::set_finalize_callback`]) does not run then, not
 /// even when the promise is rejected: it is dropped without running, as before, by the last
-/// holder of its slot (normally the thread that drops the last clone). Nothing user-owned travels
-/// to the JavaScript thread with the abandon (a rejection carries only a tag),
-/// because a host may never deliver it (Deno does not run the env cleanup hooks of a busy worker
-/// that is terminated, and then accepts the call but never runs it).
+/// holder of its slot (normally the thread that drops the last clone). The abandon carries nothing
+/// user-owned to the JavaScript thread that another thread could drop (a rejection carries only a
+/// tag), because a host may never deliver it (Deno does not run the env cleanup hooks of a busy
+/// worker that is terminated, and then accepts the call but never runs it). The one thing it does
+/// carry is the callback of `Env::spawn_future_with_callback` or `AsyncBlockBuilder`, which only
+/// the JavaScript thread may drop: undelivered, it is leaked.
 ///
 /// A `#[napi] async fn` roots each of its `&T` arguments in its borrow scope. When the task is
 /// dropped unsettled (runtime shutdown, a dropped future), dropping the settle-time callback hands
@@ -760,6 +790,20 @@ impl<Data: ToNapiValue, Resolver: FnOnce(Env) -> Result<Data>> JsDeferred<Data, 
       .set(std::panic::AssertUnwindSafe(task));
   }
 
+  /// Gives the deferred the callback of its task's future (see [`WaitingCallback`]). On the
+  /// JavaScript thread, before the task is spawned.
+  #[cfg(all(
+    not(feature = "noop"),
+    any(feature = "tokio_rt", feature = "async-runtime")
+  ))]
+  pub(crate) fn set_waiting_callback(&self, callback: Arc<dyn WaitingCallback>) {
+    let _ = self
+      .inner
+      .handle
+      .waiting_callback
+      .set(std::panic::AssertUnwindSafe(callback));
+  }
+
   fn new_with_origin(
     env: &Env,
     #[cfg(not(target_family = "wasm"))] origin: u8,
@@ -776,6 +820,7 @@ impl<Data: ToNapiValue, Resolver: FnOnce(Env) -> Result<Data>> JsDeferred<Data, 
       origin: AtomicU8::new(origin),
       #[cfg(not(target_family = "wasm"))]
       teardown_cancel: std::sync::OnceLock::new(),
+      waiting_callback: std::sync::OnceLock::new(),
     });
     let hook_data_ptr = Box::into_raw(Box::new(DeferredHookData {
       handle: handle.clone(),
@@ -954,6 +999,11 @@ impl<Data: ToNapiValue, Resolver: FnOnce(Env) -> Result<Data>> JsDeferred<Data, 
       return;
     };
 
+    let waiting_callback = match &result {
+      // The resolver has it.
+      Ok(_) => None,
+      Err(_) => inner.handle.waiting_callback(),
+    };
     let data = DeferredData::<Data, Resolver> {
       outcome: Outcome::Settle(result),
       target: inner.target,
@@ -961,6 +1011,7 @@ impl<Data: ToNapiValue, Resolver: FnOnce(Env) -> Result<Data>> JsDeferred<Data, 
       trace: inner.trace.take(),
       tsfn,
       finalize_callback: inner.finalize_callback.clone(),
+      waiting_callback,
     };
 
     // Inside `napi_prepare_wasm_env_cleanup`, on the thread that owns this deferred: settle
@@ -1031,8 +1082,11 @@ impl<Data: ToNapiValue, Resolver: FnOnce(Env) -> Result<Data>> JsDeferred<Data, 
     }
     // Unlock before `self` drops: its `DeferredInner` takes this lock (and finds the slot empty).
     drop(pending);
+    // On wasm no teardown hook empties the slot first, so a task cancelled while its env is
+    // destroyed can find the threadsafe function closing.
     debug_assert!(
-      status == sys::Status::napi_ok,
+      status == sys::Status::napi_ok
+        || (cfg!(target_family = "wasm") && status == sys::Status::napi_closing),
       "Call threadsafe function in JsDeferred failed"
     );
   }
@@ -1053,6 +1107,7 @@ type QueueAbandon = unsafe fn(
   SettleTarget,
   MaybeTrace,
   Option<AbandonReason>,
+  Option<Arc<dyn WaitingCallback>>,
 ) -> sys::napi_status;
 
 /// Whether a JavaScript exception is pending on `env`. The call has no `NAPI_PREAMBLE`.
@@ -1116,8 +1171,9 @@ impl Clone for DeferredInner {
 /// threadsafe function, and the task cancel it runs may take the callback first (one take wins,
 /// under the callback's lock).
 ///
-/// Nothing user-owned goes into the item (a rejection carries a tag, its error is built on the
-/// JavaScript thread): no host promises to deliver an item queued after its env stopped running.
+/// Nothing user-owned goes into the item but the task's [`WaitingCallback`], which no other
+/// thread may drop (a rejection carries a tag, its error is built on the JavaScript thread): no
+/// host promises to deliver an item queued after its env stopped running.
 /// Deno 2.6.1 does not run the env cleanup hooks of a busy worker that is terminated, so the
 /// teardown hook never empties the slot; the call then returns `napi_ok` and the item is never
 /// delivered nor freed.
@@ -1199,11 +1255,15 @@ impl Drop for DeferredInner {
     let exception_pending = on_owner && is_deferred && exception_pending(env);
     match abandon_action(on_owner, origin, is_deferred, exception_pending) {
       AbandonAction::Queue(reason) => {
-        let status = unsafe { (self.abandon)(tsfn, self.target, trace, reason) };
+        let callback = self.handle.waiting_callback();
+        let status = unsafe { (self.abandon)(tsfn, self.target, trace, reason, callback) };
         release_unqueued_count(tsfn, status);
       }
       AbandonAction::Sync => {
         drop(pending);
+        if let Some(callback) = self.handle.waiting_callback() {
+          callback.discard();
+        }
         abandon_on_js_thread(env, tsfn, self.target, trace, true);
         ABANDONED_SYNC.fetch_add(1, Ordering::Relaxed);
       }
@@ -1257,15 +1317,17 @@ fn abandon_on_js_thread(
 
 /// [`QueueAbandon`] for one `Data` / `Resolver`: queues an [`Outcome::Abandon`] item. The item
 /// holds no resolver, a trace reference with no `Drop`, an empty callback slot and at most a
-/// [`AbandonReason`] tag: nothing user-owned, so an item the host never delivers leaks only
-/// napi-rs state (this box, the empty slot, the trace reference). A call that queued nothing
-/// hands the item back, and it is freed here, under the caller's lock; that runs no user code.
+/// [`AbandonReason`] tag, so an item the host never delivers leaks only napi-rs state (this box,
+/// the empty slot, the trace reference), and the task's [`WaitingCallback`] if it has one. A call
+/// that queued nothing hands the item back, and it is freed here, under the caller's lock; that
+/// runs no user code (the [`DeferredHandle`] still holds the waiting callback).
 #[cfg(not(target_family = "wasm"))]
 unsafe fn queue_abandon<Data: ToNapiValue, Resolver: FnOnce(Env) -> Result<Data>>(
   tsfn: sys::napi_threadsafe_function,
   target: SettleTarget,
   trace: MaybeTrace,
   reason: Option<AbandonReason>,
+  waiting_callback: Option<Arc<dyn WaitingCallback>>,
 ) -> sys::napi_status {
   #[cfg(not(feature = "deferred_trace"))]
   let () = trace;
@@ -1277,6 +1339,7 @@ unsafe fn queue_abandon<Data: ToNapiValue, Resolver: FnOnce(Env) -> Result<Data>
     tsfn,
     // Empty. The settle-time callback stays with the dropping thread (see the `Drop`).
     finalize_callback: Default::default(),
+    waiting_callback,
   }));
   let status = unsafe {
     sys::napi_call_threadsafe_function(tsfn, item.cast(), sys::ThreadsafeFunctionCallMode::blocking)
@@ -1318,6 +1381,7 @@ unsafe extern "C" fn deferred_env_teardown_cb(data: *mut c_void) {
     .teardown_cancel
     .get()
     .map(|task| Arc::clone(&task.0));
+  let callback = hook_data.handle.waiting_callback();
   let env = hook_data.handle.env;
 
   {
@@ -1337,23 +1401,32 @@ unsafe extern "C" fn deferred_env_teardown_cb(data: *mut c_void) {
     }
   }
 
+  if cancel.is_none() && callback.is_none() {
+    return;
+  }
+  // Node runs env cleanup hooks under a `SealHandleScope`, and aborts the process on the first
+  // handle made without a scope of its own. The cancel runs code that makes handles: the
+  // release of the borrows runs the `ObjectFinalize::finalize` of a class instance disposed
+  // while borrowed (`[Symbol.dispose]()` during the call), and throws the error it returns.
+  // One scope for the whole cancel (the future's drop, the release and the waker) and for the
+  // drop of the callback.
+  let _scope = HandleScopeGuard::open(env);
   // The promise can no longer settle. Drop the task's future now, on this thread with the env
   // alive, so it releases its borrows before Node finalizes the env's wrapped objects. The drop
   // runs user code here, unbounded in time (see `CancelOnTeardown`).
   if let Some(cancel) = cancel {
-    // Node runs env cleanup hooks under a `SealHandleScope`, and aborts the process on the first
-    // handle made without a scope of its own. The cancel runs code that makes handles: the
-    // release of the borrows runs the `ObjectFinalize::finalize` of a class instance disposed
-    // while borrowed (`[Symbol.dispose]()` during the call), and throws the error it returns.
-    // One scope for the whole cancel: the future's drop, the release and the waker.
-    let _scope = HandleScopeGuard::open(env);
     cancel.cancel_on_teardown(env);
+  }
+  // Last chance to drop the callback on its thread. The task's future may still run, or its
+  // output be queued: they find the callback gone.
+  if let Some(callback) = callback {
+    callback.discard();
   }
 }
 
 /// Finalize callback of the deferred's threadsafe function: unregisters the teardown hook (when
-/// it is still registered — during an env teardown the drain already consumed it) and frees the
-/// shared hook data exactly once.
+/// it is still registered — during an env teardown the drain already consumed it), drops a
+/// callback still waiting for the promise, and frees the shared hook data exactly once.
 unsafe extern "C" fn deferred_finalize_cb(
   env: sys::napi_env,
   finalize_data: *mut c_void,
@@ -1381,6 +1454,11 @@ unsafe extern "C" fn deferred_finalize_cb(
     .lock()
     .expect("JsDeferred pending lock failed")
     .take();
+  // On wasm no teardown hook did this, and the task may outlive the env and drop the callback's
+  // last owner on its own thread. Elsewhere the callback is gone by now.
+  if let Some(callback) = hook_data.handle.waiting_callback() {
+    callback.discard();
+  }
 }
 
 fn js_deferred_new_raw(
@@ -1548,6 +1626,9 @@ fn settle_deferred<Data: ToNapiValue, Resolver: FnOnce(Env) -> Result<Data>>(
       let trace = deferred_data.trace;
       #[cfg(not(feature = "deferred_trace"))]
       let trace = ();
+      if let Some(callback) = deferred_data.waiting_callback {
+        callback.discard();
+      }
       abandon_on_js_thread(env, tsfn, target, trace, false);
       ABANDONED_QUEUED.fetch_add(1, Ordering::Relaxed);
       return;
@@ -1565,9 +1646,19 @@ fn settle_deferred<Data: ToNapiValue, Resolver: FnOnce(Env) -> Result<Data>>(
     SettleTarget::Thenable(promise) => promise.take_extra(env).map(DeferredTrace),
     SettleTarget::Deferred(_) => None,
   });
-  let result = resolver
-    .and_then(|resolver| resolver(Env::from_raw(env)))
-    .and_then(|res| unsafe { ToNapiValue::to_napi_value(env, res) });
+  let result = match resolver {
+    Ok(resolver) => {
+      resolver(Env::from_raw(env)).and_then(|res| unsafe { ToNapiValue::to_napi_value(env, res) })
+    }
+    Err(err) => {
+      if let Some(callback) = deferred_data.waiting_callback {
+        callback.reject(env);
+        // The promise is rejected with `err`, not with what the callback threw.
+        let _ = crate::async_work::take_pending_exception(env);
+      }
+      Err(err)
+    }
+  };
   // The resolver or the conversion of its value may have thrown. No settling call succeeds while
   // that exception is pending: take it, and reject with it below, as an `AsyncTask` does.
   let thrown = crate::async_work::take_pending_exception(env);
@@ -1784,12 +1875,29 @@ mod abandon_order_tests {
     }
   }
 
+  /// The callback of the task's future. The thread that drops the deferred leaves it alone.
+  struct Untouched;
+
+  impl WaitingCallback for Untouched {
+    fn reject(&self, _env: sys::napi_env) {
+      unreachable!("rejected on another thread");
+    }
+    fn discard(&self) {
+      unreachable!("discarded on another thread");
+    }
+  }
+
   unsafe fn fake_queue(
     _tsfn: sys::napi_threadsafe_function,
     _target: SettleTarget,
     _trace: MaybeTrace,
     _reason: Option<AbandonReason>,
+    waiting_callback: Option<Arc<dyn WaitingCallback>>,
   ) -> sys::napi_status {
+    assert!(
+      waiting_callback.is_some(),
+      "the rejection takes the callback of the task's future along"
+    );
     let seen = if CALLBACK_DROPPED.load(Ordering::SeqCst) {
       1
     } else {
@@ -1813,6 +1921,9 @@ mod abandon_order_tests {
       owner_thread,
       origin: AtomicU8::new(ORIGIN_TASK_RETURNED),
       teardown_cancel: std::sync::OnceLock::new(),
+      waiting_callback: std::sync::OnceLock::from(std::panic::AssertUnwindSafe(
+        Arc::new(Untouched) as Arc<dyn WaitingCallback>,
+      )),
     });
     let guard = SetOnDrop;
     let callback: Box<dyn FnOnce(sys::napi_env)> = Box::new(move |_| drop(guard));
@@ -1879,6 +1990,7 @@ mod abandon_panicking_callback_tests {
     _target: SettleTarget,
     _trace: MaybeTrace,
     _reason: Option<AbandonReason>,
+    _waiting_callback: Option<Arc<dyn WaitingCallback>>,
   ) -> sys::napi_status {
     QUEUE_CALLS.fetch_add(1, Ordering::SeqCst);
     sys::Status::napi_ok
@@ -1898,6 +2010,7 @@ mod abandon_panicking_callback_tests {
       owner_thread,
       origin: AtomicU8::new(ORIGIN_TASK_RETURNED),
       teardown_cancel: std::sync::OnceLock::new(),
+      waiting_callback: std::sync::OnceLock::new(),
     });
     let guard = PanicOnDrop;
     let callback: Box<dyn FnOnce(sys::napi_env)> = Box::new(move |_| drop(guard));

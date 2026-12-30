@@ -23,9 +23,14 @@ use std::{
 #[cfg(feature = "tokio_rt")]
 use tokio::runtime::Runtime;
 
-use crate::{bindgen_runtime::ToNapiValue, js_values::FinalizeCallback, sys, Env, Error, Result};
+use crate::{
+  bindgen_runtime::ToNapiValue,
+  js_values::FinalizeCallback,
+  settle_callback::{DisposeThenConvert, SettleCallback},
+  sys, Env, Error, Result,
+};
 #[cfg(not(feature = "noop"))]
-use crate::{JsDeferred, SendableResolver, Unknown};
+use crate::{js_values::WaitingCallback, settle_callback::ErasableCallback, JsDeferred, Unknown};
 
 #[cfg(all(feature = "async-runtime", not(feature = "noop")))]
 const DUPLICATE_RUNTIME_ERROR: &str =
@@ -354,9 +359,9 @@ fn park_cancel_for_js_thread(
 ///   rejecting the associated JavaScript promise instead of leaving it pending,
 /// - or hand it back untouched in an [`AsyncRuntimeRejection`] when declining the submission.
 ///
-/// Dropping a task destroys its captured promise/resolver state on the dropping thread —
-/// exactly as the built-in Tokio path does for `Err`-completing futures and for futures dropped
-/// at shutdown, so the hazard is not specific to custom backends. The built-in Tokio path rejects
+/// Dropping a task drops its future on the dropping thread. The callback the promise settles with
+/// (`Env::spawn_future_with_callback`, `AsyncBlockBuilder`) does not drop with it: it waits for the
+/// JavaScript thread, which drops it when the promise is rejected. The built-in Tokio path rejects
 /// the promise of a task dropped at shutdown too, with the same message and code (on native; see
 /// `JsDeferred`).
 ///
@@ -2561,22 +2566,15 @@ mod fut_then_settle_tests {
 #[cfg(not(feature = "noop"))]
 type ErasedSettle = Box<dyn FnOnce(sys::napi_env) -> Result<sys::napi_value> + Send>;
 
-/// The resolver of a future that resolved to an error, uncalled. It travels next to the error so
-/// that the bridge drops it after it queued the rejection, as it did before the erasure: a
-/// resolver whose drop panics does not replace the error the promise rejects with. `None` when the
-/// resolver needs no drop glue, avoiding both a heap allocation and a `dyn Send` vtable.
-#[cfg(not(feature = "noop"))]
-type UnusedResolver = Option<Box<dyn Send>>;
-
 /// What an [`ErasedFuture`] resolves to.
 #[cfg(not(feature = "noop"))]
-type ErasedOutput = std::result::Result<ErasedSettle, (Error, UnusedResolver)>;
+type ErasedOutput = Result<ErasedSettle>;
 
-/// A future with its own type, its output type and its resolver erased.
+/// A future with its own type, its output type and its callback erased.
 #[cfg(not(feature = "noop"))]
 type ErasedFuture = std::pin::Pin<Box<dyn Future<Output = ErasedOutput> + Send>>;
 
-/// Awaits `fut` and boxes the call of `resolver` on its output. This is the only part of the
+/// Awaits `fut` and boxes the call of `callback` on its output. This is the only part of the
 /// future → Promise bridge that is instantiated per future type.
 ///
 /// [`execute_erased_future`] takes the result and is compiled once. That matters for compile
@@ -2585,45 +2583,36 @@ type ErasedFuture = std::pin::Pin<Box<dyn Future<Output = ErasedOutput> + Send>>
 /// given. Spawning the caller's future type directly makes an addon pay that for each of its
 /// `async fn` exports.
 ///
-/// The cost is at most two allocations per call: the boxed future, and the boxed settle closure
-/// or, on the error path when the resolver needs drop glue, the boxed resolver.
+/// The cost is two allocations per call, the boxed future and the boxed settle closure, and one
+/// more for a callback that is not inert.
 ///
-/// The erased future owns `fut` for its whole life, and `resolver` until it completes. It is the
-/// `fut` of [`fut_then_settle`], so `fut` drops before the task's `JsDeferred` however the task
-/// ends, and so does `resolver` when the task is dropped before it completes.
+/// `callback` is not `Send`, and this future is polled and dropped on any thread. So a callback
+/// whose drop does something waits for the JavaScript thread in a slot of its own, and the second
+/// value returned is the `JsDeferred`'s end of that slot: the JavaScript thread takes the callback
+/// out when the promise settles, to call it or, on a rejection, to run
+/// [`SettleCallback::rejected`]. However the task ends (an error, a panic, a drop before it
+/// completed), it leaves the callback in the slot.
 ///
-/// A future that completes hands `resolver` over in its output, and from there its life is not
-/// tied to that `JsDeferred`:
-/// - on success it is inside the [`ErasedSettle`], which the `JsDeferred` queues for the
-///   JavaScript thread as its resolve callback. It can outlive the `JsDeferred`.
-/// - on error it comes back uncalled as the [`UnusedResolver`] (when it needs drop glue), and the
-///   bridge drops it once the rejection is queued.
-///
-/// `resolver` is not `Send`. It is called on the JavaScript thread only, and dropped uncalled on
-/// the thread that drops the future or completes it with an error, as it was before the erasure.
+/// The erased future is the `fut` of [`fut_then_settle`], so `fut` drops before the task's
+/// `JsDeferred`, and so before a waiting callback, however the task ends.
 #[cfg(not(feature = "noop"))]
 fn erase_future<
   Data: 'static + Send,
   Fut: 'static + Send + Future<Output = std::result::Result<Data, impl Into<Error>>>,
-  Resolver: 'static + FnOnce(sys::napi_env, Data) -> Result<sys::napi_value>,
+  Callback: SettleCallback<Data>,
 >(
   fut: Fut,
-  resolver: Resolver,
-) -> ErasedFuture {
-  let sendable_resolver = SendableResolver::new(resolver);
-  Box::pin(async move {
+  callback: Callback,
+) -> (ErasedFuture, Option<std::sync::Arc<dyn WaitingCallback>>) {
+  let callback = ErasableCallback::new(callback);
+  let waiting = callback.waiting();
+  let fut = Box::pin(async move {
     match fut.await {
-      Ok(v) => Ok(Box::new(move |env| sendable_resolver.resolve(env, v)) as ErasedSettle),
-      Err(e) => {
-        let unused_resolver = if std::mem::needs_drop::<SendableResolver<Data, Resolver>>() {
-          Some(Box::new(sendable_resolver) as Box<dyn Send>)
-        } else {
-          None
-        };
-        Err((e.into(), unused_resolver))
-      }
+      Ok(v) => Ok(Box::new(move |env| callback.resolve(env, v)) as ErasedSettle),
+      Err(e) => Err(e.into()),
     }
-  })
+  });
+  (fut, waiting)
 }
 
 #[cfg(all(test, not(feature = "noop")))]
@@ -2658,18 +2647,18 @@ mod erase_future_tests {
     }
   }
 
-  /// A `!Send` resolver that records its call and its drop.
-  fn resolver(log: &Log) -> impl FnOnce(sys::napi_env, u32) -> Result<sys::napi_value> + 'static {
+  /// A `!Send` callback that records its call and its drop.
+  fn callback(log: &Log) -> impl FnOnce(sys::napi_env, u32) -> Result<sys::napi_value> + 'static {
     let (log, record, not_send) = (
       log.clone(),
-      Record("resolver dropped", log.clone()),
+      Record("callback dropped", log.clone()),
       Rc::new(()),
     );
     move |_env, v| {
       let _not_send = not_send;
       let _record = record;
       assert_eq!(v, 7);
-      log.lock().unwrap().push("resolver called");
+      log.lock().unwrap().push("callback called");
       Ok(std::ptr::null_mut())
     }
   }
@@ -2679,9 +2668,9 @@ mod erase_future_tests {
   }
 
   #[test]
-  fn resolver_runs_only_when_the_settle_is_called() {
+  fn callback_runs_only_when_the_settle_is_called() {
     let log = Log::default();
-    let mut fut = erase_future(async { Ok::<_, Error>(7) }, resolver(&log));
+    let (mut fut, _waiting) = erase_future(async { Ok::<_, Error>(7) }, callback(&log));
     let Poll::Ready(Ok(settle)) = poll(&mut fut) else {
       panic!("the future resolves on its first poll");
     };
@@ -2690,23 +2679,25 @@ mod erase_future_tests {
     assert!(settle(std::ptr::null_mut()).unwrap().is_null());
     assert_eq!(
       *log.lock().unwrap(),
-      ["resolver called", "resolver dropped"]
+      ["callback called", "callback dropped"]
     );
   }
 
   #[test]
-  fn uncalled_settle_drops_the_resolver() {
+  fn uncalled_settle_leaves_the_callback_waiting() {
     let log = Log::default();
-    let mut fut = erase_future(async { Ok::<_, Error>(7) }, resolver(&log));
+    let (mut fut, waiting) = erase_future(async { Ok::<_, Error>(7) }, callback(&log));
     let Poll::Ready(Ok(settle)) = poll(&mut fut) else {
       panic!("the future resolves on its first poll");
     };
     drop(settle);
-    assert_eq!(*log.lock().unwrap(), ["resolver dropped"]);
+    assert!(log.lock().unwrap().is_empty());
+    waiting.unwrap().discard();
+    assert_eq!(*log.lock().unwrap(), ["callback dropped"]);
   }
 
   #[test]
-  fn error_is_converted_and_carries_the_resolver_uncalled() {
+  fn error_is_converted_and_leaves_the_callback_waiting() {
     struct Boom;
     impl From<Boom> for Error {
       fn from(_: Boom) -> Self {
@@ -2715,65 +2706,59 @@ mod erase_future_tests {
     }
 
     let log = Log::default();
-    let mut fut = erase_future(async { Err::<u32, _>(Boom) }, resolver(&log));
-    let Poll::Ready(Err((error, unused_resolver))) = poll(&mut fut) else {
+    let (mut fut, waiting) = erase_future(async { Err::<u32, _>(Boom) }, callback(&log));
+    let Poll::Ready(Err(error)) = poll(&mut fut) else {
       panic!("the future fails on its first poll");
     };
     drop(fut);
     assert_eq!(error.status, crate::Status::InvalidArg);
     assert_eq!(error.reason, "boom");
-    assert!(unused_resolver.is_some());
-    // Still alive: the bridge queues the rejection before it drops the resolver.
     assert!(log.lock().unwrap().is_empty());
-    drop(unused_resolver);
-    assert_eq!(*log.lock().unwrap(), ["resolver dropped"]);
+    waiting.unwrap().reject(std::ptr::null_mut());
+    assert_eq!(*log.lock().unwrap(), ["callback dropped"]);
 
-    // A resolver that needs no drop glue skips boxing on the error path.
+    // A callback that needs no drop glue travels with the future.
     let dispose: Option<fn(Env) -> Result<()>> = None;
-    let mut fut = erase_future(async { Err::<u32, _>(Boom) }, move |_env, _v| {
-      let _ = dispose;
-      Ok(std::ptr::null_mut())
-    });
-    let Poll::Ready(Err((error, unused_resolver))) = poll(&mut fut) else {
+    let (mut fut, waiting) = erase_future(
+      async { Err::<u32, _>(Boom) },
+      move |_env: sys::napi_env, _v: u32| {
+        let _ = dispose;
+        Ok(std::ptr::null_mut())
+      },
+    );
+    assert!(waiting.is_none());
+    let Poll::Ready(Err(error)) = poll(&mut fut) else {
       panic!("the future fails on its first poll");
     };
     assert_eq!(error.status, crate::Status::InvalidArg);
     assert_eq!(error.reason, "boom");
-    assert!(unused_resolver.is_none());
   }
 
   #[test]
-  fn dropped_future_drops_the_resolver_uncalled() {
+  fn dropped_future_leaves_the_callback_waiting() {
     // Dropped before its first poll.
     let log = Log::default();
     let pending = PendingFut {
       _record: Record("fut dropped", log.clone()),
     };
-    drop(erase_future(pending, resolver(&log)));
-    {
-      let entries = log.lock().unwrap();
-      assert_eq!(entries.len(), 2);
-      assert!(entries.contains(&"fut dropped"));
-      assert!(entries.contains(&"resolver dropped"));
-      assert!(!entries.contains(&"resolver called"));
-    }
+    let (fut, waiting) = erase_future(pending, callback(&log));
+    drop(fut);
+    assert_eq!(*log.lock().unwrap(), ["fut dropped"]);
+    waiting.unwrap().reject(std::ptr::null_mut());
+    assert_eq!(*log.lock().unwrap(), ["fut dropped", "callback dropped"]);
 
     // Dropped while suspended on `fut`.
     let log = Log::default();
     let pending = PendingFut {
       _record: Record("fut dropped", log.clone()),
     };
-    let mut fut = erase_future(pending, resolver(&log));
+    let (mut fut, waiting) = erase_future(pending, callback(&log));
     assert!(poll(&mut fut).is_pending());
     assert!(log.lock().unwrap().is_empty());
     drop(fut);
-    {
-      let entries = log.lock().unwrap();
-      assert_eq!(entries.len(), 2);
-      assert!(entries.contains(&"fut dropped"));
-      assert!(entries.contains(&"resolver dropped"));
-      assert!(!entries.contains(&"resolver called"));
-    }
+    assert_eq!(*log.lock().unwrap(), ["fut dropped"]);
+    waiting.unwrap().reject(std::ptr::null_mut());
+    assert_eq!(*log.lock().unwrap(), ["fut dropped", "callback dropped"]);
   }
 }
 
@@ -3205,9 +3190,9 @@ const TASK_CANCELLED_BY_TEARDOWN_ERROR: &str = "task was cancelled by env teardo
 
 #[cfg(not(feature = "noop"))]
 fn task_cancelled_output() -> ErasedOutput {
-  Err((
-    Error::new(crate::Status::Cancelled, TASK_CANCELLED_BY_TEARDOWN_ERROR),
-    None,
+  Err(Error::new(
+    crate::Status::Cancelled,
+    TASK_CANCELLED_BY_TEARDOWN_ERROR,
   ))
 }
 
@@ -3442,7 +3427,7 @@ mod task_slot_tests {
     let finalize: FinalizeCallback = Arc::new(RwLock::new(Some(callback)));
     let erased: ErasedFuture = Box::pin(async move {
       fut.await;
-      Err((Error::from_reason("unreachable"), None))
+      Err(Error::from_reason("unreachable"))
     });
     let slot = Arc::new(TaskSlot {
       state: std::sync::atomic::AtomicU8::new(0),
@@ -3914,14 +3899,15 @@ mod task_slot_tests {
 pub(crate) fn execute_future_impl<
   Data: 'static + Send,
   Fut: 'static + Send + Future<Output = std::result::Result<Data, impl Into<Error>>>,
-  Resolver: 'static + FnOnce(sys::napi_env, Data) -> Result<sys::napi_value>,
+  Callback: SettleCallback<Data>,
 >(
   env: sys::napi_env,
   fut: Fut,
-  resolver: Resolver,
+  callback: Callback,
   finalize_callback: Option<Box<dyn FnOnce(sys::napi_env)>>,
 ) -> Result<(sys::napi_value, FinalizeCallback)> {
-  execute_erased_future(env, erase_future(fut, resolver), finalize_callback)
+  let (fut, callback) = erase_future(fut, callback);
+  execute_erased_future(env, fut, callback, finalize_callback)
 }
 
 /// The non-generic body of [`execute_future_impl`].
@@ -3935,12 +3921,16 @@ pub(crate) fn execute_future_impl<
 fn execute_erased_future(
   env: sys::napi_env,
   fut: ErasedFuture,
+  callback: Option<std::sync::Arc<dyn WaitingCallback>>,
   finalize_callback: Option<Box<dyn FnOnce(sys::napi_env)>>,
 ) -> Result<(sys::napi_value, FinalizeCallback)> {
   let env = Env::from_raw(env);
   // A task's deferred: dropped unsettled once its promise was handed to JavaScript, the promise
   // is rejected (see `JsDeferred`).
   let (mut deferred, promise) = JsDeferred::new_task(&env)?;
+  if let Some(callback) = callback {
+    deferred.set_waiting_callback(callback);
+  }
   // Generated `async fn` callbacks already pass a finalize callback that releases their
   // borrow scope. A synchronous callback returning an `AsyncBlock` defers its borrow scope
   // around the return-value conversion instead: `AsyncBlock::to_napi_value` claims it and
@@ -3999,6 +3989,9 @@ fn execute_erased_future(
   // environment is destroyed.
   #[cfg(all(target_family = "wasm", not(feature = "noop")))]
   if wasm_env_disposing() {
+    // Inside the barrier the rejection settles at once, and calls the waiting callback: the future
+    // drops first, as everywhere (see `fut_then_settle`).
+    drop(fut);
     deferred.reject(Error::new(
       crate::Status::Cancelled,
       WASM_ENV_DISPOSING_ERROR,
@@ -4058,11 +4051,7 @@ fn execute_erased_future(
           settle(env.raw()).map(|v| unsafe { Unknown::from_raw_unchecked(env.raw(), v) })
         })
       }
-      Err((e, unused_resolver)) => {
-        deferred.reject(e);
-        // After the rejection is queued, so that a panic in its drop does not replace the error.
-        drop(unused_resolver);
-      }
+      Err(e) => deferred.reject(e),
     }
     // The output is queued to JavaScript or dropped: the env teardown hook may drop it, if it is
     // still queued, and release the borrows it could hold.
@@ -4215,11 +4204,11 @@ fn execute_erased_future(
 pub(crate) fn execute_future_impl<
   Data: 'static + Send,
   Fut: 'static + Send + Future<Output = std::result::Result<Data, impl Into<Error>>>,
-  Resolver: 'static + FnOnce(sys::napi_env, Data) -> Result<sys::napi_value>,
+  Callback: SettleCallback<Data>,
 >(
   _env: sys::napi_env,
   _fut: Fut,
-  _resolver: Resolver,
+  _callback: Callback,
   _finalize_callback: Option<Box<dyn FnOnce(sys::napi_env)>>,
 ) -> Result<(sys::napi_value, FinalizeCallback)> {
   Ok((std::ptr::null_mut(), FinalizeCallback::default()))
@@ -4290,6 +4279,17 @@ impl<
     }
   }
 
+  /// Runs `dispose` once on the JavaScript thread when the promise settles: before the output is
+  /// converted when the future resolved, and also when it failed or panicked, or when its task was
+  /// dropped before it completed. An error from `dispose` rejects the promise of a future that
+  /// resolved. The promise of one that failed keeps the error of the future.
+  ///
+  /// `dispose` does not have to be `Send`, and can own what only the JavaScript thread may release.
+  /// It does not run when the env is torn down before the promise settles: its captures are then
+  /// dropped on the JavaScript thread.
+  ///
+  /// On wasm, a task dropped before it completed can leave its promise pending. `dispose` then does
+  /// not run either, and its captures are dropped at env teardown.
   pub fn with_dispose(mut self, dispose: Dispose) -> Self {
     self.dispose = Some(dispose);
     self
@@ -4301,18 +4301,8 @@ impl<
   /// to JavaScript: one dropped in Rust leaves a promise with no handler, so that rejection is
   /// an unhandled rejection.
   pub fn build(self, env: &Env) -> Result<AsyncBlock<V>> {
-    let (promise, finalize_callback) = execute_future_impl(
-      env.0,
-      self.inner,
-      |env, v| unsafe {
-        if let Some(dispose) = self.dispose {
-          let env = Env::from_raw(env);
-          dispose(env)?;
-        }
-        V::to_napi_value(env, v)
-      },
-      None,
-    )?;
+    let (promise, finalize_callback) =
+      execute_future_impl(env.0, self.inner, DisposeThenConvert(self.dispose), None)?;
     Ok(AsyncBlock {
       inner: promise,
       finalize_callback,
@@ -4323,6 +4313,9 @@ impl<
 
 impl<V: Send + 'static, F: Future<Output = Result<V>> + Send + 'static> AsyncBlockBuilder<V, F> {
   /// Create a new `AsyncBlockBuilder` with the given future, without dispose
+  ///
+  /// `map` runs on the JavaScript thread. When the promise is rejected instead, it is dropped
+  /// there without running, so it does not have to be `Send`.
   pub fn build_with_map<T: ToNapiValue, Map: FnOnce(Env, V) -> Result<T> + 'static>(
     env: &Env,
     inner: F,
@@ -4331,7 +4324,7 @@ impl<V: Send + 'static, F: Future<Output = Result<V>> + Send + 'static> AsyncBlo
     let (promise, finalize_callback) = execute_future_impl(
       env.0,
       inner,
-      |env, v| unsafe {
+      |env: sys::napi_env, v: V| unsafe {
         let v = map(Env::from_raw(env), v)?;
         T::to_napi_value(env, v)
       },
