@@ -4221,6 +4221,28 @@ test('reading a stream that rejects with a throwing message getter does not abor
   t.is(await drainStreamCount(stream), 0)
 })
 
+test('reading a stream that rejects with a nested array as message does not hang', async (t) => {
+  if (noTokioAsync) {
+    t.pass()
+    return
+  }
+  if (process.version.startsWith('v18')) {
+    t.pass('Skip when Node.js is 18 and WASI due to bug')
+    return
+  }
+  // 41 arrays, but joining them into a string would visit 2^40 elements.
+  let message: unknown[] = ['x']
+  for (let i = 0; i < 40; i++) {
+    message = [message, message]
+  }
+  const stream = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      controller.error({ message })
+    },
+  })
+  t.is(await drainStreamCount(stream), 0)
+})
+
 test('Reader::cancel cancels the source once and keeps the stream locked', async (t) => {
   if (noTokioAsync) {
     t.pass()
