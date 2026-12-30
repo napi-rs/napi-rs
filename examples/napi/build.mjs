@@ -40,7 +40,7 @@ function withoutImplicitCargoTarget(environment) {
 }
 
 function emittedWasiTargets(target) {
-  return target?.startsWith('wasm32-') ? [target] : configuredWasiTargets
+  return target?.startsWith('wasm32-wasi') ? [target] : configuredWasiTargets
 }
 
 function run(arguments_, environment = process.env) {

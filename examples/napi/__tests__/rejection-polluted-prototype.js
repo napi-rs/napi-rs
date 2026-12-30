@@ -1,9 +1,11 @@
 // Rejects one `#[napi] async fn` promise while a prototype is polluted, and reports how the
 // promise ended. The addon is built with `deferred_trace`, which puts the message and the code of
 // the rejection on a trace error: that step must not leave the promise pending.
-// Usage: node <this file> <code-setter|descriptor-get>
+// Usage: node <this file> <code-setter|descriptor-get|conversion-descriptor-get>
 // * code-setter: a setter on `Error.prototype.code` that throws.
 // * descriptor-get: `Object.prototype.get`, which every plain descriptor object inherits.
+// * conversion-descriptor-get: `descriptor-get`, while the result of an `async fn` throws a
+//   string as it is converted.
 // Prints one line, `rejection <json>`.
 import { writeSync } from 'node:fs'
 import { createRequire } from 'node:module'
@@ -19,7 +21,10 @@ process.on('unhandledRejection', (error) =>
   uncaught.push(String(error?.message)),
 )
 
-const promise = native.throwAsyncError()
+const promise =
+  kind === 'conversion-descriptor-get'
+    ? native.asyncFnThrowInConversion(false)
+    : native.throwAsyncError()
 // After the call, before the rejection is built on this thread.
 if (kind === 'code-setter') {
   Object.defineProperty(Error.prototype, 'code', {
@@ -31,7 +36,7 @@ if (kind === 'code-setter') {
       throw new Error('thrown by the code setter')
     },
   })
-} else if (kind === 'descriptor-get') {
+} else if (kind === 'descriptor-get' || kind === 'conversion-descriptor-get') {
   Object.defineProperty(Object.prototype, 'get', {
     configurable: true,
     writable: true,
@@ -62,6 +67,7 @@ promise.then(
   (error) => {
     outcome = {
       settled: 'rejected',
+      value: typeof error === 'string' ? error : undefined,
       name: error?.name,
       message: error?.message,
       code: error?.code,

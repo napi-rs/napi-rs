@@ -1,0 +1,95 @@
+error: `&'static self` is not allowed in `#[napi]` methods because the JS object may be garbage-collected; use `&self` instead
+ --> tests/build_error_tests/static_receiver_invalid.rs:9:20
+  |
+9 |   pub fn sync_ref(&'static self) {}
+  |                    ^^^^^^^
+
+error: `&'static mut self` is not allowed in `#[napi]` methods because the JS object may be garbage-collected; use `&mut self` instead
+  --> tests/build_error_tests/static_receiver_invalid.rs:15:20
+   |
+15 |   pub fn sync_mut(&'static mut self) {}
+   |                    ^^^^^^^
+
+error: `&'static self` is not allowed in `#[napi]` methods because the JS object may be garbage-collected; use `&self` instead
+  --> tests/build_error_tests/static_receiver_invalid.rs:21:27
+   |
+21 |   pub async fn async_ref(&'static self) {}
+   |                           ^^^^^^^
+
+error: `&'static mut self` is not allowed in `#[napi]` methods because the JS object may be garbage-collected; use `&mut self` instead
+  --> tests/build_error_tests/static_receiver_invalid.rs:27:27
+   |
+27 |   pub async fn async_mut(&'static mut self) {}
+   |                           ^^^^^^^
+
+error: `&'static self` is not allowed in `#[napi]` methods because the JS object may be garbage-collected; use `&self` instead
+  --> tests/build_error_tests/static_receiver_invalid.rs:33:34
+   |
+33 |   pub unsafe fn unsafe_sync_ref(&'static self) {}
+   |                                  ^^^^^^^
+
+error: `&'static mut self` is not allowed in `#[napi]` methods because the JS object may be garbage-collected; use `&mut self` instead
+  --> tests/build_error_tests/static_receiver_invalid.rs:39:34
+   |
+39 |   pub unsafe fn unsafe_sync_mut(&'static mut self) {}
+   |                                  ^^^^^^^
+
+error: `&'static self` is not allowed in `#[napi]` methods because the JS object may be garbage-collected; use `&self` instead
+  --> tests/build_error_tests/static_receiver_invalid.rs:45:41
+   |
+45 |   pub async unsafe fn unsafe_async_ref(&'static self) {}
+   |                                         ^^^^^^^
+
+error: `&'static mut self` is not allowed in `#[napi]` methods because the JS object may be garbage-collected; use `&mut self` instead
+  --> tests/build_error_tests/static_receiver_invalid.rs:51:41
+   |
+51 |   pub async unsafe fn unsafe_async_mut(&'static mut self) {}
+   |                                         ^^^^^^^
+
+error: `&'static self` is not allowed in `#[napi]` methods because the JS object may be garbage-collected; use `&self` instead
+  --> tests/build_error_tests/static_receiver_invalid.rs:57:27
+   |
+57 |   pub fn sync_getter_ref(&'static self) -> u32 {
+   |                           ^^^^^^^
+
+error: `&'static mut self` is not allowed in `#[napi]` methods because the JS object may be garbage-collected; use `&mut self` instead
+  --> tests/build_error_tests/static_receiver_invalid.rs:65:27
+   |
+65 |   pub fn sync_getter_mut(&'static mut self) -> u32 {
+   |                           ^^^^^^^
+
+error: `&'static self` is not allowed in `#[napi]` methods because the JS object may be garbage-collected; use `&self` instead
+  --> tests/build_error_tests/static_receiver_invalid.rs:73:31
+   |
+73 |   pub fn set_sync_setter_ref(&'static self, _v: u32) {}
+   |                               ^^^^^^^
+
+error: `&'static mut self` is not allowed in `#[napi]` methods because the JS object may be garbage-collected; use `&mut self` instead
+  --> tests/build_error_tests/static_receiver_invalid.rs:79:31
+   |
+79 |   pub fn set_sync_setter_mut(&'static mut self, _v: u32) {}
+   |                               ^^^^^^^
+
+error: `&'static self` is not allowed in `#[napi]` methods because the JS object may be garbage-collected; use `&self` instead
+  --> tests/build_error_tests/static_receiver_invalid.rs:85:34
+   |
+85 |   pub async fn async_getter_ref(&'static self) -> u32 {
+   |                                  ^^^^^^^
+
+error: `&'static mut self` is not allowed in `#[napi]` methods because the JS object may be garbage-collected; use `&mut self` instead
+  --> tests/build_error_tests/static_receiver_invalid.rs:93:41
+   |
+93 |   pub async unsafe fn async_getter_mut(&'static mut self) -> u32 {
+   |                                         ^^^^^^^
+
+error: `&'static self` is not allowed in `#[napi]` methods because the JS object may be garbage-collected; use `&self` instead
+   --> tests/build_error_tests/static_receiver_invalid.rs:101:38
+    |
+101 |   pub async fn set_async_setter_ref(&'static self, _v: u32) {}
+    |                                      ^^^^^^^
+
+error: `&'static mut self` is not allowed in `#[napi]` methods because the JS object may be garbage-collected; use `&mut self` instead
+   --> tests/build_error_tests/static_receiver_invalid.rs:107:45
+    |
+107 |   pub async unsafe fn set_async_setter_mut(&'static mut self, _v: u32) {}
+    |                                             ^^^^^^^

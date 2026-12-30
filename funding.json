@@ -1,0 +1,83 @@
+{
+  "$schema": "https://fundingjson.org/schema/v1.1.0.json",
+  "version": "v1.1.0",
+  "entity": {
+    "type": "individual",
+    "role": "owner",
+    "name": "LongYinan (Brooklyn)",
+    "email": "lynweklm@gmail.com",
+    "description": "Creator and lead maintainer of NAPI-RS, a framework for building Node.js native addons in Rust. I have maintained NAPI-RS since 2020, along with a set of widely used native packages built on it (such as @napi-rs/canvas and @napi-rs/wasm-runtime), and I contribute to the Rust-based JavaScript toolchain projects that depend on it.",
+    "webpageUrl": {
+      "url": "https://github.com/napi-rs"
+    }
+  },
+  "projects": [
+    {
+      "guid": "napi-rs",
+      "name": "NAPI-RS",
+      "description": "NAPI-RS is a framework for building pre-compiled Node.js addons in Rust on top of Node-API. It lets Rust libraries ship to npm as native binaries for every major platform, plus a WebAssembly fallback, without node-gyp or a C/C++ toolchain on the user's machine. It provides the Rust bindings (the napi crate and its derive macros), the @napi-rs/cli build and release tooling, and @napi-rs/wasm-runtime for running the same addons in WebAssembly.\n\nMuch of the modern Rust-based JavaScript toolchain is built on NAPI-RS, including Rolldown, Oxc, SWC, Rspack, Lightning CSS and the Tailwind CSS v4 engine. Packages built with it are downloaded well over a billion times a month on npm, so a bug or security issue in NAPI-RS reaches a very large part of the JavaScript ecosystem.\n\nFunding would pay for sustained maintenance: security hardening (especially thread-safe functions and worker/process shutdown paths), keeping up with new Node.js, Deno and Bun releases and Node-API versions, the WebAssembly target, cross-platform CI and release infrastructure, documentation, and timely review of issues and pull requests.",
+      "webpageUrl": {
+        "url": "https://napi.rs",
+        "wellKnown": "https://napi.rs/.well-known/funding-manifest-urls"
+      },
+      "repositoryUrl": {
+        "url": "https://github.com/napi-rs/napi-rs"
+      },
+      "licenses": ["spdx:MIT"],
+      "tags": [
+        "rust",
+        "nodejs",
+        "node-api",
+        "ffi",
+        "webassembly",
+        "native-addons",
+        "build-tools",
+        "developer-tools",
+        "javascript"
+      ]
+    }
+  ],
+  "funding": {
+    "channels": [
+      {
+        "guid": "bank",
+        "type": "bank",
+        "description": "International bank transfer. Account details are provided privately on request."
+      },
+      {
+        "guid": "open-collective",
+        "type": "payment-provider",
+        "address": "https://opencollective.com/napi-rs",
+        "description": "NAPI-RS on Open Collective."
+      },
+      {
+        "guid": "github-sponsors",
+        "type": "payment-provider",
+        "address": "https://github.com/sponsors/napi-rs",
+        "description": "NAPI-RS on GitHub Sponsors."
+      }
+    ],
+    "plans": [
+      {
+        "guid": "core-maintenance",
+        "status": "active",
+        "name": "Core maintenance and security",
+        "description": "Yearly support for ongoing NAPI-RS maintenance: security hardening, runtime and Node-API compatibility, the WebAssembly target, CI and release infrastructure, documentation and issue triage.",
+        "amount": 50000,
+        "currency": "USD",
+        "frequency": "yearly",
+        "channels": ["bank", "open-collective"]
+      },
+      {
+        "guid": "community-support",
+        "status": "active",
+        "name": "Community support",
+        "description": "Recurring support of any amount from individuals and companies.",
+        "amount": 0,
+        "currency": "USD",
+        "frequency": "monthly",
+        "channels": ["github-sponsors", "open-collective"]
+      }
+    ]
+  }
+}

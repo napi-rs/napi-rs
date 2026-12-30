@@ -23,6 +23,8 @@ use serde::Serialize;
 
 #[cfg(feature = "napi8")]
 use crate::async_cleanup_hook::AsyncCleanupHook;
+#[cfg(feature = "compat-mode")]
+use crate::bindgen_runtime::lent_memory;
 #[cfg(all(feature = "napi6", feature = "compat-mode"))]
 use crate::bindgen_runtime::u128_with_sign_to_napi_value;
 #[cfg(feature = "napi6")]
@@ -184,13 +186,18 @@ impl Env {
 
   /// This API creates a new JavaScript string from a Rust type that can be converted to a `&str`
   pub fn create_string<S: AsRef<str>>(&self, s: S) -> Result<JsString<'_>> {
-    let s = s.as_ref();
-    unsafe { self.create_string_from_c_char(s.as_ptr().cast(), s.len() as isize) }
+    let mut raw_value = ptr::null_mut();
+    check_status!(unsafe {
+      crate::bindgen_runtime::create_js_string(self.0, s.as_ref(), &mut raw_value)
+    })?;
+    unsafe { JsString::from_napi_value(self.0, raw_value) }
   }
 
   /// This API creates a new JavaScript string from a Rust `String`
   pub fn create_string_from_std<'env>(&self, s: String) -> Result<JsString<'env>> {
-    unsafe { self.create_string_from_c_char(s.as_ptr().cast(), s.len() as isize) }
+    let mut raw_value = ptr::null_mut();
+    check_status!(unsafe { crate::bindgen_runtime::create_js_string(self.0, &s, &mut raw_value) })?;
+    unsafe { JsString::from_napi_value(self.0, raw_value) }
   }
 
   /// This API is used for C ffi scenario.
@@ -346,6 +353,9 @@ impl Env {
           data = Vec::from_raw_parts(dest_data_ptr.cast(), length, length);
           status
         } else {
+          if status == sys::Status::napi_ok {
+            lent_memory::lend(data_ptr.cast(), length);
+          }
           status
         }
       }
@@ -547,6 +557,7 @@ impl Env {
         }
       } else {
         check_status!(status, "Failed to create arraybuffer")?;
+        lent_memory::lend(data_ptr.cast(), length);
       }
     }
 
@@ -1190,18 +1201,8 @@ impl Env {
       hook: Box::new(cleanup_fn),
     };
     let hook_ref = Box::leak(Box::new(hook));
-    #[cfg(not(target_family = "wasm"))]
-    {
-      check_status!(unsafe {
-        sys::napi_add_env_cleanup_hook(
-          self.0,
-          Some(cleanup_env::<T>),
-          (hook_ref as *mut CleanupEnvHookData<T>).cast(),
-        )
-      })?;
-    }
-
-    #[cfg(all(target_family = "wasm", not(feature = "noop")))]
+    // See `crate::napi_add_env_cleanup_hook` for why this does not call `sys::`.
+    #[cfg(not(all(target_family = "wasm", feature = "noop")))]
     {
       check_status!(unsafe {
         crate::napi_add_env_cleanup_hook(
@@ -1219,21 +1220,9 @@ impl Env {
   where
     T: 'static,
   {
-    #[cfg(not(target_family = "wasm"))]
-    {
-      check_status!(unsafe {
-        sys::napi_remove_env_cleanup_hook(self.0, Some(cleanup_env::<T>), hook.0 as *mut _)
-      })
-    }
-
-    // Mirror `add_env_cleanup_hook`: on wasm the cleanup hooks resolve through
-    // the `napi` wasm import module (`#[link(wasm_import_module = "napi")]` in
-    // `lib.rs`), which is also where the emnapi archives bind their own
-    // references. Going through `sys` here would emit an `env`-module import
-    // for the same symbol instead, so removal would target a different
-    // implementation than the one registration went through and the hook would
-    // still fire at env teardown.
-    #[cfg(all(target_family = "wasm", not(feature = "noop")))]
+    // Mirror `add_env_cleanup_hook`: removal must reach the implementation that
+    // registration went through, or the hook still fires at env teardown.
+    #[cfg(not(all(target_family = "wasm", feature = "noop")))]
     {
       check_status!(unsafe {
         crate::napi_remove_env_cleanup_hook(self.0, Some(cleanup_env::<T>), hook.0 as *mut _)
@@ -1330,6 +1319,9 @@ impl Env {
   ))]
   /// Spawn a future with a callback
   /// So you can access the `Env` and resolved value after the future completed
+  ///
+  /// The callback runs on the JavaScript thread. When the promise is rejected instead, it is
+  /// dropped there without running, so it does not have to be `Send`.
   ///
   /// A task dropped before it completed rejects the promise, as in [`Env::spawn_future`].
   pub fn spawn_future_with_callback<
@@ -1689,10 +1681,10 @@ unsafe extern "C" fn drop_buffer(
   if length == 0 || finalize_data.is_null() {
     return;
   }
-  mem::drop(unsafe { Vec::from_raw_parts(finalize_data as *mut u8, length, cap) });
+  let data = unsafe { Vec::from_raw_parts(finalize_data as *mut u8, length, cap) };
+  lent_memory::finalize(finalize_data, data);
 }
 
-#[cfg_attr(target_family = "wasm", allow(unused_variables))]
 pub(crate) unsafe extern "C" fn raw_finalize<T>(
   env: sys::napi_env,
   finalize_data: *mut c_void,
@@ -1700,6 +1692,20 @@ pub(crate) unsafe extern "C" fn raw_finalize<T>(
 ) {
   let tagged_object = finalize_data as *mut T;
   drop(unsafe { Box::from_raw(tagged_object) });
+  unsafe { release_size_hint(env, finalize_hint) };
+}
+
+/// The `size_hint` half of [`raw_finalize`]: frees the boxed `i64` hint and gives
+/// the external memory it reported back to the engine. Split out so a finalizer
+/// that keeps the payload (see `finalize_external_payload`) still releases the
+/// accounting while `env` is alive.
+///
+/// # Safety
+///
+/// `finalize_hint` is null or the `Box<i64>` hint of a finalizer of `env`, called
+/// at most once, on `env`'s thread while `env` is alive.
+#[cfg_attr(target_family = "wasm", allow(unused_variables))]
+pub(crate) unsafe fn release_size_hint(env: sys::napi_env, finalize_hint: *mut c_void) {
   #[cfg(not(target_family = "wasm"))]
   if !finalize_hint.is_null() {
     let size_hint = unsafe { *Box::from_raw(finalize_hint as *mut i64) };

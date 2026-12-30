@@ -10,6 +10,10 @@ use crate::{
   bindgen_prelude::{
     FromNapiValue, JsObjectValue, JsValue, This, ToNapiValue, TypeName, ValidateNapiValue,
   },
+  bindgen_runtime::{
+    lent_memory::{self, DropOnThisThread, LentShare},
+    native_borrow::keep_lent_memory_in_async_scope,
+  },
   check_status, sys, Env, Error, Result, Status, Value, ValueType,
 };
 
@@ -104,6 +108,35 @@ fn sync_copied_arraybuffer(
   check_status!(
     unsafe { emnapi_sync_memory(env, false, arraybuffer, 0, byte_length) },
     "Failed to sync ArrayBuffer memory"
+  )
+}
+
+/// The data pointer of a view of `length` elements, as Node-API reported it.
+///
+/// For an empty view Node-API may report any pointer, null included, so a
+/// dangling one stands in for it. A non-empty view needs a real address, but
+/// emnapi reports the `byteOffset` of a view over the wasm instance's own
+/// memory as its address, so such a view that starts at byte 0 comes back as
+/// null. No slice can be built from that pointer, so it is an error.
+#[inline]
+pub(crate) fn view_data_ptr<T>(data: *mut c_void, length: usize, kind: &str) -> Result<NonNull<T>> {
+  if length == 0 {
+    return Ok(NonNull::dangling());
+  }
+  match NonNull::new(data.cast()) {
+    Some(data) => Ok(data),
+    None => Err(null_view_data_error(kind, length)),
+  }
+}
+
+#[cold]
+#[inline(never)]
+fn null_view_data_error(kind: &str, length: usize) -> Error {
+  Error::new(
+    Status::InvalidArg,
+    format!(
+      "{kind} of length {length} has a null data pointer (on wasm: a view that starts at byte 0 of the module's own memory)"
+    ),
   )
 }
 
@@ -234,6 +267,7 @@ impl<'env> ArrayBuffer<'env> {
     } else {
       check_status!(status, "Failed to create arraybuffer")?;
       mem::forget(data);
+      lent_memory::lend(inner_ptr.cast(), len);
     }
     Ok(Self {
       value: Value {
@@ -259,6 +293,8 @@ impl<'env> ArrayBuffer<'env> {
   /// The caller must ensure that:
   /// - The data pointer is valid for the lifetime of the buffer and points to a memory region of at least `len` bytes
   /// - The finalize callback properly cleans up the data
+  /// - No owned `Buffer` or typed array over the data is used after the finalize callback freed it. At env teardown
+  ///   the callback runs even while Rust holds one. `from_data` doesn't have this requirement.
   ///
   /// ### Notes
   ///
@@ -526,6 +562,9 @@ macro_rules! impl_typed_array {
       #[cfg(all(feature = "napi4", not(feature = "noop")))]
       custom_gc_handle: Option<std::sync::Arc<CustomGcHandle>>,
       finalizer_notify: *mut dyn FnOnce(*mut $rust_type, usize),
+      /// Set when `data` points into memory that this addon lent to JavaScript: `raw` alone
+      /// doesn't keep it at env teardown.
+      _lent: Option<LentShare>,
     }
 
     /// SAFETY: This is undefined behavior, as the JS side may always modify the underlying buffer,
@@ -545,8 +584,7 @@ macro_rules! impl_typed_array {
       fn drop(&mut self) {
         if let Some((ref_, env)) = self.raw {
           // If the ref is null, it means the TypedArray has been called `ToNapiValue::to_napi_value`, and the `ref` has been deleted
-          // If the env is null, it means the TypedArray is copied in `&mut TypedArray ToNapiValue::to_napi_value`, and the `ref` will be deleted in the raw TypedArray
-          if ref_.is_null() || env.is_null() {
+          if ref_.is_null() {
             return;
           }
           #[cfg(all(feature = "napi4", not(feature = "noop")))]
@@ -677,6 +715,7 @@ macro_rules! impl_typed_array {
           #[cfg(all(feature = "napi4", not(feature = "noop")))]
           custom_gc_handle: None,
           finalizer_notify: ptr::null_mut::<fn(*mut $rust_type, usize)>(),
+          _lent: None,
         };
         mem::forget(data);
         ret
@@ -696,6 +735,7 @@ macro_rules! impl_typed_array {
           #[cfg(all(feature = "napi4", not(feature = "noop")))]
           custom_gc_handle: None,
           byte_offset: 0,
+          _lent: None,
         };
         mem::forget(data_copied);
         ret
@@ -704,6 +744,10 @@ macro_rules! impl_typed_array {
       /// # Safety
       ///
       /// The caller will be notified when the data is deallocated by vm
+      ///
+      /// While Rust holds an owned value over the data that JavaScript passed back, `notify` waits
+      /// for it to drop. If JavaScript let go of the data first (at the latest when the env is torn
+      /// down) and that value then drops on another thread, `notify` never runs.
       pub unsafe fn with_external_data<F>(data: *mut $rust_type, length: usize, notify: F) -> Self
       where
         F: 'static + FnOnce(*mut $rust_type, usize),
@@ -717,7 +761,80 @@ macro_rules! impl_typed_array {
           #[cfg(all(feature = "napi4", not(feature = "noop")))]
           custom_gc_handle: None,
           byte_offset: 0,
+          _lent: None,
         }
+      }
+
+      /// Create the JS typed array for data that JS does not hold yet (`raw` is `None`).
+      ///
+      /// The data moves out of `self` and into the finalizer of the `ArrayBuffer`, so it always
+      /// has exactly one owner, also when a later step fails. Where the runtime refuses external
+      /// buffers, JS gets a copy and the data is freed here.
+      unsafe fn move_into_js(&mut self, env: sys::napi_env) -> Result<sys::napi_value> {
+        let mut arraybuffer_value = ptr::null_mut();
+        let val_length = self.length;
+        let length = val_length * mem::size_of::<$rust_type>();
+        if length == 0 {
+          // Rust uses 0x1 as the data pointer for empty buffers,
+          // but NAPI/V8 only allows multiple buffers to have
+          // the same data pointer if it's 0x0.
+          check_status!(
+            unsafe {
+              sys::napi_create_arraybuffer(env, length, ptr::null_mut(), &mut arraybuffer_value)
+            },
+            "Create external arraybuffer failed"
+          )?;
+        } else {
+          let val_data = self.data;
+          let hint_ptr = Box::into_raw(Box::new(mem::replace(self, $name::new(Vec::new()))));
+          let mut status = unsafe {
+            sys::napi_create_external_arraybuffer(
+              env,
+              val_data.cast(),
+              length,
+              Some(finalizer::<$rust_type, $name>),
+              hint_ptr.cast(),
+              &mut arraybuffer_value,
+            )
+          };
+          if status == sys::Status::napi_ok {
+            lent_memory::lend(val_data.cast(), length);
+          } else if status == sys::Status::napi_no_external_buffers_allowed {
+            let hint = unsafe { Box::from_raw(hint_ptr) };
+            let mut underlying_data = ptr::null_mut();
+            status = unsafe {
+              sys::napi_create_arraybuffer(
+                env,
+                length,
+                &mut underlying_data,
+                &mut arraybuffer_value,
+              )
+            };
+            if status == sys::Status::napi_ok {
+              unsafe { std::ptr::copy_nonoverlapping(hint.data.cast(), underlying_data, length) };
+            }
+          } else if status != sys::Status::napi_generic_failure {
+            // Refused before the runtime took the data. Only after a `napi_generic_failure`
+            // does Node still run the finalizer.
+            *self = *unsafe { Box::from_raw(hint_ptr) };
+          }
+          check_status!(status, "Create external arraybuffer failed")?;
+        }
+        let mut napi_val = ptr::null_mut();
+        check_status!(
+          unsafe {
+            sys::napi_create_typedarray(
+              env,
+              $typed_array_type as i32,
+              val_length,
+              arraybuffer_value,
+              0,
+              &mut napi_val,
+            )
+          },
+          "Create TypedArray failed"
+        )?;
+        Ok(napi_val)
       }
 
       #[allow(clippy::should_implement_trait)]
@@ -827,6 +944,7 @@ macro_rules! impl_typed_array {
           #[cfg(all(feature = "napi4", not(feature = "noop")))]
           custom_gc_handle: custom_gc_handle_for_env(env),
           finalizer_notify: ptr::null_mut::<fn(*mut $rust_type, usize)>(),
+          _lent: lent_memory::share(data),
         })
       }
     }
@@ -846,67 +964,7 @@ macro_rules! impl_typed_array {
           val.raw = Some((ptr::null_mut(), ptr::null_mut()));
           return Ok(napi_value);
         }
-        let mut arraybuffer_value = ptr::null_mut();
-        let ratio = mem::size_of::<$rust_type>();
-        let val_length = val.length;
-        let length = val_length * ratio;
-        let val_data = val.data;
-        if length == 0 {
-          // Rust uses 0x1 as the data pointer for empty buffers,
-          // but NAPI/V8 only allows multiple buffers to have
-          // the same data pointer if it's 0x0.
-          check_status!(
-            unsafe {
-              sys::napi_create_arraybuffer(env, length, ptr::null_mut(), &mut arraybuffer_value)
-            },
-            "Create external arraybuffer failed"
-          )?;
-        } else {
-          let hint_ptr = Box::into_raw(Box::new(val));
-          let mut status = unsafe {
-            sys::napi_create_external_arraybuffer(
-              env,
-              val_data.cast(),
-              length,
-              Some(finalizer::<$rust_type, $name>),
-              hint_ptr.cast(),
-              &mut arraybuffer_value,
-            )
-          };
-          if status == napi_sys::Status::napi_no_external_buffers_allowed {
-            let hint = unsafe { Box::from_raw(hint_ptr) };
-            let mut underlying_data = ptr::null_mut();
-            status = unsafe {
-              sys::napi_create_arraybuffer(
-                env,
-                length,
-                &mut underlying_data,
-                &mut arraybuffer_value,
-              )
-            };
-            check_status!(status, "Create external arraybuffer failed")?;
-            if length > 0 {
-              unsafe { std::ptr::copy_nonoverlapping(hint.data.cast(), underlying_data, length) };
-            }
-          } else {
-            check_status!(status, "Create external arraybuffer failed")?;
-          }
-        }
-        let mut napi_val = ptr::null_mut();
-        check_status!(
-          unsafe {
-            sys::napi_create_typedarray(
-              env,
-              $typed_array_type as i32,
-              val_length,
-              arraybuffer_value,
-              0,
-              &mut napi_val,
-            )
-          },
-          "Create TypedArray failed"
-        )?;
-        Ok(napi_val)
+        unsafe { val.move_into_js(env) }
       }
     }
 
@@ -920,108 +978,18 @@ macro_rules! impl_typed_array {
           )?;
           return Ok(napi_value);
         }
-        let mut arraybuffer_value = ptr::null_mut();
-        let ratio = mem::size_of::<$rust_type>();
-        let val_length = val.length;
-        let length = val_length * ratio;
-        let val_data = val.data;
-        let mut copied_val = None;
-        if length == 0 {
-          // Rust uses 0x1 as the data pointer for empty buffers,
-          // but NAPI/V8 only allows multiple buffers to have
-          // the same data pointer if it's 0x0.
-          check_status!(
-            unsafe {
-              sys::napi_create_arraybuffer(env, length, ptr::null_mut(), &mut arraybuffer_value)
-            },
-            "Create external arraybuffer failed"
-          )?;
-        } else {
-          // manually copy the data instead of implement `Clone` & `Copy` for TypedArray
-          // the TypedArray can't be copied if raw is not None
-          let val_copy = $name {
-            data: val.data,
-            length: val.length,
-            capacity: val.capacity,
-            byte_offset: val.byte_offset,
-            raw: None,
-            #[cfg(all(feature = "napi4", not(feature = "noop")))]
-            custom_gc_handle: None,
-            finalizer_notify: val.finalizer_notify,
-          };
-          let hint_ref: &mut $name = Box::leak(Box::new(val_copy));
-          let hint_ptr = hint_ref as *mut $name;
-          copied_val = Some(hint_ref);
-          let mut status = unsafe {
-            sys::napi_create_external_arraybuffer(
-              env,
-              val_data.cast(),
-              length,
-              Some(finalizer::<$rust_type, $name>),
-              hint_ptr.cast(),
-              &mut arraybuffer_value,
-            )
-          };
-          if status == napi_sys::Status::napi_no_external_buffers_allowed {
-            let hint = unsafe { Box::from_raw(hint_ptr) };
-            // Reset copied_val since hint is being reclaimed and will be dropped
-            copied_val = None;
-            // Clear val's data fields IMMEDIATELY after reclaiming hint.
-            // hint now owns the data and will free it when dropped (including on early return).
-            // We must clear val's fields before any check_status! that could return early,
-            // otherwise val would have dangling pointers if we return with an error.
-            // Note: hint.data still has the valid pointer for the copy operation below.
-            val.data = ptr::null_mut();
-            val.length = 0;
-            val.capacity = 0;
-            val.finalizer_notify = ptr::null_mut::<fn(*mut $rust_type, usize)>();
-            let mut underlying_data = ptr::null_mut();
-            status = unsafe {
-              sys::napi_create_arraybuffer(
-                env,
-                length,
-                &mut underlying_data,
-                &mut arraybuffer_value,
-              )
-            };
-            check_status!(status, "Create external arraybuffer failed")?;
-            if length > 0 {
-              unsafe { std::ptr::copy_nonoverlapping(hint.data.cast(), underlying_data, length) };
-            }
-          } else {
-            check_status!(status, "Create external arraybuffer failed")?;
-          }
-        }
-        let mut napi_val = ptr::null_mut();
-        check_status!(
-          unsafe {
-            sys::napi_create_typedarray(
-              env,
-              $typed_array_type as i32,
-              val_length,
-              arraybuffer_value,
-              0,
-              &mut napi_val,
-            )
-          },
-          "Create TypedArray failed"
-        )?;
+        let napi_val = unsafe { val.move_into_js(env) }?;
         let mut ref_ = ptr::null_mut();
         check_status!(
           unsafe { sys::napi_create_reference(env, napi_val, 1, &mut ref_) },
           "Failed to delete reference in ArrayBuffer::to_napi_value"
         )?;
+        // The data is with JS now. Frees data of length 0, which does not move.
+        *val = $name::new(Vec::new());
         val.raw = Some((ref_, env));
         #[cfg(all(feature = "napi4", not(feature = "noop")))]
         {
           val.custom_gc_handle = custom_gc_handle_for_env(env);
-        }
-        if let Some(copied_val) = copied_val {
-          val.finalizer_notify = ptr::null_mut::<fn(*mut $rust_type, usize)>();
-          val.data = ptr::null_mut();
-          val.length = 0;
-          val.capacity = 0;
-          copied_val.raw = Some((ref_, ptr::null_mut()));
         }
         Ok(napi_val)
       }
@@ -1097,6 +1065,7 @@ macro_rules! impl_from_slice {
         } else {
           check_status!(status, "Failed to create buffer slice from data")?;
           mem::forget(data);
+          lent_memory::lend(inner_ptr.cast(), array_buffer_len);
         }
 
         let mut napi_val = ptr::null_mut();
@@ -1139,6 +1108,8 @@ macro_rules! impl_from_slice {
       #[doc = "The caller must ensure that:"]
       #[doc = "- The data pointer is valid for the lifetime of the buffer and points to a memory region of at least `len` elements"]
       #[doc = "- The finalize callback properly cleans up the data"]
+      #[doc = "- No owned `Buffer` or typed array over the data is used after the finalize callback freed it. At env teardown"]
+      #[doc = "  the callback runs even while Rust holds one. `from_data` doesn't have this requirement."]
       #[doc = ""]
       #[doc = "### Notes"]
       #[doc = ""]
@@ -1391,13 +1362,9 @@ macro_rules! impl_from_slice {
         //
         // In order to guarantee that `slice::from_raw_parts` is sound, the pointer must be non-null, so
         // let's make sure it always is, even in the case of `napi_get_typedarray_info` returning a null
-        // ptr.
+        // ptr. A non-empty view with a null pointer is an error, see `view_data_ptr`.
         Ok(Self {
-          inner: if length == 0 {
-            ptr::NonNull::dangling()
-          } else {
-            ptr::NonNull::new_unchecked(data.cast())
-          },
+          inner: view_data_ptr(data, length, stringify!($name))?,
           length,
           raw_value: napi_val,
           env,
@@ -1474,11 +1441,9 @@ macro_rules! impl_from_slice {
             format!("Expected $name, got {}", typed_array_type),
           ));
         }
-        Ok(if length == 0 {
-          &mut []
-        } else {
-          unsafe { core::slice::from_raw_parts_mut(data as *mut $rust_type, length) }
-        })
+        let data = view_data_ptr::<$rust_type>(data, length, stringify!($name))?;
+        keep_lent_memory_in_async_scope(data.as_ptr().cast());
+        Ok(unsafe { core::slice::from_raw_parts_mut(data.as_ptr(), length) })
       }
     }
 
@@ -1509,11 +1474,9 @@ macro_rules! impl_from_slice {
             format!("Expected $name, got {}", typed_array_type),
           ));
         }
-        Ok(if length == 0 {
-          &[]
-        } else {
-          unsafe { core::slice::from_raw_parts_mut(data as *mut $rust_type, length) }
-        })
+        let data = view_data_ptr::<$rust_type>(data, length, stringify!($name))?;
+        keep_lent_memory_in_async_scope(data.as_ptr().cast());
+        Ok(unsafe { core::slice::from_raw_parts(data.as_ptr(), length) })
       }
     }
 
@@ -1573,16 +1536,24 @@ macro_rules! impl_from_slice {
   };
 }
 
-unsafe extern "C" fn finalizer<Data, T: Finalizer<RustType = Data> + AsRef<[Data]>>(
+unsafe extern "C" fn finalizer<
+  Data,
+  T: Finalizer<RustType = Data> + AsRef<[Data]> + Send + 'static,
+>(
   _env: sys::napi_env,
-  _finalize_data: *mut c_void,
+  finalize_data: *mut c_void,
   finalize_hint: *mut c_void,
 ) {
   let data = unsafe { *Box::from_raw(finalize_hint as *mut T) };
-  drop(data);
+  if data.finalizer_notify().is_null() {
+    lent_memory::finalize(finalize_data, data);
+  } else {
+    // The callback given to `with_external_data` isn't `Send`.
+    lent_memory::finalize(finalize_data, DropOnThisThread::new(data));
+  }
 }
 
-unsafe extern "C" fn finalize_slice<Data>(
+unsafe extern "C" fn finalize_slice<Data: Send + 'static>(
   _env: sys::napi_env,
   finalize_data: *mut c_void,
   finalize_hint: *mut c_void,
@@ -1592,7 +1563,8 @@ unsafe extern "C" fn finalize_slice<Data>(
   if finalize_data.is_null() {
     return;
   }
-  unsafe { Vec::from_raw_parts(finalize_data as *mut Data, length, capacity) };
+  let data = unsafe { Vec::from_raw_parts(finalize_data as *mut Data, length, capacity) };
+  lent_memory::finalize(finalize_data, data);
 }
 
 impl_typed_array!(Int8Array, i8, TypedArrayType::Int8);
@@ -1643,23 +1615,19 @@ impl_from_slice!(
 
 impl Uint8Array {
   /// Create a new JavaScript `Uint8Array` from a Rust `String` without copying the underlying data.
-  pub fn from_string(mut s: String) -> Self {
-    let len = s.len();
-    let cap = s.capacity();
-    let ret = Self {
-      data: s.as_mut_ptr(),
-      length: len,
-      capacity: cap,
-      finalizer_notify: Box::into_raw(Box::new(move |data, _| {
-        drop(unsafe { String::from_raw_parts(data, len, cap) });
-      })),
+  pub fn from_string(s: String) -> Self {
+    let mut data = mem::ManuallyDrop::new(s.into_bytes());
+    Self {
+      data: data.as_mut_ptr(),
+      length: data.len(),
+      capacity: data.capacity(),
+      finalizer_notify: ptr::null_mut::<fn(*mut u8, usize)>(),
       byte_offset: 0,
       raw: None,
       #[cfg(all(feature = "napi4", not(feature = "noop")))]
       custom_gc_handle: None,
-    };
-    mem::forget(s);
-    ret
+      _lent: None,
+    }
   }
 }
 
@@ -1703,11 +1671,7 @@ impl FromNapiValue for Uint8ClampedSlice<'_> {
       ));
     }
     Ok(Self {
-      inner: if length == 0 {
-        NonNull::dangling()
-      } else {
-        unsafe { NonNull::new_unchecked(data.cast()) }
-      },
+      inner: view_data_ptr(data, length, "Uint8ClampedArray")?,
       length,
       raw_value: napi_val,
       env,
@@ -1814,6 +1778,7 @@ impl<'env> Uint8ClampedSlice<'env> {
     } else {
       check_status!(status, "Failed to create arraybuffer")?;
       mem::forget(data);
+      lent_memory::lend(inner_ptr.cast(), len);
     }
 
     let mut napi_val = ptr::null_mut();
@@ -1854,6 +1819,8 @@ impl<'env> Uint8ClampedSlice<'env> {
   /// The caller must ensure that:
   /// - The data pointer is valid for the lifetime of the buffer and points to a memory region of at least `len` bytes
   /// - The finalize callback properly cleans up the data
+  /// - No owned `Buffer` or typed array over the data is used after the finalize callback freed it. At env teardown
+  ///   the callback runs even while Rust holds one. `from_data` doesn't have this requirement.
   ///
   /// ### Notes
   ///
@@ -2009,7 +1976,11 @@ impl<'env> Uint8ClampedSlice<'env> {
   }
 
   /// extends the lifetime of the `TypedArray` to the lifetime of the `This`
-  pub fn assign_to_this<'a, U>(&self, this: This<'a, U>, name: &str) -> Result<Self>
+  pub fn assign_to_this<'a, U>(
+    &self,
+    this: This<'a, U>,
+    name: &str,
+  ) -> Result<Uint8ClampedSlice<'a>>
   where
     U: FromNapiValue + JsObjectValue<'a>,
   {
@@ -2021,7 +1992,7 @@ impl<'env> Uint8ClampedSlice<'env> {
       "Failed to assign {} to this",
       Self::type_name()
     )?;
-    Ok(Self {
+    Ok(Uint8ClampedSlice {
       env: self.env,
       raw_value: self.raw_value,
       inner: self.inner,

@@ -32,6 +32,79 @@ export const RootPublishers = ['npm', 'pnpm', 'yarn', 'yarn-classic'] as const
 
 export type RootPublisher = ValueOfConstArray<typeof RootPublishers>
 
+/**
+ * A module the generated JS binding (`index.js` / `index.cjs`) loads as the
+ * binding when nothing else loaded: no native addon and no WASI binding.
+ *
+ * It should be a generated WASI loader, for example the one a WebContainer
+ * fallback such as `napi-postinstall/fallback` downloads and returns. The
+ * binding then reports that loader's `__napiBindingTarget` when it is a WASI
+ * flavor this package builds (`'wasm32-wasi'` for a package without a WASI
+ * target). Any other module is reported as `'native'`; the CommonJS binding
+ * writes that marker onto the module's exports, and throws
+ * `ERR_NAPI_BINDING_TARGET_CONFLICT` when the module already reports another
+ * value.
+ */
+export interface FallbackBindingConfig {
+  /**
+   * Module specifier passed to `require(...)` when native and WASI binding
+   * resolution both fail. A relative specifier resolves from the generated JS
+   * binding file (in `--output-dir`), not from the package root.
+   */
+  specifier: string
+  /**
+   * Optional key on `process.versions` (for example `'webcontainer'`) that must
+   * be truthy before requiring `specifier`.
+   */
+  processVersion?: string
+}
+
+export function normalizeFallbackBinding(
+  fallbackBinding: string | FallbackBindingConfig | undefined,
+): FallbackBindingConfig | undefined {
+  if (fallbackBinding === undefined) {
+    return undefined
+  }
+  if (typeof fallbackBinding === 'string') {
+    if (fallbackBinding.trim().length === 0) {
+      throw new Error(
+        'napi.fallbackBinding must be a non-empty module specifier string',
+      )
+    }
+    return { specifier: fallbackBinding }
+  }
+  if (
+    typeof fallbackBinding !== 'object' ||
+    fallbackBinding === null ||
+    Array.isArray(fallbackBinding)
+  ) {
+    throw new Error(
+      'napi.fallbackBinding must be a non-empty string or an object with a non-empty specifier',
+    )
+  }
+  if (
+    typeof fallbackBinding.specifier !== 'string' ||
+    fallbackBinding.specifier.trim().length === 0
+  ) {
+    throw new Error('napi.fallbackBinding.specifier must be a non-empty string')
+  }
+  if (
+    fallbackBinding.processVersion !== undefined &&
+    (typeof fallbackBinding.processVersion !== 'string' ||
+      fallbackBinding.processVersion.trim().length === 0)
+  ) {
+    throw new Error(
+      'napi.fallbackBinding.processVersion must be a non-empty string when provided',
+    )
+  }
+  return fallbackBinding.processVersion !== undefined
+    ? {
+        specifier: fallbackBinding.specifier,
+        processVersion: fallbackBinding.processVersion,
+      }
+    : { specifier: fallbackBinding.specifier }
+}
+
 export interface UserNapiConfig {
   /**
    * Name of the binary to be generated, default to `index`
@@ -103,7 +176,8 @@ export interface UserNapiConfig {
     /**
      * Initial linear memory, in 64 KiB pages, for the **threadless**
      * (`wasm32-wasip1`) loaders only: the Node CJS loader, the browser loader
-     * and the deferred `./workerd` loader.
+     * and the deferred `./workerd` loader. The single-threaded
+     * `wasm32-unknown-emscripten` build uses it too.
      *
      * The threaded loaders allocate one `shared: true` memory that every
      * wasi-threads worker maps, so every worker stack and every thread's
@@ -216,6 +290,84 @@ export interface UserNapiConfig {
     asyncRuntime?: boolean
 
     /**
+     * Emscripten (`wasm32-unknown-emscripten`) build configuration.
+     */
+    emscripten?: {
+      /**
+       * Target Emscripten execution environments passed to `-sENVIRONMENT=...`.
+       * Defaults to `'node'`, covering both Node.js and serverless runtimes
+       * with Node.js compatibility layers (such as Cloudflare Workers with
+       * `nodejs_compat`). Set `'web,worker'` for browser-only builds.
+       *
+       * @default 'node'
+       */
+      environment?: string
+      /**
+       * Linear-memory stack size (`-sSTACK_SIZE`) in bytes. Must be a positive
+       * 16-byte multiple below 4 GiB.
+       *
+       * @default 1048576 (1 MiB)
+       */
+      stackSizeBytes?: number
+      /**
+       * Enable `-sNODERAWFS=1` so Rust `std::fs` maps directly onto `node:fs`.
+       * Defaults to `true` only when `environment` is `'node'` (since
+       * `NODERAWFS` requires Node.js at runtime), and `false` otherwise.
+       *
+       * @default true (when `environment` is `'node'`)
+       */
+      nodeRawFs?: boolean
+      /**
+       * Enable `-sNODERAWSOCKETS=1` so POSIX sockets and `epoll` map directly
+       * onto `node:net` (requires Emscripten 6.0.8+). Defaults to `true` only
+       * when `environment` is `'node'`, and `false` otherwise.
+       *
+       * @default true (when `environment` is `'node'`)
+       */
+      nodeRawSockets?: boolean
+      /**
+       * Enable `-sNODE_HOST_ENV=1` so host `process.env` is exposed as POSIX
+       * `environ` (`std::env`; requires Emscripten 4.0.21+). Defaults to `true`
+       * only when `environment` is `'node'`, and `false` otherwise.
+       *
+       * @default true (when `environment` is `'node'`)
+       */
+      nodeHostEnv?: boolean
+      /**
+       * Enable `-sJSPI=1` (JavaScript Promise Integration).
+       *
+       * Experimental: pair with `-Cpanic=abort` (unwinding across suspended
+       * JSPI activations is untested). Concurrent suspended activations also
+       * require an Emscripten build with per-activation C stacks.
+       *
+       * @default false
+       */
+      jspi?: boolean
+      /**
+       * Opt into standardized `exnref` WebAssembly exception handling
+       * (`-C llvm-args=-wasm-use-legacy-eh=false`, `-fwasm-exceptions`,
+       * `-sWASM_LEGACY_EXCEPTIONS=0`, and
+       * `-sBINARYEN_EXTRA_PASSES=--translate-to-exnref` to translate Rust's
+       * prebuilt legacy-EH `std` at link time). Defaults to `false` to match
+       * rustc's prebuilt `std` and Emscripten's default legacy Wasm EH without
+       * forcing a Binaryen translation pass on debug links.
+       *
+       * @default false
+       */
+      exnref?: boolean
+      /**
+       * Experimental: enable hosted Tokio `LocalEventLoop` integration
+       * (`--cfg=tokio_unstable --cfg=napi_unstable_emscripten_tokio`). Needs
+       * Tokio from git with `Builder::build_local_event_loop`
+       * (tokio-rs/tokio#8479, merged but not released yet) and Emscripten 6.0.12+. Does not
+       * support `target_feature = "atomics"`.
+       *
+       * @default false
+       */
+      tokioHostedEventLoop?: boolean
+    }
+
+    /**
      * Browser wasm binding configuration
      */
     browser?: {
@@ -237,6 +389,15 @@ export interface UserNapiConfig {
       errorEvent?: boolean
     }
   }
+
+  /**
+   * Optional declarative fallback module loaded via `require(specifier)` when
+   * both native and WASI binding resolution fail. A string is the
+   * `specifier`. See {@link FallbackBindingConfig}: it should be a generated
+   * WASI loader, and a relative specifier resolves from the generated JS
+   * binding file.
+   */
+  fallbackBinding?: string | FallbackBindingConfig
 
   /**
    * @deprecated binaryName instead
@@ -312,6 +473,7 @@ export type NapiConfig = Required<
     | 'constEnum'
     | 'runtimeStringEnum'
     | 'rootPublisher'
+    | 'fallbackBinding'
   > & {
     targets: Target[]
     packageJson: CommonPackageJsonFields
@@ -373,6 +535,10 @@ export async function readNapiConfig(
     },
     omit(userNapiConfig, ['targets']),
   )
+
+  if (napiConfig.fallbackBinding !== undefined) {
+    normalizeFallbackBinding(napiConfig.fallbackBinding)
+  }
 
   let targets: string[] = userNapiConfig.targets ?? []
 

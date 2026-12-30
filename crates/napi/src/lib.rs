@@ -91,7 +91,24 @@
 //! ```
 //!
 
-#[cfg(all(target_family = "wasm", not(feature = "noop"), feature = "napi3"))]
+// The env cleanup hooks, as `crate::napi_add_env_cleanup_hook` and
+// `crate::napi_remove_env_cleanup_hook`. emnapi's WASI build provides them under
+// the `napi` wasm import module, where `sys::` would import them from `env` and
+// so reach a different implementation. Native and Emscripten builds (Emscripten
+// links every emnapi symbol into `env`) use `sys::`.
+#[cfg(all(
+  feature = "napi3",
+  any(not(target_family = "wasm"), target_os = "emscripten")
+))]
+#[allow(unused_imports)]
+use sys::{napi_add_env_cleanup_hook, napi_remove_env_cleanup_hook};
+
+#[cfg(all(
+  target_family = "wasm",
+  not(target_os = "emscripten"),
+  not(feature = "noop"),
+  feature = "napi3"
+))]
 #[link(wasm_import_module = "napi")]
 extern "C" {
   fn napi_add_env_cleanup_hook(
@@ -119,6 +136,11 @@ mod cleanup_env;
 mod env;
 mod error;
 mod js_values;
+#[cfg(all(
+  any(feature = "tokio_rt", feature = "async-runtime"),
+  feature = "napi4"
+))]
+mod settle_callback;
 mod status;
 mod task;
 #[cfg(all(
@@ -274,7 +296,7 @@ pub mod bindgen_prelude {
 pub mod __private {
   pub use crate::bindgen_runtime::{
     get_class_constructor, get_class_constructor_in_env, iterator::create_iterator, register_class,
-    ___CALL_FROM_FACTORY,
+    register_disposable_class, ___CALL_FROM_FACTORY,
   };
 
   #[cfg(any(feature = "tokio_rt", feature = "async-runtime"))]

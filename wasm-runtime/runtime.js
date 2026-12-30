@@ -5,10 +5,18 @@ import {
   emnapiAsyncWorkPlugin,
   emnapiTSFNPlugin,
 } from './dist/emnapi-plugins.js'
+import {
+  instantiateNapiModuleSyncWith,
+  instantiateNapiModuleWith,
+} from './emnapi-instantiate.js'
 
-const { instantiateNapiModuleSync, instantiateNapiModule, MessageHandler } =
-  emnapiCore
+const { MessageHandler } = emnapiCore
 const { createContext, getDefaultContext } = emnapiRuntime
+
+const instantiateNapiModule = (wasmInput, options) =>
+  instantiateNapiModuleWith(emnapiCore, wasmInput, options)
+const instantiateNapiModuleSync = (wasmInput, options) =>
+  instantiateNapiModuleSyncWith(emnapiCore, wasmInput, options)
 
 // Single-threaded (non-shared-memory) WASI builds link an emnapi archive
 // without the C async-work and threadsafe-function implementations (they are
@@ -25,7 +33,8 @@ const { createContext, getDefaultContext } = emnapiRuntime
 // v2-only `@emnapi/core/plugins` package export. v1 ignores the plugins
 // option. The bundled plugins come from one v2 release and depend on private
 // core context fields; `emnapi-plugins.js` maps the 2.0.0-alpha context
-// (`napiModule`) to the beta name (`addonModule`).
+// (`napiModule`) to the beta name (`addonModule`), and gives cores before
+// 2.0.0-beta.6 the `GET_HEAP_DATA_VIEW` helper the plugins read.
 export {
   MessageHandler,
   createContext,

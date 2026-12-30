@@ -18,6 +18,11 @@ test.after(() => {
   shutdownRuntime()
 })
 
+// wasm32-unknown-emscripten: a built-in Tokio `async fn` rejects without the
+// hosted event loop.
+const noTokioAsync =
+  Boolean(process.env.EMSCRIPTEN_TEST) && !process.env.EMSCRIPTEN_HOSTED_TOKIO
+
 for (const [index, factory] of [
   () => new Fib(),
   () => Fib2.create(0),
@@ -141,6 +146,10 @@ test('generator subclasses should preserve the prototype chain', (t) => {
 
 // AsyncGenerator tests
 test('async generator should work with for-await-of', async (t) => {
+  if (noTokioAsync) {
+    t.pass()
+    return
+  }
   if (typeof AsyncFib === 'undefined') {
     t.pass(
       'AsyncFib is not available (tokio_rt feature not enabled), skipping test',
@@ -158,6 +167,10 @@ test('async generator should work with for-await-of', async (t) => {
 })
 
 test('async generator should support next()', async (t) => {
+  if (noTokioAsync) {
+    t.pass()
+    return
+  }
   if (typeof AsyncFib === 'undefined') {
     t.pass(
       'AsyncFib is not available (tokio_rt feature not enabled), skipping test',
@@ -172,6 +185,10 @@ test('async generator should support next()', async (t) => {
 })
 
 test('async generator should support return()', async (t) => {
+  if (noTokioAsync) {
+    t.pass()
+    return
+  }
   if (typeof AsyncFib === 'undefined') {
     t.pass(
       'AsyncFib is not available (tokio_rt feature not enabled), skipping test',
@@ -185,6 +202,10 @@ test('async generator should support return()', async (t) => {
 })
 
 test('async generator should support throw()', async (t) => {
+  if (noTokioAsync) {
+    t.pass()
+    return
+  }
   if (typeof AsyncFib === 'undefined') {
     t.pass(
       'AsyncFib is not available (tokio_rt feature not enabled), skipping test',
@@ -199,6 +220,10 @@ test('async generator should support throw()', async (t) => {
 })
 
 test('async generator throw() rejects with the identical value', async (t) => {
+  if (noTokioAsync) {
+    t.pass()
+    return
+  }
   if (typeof AsyncFib === 'undefined') {
     t.pass(
       'AsyncFib is not available (tokio_rt feature not enabled), skipping test',
@@ -236,6 +261,10 @@ test('async generator throw() rejects with the identical value', async (t) => {
 
 // Truly async generator tests - these use actual async delays
 test('DelayedCounter should yield values with real async delays', async (t) => {
+  if (noTokioAsync) {
+    t.pass()
+    return
+  }
   if (typeof DelayedCounter === 'undefined') {
     t.pass(
       'DelayedCounter is not available (tokio_rt feature not enabled), skipping test',
@@ -260,6 +289,10 @@ test('DelayedCounter should yield values with real async delays', async (t) => {
 })
 
 test('DelayedCounter should complete and return done:true', async (t) => {
+  if (noTokioAsync) {
+    t.pass()
+    return
+  }
   if (typeof DelayedCounter === 'undefined') {
     t.pass(
       'DelayedCounter is not available (tokio_rt feature not enabled), skipping test',
@@ -279,6 +312,10 @@ test('DelayedCounter should complete and return done:true', async (t) => {
 })
 
 test('AsyncDataSource should yield string items with async delays', async (t) => {
+  if (noTokioAsync) {
+    t.pass()
+    return
+  }
   if (typeof AsyncDataSource === 'undefined') {
     t.pass(
       'AsyncDataSource is not available (tokio_rt feature not enabled), skipping test',
@@ -303,6 +340,10 @@ test('AsyncDataSource should yield string items with async delays', async (t) =>
 })
 
 test('AsyncDataSource factory pattern should work', async (t) => {
+  if (noTokioAsync) {
+    t.pass()
+    return
+  }
   if (typeof AsyncDataSource === 'undefined') {
     t.pass(
       'AsyncDataSource is not available (tokio_rt feature not enabled), skipping test',
@@ -339,6 +380,10 @@ async function drainDelayedCounter(
 }
 
 test('async generators should run concurrently', async (t) => {
+  if (noTokioAsync) {
+    t.pass()
+    return
+  }
   if (typeof DelayedCounter === 'undefined') {
     t.pass(
       'DelayedCounter is not available (tokio_rt feature not enabled), skipping test',
@@ -509,6 +554,10 @@ test('sync generator argument and yield conversion errors throw bounded JS error
 })
 
 test('async generator argument conversion errors throw bounded JS errors without advancing', async (t) => {
+  if (noTokioAsync) {
+    t.pass()
+    return
+  }
   if (typeof AsyncFib === 'undefined') {
     t.pass(
       'AsyncFib is not available (tokio_rt feature not enabled), skipping test',

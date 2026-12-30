@@ -14,6 +14,7 @@ mimalloc = ["mimalloc-safe"]
 dyn-symbols = ["napi/dyn-symbols"]
 error_try_builds = []
 noop = ["napi/noop"]
+tokio_net = ["napi/tokio_net"]
 cfg_attr_napi = [
 ] # for testing cfg_attr(not(feature = "noop"), napi_derive::napi) attribute
 
@@ -71,7 +72,7 @@ features = ["build_cc", "local_dynamic_tls"]
 optional = true
 
 [dependencies.mimalloc-safe]
-version = "0.1"
+version = "0.2"
 optional = true
 features = ["skip_collect_on_exit"]
 

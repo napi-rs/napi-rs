@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [9.0.0](https://github.com/napi-rs/napi-rs/compare/napi-derive-backend-v8.0.0...napi-derive-backend-v9.0.0) - 2026-12-07
+
+### Added
+
+- *(napi)* accept PathLike inputs for PathBuf and OsString ([#3761](https://github.com/napi-rs/napi-rs/pull/3761))
+- *(napi)* add #[napi(copy)] to accept Copy classes by value ([#3755](https://github.com/napi-rs/napi-rs/pull/3755))
+- #[napi(disposable)], WASI loaders & emnapi beta.5 adoption, single-generic spawn ([#3744](https://github.com/napi-rs/napi-rs/pull/3744))
+
+### Fixed
+
+- *(macro)* stop fabricating &'static method receivers via Box::leak ([#3760](https://github.com/napi-rs/napi-rs/pull/3760))
+
+### Other
+
+- *(backend)* compute class type tags at compile time ([#3746](https://github.com/napi-rs/napi-rs/pull/3746))
+
+## [8.0.0](https://github.com/napi-rs/napi-rs/compare/napi-derive-backend-v7.0.1...napi-derive-backend-v8.0.0) - 2026-11-23
+
+### Fixed
+
+- *(napi)* nest dotted namespaces at runtime ([#3735](https://github.com/napi-rs/napi-rs/pull/3735))
+
+### Other
+
+- Merge commit from fork
+
 ## [7.0.1](https://github.com/napi-rs/napi-rs/compare/napi-derive-backend-v7.0.0...napi-derive-backend-v7.0.1) - 2026-11-11
 
 ### Fixed

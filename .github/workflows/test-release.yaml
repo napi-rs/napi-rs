@@ -133,6 +133,10 @@ jobs:
             '2.0.0-alpha.6',
             '2.0.0-beta.2',
             '2.0.0-beta.3',
+            '2.0.0-beta.4',
+            '2.0.0-beta.5',
+            '2.0.0-beta.6',
+            '2.0.0-rc.1',
           ]
     steps:
       - uses: actions/checkout@v7
@@ -668,7 +672,7 @@ jobs:
           ${{ matrix.settings.args }}
           -v ${{ github.workspace }}:/build -w /build
           ${{ steps.image-name.outputs.docker-image }}
-          sh -c "export NODE_OPTIONS=--max-old-space-size=8192 && export DISABLE_V8_COMPILE_CACHE=1 && node .yarn/releases/yarn-4.18.1.cjs workspace @examples/napi test"
+          sh -c "export NODE_OPTIONS=--max-old-space-size=8192 && export DISABLE_V8_COMPILE_CACHE=1 && npm i -g corepack && corepack enable && yarn workspace @examples/napi test"
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -719,7 +723,7 @@ jobs:
           --platform linux/arm/v7
           -v ${{ github.workspace }}:/build -w /build
           node:22-slim
-          node .yarn/releases/yarn-4.18.1.cjs test
+          sh -c "npm i -g corepack && corepack enable && yarn test"
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -810,7 +814,7 @@ jobs:
       - name: Install ziglang
         uses: mlugg/setup-zig@v2
         with:
-          version: 0.15.2
+          version: 0.17.1
       - uses: jaxxstorm/action-install-gh-release@v4.0.0
         with:
           repo: rust-cross/cargo-zigbuild
@@ -846,62 +850,73 @@ jobs:
           yarn tsc -p examples/napi/tsconfig.json
           rm -rf examples/napi/__tests__
           mv examples/napi/dist/__tests__ examples/napi/
-      - name: Test
-        id: build
-        uses: cross-platform-actions/action@v1.8.0
-        env:
-          DEBUG: 'napi:*'
-          RUSTUP_HOME: /home/runner/rustup
-          CARGO_HOME: /home/runner/cargo
-          RUSTUP_IO_THREADS: 1
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Start VM
+        uses: cross-platform-actions/action@v1.9.0
         with:
           operating_system: freebsd
           version: '15.1'
           memory: 12G
           cpu_count: 3
+          # Forwarded by the `cpa.sh` steps below, from their own `env`.
           environment_variables: 'DEBUG RUSTUP_IO_THREADS GITHUB_TOKEN'
           shell: bash
-          run: |
-            env | sort
-            sudo pkg install -y -f curl node libnghttp2 npm
-            sudo npm install -g corepack
-            sudo corepack enable
-            echo "~~~~ node -v ~~~~"
-            node -v
-            echo "~~~~ yarn --version ~~~~"
-            yarn --version
-            pwd
-            ls -lah
-            whoami
-            env
-            freebsd-version
-            export NODE_OPTIONS="--max-old-space-size=8192"
-            yarn workspace @examples/napi test-js -s
+      - name: Test
+        shell: cpa.sh {0}
+        env:
+          DEBUG: 'napi:*'
+          RUSTUP_IO_THREADS: 1
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          env | sort
+          sudo pkg install -y -f curl node libnghttp2 npm
+          sudo npm install -g corepack
+          sudo corepack enable
+          echo "~~~~ node -v ~~~~"
+          node -v
+          echo "~~~~ yarn --version ~~~~"
+          yarn --version
+          pwd
+          ls -lah
+          whoami
+          env
+          freebsd-version
+          export NODE_OPTIONS="--max-old-space-size=8192"
+          yarn workspace @examples/napi test-js -s
 
   test-freebsd-arm64:
     runs-on: ubuntu-latest
     name: Test freebsd arm64 target
     needs: audit
-    # The VM is emulated, so the native build is slow.
-    timeout-minutes: 120
+    # The VM is emulated, so it boots and runs Node slowly.
+    timeout-minutes: 45
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@v7
+      - name: Install ziglang
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - uses: jaxxstorm/action-install-gh-release@v4.0.0
+        with:
+          repo: rust-cross/cargo-zigbuild
       - name: Setup node
         uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: 'yarn'
+      # rustup ships no std for the tier 3 aarch64-unknown-freebsd target, so
+      # the build compiles std from source, which needs nightly and rust-src.
+      - name: Install
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
       - name: 'Install dependencies'
         run: yarn install --mode=skip-build --immutable
-      # `napi-raw` runs the CLI from source through @oxc-node/core, which has
-      # no FreeBSD arm64 binary, so the VM runs the bundled CLI instead.
-      - name: Build CLI
-        run: yarn workspace @napi-rs/cli build
-      - name: Test
-        uses: cross-platform-actions/action@v1.8.0
+      - name: Build
+        run: yarn workspace @examples/shared-async-runtime build --target aarch64-unknown-freebsd -x -- -Zbuild-std=std,panic_abort
+      - name: Start VM
+        uses: cross-platform-actions/action@v1.9.0
         with:
           operating_system: freebsd
           architecture: arm64
@@ -909,24 +924,22 @@ jobs:
           memory: 8G
           cpu_count: 4
           shell: bash
-          # rustup ships no std for the tier 3 aarch64-unknown-freebsd target,
-          # so build natively with the toolchain from pkg.
-          run: |
-            sudo pkg install -y -f node rust
-            freebsd-version
-            node -v
-            rustc -V
-            cd examples/shared-async-runtime
-            node ../../cli/dist/cli.js build --platform --js index.cjs --dts index.d.cts
-            test -f shared_async_runtime.freebsd-arm64.node
-            node -e "
-              const b = require('./index.cjs')
-              if (b.__napiBindingTarget !== 'native') throw new Error('loaded ' + b.__napiBindingTarget)
-              b.plus100(1).then((v) => {
-                if (v !== 101) throw new Error('plus100(1) returned ' + v)
-                console.log('ok')
-              })
-            "
+      - name: Test
+        shell: cpa.sh {0}
+        run: |
+          sudo pkg install -y -f node
+          freebsd-version
+          node -v
+          cd examples/shared-async-runtime
+          test -f shared_async_runtime.freebsd-arm64.node
+          node -e "
+            const b = require('./index.cjs')
+            if (b.__napiBindingTarget !== 'native') throw new Error('loaded ' + b.__napiBindingTarget)
+            b.plus100(1).then((v) => {
+              if (v !== 101) throw new Error('plus100(1) returned ' + v)
+              console.log('ok')
+            })
+          "
 
   napi-async-runtime:
     runs-on: ubuntu-latest
@@ -1370,6 +1383,176 @@ jobs:
           NODE_OPTIONS: '--max-old-space-size=8192'
           SKIP_UNWIND_TEST: 1
 
+  # Mirrors test-node-wasi: build examples/napi for wasm32-unknown-emscripten
+  # and run the same ava suite through emscripten-test-setup.mjs. The async
+  # runtime examples then cover the Emscripten loaders (eager, deferred and
+  # workerd), a `web,worker,node` + exnref build, and asyncRuntime hosts.
+  test-emscripten:
+    runs-on: ubuntu-latest
+    name: Test Emscripten target
+    timeout-minutes: 40
+    needs: audit
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Setup node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: 'yarn'
+          cache-dependency-path: 'yarn.lock'
+      - name: Install
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-emscripten
+          components: clippy
+      - name: Setup emsdk
+        uses: emscripten-core/setup-emsdk@v16
+        with:
+          version: '7.0.4'
+          actions-cache-folder: 'emsdk-cache'
+      - name: Install dependencies
+        run: yarn install --immutable --mode=skip-build
+      - name: Lint napi on wasm32-unknown-emscripten
+        run: >
+          cargo clippy -p napi --target wasm32-unknown-emscripten
+          --features "napi10,async,tokio_rt,tokio_time,tokio_macros,tokio_io_util,async-runtime,serde-json,latin1,chrono_date,object_indexmap,deferred_trace,web_stream,error_anyhow"
+          -- -D warnings
+      - name: Build
+        run: |
+          yarn build
+          yarn workspace @examples/napi build --target wasm32-unknown-emscripten --release
+          # A `node` build only warns when a glue patch misses. Fail here.
+          glue=examples/napi/example.wasm32-emscripten.mjs
+          grep -q __siPending "$glue"
+          if grep -Eq 'else if ?\(globalThis\.addEventListener\)' "$glue"; then exit 1; fi
+      - name: Test
+        run: >
+          yarn workspace @examples/napi test -s
+          --node-arguments=--import=./emscripten-test-setup.mjs
+          '__tests__/**/*.spec.{ts,cts,js,cjs,mjs}'
+          '!__tests__/wasi-binding-target-conflict.spec.ts'
+          '!__tests__/wasi-eager-before-exit.spec.ts'
+          '!__tests__/wasi-env-cleanup-export.spec.ts'
+          '!__tests__/wasi-heap-sync-exports.spec.ts'
+          '!__tests__/wasi-worker-termination.spec.ts'
+        env:
+          WASI_TEST: 'true'
+          EMSCRIPTEN_TEST: 'true'
+          NODE_OPTIONS: '--max-old-space-size=8192'
+      # A dev build has no LTO, so the linker loads a dependency only for a
+      # symbol it needs. This crate only re-exports napi-shared.
+      - name: Test napi items of a crate that is only re-exported
+        run: |
+          node cli/cli.mjs build --cwd examples/emscripten-reexport --target wasm32-unknown-emscripten --platform
+          node examples/emscripten-reexport/test.mjs
+      - name: Test asyncRuntime hosts and the deferred loader
+        run: |
+          yarn workspace @examples/shared-async-runtime build:emscripten
+          yarn workspace @examples/shared-async-runtime test:wasi
+        env:
+          EMSCRIPTEN_TEST: 'true'
+      - name: Test the workerd loader (node environment, nodejs_compat)
+        run: |
+          node cli/cli.mjs build \
+            --cwd examples/custom-async-runtime \
+            --target wasm32-unknown-emscripten \
+            --platform \
+            --js index.cjs \
+            --no-default-features \
+            --features async-runtime \
+            --dts index.d.cts
+          node examples/custom-async-runtime/test-workerd.mjs emscripten
+      # The harness builds this lane itself: the environment changes which
+      # loaders are packaged, so it must come from the NAPI-RS config.
+      - name: Test the workerd loader (web,worker,node + exnref, with and without nodejs_compat)
+        run: node examples/custom-async-runtime/test-workerd.mjs emscripten --environment web,worker,node
+        env:
+          NAPI_EMSCRIPTEN_EXNREF: '1'
+
+  # The experimental hosted Tokio event loop needs tokio-rs/tokio#8479, which
+  # is merged but not released yet. This job patches Tokio in by commit, so
+  # nothing in Cargo.toml changes. It stays out of `done` until a Tokio release
+  # has it.
+  test-emscripten-hosted-tokio:
+    name: Test Emscripten hosted Tokio event loop (${{ matrix.io }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # Without Tokio's I/O driver a loop wakes from `on_work_available`,
+        # with it from its epoll descriptor.
+        include:
+          - io: no I/O driver
+            features: ''
+          - io: I/O driver
+            features: tokio_net
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    needs: audit
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Setup node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: 'yarn'
+          cache-dependency-path: 'yarn.lock'
+      - name: Install
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-emscripten
+          components: clippy
+      - name: Setup emsdk
+        uses: emscripten-core/setup-emsdk@v16
+        with:
+          version: '7.0.4'
+          actions-cache-folder: 'emsdk-cache'
+      - name: Install dependencies
+        run: yarn install --immutable --mode=skip-build
+      - name: Type-check the hosted Tokio event loop
+        if: matrix.features == ''
+        run: |
+          cargo clippy -p napi --target wasm32-unknown-emscripten \
+            --features "napi10,async,tokio_rt,tokio_time,tokio_macros,tokio_io_util,async-runtime,serde-json,tokio_net,tokio_fs" \
+            --config 'patch.crates-io.tokio.git="https://github.com/tokio-rs/tokio"' \
+            --config 'patch.crates-io.tokio.rev="1f8d97c74d7f0d86201b804ee7dc39a5a53cce2e"' \
+            -- -D warnings
+        env:
+          RUSTFLAGS: '--cfg tokio_unstable --cfg napi_unstable_emscripten_tokio'
+      # Build examples/napi on the hosted loop and run the suite.
+      # EMSCRIPTEN_HOSTED_TOKIO runs the tests that need a built-in Tokio
+      # `async fn`; the ones that need threads stay skipped.
+      - name: Test the hosted Tokio event loop
+        run: |
+          yarn build
+          yarn workspace @examples/napi build --target wasm32-unknown-emscripten --release ${FEATURES:+--features "$FEATURES"} -- \
+            --config 'patch.crates-io.tokio.git="https://github.com/tokio-rs/tokio"' \
+            --config 'patch.crates-io.tokio.rev="1f8d97c74d7f0d86201b804ee7dc39a5a53cce2e"'
+          yarn workspace @examples/napi test -s \
+            --node-arguments=--import=./emscripten-test-setup.mjs \
+            '__tests__/**/*.spec.{ts,cts,js,cjs,mjs}' \
+            '!__tests__/wasi-binding-target-conflict.spec.ts' \
+            '!__tests__/wasi-eager-before-exit.spec.ts' \
+            '!__tests__/wasi-env-cleanup-export.spec.ts' \
+            '!__tests__/wasi-heap-sync-exports.spec.ts' \
+            '!__tests__/wasi-worker-termination.spec.ts'
+        env:
+          RUSTFLAGS: '--cfg tokio_unstable --cfg napi_unstable_emscripten_tokio'
+          WASI_TEST: 'true'
+          EMSCRIPTEN_TEST: 'true'
+          EMSCRIPTEN_HOSTED_TOKIO: 'true'
+          NODE_OPTIONS: '--max-old-space-size=8192'
+          FEATURES: ${{ matrix.features }}
+
   test-latest-bun:
     runs-on: ubuntu-latest
     name: Test latest bun
@@ -1464,6 +1647,7 @@ jobs:
       - test-shared-async-runtime-wasi
       - test-node-wasi
       - wasi-sdk
+      - test-emscripten
       - test-latest-bun
     steps:
       # `skipped` is included because a failed `audit` (or a failed

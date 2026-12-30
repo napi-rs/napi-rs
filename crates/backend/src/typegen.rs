@@ -1,5 +1,5 @@
 use std::{
-  cell::RefCell,
+  cell::{Cell, RefCell},
   collections::HashMap,
   fmt::{self, Display, Formatter},
   sync::LazyLock,
@@ -820,6 +820,14 @@ fn handle_known_type(
     return Some(("void".to_owned(), false));
   }
 
+  // `OsString` and `PathBuf` accept `string | Buffer | URL`, but
+  // `ToNapiValue` still returns a JavaScript string. Nested containers keep
+  // their own `is_return_ty` (so `Option` still chooses `| null` or
+  // `| undefined | null`) and only this flag says the path itself is output.
+  if path_renders_as_js_string(is_return_ty) && (rust_ty == "OsString" || rust_ty == "PathBuf") {
+    return Some(("string".to_owned(), false));
+  }
+
   if !known_ty.contains("{}") {
     return Some((known_ty.to_owned(), false));
   }
@@ -892,8 +900,66 @@ fn handle_generic_type(rust_ty: &str, args: &[(String, bool)]) -> Option<(String
   }
 }
 
+/// How a nested `PathBuf` or `OsString` is spelled, independent of whether the
+/// container around it is itself a return type.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PathJsForm {
+  /// Follow `is_return_ty`.
+  Inherit,
+  /// Value is passed to JavaScript (`ToNapiValue`).
+  JsString,
+  /// Value is read from JavaScript (`FromNapiValue`).
+  PathLike,
+}
+
+thread_local! {
+  static PATH_JS_FORM: Cell<PathJsForm> = const { Cell::new(PathJsForm::Inherit) };
+}
+
+struct PathJsFormGuard(PathJsForm);
+
+impl PathJsFormGuard {
+  fn set(form: PathJsForm) -> Self {
+    Self(PATH_JS_FORM.with(|form_slot| form_slot.replace(form)))
+  }
+}
+
+impl Drop for PathJsFormGuard {
+  fn drop(&mut self) {
+    PATH_JS_FORM.with(|form_slot| form_slot.set(self.0));
+  }
+}
+
+fn path_renders_as_js_string(is_return_ty: bool) -> bool {
+  match PATH_JS_FORM.with(|form_slot| form_slot.get()) {
+    PathJsForm::Inherit => is_return_ty,
+    PathJsForm::JsString => true,
+    PathJsForm::PathLike => false,
+  }
+}
+
+fn is_os_string_or_path_buf(ty: &syn::Type) -> bool {
+  match ty {
+    syn::Type::Reference(reference) => is_os_string_or_path_buf(&reference.elem),
+    syn::Type::Group(group) => is_os_string_or_path_buf(&group.elem),
+    syn::Type::Paren(paren) => is_os_string_or_path_buf(&paren.elem),
+    syn::Type::Path(syn::TypePath {
+      qself: None, path, ..
+    }) => path.segments.last().is_some_and(|segment| {
+      let name = segment.ident.to_string();
+      matches!(segment.arguments, syn::PathArguments::None)
+        && (name == "OsString" || name == "PathBuf")
+    }),
+    _ => false,
+  }
+}
+
 /// Processes generic arguments for a type path
-fn process_generic_arguments(arguments: &syn::PathArguments, rust_ty: &str) -> Vec<(String, bool)> {
+fn process_generic_arguments(
+  arguments: &syn::PathArguments,
+  rust_ty: &str,
+  parent_is_return: bool,
+) -> Vec<(String, bool)> {
   let is_ts_union_type = is_ts_union_type(rust_ty);
   let mut is_function_with_lifetime = false;
   // Only `FnArgs<T>` unpacks an inner tuple `T` into variadic positional
@@ -901,6 +967,7 @@ fn process_generic_arguments(arguments: &syn::PathArguments, rust_ty: &str) -> V
   // `Args` generic as a single value (which may itself be `FnArgs<...>`).
   let is_fn_args = rust_ty == FUNCTION_ARG_TY;
   let is_fn_like = is_generic_function_type(rust_ty);
+  let is_map = matches!(rust_ty, "HashMap" | "BTreeMap" | "IndexMap");
 
   if let syn::PathArguments::AngleBracketed(arguments) = arguments {
     arguments
@@ -909,6 +976,8 @@ fn process_generic_arguments(arguments: &syn::PathArguments, rust_ty: &str) -> V
       .enumerate()
       .filter_map(|(index, arg)| match arg {
         syn::GenericArgument::Type(generic_ty) => {
+          // Which slot of a callback this argument occupies. This still decides
+          // `()` → `void` versus an empty parameter list, and `arg: T` wrapping.
           let mut is_return_type = false;
           if index == 1 && is_fn_like {
             is_return_type = true;
@@ -919,17 +988,58 @@ fn process_generic_arguments(arguments: &syn::PathArguments, rust_ty: &str) -> V
           if is_function_with_lifetime {
             is_return_type = index != 1;
           }
-          Some(ty_to_ts_type(generic_ty, is_return_type, false, is_fn_args)).map(
-            |(mut ty, is_optional)| {
-              if is_fn_like && !is_fn_args {
-                ty = wrap_fn_like_arg(ty, generic_ty, is_return_type);
-              }
-              if is_ts_union_type && is_ts_function_type_notation(generic_ty) {
-                ty = format!("({ty})");
-              }
-              (ty, is_optional)
-            },
-          )
+          // Only `OsString` and `PathBuf` change shape between an argument and
+          // a return. Other generics, including `Option` nested in `Promise`,
+          // keep the argument form they had before path inputs.
+          if !is_fn_like && parent_is_return && is_os_string_or_path_buf(generic_ty) {
+            is_return_type = true;
+          }
+          let current_path_form = PATH_JS_FORM.with(|form_slot| form_slot.get());
+          // A function JavaScript receives from Rust (a return, or inside a
+          // value sent to JavaScript) keeps `string` in both slots, as before
+          // path inputs, so code typed against it still compiles.
+          let is_output_fn = is_fn_like && path_renders_as_js_string(parent_is_return);
+          // A map key is a property name (`K: From<String>`), and `Record`
+          // only takes `string | number | symbol` keys.
+          let path_form = if (is_map && index == 0) || is_output_fn {
+            PathJsForm::JsString
+          } else if is_fn_like {
+            // A callback parameter is sent to JavaScript (`ToNapiValue` → string).
+            // A callback return is read back (`FromNapiValue` → `string | Buffer | URL`).
+            // That direction is the opposite of `is_return_type`, which only names the slot.
+            // The same direction applies inside `Vec`, `Result`, and other containers.
+            if is_return_type {
+              PathJsForm::PathLike
+            } else {
+              PathJsForm::JsString
+            }
+          } else if parent_is_return && current_path_form != PathJsForm::PathLike {
+            PathJsForm::JsString
+          } else {
+            current_path_form
+          };
+          let renders_as_js_string =
+            if is_fn_like && !is_output_fn && is_os_string_or_path_buf(generic_ty) {
+              !is_return_type
+            } else {
+              is_return_type
+            };
+          let _path_form = PathJsFormGuard::set(path_form);
+          Some(ty_to_ts_type(
+            generic_ty,
+            renders_as_js_string,
+            false,
+            is_fn_args,
+          ))
+          .map(|(mut ty, is_optional)| {
+            if is_fn_like && !is_fn_args {
+              ty = wrap_fn_like_arg(ty, generic_ty, is_return_type);
+            }
+            if is_ts_union_type && is_ts_function_type_notation(generic_ty) {
+              ty = format!("({ty})");
+            }
+            (ty, is_optional)
+          })
         }
         // const Generic for `ThreadsafeFunction` generic
         syn::GenericArgument::Const(syn::Expr::Lit(syn::ExprLit {
@@ -1001,7 +1111,7 @@ fn handle_type_path(
 
   let ts_ty = if let Some(syn::PathSegment { ident, arguments }) = path.segments.last() {
     let rust_ty = ident.to_string();
-    let args = process_generic_arguments(arguments, &rust_ty);
+    let args = process_generic_arguments(arguments, &rust_ty, is_return_ty);
 
     // A type parameter in scope (`type List<Item> = Vec<Item>`) is written as
     // itself, never as a `#[napi]` type of the same Rust name.
@@ -1087,6 +1197,13 @@ pub fn ty_to_ts_type(
           .collect::<r#fn::FnArgList>();
         (format!("{variadic}"), false)
       } else {
+        // A top-level return is `ToNapiValue`, so its elements are strings when
+        // nothing has chosen a path form yet. `JsString` (a generic-wrapped
+        // return) and `PathLike` (a callback return) stay as they are. Elements
+        // keep `is_return_ty: false`, so `Option` nullability is unchanged.
+        let _path_form = (is_return_ty
+          && PATH_JS_FORM.with(|form_slot| form_slot.get()) == PathJsForm::Inherit)
+          .then(|| PathJsFormGuard::set(PathJsForm::JsString));
         (
           format!(
             "[{}]",
@@ -1780,6 +1897,463 @@ mod tests {
     assert_eq!(ts, "((err: Error | null) => void)");
     assert!(!ts.contains(", )"));
     assert!(!ts.contains(",)"));
+  }
+
+  #[test]
+  fn path_like_input_is_union_and_return_stays_string() {
+    for rust_ty in ["PathBuf", "OsString"] {
+      let ty: syn::Type = syn::parse_str(rust_ty).expect("path type must parse");
+      let (arg, _) = ty_to_ts_type(&ty, false, false, false);
+      assert_eq!(arg, format!("string | {BUFFER_TYPE_IMPORT_SENTINEL} | URL"));
+      let (ret, _) = ty_to_ts_type(&ty, true, false, false);
+      assert_eq!(ret, "string");
+    }
+
+    let optional: syn::Type =
+      syn::parse_str("Option<PathBuf>").expect("Option<PathBuf> must parse");
+    let (ret, _) = ty_to_ts_type(&optional, true, false, false);
+    assert_eq!(ret, "string | null");
+    let (arg, _) = ty_to_ts_type(&optional, false, false, false);
+    assert_eq!(
+      arg,
+      format!("string | {BUFFER_TYPE_IMPORT_SENTINEL} | URL | undefined | null")
+    );
+
+    let nested: syn::Type =
+      syn::parse_str("Promise<Option<String>>").expect("Promise<Option<String>> must parse");
+    let (ret, _) = ty_to_ts_type(&nested, true, false, false);
+    assert_eq!(ret, "Promise<string | undefined | null>");
+
+    let nested_paths: syn::Type =
+      syn::parse_str("Result<Vec<PathBuf>, ()>").expect("Result<Vec<PathBuf>, ()> must parse");
+    let (ret, _) = ty_to_ts_type(&nested_paths, true, false, false);
+    assert_eq!(ret, "Array<string>");
+
+    let vec_of_paths: syn::Type = syn::parse_str("Vec<PathBuf>").expect("Vec<PathBuf> must parse");
+    let (arg, _) = ty_to_ts_type(&vec_of_paths, false, false, false);
+    assert_eq!(
+      arg,
+      format!("Array<string | {BUFFER_TYPE_IMPORT_SENTINEL} | URL>")
+    );
+
+    let nested_option: syn::Type =
+      syn::parse_str("Promise<Option<PathBuf>>").expect("Promise<Option<PathBuf>> must parse");
+    let (ret, _) = ty_to_ts_type(&nested_option, true, false, false);
+    assert_eq!(ret, "Promise<string | undefined | null>");
+  }
+
+  #[test]
+  fn map_path_keys_are_strings() {
+    let path_like = format!("string | {BUFFER_TYPE_IMPORT_SENTINEL} | URL");
+    let render = |ty: &str, is_return_ty: bool| {
+      let ty: syn::Type = syn::parse_str(ty).expect("map type must parse");
+      ty_to_ts_type(&ty, is_return_ty, false, false).0
+    };
+    assert_eq!(
+      render("HashMap<PathBuf, u32>", false),
+      "Record<string, number>"
+    );
+    assert_eq!(
+      render("BTreeMap<OsString, u32>", false),
+      "Record<string, number>"
+    );
+    assert_eq!(
+      render("IndexMap<PathBuf, PathBuf>", false),
+      format!("Record<string, {path_like}>")
+    );
+    assert_eq!(
+      render("HashMap<PathBuf, PathBuf>", true),
+      "Record<string, string>"
+    );
+
+    // An input-only object field is `PathLike`; its map key stays a string.
+    let _path_form = super::PathJsFormGuard::set(super::PathJsForm::PathLike);
+    assert_eq!(
+      render("HashMap<PathBuf, PathBuf>", false),
+      format!("Record<string, {path_like}>")
+    );
+  }
+
+  #[test]
+  fn function_path_buf_follows_callback_conversion_direction() {
+    let path_like = format!("string | {BUFFER_TYPE_IMPORT_SENTINEL} | URL");
+    let parameter: syn::Type =
+      syn::parse_str("Function<'_, PathBuf, ()>").expect("Function<'_, PathBuf, ()> must parse");
+    let (ts, _) = ty_to_ts_type(&parameter, false, false, false);
+    assert_eq!(ts, "(arg: string) => void");
+
+    let result: syn::Type =
+      syn::parse_str("Function<'_, (), PathBuf>").expect("Function<'_, (), PathBuf> must parse");
+    let (ts, _) = ty_to_ts_type(&result, false, false, false);
+    assert_eq!(ts, format!("() => {path_like}"));
+
+    let number: syn::Type =
+      syn::parse_str("Function<'_, i32, i32>").expect("Function<'_, i32, i32> must parse");
+    let (ts, _) = ty_to_ts_type(&number, false, false, false);
+    assert_eq!(ts, "(arg: number) => number");
+
+    let nested_parameter: syn::Type = syn::parse_str("Function<'_, Vec<PathBuf>, ()>")
+      .expect("Function<'_, Vec<PathBuf>, ()> must parse");
+    let (ts, _) = ty_to_ts_type(&nested_parameter, false, false, false);
+    assert_eq!(ts, "(arg: Array<string>) => void");
+
+    let nested_result: syn::Type = syn::parse_str("Function<'_, (), Vec<PathBuf>>")
+      .expect("Function<'_, (), Vec<PathBuf>> must parse");
+    let (ts, _) = ty_to_ts_type(&nested_result, false, false, false);
+    assert_eq!(ts, format!("() => Array<{path_like}>"));
+  }
+
+  #[test]
+  fn output_function_path_buf_stays_string() {
+    let path_like = format!("string | {BUFFER_TYPE_IMPORT_SENTINEL} | URL");
+    let render = |ty: &str, is_return_ty: bool| {
+      let ty: syn::Type = syn::parse_str(ty).expect("function type must parse");
+      ty_to_ts_type(&ty, is_return_ty, false, false).0
+    };
+    // Returned to JavaScript: both slots stay `string`, as before path inputs.
+    for ty in [
+      "Function<'_, PathBuf, PathBuf>",
+      "FunctionRef<PathBuf, PathBuf>",
+    ] {
+      assert_eq!(render(ty, true), "(arg: string) => string", "{ty}");
+    }
+    assert_eq!(
+      render("Result<Function<'_, PathBuf, PathBuf>>", true),
+      "((arg: string) => string)"
+    );
+    assert_eq!(
+      render("Either<u32, Function<'_, PathBuf, PathBuf>>", true),
+      "number | ((arg: string) => string)"
+    );
+
+    // Inside a value sent to JavaScript (a class field, a callback argument).
+    {
+      let _path_form = super::PathJsFormGuard::set(super::PathJsForm::JsString);
+      assert_eq!(
+        render("FunctionRef<PathBuf, PathBuf>", false),
+        "(arg: string) => string"
+      );
+    }
+    assert_eq!(
+      render("Function<'_, Function<'_, PathBuf, PathBuf>, ()>", false),
+      "(arg: (arg: string) => string) => void"
+    );
+
+    // An input keeps the conversion direction of each slot.
+    assert_eq!(
+      render("Function<'_, PathBuf, PathBuf>", false),
+      format!("(arg: string) => {path_like}")
+    );
+    assert_eq!(
+      render("Function<'_, (), Function<'_, PathBuf, PathBuf>>", false),
+      format!("() => (arg: string) => {path_like}")
+    );
+  }
+
+  #[test]
+  fn return_tuple_path_buf_is_string() {
+    let returned: syn::Type = syn::parse_str("(PathBuf, u32)").expect("(PathBuf, u32) must parse");
+    let (ret, _) = ty_to_ts_type(&returned, true, false, false);
+    assert_eq!(ret, "[string, number]");
+
+    let vec_of_paths: syn::Type = syn::parse_str("Vec<PathBuf>").expect("Vec<PathBuf> must parse");
+    let (ret, _) = ty_to_ts_type(&vec_of_paths, true, false, false);
+    assert_eq!(ret, "Array<string>");
+
+    // A generic wrapper already selects the path form. The tuple must not
+    // replace it, and a callback return stays `PathLike`.
+    let wrapped: syn::Type =
+      syn::parse_str("Result<(PathBuf, u32), ()>").expect("Result<(PathBuf, u32), ()> must parse");
+    let (ret, _) = ty_to_ts_type(&wrapped, true, false, false);
+    assert_eq!(ret, "[string, number]");
+
+    let path_like = format!("string | {BUFFER_TYPE_IMPORT_SENTINEL} | URL");
+    let callback: syn::Type = syn::parse_str("Function<'_, (), (PathBuf, u32)>")
+      .expect("Function<'_, (), (PathBuf, u32)> must parse");
+    let (ts, _) = ty_to_ts_type(&callback, false, false, false);
+    assert_eq!(ts, format!("() => [{path_like}, number]"));
+  }
+
+  #[test]
+  fn trait_callback_return_tuple_is_path_like() {
+    let path_like = format!("string | {BUFFER_TYPE_IMPORT_SENTINEL} | URL");
+    let arg: syn::FnArg = syn::parse_str("callback: u32").expect("argument must parse");
+    let syn::FnArg::Typed(pat_type) = arg else {
+      panic!("callback argument must be typed");
+    };
+    let pat = pat_type.pat;
+    let mut callback = test_fn("take", "fn take()", &[]);
+    callback.parent = None;
+    callback.fn_self = None;
+    callback.parent_js_name = None;
+    callback.js_mod = None;
+    callback.args = vec![crate::NapiFnArg {
+      kind: crate::NapiFnArgKind::Callback(Box::new(crate::CallbackArg {
+        pat,
+        args: vec![syn::parse_str("PathBuf").expect("PathBuf must parse")],
+        ret: Some(syn::parse_str("(PathBuf, u32)").expect("(PathBuf, u32) must parse")),
+      })),
+      ts_arg_type: None,
+    }];
+    let def = callback.to_type_def().expect("type def").def;
+    assert_eq!(
+      def,
+      format!("function take(callback: (arg0: string) => [{path_like}, number]): void")
+    );
+
+    let mut native = test_fn("give", "fn give() -> (PathBuf, u32)", &[]);
+    native.parent = None;
+    native.fn_self = None;
+    native.parent_js_name = None;
+    native.js_mod = None;
+    let def = native.to_type_def().expect("type def").def;
+    assert_eq!(def, "function give(): [string, number]");
+  }
+
+  #[test]
+  fn task_and_iterator_outputs_are_js_strings() {
+    let path_like = format!("string | {BUFFER_TYPE_IMPORT_SENTINEL} | URL");
+
+    fn impl_item(name: &str) -> crate::NapiImpl {
+      crate::NapiImpl {
+        name: syn::Ident::new(name, proc_macro2::Span::call_site()),
+        js_name: name.to_owned(),
+        has_lifetime: false,
+        items: vec![],
+        task_output_type: None,
+        iterator_yield_type: None,
+        iterator_next_type: None,
+        iterator_return_type: None,
+        async_iterator_yield_type: None,
+        async_iterator_next_type: None,
+        async_iterator_return_type: None,
+        js_mod: None,
+        comments: vec![],
+        register_name: syn::Ident::new(name, proc_macro2::Span::call_site()),
+      }
+    }
+
+    let mut task = impl_item("PathTask");
+    task.task_output_type = Some(syn::parse_str("Option<PathBuf>").expect("Option must parse"));
+    let napi = crate::Napi {
+      item: crate::NapiItem::Impl(task),
+    };
+    napi.to_type_def().expect("type def");
+    let stored = crate::typegen::r#struct::TASK_STRUCTS.with(|tasks| {
+      tasks
+        .borrow()
+        .get("PathTask")
+        .map(|(ty, _)| ty.clone())
+        .expect("task output")
+    });
+    assert_eq!(stored, "string | null");
+    crate::typegen::r#struct::TASK_STRUCTS.with(|tasks| tasks.borrow_mut().remove("PathTask"));
+
+    let mut task = impl_item("PathTupleTask");
+    task.task_output_type = Some(syn::parse_str("(PathBuf, u32)").expect("tuple must parse"));
+    let napi = crate::Napi {
+      item: crate::NapiItem::Impl(task),
+    };
+    napi.to_type_def().expect("type def");
+    let stored = crate::typegen::r#struct::TASK_STRUCTS.with(|tasks| {
+      tasks
+        .borrow()
+        .get("PathTupleTask")
+        .map(|(ty, _)| ty.clone())
+        .expect("task output")
+    });
+    assert_eq!(stored, "[string, number]");
+    crate::typegen::r#struct::TASK_STRUCTS.with(|tasks| tasks.borrow_mut().remove("PathTupleTask"));
+
+    let mut generator = impl_item("PathGenerator");
+    generator.iterator_yield_type =
+      Some(syn::parse_str("Option<Vec<PathBuf>>").expect("Option<Vec<PathBuf>> must parse"));
+    generator.iterator_next_type = Some(syn::parse_str("PathBuf").expect("PathBuf must parse"));
+    generator.iterator_return_type =
+      Some(syn::parse_str("Vec<PathBuf>").expect("Vec<PathBuf> must parse"));
+    let napi = crate::Napi {
+      item: crate::NapiItem::Impl(generator),
+    };
+    let def = napi.to_type_def().expect("type def").def;
+    assert_eq!(
+      def,
+      format!("Iterator<Array<string>, Array<string>, {path_like}>")
+    );
+
+    let mut async_generator = impl_item("PathAsyncGenerator");
+    async_generator.async_iterator_yield_type =
+      Some(syn::parse_str("(PathBuf, u32)").expect("tuple must parse"));
+    async_generator.async_iterator_next_type =
+      Some(syn::parse_str("Vec<PathBuf>").expect("Vec<PathBuf> must parse"));
+    // The return slot is also what `next()` and `return()` resolve to.
+    async_generator.async_iterator_return_type =
+      Some(syn::parse_str("PathBuf").expect("PathBuf must parse"));
+    let napi = crate::Napi {
+      item: crate::NapiItem::Impl(async_generator),
+    };
+    let def = napi.to_type_def().expect("type def").def;
+    assert_eq!(
+      def,
+      format!(
+        "[Symbol.asyncIterator](): AsyncGenerator<[string, number], string, Array<{path_like}>>"
+      )
+    );
+  }
+
+  #[test]
+  fn const_and_type_alias_paths_are_strings() {
+    // JavaScript reads an exported constant, and an alias can name a return.
+    let constant = crate::Napi {
+      item: crate::NapiItem::Const(crate::NapiConst {
+        name: syn::Ident::new("PATH_CONST", proc_macro2::Span::call_site()),
+        js_name: "PATH_CONST".to_owned(),
+        type_name: syn::parse_str("PathBuf").expect("PathBuf must parse"),
+        value: syn::parse_str("PathBuf::new()").expect("value must parse"),
+        js_mod: None,
+        comments: vec![],
+        skip_typescript: false,
+        register_name: syn::Ident::new("PATH_CONST", proc_macro2::Span::call_site()),
+      }),
+    };
+    assert_eq!(
+      constant.to_type_def().expect("type def").def,
+      "export const PATH_CONST: string"
+    );
+
+    let alias = crate::Napi {
+      item: crate::NapiItem::Type(crate::NapiType {
+        name: syn::Ident::new("PathAlias", proc_macro2::Span::call_site()),
+        js_name: "PathAlias".to_owned(),
+        type_params: vec![],
+        value: syn::parse_str("Vec<OsString>").expect("Vec<OsString> must parse"),
+        register_name: syn::Ident::new("PathAlias", proc_macro2::Span::call_site()),
+        skip_typescript: false,
+        js_mod: None,
+        comments: vec![],
+      }),
+    };
+    assert_eq!(alias.to_type_def().expect("type def").def, "Array<string>");
+  }
+
+  fn path_struct_def(kind: crate::NapiStructKind) -> String {
+    let napi = crate::Napi {
+      item: crate::NapiItem::Struct(crate::NapiStruct {
+        name: syn::Ident::new("PathFields", proc_macro2::Span::call_site()),
+        js_name: "PathFields".to_owned(),
+        comments: vec![],
+        js_mod: None,
+        use_nullable: false,
+        register_name: syn::Ident::new("PathFields", proc_macro2::Span::call_site()),
+        kind,
+        has_lifetime: false,
+        is_generator: false,
+        is_async_generator: false,
+        type_tag: None,
+      }),
+    };
+    let def = napi.to_type_def().expect("type def").def;
+    super::ALIAS.with(|aliases| {
+      aliases.borrow_mut().remove("PathFields");
+    });
+    crate::typegen::r#struct::CLASS_STRUCTS
+      .with(|classes| classes.borrow_mut().remove("PathFields"));
+    def
+  }
+
+  fn path_fields() -> Vec<crate::NapiStructField> {
+    let mut maybe = test_field("maybe", "Option<PathBuf>", None);
+    maybe.setter = false;
+    vec![
+      test_field("path", "PathBuf", None),
+      test_field("os", "OsString", None),
+      test_field("paths", "Vec<PathBuf>", None),
+      maybe,
+    ]
+  }
+
+  #[test]
+  fn object_path_fields_follow_conversion_direction() {
+    let path_like = format!("string | {BUFFER_TYPE_IMPORT_SENTINEL} | URL");
+    let object = |from_js: bool, to_js: bool| {
+      path_struct_def(crate::NapiStructKind::Object(crate::NapiObject {
+        fields: path_fields(),
+        object_from_js: from_js,
+        object_to_js: to_js,
+        is_tuple: false,
+      }))
+    };
+
+    // JavaScript reads the fields whenever the object is sent to it, so a
+    // two-way object declares `string` like an output-only one.
+    let strings = "path: string\nos: string\npaths: Array<string>\nreadonly maybe?: string";
+    assert_eq!(object(false, true), strings);
+    assert_eq!(object(true, true), strings);
+    assert_eq!(
+      object(true, false),
+      format!(
+        "path: {path_like}\nos: {path_like}\npaths: Array<{path_like}>\nreadonly maybe?: {path_like}"
+      )
+    );
+  }
+
+  #[test]
+  fn class_enum_and_transparent_path_fields_are_strings() {
+    let path_like = format!("string | {BUFFER_TYPE_IMPORT_SENTINEL} | URL");
+    let class = |ctor: bool| {
+      path_struct_def(crate::NapiStructKind::Class(crate::NapiClass {
+        fields: path_fields(),
+        ctor,
+        implement_iterator: false,
+        implement_async_iterator: false,
+        is_tuple: false,
+        use_custom_finalize: false,
+        disposable: false,
+        copy: false,
+      }))
+    };
+    let fields = "path: string\nos: string\npaths: Array<string>\nreadonly maybe?: string";
+    assert_eq!(class(false), fields);
+    assert_eq!(
+      class(true),
+      format!(
+        "{fields}\nconstructor(path: string, os: string, paths: Array<string>, maybe?: string)"
+      )
+    );
+
+    let structured_enum = |from_js: bool, to_js: bool| {
+      path_struct_def(crate::NapiStructKind::StructuredEnum(
+        crate::NapiStructuredEnum {
+          variants: vec![crate::NapiStructuredEnumVariant {
+            name: syn::Ident::new("File", proc_macro2::Span::call_site()),
+            fields: vec![test_field("path", "PathBuf", None)],
+            is_tuple: false,
+          }],
+          object_from_js: from_js,
+          object_to_js: to_js,
+          discriminant: "kind".to_owned(),
+          discriminant_case: None,
+        },
+      ))
+    };
+    assert_eq!(
+      structured_enum(true, true),
+      "  | { kind: 'File'; path: string }"
+    );
+    assert_eq!(
+      structured_enum(true, false),
+      format!("  | {{ kind: 'File'; path: {path_like} }}")
+    );
+
+    let transparent = |from_js: bool, to_js: bool| {
+      path_struct_def(crate::NapiStructKind::Transparent(crate::NapiTransparent {
+        ty: syn::parse_str("PathBuf").expect("PathBuf must parse"),
+        object_from_js: from_js,
+        object_to_js: to_js,
+      }))
+    };
+    assert_eq!(transparent(true, true), "string");
+    assert_eq!(transparent(false, true), "string");
+    assert_eq!(transparent(true, false), path_like);
   }
 
   #[test]

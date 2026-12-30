@@ -1,3 +1,7 @@
 *.node
 wip/
 *.wasm
+
+# wasm32-unknown-emscripten build outputs
+example.emscripten*
+example.wasm32-emscripten.*

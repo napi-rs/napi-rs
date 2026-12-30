@@ -111,6 +111,8 @@ export declare class ArgRefHolder {
   pendingForever(): Promise<number>
   /** An async `&self` method that resolves at once. */
   resolveNow(): Promise<number>
+  /** A `&mut self` method: it throws while another call still borrows the holder. */
+  touch(): number
 }
 
 export declare class Asset {
@@ -247,6 +249,20 @@ export declare class Context {
   method(): string
 }
 
+/** `#[napi(copy)]` opts a `Copy` class into by-value conversion. */
+export declare class CopyPoint {
+  x: number
+  y: number
+  constructor(x: number, y: number)
+  addAssign(other: CopyPoint): number
+}
+
+export declare class CopySegment {
+  start: CopyPoint
+  end: CopyPoint
+  constructor(start: CopyPoint, end: CopyPoint)
+}
+
 /**
  * This type implements JavaScript's async iterable protocol.
  * It can be used with `for await...of` loops.
@@ -307,6 +323,116 @@ export declare class DelayedCounter {
   /** Like the constructor, but every sleep is counted by `probe` */
   static withProbe(max: number, delayMs: number, probe: SleepOverlapProbe): DelayedCounter
   [globalThis.Symbol.asyncIterator](): globalThis.__NapiRsAsyncGenerator<DelayedCounter, number, string, undefined>
+}
+
+export declare class DisposableAlignedZst {
+  [globalThis.Symbol.dispose](): void
+  constructor()
+  static create(): DisposableAlignedZst
+  ping(): number
+}
+
+export declare class DisposableCustomFinalize {
+  [globalThis.Symbol.dispose](): void
+  constructor(id: number, value: number, failOnFinalize: boolean)
+  read(): number
+  withCallback(cb: () => void, returnErr: boolean): number
+}
+
+export declare class DisposableDefaultCtor {
+  id: number
+  count: number
+  constructor(id: number, count: number)
+  [globalThis.Symbol.dispose](): void
+}
+
+export declare class DisposableFieldHook {
+  readonly hookValue: number
+  [globalThis.Symbol.dispose](): void
+  constructor(id: number, value: number, cb: () => void)
+}
+
+export declare class DisposableFinalizeCallback {
+  [globalThis.Symbol.dispose](): void
+  constructor(id: number, failOnFinalize: boolean, cb?: (() => void) | undefined | null)
+}
+
+export declare class DisposableNonDisposable {
+  value: number
+  constructor(id: number, value: number)
+  read(): number
+  tryAssignDisposableToThis(this: this, id: number): void
+  tryAssignDisposableToThisWithAttributes(this: this, id: number): void
+}
+
+export declare class DisposableRefHolder {
+  read(): number
+  cloneRef(): DisposableRefHolder
+  release(): void
+}
+
+export declare class DisposableResource {
+  value: number
+  [globalThis.Symbol.dispose](): void
+  constructor(id: number, value: number, payloadSize?: number | undefined | null)
+  static create(id: number, value: number): DisposableResource
+  /**
+   * Static `[Symbol.dispose]` lives on the constructor, so it does not conflict
+   * with `#[napi(disposable)]`'s prototype `[Symbol.dispose]`.
+   */
+  static [globalThis.Symbol.dispose](): number
+  read(): number
+  payloadLen(): number
+  increment(delta: number): number
+  get tag(): string
+  set tag(tag: string)
+  set payloadValue(payload: DisposableSetterPayload)
+  static readViaThisRef(this: DisposableResource): number
+  static bumpViaThisMut(this: DisposableResource, delta: number): number
+  readViaReference(): number
+  withRefAndHolder(cb: (arg: DisposableRefHolder) => void): number
+  withCallback(cb: () => void): number
+  withMutCallback(cb: () => void): number
+  readWithReturnHook(cb: () => unknown): number
+  readAsyncGated(gateId: number): Promise<number>
+  readInAsyncTask(gate: number): Promise<number>
+  createRefHolder(): DisposableRefHolder
+  createWeakHolder(): DisposableWeakHolder
+  createSharedHolder(): DisposableSharedHolder
+}
+
+export declare class DisposableSharedHolder {
+  read(): number
+  release(): void
+}
+
+export declare class DisposableSibling {
+  value: number
+  [globalThis.Symbol.dispose](): void
+  constructor(id: number, value: number)
+  read(): number
+}
+
+export declare class DisposableWeakHolder {
+  isAlive(): boolean
+  tryGetValue(): number | null
+  tryUpgrade(): boolean
+  getPanics(): boolean
+  getMutPanics(): boolean
+  tryToJs(): DisposableResource
+}
+
+export declare class DisposableWithLifetime {
+  [globalThis.Symbol.dispose](): void
+  constructor(id: number, innerId: number, value: number)
+  readInner(): number
+}
+
+export declare class DisposableZst {
+  [globalThis.Symbol.dispose](): void
+  constructor()
+  static create(): DisposableZst
+  ping(): number
 }
 
 export declare class Dog {
@@ -484,6 +610,40 @@ export declare class Issue3608Wide {
   sum(): number
 }
 
+/**
+ * Disposed (`[Symbol.dispose]()`) while an `async fn` borrows it: its finalize is deferred until
+ * the borrow is released, which the env teardown does from its cleanup hook. The finalize makes
+ * a handle, or returns an error (which the release throws): both need a handle scope.
+ */
+export declare class Issue3748Disposable {
+  [globalThis.Symbol.dispose](): void
+  /** `fail`: the finalize returns an error instead of making a handle. */
+  constructor(fail: boolean)
+  /** Waits at the gate, then reads `self`. */
+  wait(): Promise<number>
+}
+
+/**
+ * Holds an `ExternalRef` made after the instance. Env teardown finalizes the newer external
+ * first, while the `ExternalRef` in this instance still borrows it.
+ */
+export declare class Issue3748ExternalHolder {
+  constructor()
+  hold(): void
+}
+
+export declare class Issue3748Pending {
+  constructor()
+  wait(): Promise<number>
+  waitMut(): Promise<number>
+  /** Holds a value whose drop spawns a task, and waits at the gate. */
+  waitSpawningOnDrop(): Promise<number>
+  /** Blocks a runtime thread inside one poll (see `issue3748_release_poll`). */
+  waitInPoll(): Promise<number>
+  /** A synchronous `&mut self` call: fails while another borrow of this address is active. */
+  bump(): number
+}
+
 export declare class JsClassForEither {
   constructor()
 }
@@ -503,6 +663,12 @@ export declare class JsRemote {
 export declare class JsRepo {
   constructor(dir: string)
   remote(): JsRemote
+}
+
+export declare class ManualCopyPoint {
+  constructor(x: number, y: number)
+  get x(): number
+  get y(): number
 }
 
 export declare class MyJsNamedClass {
@@ -582,6 +748,14 @@ export declare class ReentrantBorrowOrderTest {
   replaceValues(values: Array<number>): void
   replaceValuesFromThis(this: object): void
 }
+
+export declare class RenamedDisposable {
+  value: number
+  [globalThis.Symbol.dispose](): void
+  constructor(id: number, value: number)
+  read(): number
+}
+export type DisposableCustomJsName = RenamedDisposable
 
 export declare class RenamedForIssue3427 {
   constructor(value: number)
@@ -716,7 +890,45 @@ export interface A {
   foo: number
 }
 
+/**
+ * Registers a Rust `AbortSignal::on_abort` callback that calls `callback`, so JavaScript can
+ * convert the same signal again while its abort callbacks run.
+ */
+export declare function abortSignalCallOnAbort(signal: AbortSignal, callback: () => void): void
+
+/** Registers a Rust `AbortSignal::on_abort` callback that counts its calls. */
+export declare function abortSignalCountOnAbort(signal: AbortSignal): void
+
+/**
+ * `first` and `second` are two conversions of one signal. When it aborts, the callback on
+ * `first` registers a callback on `second` and records if that callback ran at once.
+ */
+export declare function abortSignalNestedOnAbort(first: AbortSignal, second: AbortSignal): void
+
+/** The state that [`abort_signal_nested_on_abort`] recorded. */
+export declare function abortSignalNestedOnAbortState(): number
+
+/** How many times the callbacks of [`abort_signal_count_on_abort`] have run in this process. */
+export declare function abortSignalOnAbortCalls(): number
+
 export declare function acceptArraybuffer(fixture: ArrayBuffer): bigint
+
+export declare function acceptCopyPoint(point: CopyPoint): number
+
+export declare function acceptCopyPointAsync(point: CopyPoint): Promise<number>
+
+export declare function acceptCopyPointEither(input: CopyPoint | number): number
+
+export declare function acceptCopyPointOption(point?: CopyPoint | undefined | null): number
+
+export declare function acceptCopyPointOptionStrict(point?: CopyPoint | undefined | null): number
+
+export declare function acceptCopyPointStrict(point: CopyPoint): number
+
+export declare function acceptManualCopyPoint(point: ManualCopyPoint): number
+
+/** `Option<&[u8]>` converts through `FromNapiValue for &[u8]`. */
+export declare function acceptOptionalU8Slice(input?: Uint8Array | undefined | null): number | null
 
 export declare function acceptPromiseExternal(p: Promise<ExternalObject<number>>): Promise<number>
 
@@ -731,6 +943,12 @@ export declare function acceptThreadsafeFunctionFatal(func: ((arg: number) => vo
 export declare function acceptThreadsafeFunctionTupleArgs(func: ((err: Error | null, arg0: number, arg1: boolean, arg2: string) => any)): void
 
 export declare function acceptThreadsafeFunctionTupleNoFnArgs(func: ((err: Error | null, arg: [number, boolean, string]) => any)): void
+
+/**
+ * Takes a `*ArraySlice` argument (the `acceptSlice` `&[u8]` argument goes
+ * through a different `FromNapiValue` impl).
+ */
+export declare function acceptUint8ArraySlice(input: Uint8Array): bigint
 
 export declare function acceptUint8ClampedSlice(input: Uint8ClampedArray): bigint
 
@@ -779,7 +997,7 @@ export interface AllOptionalObject {
 
 export declare function appendBuffer(buf: import("buffer").Buffer): import("buffer").Buffer
 
-export declare function appendToOsString(s: string): string
+export declare function appendToOsString(s: string | import("buffer").Buffer | URL): string
 
 export declare function apply0(ctx: Animal, callback: () => void): void
 
@@ -825,6 +1043,12 @@ export declare function arrayBufferPassThrough(buf: Uint8Array): Promise<Uint8Ar
 
 export declare function arrayParams(arr: Array<number>): number
 
+/**
+ * Sets `this.clamped` to `input` and returns it. `assign_to_this` ties the
+ * slice it returns to `This`, not to `input`, so it can be returned here.
+ */
+export declare function assignUint8ClampedSliceToThis(input: Uint8ClampedArray): Uint8ClampedArray
+
 export declare function asyncBufferToArray(buf: ArrayBuffer): Array<number>
 
 /**
@@ -842,6 +1066,12 @@ export declare function asyncFnResolveNow(): Promise<number>
  */
 export declare function asyncFnSleep(ms: number): Promise<number>
 
+/**
+ * An `async fn` whose result throws while it is converted (an `Error`, or a string when `error`
+ * is false): the promise must reject with what was thrown.
+ */
+export declare function asyncFnThrowInConversion(error: boolean): Promise<void>
+
 export declare function asyncMultiTwo(arg: number): Promise<number>
 
 export declare function asyncPlus100(p: Promise<number>): Promise<number>
@@ -849,6 +1079,22 @@ export declare function asyncPlus100(p: Promise<number>): Promise<number>
 export declare function asyncReduceBuffer(buf: import("buffer").Buffer): Promise<number>
 
 export declare function asyncResolveArray(inner: number): Promise<unknown[]>
+
+/**
+ * A task that counts its `compute` calls and can fail in `finally`. An already aborted `signal`
+ * must reject it with `AbortError` without computing, and a failing `finally` must be an
+ * uncaught exception whether the signal was aborted or not.
+ */
+export declare function asyncTaskAbortProbe(signal: AbortSignal, failFinally: boolean): Promise<number>
+
+/**
+ * Like [`async_task_abort_probe`], but calls `before_queue` first: it runs while this function
+ * still runs, before the task is queued, so it can abort the signal in that window.
+ */
+export declare function asyncTaskAbortProbeAfter(signal: AbortSignal, beforeQueue: () => void): Promise<number>
+
+/** How many times an [`async_task_abort_probe`] task has computed in this process. */
+export declare function asyncTaskAbortProbeComputes(): number
 
 export declare function asyncTaskArraybuffer(data: Array<number>): Promise<ArrayBuffer>
 
@@ -909,9 +1155,10 @@ export interface AsyncTaskSettleCounters {
   jsDeferredThenableCreated: number
   /** Thenable-mode `#[napi] async fn` promises made from a deferred instead. */
   jsDeferredFallbacks: number
-  /** `asyncFnSleep` calls whose future started, and whose future finished. */
+  /** `asyncFnSleep` calls whose future started, finished, and was dropped (finished or not). */
   asyncFnSleepsStarted: number
   asyncFnSleepsFinished: number
+  asyncFnSleepsDropped: number
   /**
    * `JsDeferred`s dropped unsettled and cleaned up at once, inside the drop, on their
    * JavaScript thread.
@@ -945,6 +1192,8 @@ export declare function asyncTaskSignalWhenExecutingReject(durationMs: number): 
 export declare function asyncTaskThrowInResolve(): Promise<number>
 
 export declare function asyncTaskVoidReturn(): Promise<void>
+
+export declare function awaitCopyPointPromise(promise: Promise<CopyPoint>): Promise<number>
 
 /**
  * Awaits `promise` on the async runtime; a rejection materializes as an
@@ -1028,6 +1277,8 @@ export declare function buildThreadsafeFunctionFromFunction(callback: (arg0: num
 
 export declare function buildThreadsafeFunctionFromFunctionCalleeHandle(callback: () => void): void
 
+export declare function bumpDisposableMutRef(res: DisposableResource, delta: number): number
+
 export interface C {
   baz: number
 }
@@ -1061,6 +1312,14 @@ export declare function callFunction(cb: () => number): number
 export declare function callFunctionWithArg(cb: (arg0: number, arg1: number) => number, arg0: number, arg1: number): number
 
 export declare function callFunctionWithArgAndCtx(ctx: Animal, cb: (arg: string) => void, name: string): void
+
+/**
+ * Calls `callback` inside `EmscriptenEventLoop::enter` on a new loop, so the
+ * `async fn`s it calls run on that loop. `async_runtime` enters the current
+ * loop's context first, and the inner `enter` must still win. Needs the hosted
+ * Tokio event loop on wasm32-unknown-emscripten.
+ */
+export declare function callInNewEventLoop<T>(callback: () => T): T
 
 export declare function callLongThreadsafeFunction(tsfn: ((err: Error | null, arg: number) => unknown)): void
 
@@ -1143,6 +1402,8 @@ export declare function cleanupReentrantBorrowOrderTestTargets(): number
  */
 export declare function clearStashedProperties(): void
 
+export declare function cloneCopySegment(segment: CopySegment): CopySegment
+
 /**
  * Open the gate: every task currently waiting — and any queued behind it —
  * passes through.
@@ -1211,7 +1472,18 @@ export declare function concatUtf16(s: string): string
 
 export declare function contains(source: string, target: string): boolean
 
+/**
+ * Converts an external `Uint8Array` by value or through `&mut`. With `exception_pending`
+ * the conversion fails.
+ */
+export declare function convertExternalTypedArray(length: number, byMutRef: boolean, exceptionPending: boolean): Uint8Array
+
+/** Too long for any runtime, so the conversion always fails. */
+export declare function convertOversizedExternalTypedArray(byMutRef: boolean): Uint8Array
+
 export declare function convertU32Array(input: Uint32Array): Array<number>
+
+export declare function copyThenAdd(delta: CopyPoint, point: CopyPoint): number
 
 export declare function createArraybuffer(): ArrayBuffer
 
@@ -1221,6 +1493,8 @@ export declare function createBigIntI64(): bigint
 
 export declare function createBufferSliceFromCopiedData(): import("buffer").Buffer
 
+export declare function createBufferSliceOfSize(kind: string, size: number): import("buffer").Buffer
+
 export declare function createClosureReadingExternal(): (arg: unknown) => number
 
 /**
@@ -1228,6 +1502,12 @@ export declare function createClosureReadingExternal(): (arg: unknown) => number
  * deferred unsettled. Throws, and must not leave a rejection behind.
  */
 export declare function createDeferredThenFail(): void
+
+export declare function createDisposableAlignedZst(): DisposableAlignedZst
+
+export declare function createDisposableByValue(id: number, value: number): DisposableResource
+
+export declare function createDisposableZst(): DisposableZst
 
 export declare function createDuplicateExternalRef(size: number): number
 
@@ -1278,6 +1558,8 @@ export declare function createExternalUtf16String(): string
  * `External<T>` must fail instead of dereferencing the foreign payload.
  */
 export declare function createForeignExternal(): object
+
+export declare function createForeignWrappedObject(magic: number): object
 
 export declare function createFunction(): (arg: number) => number
 
@@ -1479,6 +1761,10 @@ export declare function describePromiseRejection(p: Promise<undefined>): Promise
  */
 export declare function detachReentrantBorrowOrderTestTarget(target: unknown): void
 
+export interface DisposableSetterPayload {
+  nextValue: number
+}
+
 /**
  * Counts the chunks read from a stream, swallowing (dropping) any read error.
  *
@@ -1590,11 +1876,20 @@ export declare function escapeExternalFromObject(obj: object): number
 
 export declare function esmResolve(next: () => Promise<undefined>): Promise<undefined>
 
+/**
+ * Sleeps, then returns the id of the Tokio runtime that runs this `async fn`.
+ * After the sleep, a task started with `napi::spawn` must run on the same
+ * loop. Needs the hosted Tokio event loop on wasm32-unknown-emscripten.
+ */
+export declare function eventLoopIdAfterSleep(ms: number): Promise<string>
+
 export declare function extendsJavascriptError(errorClass: any): void
 
 export type ExternalLinterLoadPluginCb = ((arg: string) => PluginLoadResult)
 
 export type ExternalLinterLoadPluginCb2 = ((arg: string) => PluginLoadResult)
+
+export declare function externalTypedArraysReleased(): number
 
 export declare function f32ArrayToArray(input: Float32Array): Array<number>
 
@@ -1635,6 +1930,18 @@ export declare function getBufferSlice(): import("buffer").Buffer
 export declare function getClassFromArray(arr: unknown[]): number | null
 
 export declare function getCwd(callback: (arg0: string) => void): void
+
+export declare function getDisposableAlignedZstDropCount(): number
+
+export declare function getDisposableDropCount(id: number): number
+
+export declare function getDisposableFinalizeCount(id: number): number
+
+export declare function getDisposableSharedViewDropCount(id: number): number
+
+export declare function getDisposableSharedViewDropObservation(id: number): Array<number> | null
+
+export declare function getDisposableZstDropCount(): number
 
 export declare function getEmptyBuffer(): import("buffer").Buffer
 
@@ -1702,6 +2009,10 @@ export declare function indexmapPassthrough(fixture: Record<string, number>): Re
 export declare function indexSetToJs(): Set<string>
 
 export declare function indexSetToRust(set: Set<string>): void
+
+export declare function intoInstanceDisposedInCallback(id: number, value: number, cb: (arg: object) => void): number
+
+export declare function intoTwoDisposableFinalizeCallbacks(firstId: number, secondId: number, secondCb: () => void, cb: (arg0: object, arg1: object) => void, firstCb?: (() => void) | undefined | null): void
 
 export declare function intoUtf8(s: string): string
 
@@ -1783,7 +2094,66 @@ export declare function issue3655RejectedCallsCalleeHandled(callback: () => void
  */
 export declare function issue3655RejectedPayloadLocksHandle(callback: () => void): number
 
-export declare function joinPath(path: string, segment: string): string
+export declare function issue3748Counters(): Issue3748Counters
+
+export interface Issue3748Counters {
+  started: number
+  resumed: number
+  resumedAfterDrop: number
+  tagMismatch: number
+  dropped: number
+  finalizedOnOwnerThread: number
+  futuresDropped: number
+  futuresDroppedAfterInstance: number
+  spawnedCleanups: number
+  spawnInDropPanicked: number
+  disposeFinalized: number
+  disposeHandlesMade: number
+}
+
+export declare function issue3748CreateExternal(): ExternalObject<unknown>
+
+/** How many futures block inside `block_in_poll` now. */
+export declare function issue3748InPoll(): number
+
+/**
+ * Adds an env cleanup hook that records when it ran, as the first (`last == false`) or the last
+ * mark. Hooks run last in, first out: one added after some calls runs before their teardown
+ * hooks, one added before them runs after. The first mark also starts the poll release of
+ * `issue3748_release_poll_on_teardown`.
+ */
+export declare function issue3748MarkTeardown(last: boolean): void
+
+/** Lets `permits` waiting futures go on. */
+export declare function issue3748OpenGate(permits: number): void
+
+/**
+ * Blocks a runtime thread inside its first poll until `issue3748_release_poll`, then reads the
+ * payload in the same poll and completes.
+ */
+export declare function issue3748ReadExternalInPoll(ext: ExternalObject<unknown>): Promise<number>
+
+/** Lets the poll blocked in `block_in_poll` return. */
+export declare function issue3748ReleasePoll(): void
+
+/**
+ * Makes the poll blocked in `block_in_poll` return 20 ms after this env's teardown started
+ * (see `issue3748_mark_teardown`).
+ */
+export declare function issue3748ReleasePollOnTeardown(): void
+
+/** The worker threads of the async runtime: at most this many polls can block at once. */
+export declare function issue3748RuntimeWorkers(): Promise<number>
+
+/** Milliseconds between the first and the last teardown mark, or -1. */
+export declare function issue3748TeardownHooksMs(): number
+
+export declare function issue3748WaitArg(pending: Issue3748Pending): Promise<number>
+
+/** Waits at the gate, then reads the payload. */
+export declare function issue3748WaitExternal(ext: ExternalObject<unknown>): Promise<number>
+
+export declare function joinPath(path: string | import("buffer").Buffer | URL, segment: string): string
 
 export declare function jsErrorCallback(value: unknown): Array<Error>
 
@@ -1869,11 +2239,15 @@ export declare function moduleRetentionRequests(): number
 
 export declare function mutateArraybuffer(buf: ArrayBuffer): void
 
+export declare function mutateCopyPointWithCallback(point: CopyPoint, cb: () => void): number
+
 export declare function mutateExternal(external: ExternalObject<number>, newVal: number): void
 
 export declare function mutateOptionalExternal(external: ExternalObject<number> | undefined | null, newVal: number): void
 
 export declare function mutateTypedArray(input: Float32Array): void
+
+export declare function mutThenCopy(point: CopyPoint, delta: CopyPoint): number
 
 export type MyPromise = string | Promise<string>
 
@@ -1939,6 +2313,8 @@ export declare function objectWrapWithA(obj: object): void
 /** Create (or reset to closed) the gate with the given id. */
 export declare function openBorrowGate(id: number): void
 
+export declare function openDisposableAsyncGate(gateId: number): void
+
 export declare function optionalCallbackTypes(callback?: ((arg: string) => unknown) | undefined | null): void
 
 export declare function optionEnd(callback: (arg0: string, arg1?: string | undefined | null) => void): void
@@ -1948,6 +2324,12 @@ export declare function optionOnly(callback: (arg0?: string | undefined | null) 
 export declare function optionStart(callback: (arg0: string | undefined | null, arg1: string) => void): void
 
 export declare function optionStartEnd(callback: (arg0: string | undefined | null, arg1: string, arg2?: string | undefined | null) => void): void
+
+/**
+ * Bytes of an `OsString`. On Unix and WASI these are the raw path bytes.
+ * On other platforms they are the lossy UTF-8 of the string.
+ */
+export declare function osStringIntoBytes(s: string | import("buffer").Buffer | URL): import("buffer").Buffer
 
 export declare function overrideIndividualArgOnFunction(notOverridden: string, f: () => string, notOverridden2: number): string
 
@@ -1974,7 +2356,13 @@ export declare function passSetToRust(set: Set<string>): void
 
 export declare function passSetWithHasherToJs(): Set<string>
 
-export declare function pathParent(path: string): string | null
+/**
+ * A string, a Node `Buffer`, or a `file:` URL is the path. Any other object,
+ * including an `http:` URL, is the object.
+ */
+export declare function pathOrObject(value: string | import("buffer").Buffer | URL | object): string
+
+export declare function pathParent(path: string | import("buffer").Buffer | URL): string | null
 
 export interface Pet {
   name: string
@@ -2096,6 +2484,20 @@ export declare function readBorrowedExternalAsyncFn(ext: ExternalObject<number>,
 
 export declare function readBorrowedExternalTask(ext: ExternalObject<number>, gate: number): Promise<number>
 
+export declare function readCopyPointFromArray(arr: unknown[]): number
+
+export declare function readCopyPointFromCallback(cb: () => CopyPoint): number
+
+export declare function readCopyPointFromObject(obj: object): number
+
+export declare function readDisposableInstance(inst: DisposableResource): number
+
+export declare function readDisposableInstanceFromObjectProperty(obj: object): number
+
+export declare function readDisposableRef(res: DisposableResource): number
+
+export declare function readDisposableRefStrict(res: DisposableResource): number
+
 /**
  * What `read_then_cancel` and `cancel_pending_read` saw. An error field is unset when
  * that cancel resolved, or holds the error message when it failed.
@@ -2129,6 +2531,8 @@ export declare function readerWakerClonesAfterRead(stream: ReadableStream<Uint8A
 export declare function readFile(callback: (arg0: Error | undefined, arg1?: string | undefined | null) => void): void
 
 export declare function readFileAsync(path: string): Promise<import("buffer").Buffer>
+
+export declare function readForeignWrappedObject(obj: object): number
 
 export declare function readOptionalExternalAsyncFn(ext: ExternalObject<string> | undefined | null, gate: number): Promise<string | null>
 
@@ -2182,6 +2586,10 @@ export declare function referenceWithTupleArg(callback: (arg: [number, number]) 
  * exactly one.
  */
 export declare function reflectRefsDeletedAtTeardown(): number
+
+export declare function refThenCopy(point: CopyPoint, delta: CopyPoint): number
+
+export declare function releaseDisposableAsyncGate(gateId: number): void
 
 export declare function removeWrappedObjectAsU8Rejected(obj: object): boolean
 
@@ -2238,6 +2646,13 @@ export declare function shorterScope(arr: unknown[]): Array<number>
 export declare function shutdownAsyncRuntimeNow(): void
 
 export declare function shutdownRuntime(): void
+
+/**
+ * Shuts the hosted Tokio runtime down from inside its own task, then starts
+ * work on the next ambient loop while that tick is still running. Needs the
+ * hosted Tokio event loop on wasm32-unknown-emscripten.
+ */
+export declare function shutdownRuntimeInTask(): Promise<void>
 
 /**
  * Spawns a task whose `compute` runs until `task.release()` and then resolves with `value`.
@@ -2339,6 +2754,8 @@ export type StructuredKindLowercase =
 
 export declare function sumBtreeMapping(nums: Record<string, number>): number
 
+export declare function sumCopyPoints(points: Array<CopyPoint>): number
+
 export declare function sumIndexMapping(nums: Record<string, number>): number
 
 export declare function sumMapping(nums: Record<string, number>): number
@@ -2370,6 +2787,10 @@ export declare function testSerdeNumberFromJs(value: unknown): number
 export declare function testSerdeRoundtrip(data: any): any
 
 export declare function testSerdeU128FromJs(value: unknown): bigint
+
+export declare function testSerdeValueToJsValue(data: any): unknown
+
+export declare function testSerdeValueToString(data: any): string
 
 export declare function testUtf8Methods(s: string): Utf8MethodsResult
 
@@ -2603,6 +3024,8 @@ export interface ViteImportGlobMeta {
 
 export type VoidNullable<T = void> = Nullable<T>
 
+export declare function waitDisposableAsyncGateEntered(gateId: number): Promise<void>
+
 /**
  * Resolves once at least `count` tasks are blocked inside `wait_borrow_gate`
  * for gate `id`: a pool thread has picked the work up, however long the
@@ -2625,9 +3048,13 @@ export declare function withAbortController(a: number, b: number, signal: AbortS
 
 export declare function withAbortSignalHandle(signal: AbortSignal): Promise<number>
 
+export declare function withDisposableInstanceCallback(inst: DisposableResource, cb: () => void): number
+
 export declare function withinAsyncRuntimeIfAvailable(): void
 
 export declare function withoutAbortController(a: number, b: number): Promise<number>
+
+export declare function withTwoDisposableFinalizeCallbacks(first: DisposableFinalizeCallback, second: DisposableFinalizeCallback, cb: () => void): void
 
 export declare function xxh64Alias(input: import("buffer").Buffer): bigint
 

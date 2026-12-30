@@ -57,6 +57,12 @@ impl ArgRefHolder {
   pub async fn resolve_now(&self) -> u32 {
     self._payload.len() as u32
   }
+
+  /// A `&mut self` method: it throws while another call still borrows the holder.
+  #[napi]
+  pub fn touch(&mut self) -> u32 {
+    self._payload.len() as u32
+  }
 }
 
 /// An `async fn` with a class `&T` and a typed-slice argument that never completes.

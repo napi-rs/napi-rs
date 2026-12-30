@@ -1009,6 +1009,12 @@ function __drainWasiAsyncWork() {
  * spawned are already registered and loaded.
  *
  * Not `terminateAllThreads()`: that one recreates the pool it just shut down.
+ *
+ * `@emnapi/wasi-threads` 2.3.0 (pinned by `@emnapi/core` 2.0.0-beta.5) returns
+ * the promise of the `worker.terminate()` it starts, which is what the wait
+ * below needs. Older releases drop that promise and return nothing; only then
+ * is the worker terminated a second time, for a promise that settles at its
+ * exit.
  */
 function __terminateWasiWorkers() {
   const cleanupErrors = [];
@@ -1019,13 +1025,15 @@ function __terminateWasiWorkers() {
     let result;
     try {
       if (threadManager) {
-        threadManager.terminateWorker(worker);
+        result = threadManager.terminateWorker(worker);
         // `terminateWorker` leaves behind a reporter that logs every message
         // still queued on the port, which Node flushes on exit. Nothing is
         // listening for those any more.
         worker.onmessage = undefined;
       }
-      result = worker.terminate();
+      if (!__isThenable(result)) {
+        result = worker.terminate();
+      }
     } catch (error) {
       cleanupErrors.push(error);
       continue;
@@ -1399,6 +1407,8 @@ export const ClassWithFactory = __napiModule.exports.ClassWithFactory;
 export const ClassWithLifetime = __napiModule.exports.ClassWithLifetime;
 export const ClosableStreamRead = __napiModule.exports.ClosableStreamRead;
 export const Context = __napiModule.exports.Context;
+export const CopyPoint = __napiModule.exports.CopyPoint;
+export const CopySegment = __napiModule.exports.CopySegment;
 export const CounterRepro = __napiModule.exports.CounterRepro;
 export const CreateStringClass = __napiModule.exports.CreateStringClass;
 export const CssRuleList = __napiModule.exports.CssRuleList;
@@ -1409,6 +1419,19 @@ export const CustomFinalize = __napiModule.exports.CustomFinalize;
 export const CustomStruct = __napiModule.exports.CustomStruct;
 export const DefaultUseNullableClass = __napiModule.exports.DefaultUseNullableClass;
 export const DelayedCounter = __napiModule.exports.DelayedCounter;
+export const DisposableAlignedZst = __napiModule.exports.DisposableAlignedZst;
+export const DisposableCustomFinalize = __napiModule.exports.DisposableCustomFinalize;
+export const DisposableDefaultCtor = __napiModule.exports.DisposableDefaultCtor;
+export const DisposableFieldHook = __napiModule.exports.DisposableFieldHook;
+export const DisposableFinalizeCallback = __napiModule.exports.DisposableFinalizeCallback;
+export const DisposableNonDisposable = __napiModule.exports.DisposableNonDisposable;
+export const DisposableRefHolder = __napiModule.exports.DisposableRefHolder;
+export const DisposableResource = __napiModule.exports.DisposableResource;
+export const DisposableSharedHolder = __napiModule.exports.DisposableSharedHolder;
+export const DisposableSibling = __napiModule.exports.DisposableSibling;
+export const DisposableWeakHolder = __napiModule.exports.DisposableWeakHolder;
+export const DisposableWithLifetime = __napiModule.exports.DisposableWithLifetime;
+export const DisposableZst = __napiModule.exports.DisposableZst;
 export const Dog = __napiModule.exports.Dog;
 export const EagerReleaseHolder = __napiModule.exports.EagerReleaseHolder;
 export const FailingAsyncGenerator = __napiModule.exports.FailingAsyncGenerator;
@@ -1426,11 +1449,15 @@ export const Issue3602Tracked = __napiModule.exports.Issue3602Tracked;
 export const Issue3608Holder = __napiModule.exports.Issue3608Holder;
 export const Issue3608Other = __napiModule.exports.Issue3608Other;
 export const Issue3608Wide = __napiModule.exports.Issue3608Wide;
+export const Issue3748Disposable = __napiModule.exports.Issue3748Disposable;
+export const Issue3748ExternalHolder = __napiModule.exports.Issue3748ExternalHolder;
+export const Issue3748Pending = __napiModule.exports.Issue3748Pending;
 export const JsClassForEither = __napiModule.exports.JsClassForEither;
 export const JSOnlyMethodsClass = __napiModule.exports.JSOnlyMethodsClass;
 export const RustOnlyMethodsClass = __napiModule.exports.RustOnlyMethodsClass;
 export const JsRemote = __napiModule.exports.JsRemote;
 export const JsRepo = __napiModule.exports.JsRepo;
+export const ManualCopyPoint = __napiModule.exports.ManualCopyPoint;
 export const MyJsNamedClass = __napiModule.exports.MyJsNamedClass;
 export const OriginalRustNameForJsNamedStruct =
   __napiModule.exports.OriginalRustNameForJsNamedStruct;
@@ -1444,6 +1471,8 @@ export const OptionalConditionalBeforeRequiredClass =
 export const PackageJsonReader = __napiModule.exports.PackageJsonReader;
 export const Reader = __napiModule.exports.Reader;
 export const ReentrantBorrowOrderTest = __napiModule.exports.ReentrantBorrowOrderTest;
+export const RenamedDisposable = __napiModule.exports.RenamedDisposable;
+export const DisposableCustomJsName = __napiModule.exports.DisposableCustomJsName;
 export const RenamedForIssue3427 = __napiModule.exports.RenamedForIssue3427;
 export const RenamedForIssue3427Rust = __napiModule.exports.RenamedForIssue3427Rust;
 export const Selector = __napiModule.exports.Selector;
@@ -1460,7 +1489,20 @@ export const UnwrapForgerySurface = __napiModule.exports.UnwrapForgerySurface;
 export const UseNullableClass = __napiModule.exports.UseNullableClass;
 export const WellKnownSymbolClass = __napiModule.exports.WellKnownSymbolClass;
 export const Width = __napiModule.exports.Width;
+export const abortSignalCallOnAbort = __napiModule.exports.abortSignalCallOnAbort;
+export const abortSignalCountOnAbort = __napiModule.exports.abortSignalCountOnAbort;
+export const abortSignalNestedOnAbort = __napiModule.exports.abortSignalNestedOnAbort;
+export const abortSignalNestedOnAbortState = __napiModule.exports.abortSignalNestedOnAbortState;
+export const abortSignalOnAbortCalls = __napiModule.exports.abortSignalOnAbortCalls;
 export const acceptArraybuffer = __napiModule.exports.acceptArraybuffer;
+export const acceptCopyPoint = __napiModule.exports.acceptCopyPoint;
+export const acceptCopyPointAsync = __napiModule.exports.acceptCopyPointAsync;
+export const acceptCopyPointEither = __napiModule.exports.acceptCopyPointEither;
+export const acceptCopyPointOption = __napiModule.exports.acceptCopyPointOption;
+export const acceptCopyPointOptionStrict = __napiModule.exports.acceptCopyPointOptionStrict;
+export const acceptCopyPointStrict = __napiModule.exports.acceptCopyPointStrict;
+export const acceptManualCopyPoint = __napiModule.exports.acceptManualCopyPoint;
+export const acceptOptionalU8Slice = __napiModule.exports.acceptOptionalU8Slice;
 export const acceptPromiseExternal = __napiModule.exports.acceptPromiseExternal;
 export const acceptSlice = __napiModule.exports.acceptSlice;
 export const acceptStream = __napiModule.exports.acceptStream;
@@ -1470,6 +1512,7 @@ export const acceptThreadsafeFunctionTupleArgs =
   __napiModule.exports.acceptThreadsafeFunctionTupleArgs;
 export const acceptThreadsafeFunctionTupleNoFnArgs =
   __napiModule.exports.acceptThreadsafeFunctionTupleNoFnArgs;
+export const acceptUint8ArraySlice = __napiModule.exports.acceptUint8ArraySlice;
 export const acceptUint8ClampedSlice = __napiModule.exports.acceptUint8ClampedSlice;
 export const acceptUint8ClampedSliceAndBufferSlice =
   __napiModule.exports.acceptUint8ClampedSliceAndBufferSlice;
@@ -1505,14 +1548,19 @@ export const arrayBufferFromExternalReadBack = __napiModule.exports.arrayBufferF
 export const arrayBufferLenAsync = __napiModule.exports.arrayBufferLenAsync;
 export const arrayBufferPassThrough = __napiModule.exports.arrayBufferPassThrough;
 export const arrayParams = __napiModule.exports.arrayParams;
+export const assignUint8ClampedSliceToThis = __napiModule.exports.assignUint8ClampedSliceToThis;
 export const asyncBufferToArray = __napiModule.exports.asyncBufferToArray;
 export const asyncFnPendingForever = __napiModule.exports.asyncFnPendingForever;
 export const asyncFnResolveNow = __napiModule.exports.asyncFnResolveNow;
 export const asyncFnSleep = __napiModule.exports.asyncFnSleep;
+export const asyncFnThrowInConversion = __napiModule.exports.asyncFnThrowInConversion;
 export const asyncMultiTwo = __napiModule.exports.asyncMultiTwo;
 export const asyncPlus100 = __napiModule.exports.asyncPlus100;
 export const asyncReduceBuffer = __napiModule.exports.asyncReduceBuffer;
 export const asyncResolveArray = __napiModule.exports.asyncResolveArray;
+export const asyncTaskAbortProbe = __napiModule.exports.asyncTaskAbortProbe;
+export const asyncTaskAbortProbeAfter = __napiModule.exports.asyncTaskAbortProbeAfter;
+export const asyncTaskAbortProbeComputes = __napiModule.exports.asyncTaskAbortProbeComputes;
 export const asyncTaskArraybuffer = __napiModule.exports.asyncTaskArraybuffer;
 export const asyncTaskCounted = __napiModule.exports.asyncTaskCounted;
 export const asyncTaskFinally = __napiModule.exports.asyncTaskFinally;
@@ -1529,6 +1577,7 @@ export const asyncTaskSignalWhenExecutingReject =
   __napiModule.exports.asyncTaskSignalWhenExecutingReject;
 export const asyncTaskThrowInResolve = __napiModule.exports.asyncTaskThrowInResolve;
 export const asyncTaskVoidReturn = __napiModule.exports.asyncTaskVoidReturn;
+export const awaitCopyPointPromise = __napiModule.exports.awaitCopyPointPromise;
 export const awaitRejectionOffThread = __napiModule.exports.awaitRejectionOffThread;
 export const bigintAdd = __napiModule.exports.bigintAdd;
 export const bigintFromI128 = __napiModule.exports.bigintFromI128;
@@ -1558,6 +1607,7 @@ export const buildThreadsafeFunctionFromFunction =
   __napiModule.exports.buildThreadsafeFunctionFromFunction;
 export const buildThreadsafeFunctionFromFunctionCalleeHandle =
   __napiModule.exports.buildThreadsafeFunctionFromFunctionCalleeHandle;
+export const bumpDisposableMutRef = __napiModule.exports.bumpDisposableMutRef;
 export const call0 = __napiModule.exports.call0;
 export const call1 = __napiModule.exports.call1;
 export const call2 = __napiModule.exports.call2;
@@ -1571,6 +1621,7 @@ export const callFinallyOnPromise = __napiModule.exports.callFinallyOnPromise;
 export const callFunction = __napiModule.exports.callFunction;
 export const callFunctionWithArg = __napiModule.exports.callFunctionWithArg;
 export const callFunctionWithArgAndCtx = __napiModule.exports.callFunctionWithArgAndCtx;
+export const callInNewEventLoop = __napiModule.exports.callInNewEventLoop;
 export const callLongThreadsafeFunction = __napiModule.exports.callLongThreadsafeFunction;
 export const callRuleHandler = __napiModule.exports.callRuleHandler;
 export const callThenOnPromise = __napiModule.exports.callThenOnPromise;
@@ -1598,6 +1649,7 @@ export const classRefsDeletedAtTeardown = __napiModule.exports.classRefsDeletedA
 export const cleanupReentrantBorrowOrderTestTargets =
   __napiModule.exports.cleanupReentrantBorrowOrderTestTargets;
 export const clearStashedProperties = __napiModule.exports.clearStashedProperties;
+export const cloneCopySegment = __napiModule.exports.cloneCopySegment;
 export const closeBorrowGate = __napiModule.exports.closeBorrowGate;
 export const closureDropCount = __napiModule.exports.closureDropCount;
 export const compressSync = __napiModule.exports.compressSync;
@@ -1605,13 +1657,21 @@ export const concatLatin1 = __napiModule.exports.concatLatin1;
 export const concatStr = __napiModule.exports.concatStr;
 export const concatUtf16 = __napiModule.exports.concatUtf16;
 export const contains = __napiModule.exports.contains;
+export const convertExternalTypedArray = __napiModule.exports.convertExternalTypedArray;
+export const convertOversizedExternalTypedArray =
+  __napiModule.exports.convertOversizedExternalTypedArray;
 export const convertU32Array = __napiModule.exports.convertU32Array;
+export const copyThenAdd = __napiModule.exports.copyThenAdd;
 export const createArraybuffer = __napiModule.exports.createArraybuffer;
 export const createBigInt = __napiModule.exports.createBigInt;
 export const createBigIntI64 = __napiModule.exports.createBigIntI64;
 export const createBufferSliceFromCopiedData = __napiModule.exports.createBufferSliceFromCopiedData;
+export const createBufferSliceOfSize = __napiModule.exports.createBufferSliceOfSize;
 export const createClosureReadingExternal = __napiModule.exports.createClosureReadingExternal;
 export const createDeferredThenFail = __napiModule.exports.createDeferredThenFail;
+export const createDisposableAlignedZst = __napiModule.exports.createDisposableAlignedZst;
+export const createDisposableByValue = __napiModule.exports.createDisposableByValue;
+export const createDisposableZst = __napiModule.exports.createDisposableZst;
 export const createDuplicateExternalRef = __napiModule.exports.createDuplicateExternalRef;
 export const createErrorFromRetainedValue = __napiModule.exports.createErrorFromRetainedValue;
 export const createErroringReadableStream = __napiModule.exports.createErroringReadableStream;
@@ -1630,6 +1690,7 @@ export const createExternalString = __napiModule.exports.createExternalString;
 export const createExternalTypedArray = __napiModule.exports.createExternalTypedArray;
 export const createExternalUtf16String = __napiModule.exports.createExternalUtf16String;
 export const createForeignExternal = __napiModule.exports.createForeignExternal;
+export const createForeignWrappedObject = __napiModule.exports.createForeignWrappedObject;
 export const createFunction = __napiModule.exports.createFunction;
 export const createI32ArrayFromExternal = __napiModule.exports.createI32ArrayFromExternal;
 export const createNotUseNullableStruct = __napiModule.exports.createNotUseNullableStruct;
@@ -1709,7 +1770,9 @@ export const enumToI32 = __napiModule.exports.enumToI32;
 export const errorMessageContainsNullByte = __napiModule.exports.errorMessageContainsNullByte;
 export const escapeExternalFromObject = __napiModule.exports.escapeExternalFromObject;
 export const esmResolve = __napiModule.exports.esmResolve;
+export const eventLoopIdAfterSleep = __napiModule.exports.eventLoopIdAfterSleep;
 export const extendsJavascriptError = __napiModule.exports.extendsJavascriptError;
+export const externalTypedArraysReleased = __napiModule.exports.externalTypedArraysReleased;
 export const f32ArrayToArray = __napiModule.exports.f32ArrayToArray;
 export const f64ArrayToArray = __napiModule.exports.f64ArrayToArray;
 export const fibonacci = __napiModule.exports.fibonacci;
@@ -1724,6 +1787,15 @@ export const getBuffer = __napiModule.exports.getBuffer;
 export const getBufferSlice = __napiModule.exports.getBufferSlice;
 export const getClassFromArray = __napiModule.exports.getClassFromArray;
 export const getCwd = __napiModule.exports.getCwd;
+export const getDisposableAlignedZstDropCount =
+  __napiModule.exports.getDisposableAlignedZstDropCount;
+export const getDisposableDropCount = __napiModule.exports.getDisposableDropCount;
+export const getDisposableFinalizeCount = __napiModule.exports.getDisposableFinalizeCount;
+export const getDisposableSharedViewDropCount =
+  __napiModule.exports.getDisposableSharedViewDropCount;
+export const getDisposableSharedViewDropObservation =
+  __napiModule.exports.getDisposableSharedViewDropObservation;
+export const getDisposableZstDropCount = __napiModule.exports.getDisposableZstDropCount;
 export const getEmptyBuffer = __napiModule.exports.getEmptyBuffer;
 export const getEmptyTypedArray = __napiModule.exports.getEmptyTypedArray;
 export const getExternal = __napiModule.exports.getExternal;
@@ -1755,6 +1827,9 @@ export const i8ArrayToArray = __napiModule.exports.i8ArrayToArray;
 export const indexmapPassthrough = __napiModule.exports.indexmapPassthrough;
 export const indexSetToJs = __napiModule.exports.indexSetToJs;
 export const indexSetToRust = __napiModule.exports.indexSetToRust;
+export const intoInstanceDisposedInCallback = __napiModule.exports.intoInstanceDisposedInCallback;
+export const intoTwoDisposableFinalizeCallbacks =
+  __napiModule.exports.intoTwoDisposableFinalizeCallbacks;
 export const intoUtf8 = __napiModule.exports.intoUtf8;
 export const issue3427Either = __napiModule.exports.issue3427Either;
 export const issue3427Option = __napiModule.exports.issue3427Option;
@@ -1783,6 +1858,18 @@ export const issue3655RejectedCallsCalleeHandled =
   __napiModule.exports.issue3655RejectedCallsCalleeHandled;
 export const issue3655RejectedPayloadLocksHandle =
   __napiModule.exports.issue3655RejectedPayloadLocksHandle;
+export const issue3748Counters = __napiModule.exports.issue3748Counters;
+export const issue3748CreateExternal = __napiModule.exports.issue3748CreateExternal;
+export const issue3748InPoll = __napiModule.exports.issue3748InPoll;
+export const issue3748MarkTeardown = __napiModule.exports.issue3748MarkTeardown;
+export const issue3748OpenGate = __napiModule.exports.issue3748OpenGate;
+export const issue3748ReadExternalInPoll = __napiModule.exports.issue3748ReadExternalInPoll;
+export const issue3748ReleasePoll = __napiModule.exports.issue3748ReleasePoll;
+export const issue3748ReleasePollOnTeardown = __napiModule.exports.issue3748ReleasePollOnTeardown;
+export const issue3748RuntimeWorkers = __napiModule.exports.issue3748RuntimeWorkers;
+export const issue3748TeardownHooksMs = __napiModule.exports.issue3748TeardownHooksMs;
+export const issue3748WaitArg = __napiModule.exports.issue3748WaitArg;
+export const issue3748WaitExternal = __napiModule.exports.issue3748WaitExternal;
 export const joinPath = __napiModule.exports.joinPath;
 export const jsErrorCallback = __napiModule.exports.jsErrorCallback;
 export const jsErrorFromRetainedValue = __napiModule.exports.jsErrorFromRetainedValue;
@@ -1803,9 +1890,11 @@ export const mapOption = __napiModule.exports.mapOption;
 export const mergeTupleArray = __napiModule.exports.mergeTupleArray;
 export const moduleRetentionRequests = __napiModule.exports.moduleRetentionRequests;
 export const mutateArraybuffer = __napiModule.exports.mutateArraybuffer;
+export const mutateCopyPointWithCallback = __napiModule.exports.mutateCopyPointWithCallback;
 export const mutateExternal = __napiModule.exports.mutateExternal;
 export const mutateOptionalExternal = __napiModule.exports.mutateOptionalExternal;
 export const mutateTypedArray = __napiModule.exports.mutateTypedArray;
+export const mutThenCopy = __napiModule.exports.mutThenCopy;
 export const nestedZeroArgTask = __napiModule.exports.nestedZeroArgTask;
 export const objectGetNamedPropertyShouldPerformTypecheck =
   __napiModule.exports.objectGetNamedPropertyShouldPerformTypecheck;
@@ -1817,11 +1906,13 @@ export const objectWrapMismatchKeepsWrap = __napiModule.exports.objectWrapMismat
 export const objectWrapRoundtrip = __napiModule.exports.objectWrapRoundtrip;
 export const objectWrapWithA = __napiModule.exports.objectWrapWithA;
 export const openBorrowGate = __napiModule.exports.openBorrowGate;
+export const openDisposableAsyncGate = __napiModule.exports.openDisposableAsyncGate;
 export const optionalCallbackTypes = __napiModule.exports.optionalCallbackTypes;
 export const optionEnd = __napiModule.exports.optionEnd;
 export const optionOnly = __napiModule.exports.optionOnly;
 export const optionStart = __napiModule.exports.optionStart;
 export const optionStartEnd = __napiModule.exports.optionStartEnd;
+export const osStringIntoBytes = __napiModule.exports.osStringIntoBytes;
 export const overrideIndividualArgOnFunction = __napiModule.exports.overrideIndividualArgOnFunction;
 export const overrideIndividualArgOnFunctionWithCbArg =
   __napiModule.exports.overrideIndividualArgOnFunctionWithCbArg;
@@ -1831,6 +1922,7 @@ export const panicInAsync = __napiModule.exports.panicInAsync;
 export const passSetToJs = __napiModule.exports.passSetToJs;
 export const passSetToRust = __napiModule.exports.passSetToRust;
 export const passSetWithHasherToJs = __napiModule.exports.passSetWithHasherToJs;
+export const pathOrObject = __napiModule.exports.pathOrObject;
 export const pathParent = __napiModule.exports.pathParent;
 export const plusOne = __napiModule.exports.plusOne;
 export const promiseInEither = __napiModule.exports.promiseInEither;
@@ -1847,9 +1939,18 @@ export const readBorrowedCacheWithReentry = __napiModule.exports.readBorrowedCac
 export const readBorrowedCacheWithSignal = __napiModule.exports.readBorrowedCacheWithSignal;
 export const readBorrowedExternalAsyncFn = __napiModule.exports.readBorrowedExternalAsyncFn;
 export const readBorrowedExternalTask = __napiModule.exports.readBorrowedExternalTask;
+export const readCopyPointFromArray = __napiModule.exports.readCopyPointFromArray;
+export const readCopyPointFromCallback = __napiModule.exports.readCopyPointFromCallback;
+export const readCopyPointFromObject = __napiModule.exports.readCopyPointFromObject;
+export const readDisposableInstance = __napiModule.exports.readDisposableInstance;
+export const readDisposableInstanceFromObjectProperty =
+  __napiModule.exports.readDisposableInstanceFromObjectProperty;
+export const readDisposableRef = __napiModule.exports.readDisposableRef;
+export const readDisposableRefStrict = __napiModule.exports.readDisposableRefStrict;
 export const readerWakerClonesAfterRead = __napiModule.exports.readerWakerClonesAfterRead;
 export const readFile = __napiModule.exports.readFile;
 export const readFileAsync = __napiModule.exports.readFileAsync;
+export const readForeignWrappedObject = __napiModule.exports.readForeignWrappedObject;
 export const readOptionalExternalAsyncFn = __napiModule.exports.readOptionalExternalAsyncFn;
 export const readPackageJson = __napiModule.exports.readPackageJson;
 export const readThenCancel = __napiModule.exports.readThenCancel;
@@ -1871,6 +1972,8 @@ export const REENTRY_GATE = __napiModule.exports.REENTRY_GATE;
 export const referenceAsCallback = __napiModule.exports.referenceAsCallback;
 export const referenceWithTupleArg = __napiModule.exports.referenceWithTupleArg;
 export const reflectRefsDeletedAtTeardown = __napiModule.exports.reflectRefsDeletedAtTeardown;
+export const refThenCopy = __napiModule.exports.refThenCopy;
+export const releaseDisposableAsyncGate = __napiModule.exports.releaseDisposableAsyncGate;
 export const removeWrappedObjectAsU8Rejected = __napiModule.exports.removeWrappedObjectAsU8Rejected;
 export const returnCString = __napiModule.exports.returnCString;
 export const returnEither = __napiModule.exports.returnEither;
@@ -1892,6 +1995,7 @@ export const shorterEscapableScope = __napiModule.exports.shorterEscapableScope;
 export const shorterScope = __napiModule.exports.shorterScope;
 export const shutdownAsyncRuntimeNow = __napiModule.exports.shutdownAsyncRuntimeNow;
 export const shutdownRuntime = __napiModule.exports.shutdownRuntime;
+export const shutdownRuntimeInTask = __napiModule.exports.shutdownRuntimeInTask;
 export const spawnAsyncTask = __napiModule.exports.spawnAsyncTask;
 export const spawnFutureLifetime = __napiModule.exports.spawnFutureLifetime;
 export const spawnThreadInThread = __napiModule.exports.spawnThreadInThread;
@@ -1908,6 +2012,7 @@ export const Status = __napiModule.exports.Status;
 export const StatusInValidate = __napiModule.exports.StatusInValidate;
 export const StringEnum = __napiModule.exports.StringEnum;
 export const sumBtreeMapping = __napiModule.exports.sumBtreeMapping;
+export const sumCopyPoints = __napiModule.exports.sumCopyPoints;
 export const sumIndexMapping = __napiModule.exports.sumIndexMapping;
 export const sumMapping = __napiModule.exports.sumMapping;
 export const sumNums = __napiModule.exports.sumNums;
@@ -1921,6 +2026,8 @@ export const testSerdeJsonFromJs = __napiModule.exports.testSerdeJsonFromJs;
 export const testSerdeNumberFromJs = __napiModule.exports.testSerdeNumberFromJs;
 export const testSerdeRoundtrip = __napiModule.exports.testSerdeRoundtrip;
 export const testSerdeU128FromJs = __napiModule.exports.testSerdeU128FromJs;
+export const testSerdeValueToJsValue = __napiModule.exports.testSerdeValueToJsValue;
+export const testSerdeValueToString = __napiModule.exports.testSerdeValueToString;
 export const testUtf8Methods = __napiModule.exports.testUtf8Methods;
 export const testWorkers = __napiModule.exports.testWorkers;
 export const threadsafeFunctionBuildThrowErrorWithStatus =
@@ -2004,12 +2111,16 @@ export const validateTypedArray = __napiModule.exports.validateTypedArray;
 export const validateTypedArraySlice = __napiModule.exports.validateTypedArraySlice;
 export const validateUint8ClampedSlice = __napiModule.exports.validateUint8ClampedSlice;
 export const validateUndefined = __napiModule.exports.validateUndefined;
+export const waitDisposableAsyncGateEntered = __napiModule.exports.waitDisposableAsyncGateEntered;
 export const waitForBorrowGateWaiters = __napiModule.exports.waitForBorrowGateWaiters;
 export const wasmMemorySizeBytes = __napiModule.exports.wasmMemorySizeBytes;
 export const withAbortController = __napiModule.exports.withAbortController;
 export const withAbortSignalHandle = __napiModule.exports.withAbortSignalHandle;
+export const withDisposableInstanceCallback = __napiModule.exports.withDisposableInstanceCallback;
 export const withinAsyncRuntimeIfAvailable = __napiModule.exports.withinAsyncRuntimeIfAvailable;
 export const withoutAbortController = __napiModule.exports.withoutAbortController;
+export const withTwoDisposableFinalizeCallbacks =
+  __napiModule.exports.withTwoDisposableFinalizeCallbacks;
 export const xxh64Alias = __napiModule.exports.xxh64Alias;
 export const xxh2 = __napiModule.exports.xxh2;
 export const xxh3 = __napiModule.exports.xxh3;

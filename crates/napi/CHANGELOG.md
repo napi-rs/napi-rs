@@ -7,6 +7,72 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.18.0](https://github.com/napi-rs/napi-rs/compare/napi-v3.17.0...napi-v3.18.0) - 2026-12-22
+
+### Added
+
+- add wasm32-unknown-emscripten target support ([#3781](https://github.com/napi-rs/napi-rs/pull/3781))
+
+### Fixed
+
+- *(napi)* listen for abort with addEventListener instead of onabort ([#3804](https://github.com/napi-rs/napi-rs/pull/3804))
+
+### Other
+
+- *(napi)* skip building throwaway errors in Either conversion ([#3794](https://github.com/napi-rs/napi-rs/pull/3794))
+- *(napi)* avoid cloning and locking unique storage during borrow registration ([#3789](https://github.com/napi-rs/napi-rs/pull/3789))
+- *(napi)* close native borrow scopes once and recycle unique storage ([#3788](https://github.com/napi-rs/napi-rs/pull/3788))
+
+## [3.17.0](https://github.com/napi-rs/napi-rs/compare/napi-v3.16.3...napi-v3.17.0) - 2026-12-07
+
+### Added
+
+- *(napi)* accept PathLike inputs for PathBuf and OsString ([#3761](https://github.com/napi-rs/napi-rs/pull/3761))
+- *(napi)* add #[napi(copy)] to accept Copy classes by value ([#3755](https://github.com/napi-rs/napi-rs/pull/3755))
+- #[napi(disposable)], WASI loaders & emnapi beta.5 adoption, single-generic spawn ([#3744](https://github.com/napi-rs/napi-rs/pull/3744))
+
+### Fixed
+
+- *(napi)* keep JsDeferred UnwindSafe and RefUnwindSafe ([#3777](https://github.com/napi-rs/napi-rs/pull/3777))
+- *(napi)* don't leak the napi_ref when wrapping AbortSignal ([#3764](https://github.com/napi-rs/napi-rs/pull/3764))
+- *(napi)* handle AbortSignal aborts that reach no queued work ([#3773](https://github.com/napi-rs/napi-rs/pull/3773))
+- *(napi)* reject AsyncTask when the AbortSignal is already aborted ([#3763](https://github.com/napi-rs/napi-rs/pull/3763))
+- *(napi)* reject JsDeferred promises with a pending exception ([#3768](https://github.com/napi-rs/napi-rs/pull/3768))
+- *(napi)* cancel pending async fn futures at env teardown ([#3762](https://github.com/napi-rs/napi-rs/pull/3762))
+- *(napi)* store [-(2^53 - 1), 2^53 - 1] as integers in serde_json::Number ([#3747](https://github.com/napi-rs/napi-rs/pull/3747))
+- *(napi,wasm-runtime)* reject null wasm view pointers, keep paired plugins for frozen options, fix Uint8ClampedSlice::assign_to_this lifetime ([#3750](https://github.com/napi-rs/napi-rs/pull/3750))
+
+### Other
+
+- *(napi)* lazily resolve BufferSlice data pointer on wasm ([#3738](https://github.com/napi-rs/napi-rs/pull/3738))
+
+## [3.16.3](https://github.com/napi-rs/napi-rs/compare/napi-v3.16.2...napi-v3.16.3) - 2026-11-23
+
+### Fixed
+
+- *(napi)* nest dotted namespaces at runtime ([#3735](https://github.com/napi-rs/napi-rs/pull/3735))
+- *(napi)* retain JS values and names stored in Property ([#3726](https://github.com/napi-rs/napi-rs/pull/3726))
+- *(napi)* deserialize whole numbers outside the i64 range as f64 ([#3705](https://github.com/napi-rs/napi-rs/pull/3705))
+- *(cli,macro,napi)* harden type-def cache keying, locking, rollback, and emission ([#3725](https://github.com/napi-rs/napi-rs/pull/3725))
+
+### Other
+
+- *(napi)* transcode non-ASCII strings before creating them ([#3732](https://github.com/napi-rs/napi-rs/pull/3732))
+- *(napi)* drop the global locks from class method calls ([#3730](https://github.com/napi-rs/napi-rs/pull/3730))
+- *(napi)* skip the borrow scope allocation on calls that don't borrow ([#3731](https://github.com/napi-rs/napi-rs/pull/3731))
+- *(napi)* reuse property keys when reading maps ([#3733](https://github.com/napi-rs/napi-rs/pull/3733))
+- Merge commit from fork
+- Merge commit from fork
+- *(napi)* omit unused JS callback in custom-GC TSFN and reverse-scan env registrations ([#3728](https://github.com/napi-rs/napi-rs/pull/3728))
+- *(napi)* polish future erasure bridge, docs, and tests ([#3723](https://github.com/napi-rs/napi-rs/pull/3723))
+- *(napi)* erase the future type before the future → Promise bridge ([#3717](https://github.com/napi-rs/napi-rs/pull/3717))
+- *(napi)* `JsStringUtf8` avoid memory copies in `into_owned` and `take` ([#3711](https://github.com/napi-rs/napi-rs/pull/3711))
+- *(napi)* `JsStringUtf8` contain a `String` ([#3710](https://github.com/napi-rs/napi-rs/pull/3710))
+- *(napi)* `owned_string_without_coercion` use unchecked string conversion ([#3709](https://github.com/napi-rs/napi-rs/pull/3709))
+- *(napi)* avoid zero-initializing string conversion buffers ([#3708](https://github.com/napi-rs/napi-rs/pull/3708))
+- *(napi)* drop `mem::forget` round-trip in `JsString::into_*` ([#3707](https://github.com/napi-rs/napi-rs/pull/3707))
+- *(napi)* clarify naming and comments in string conversions ([#3706](https://github.com/napi-rs/napi-rs/pull/3706))
+
 ## [3.16.2](https://github.com/napi-rs/napi-rs/compare/napi-v3.16.1...napi-v3.16.2) - 2026-11-11
 
 ### Fixed

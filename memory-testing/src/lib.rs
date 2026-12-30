@@ -179,3 +179,24 @@ pub fn array_buffer_pass_through(array_buffer: Uint8Array) -> Uint8Array {
 
 #[napi]
 pub async fn returns_future() {}
+
+pub struct AbortSignalTask;
+
+#[napi]
+impl napi::Task for AbortSignalTask {
+  type Output = u32;
+  type JsValue = u32;
+
+  fn compute(&mut self) -> Result<Self::Output> {
+    Ok(1)
+  }
+
+  fn resolve(&mut self, _env: napi::Env, output: Self::Output) -> Result<Self::JsValue> {
+    Ok(output)
+  }
+}
+
+#[napi]
+pub fn abort_signal_task(signal: AbortSignal) -> AsyncTask<AbortSignalTask> {
+  AsyncTask::with_signal(AbortSignalTask, signal)
+}

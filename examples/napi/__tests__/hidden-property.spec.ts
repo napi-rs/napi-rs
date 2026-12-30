@@ -6,7 +6,16 @@ test.after(() => {
   shutdownRuntime()
 })
 
+// wasm32-unknown-emscripten: a built-in Tokio `async fn` rejects without the
+// hosted event loop.
+const noTokioAsync =
+  Boolean(process.env.EMSCRIPTEN_TEST) && !process.env.EMSCRIPTEN_HOSTED_TOKIO
+
 test('[[InstanceRef]] should be hidden from enumeration', async (t) => {
+  if (noTokioAsync) {
+    t.pass()
+    return
+  }
   if (typeof CounterRepro === 'undefined') {
     t.pass('CounterRepro not available, skipping test')
     return
@@ -54,6 +63,10 @@ test('[[InstanceRef]] should be hidden from enumeration', async (t) => {
 })
 
 test('[[InstanceRef]] should be non-writable and non-configurable', async (t) => {
+  if (noTokioAsync) {
+    t.pass()
+    return
+  }
   if (typeof CounterRepro === 'undefined') {
     t.pass('CounterRepro not available, skipping test')
     return

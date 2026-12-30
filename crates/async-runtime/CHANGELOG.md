@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1](https://github.com/napi-rs/napi-rs/compare/napi-async-runtime-v0.3.0...napi-async-runtime-v0.3.1) - 2026-12-22
+
+### Other
+
+- updated the following local packages: napi, napi-derive
+
+## [0.3.0](https://github.com/napi-rs/napi-rs/compare/napi-async-runtime-v0.2.11...napi-async-runtime-v0.3.0) - 2026-12-07
+
+### Added
+
+- #[napi(disposable)], WASI loaders & emnapi beta.5 adoption, single-generic spawn ([#3744](https://github.com/napi-rs/napi-rs/pull/3744))
+
+### Fixed
+
+- *(async-runtime,cli,wasm-runtime)* split async-runtime features and add WASI packaging/build improvements ([#3740](https://github.com/napi-rs/napi-rs/pull/3740))
+
+## [0.2.11](https://github.com/napi-rs/napi-rs/compare/napi-async-runtime-v0.2.10...napi-async-runtime-v0.2.11) - 2026-11-23
+
+### Other
+
+- updated the following local packages: napi, napi-derive
+
 ## [0.2.10](https://github.com/napi-rs/napi-rs/compare/napi-async-runtime-v0.2.9...napi-async-runtime-v0.2.10) - 2026-11-11
 
 ### Other

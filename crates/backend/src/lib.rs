@@ -108,9 +108,19 @@ pub(crate) static PRIMITIVE_TYPES: &[(&str, (&str, bool, bool))] = &[
   ("JsStringUtf16", ("string", false, false)),
   ("JsStringLatin1", ("string", false, false)),
   ("char", ("string", false, false)),
-  ("OsString", ("string", false, false)),
+  // `OsString` and `PathBuf` accept `string | Buffer | URL` on input. The
+  // sentinel is `typegen::BUFFER_TYPE_IMPORT_SENTINEL`. Return position is
+  // rewritten back to `string` in `handle_known_type`, because `ToNapiValue`
+  // still produces a string.
+  (
+    "OsString",
+    ("string | \0napi-rs-buffer-type-import\0 | URL", false, true),
+  ),
   ("OsStr", ("string", false, false)),
-  ("PathBuf", ("string", false, false)),
+  (
+    "PathBuf",
+    ("string | \0napi-rs-buffer-type-import\0 | URL", false, true),
+  ),
   ("Path", ("string", false, false)),
   ("Null", ("null", false, false)),
   ("JsNull", ("null", false, false)),

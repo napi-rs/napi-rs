@@ -7,14 +7,26 @@ use std::{
 
 use crate::{
   bindgen_runtime::{
-    acquire_native_borrow, register_legacy_native_borrow_with_value, sys, Env, FromNapiMutRef,
-    FromNapiRef, FromNapiValue, NativeBorrowGuard, Result, Status, ToNapiValue, TypeName, Unknown,
-    ValidateNapiValue,
+    acquire_native_borrow_with_env, register_legacy_native_borrow_with_value, sys, Env,
+    FromNapiMutRef, FromNapiRef, FromNapiValue, NativeBorrowGuard, Result, Status, ToNapiValue,
+    TypeName, Unknown, ValidateNapiValue,
   },
   check_status, check_status_or_throw, finalize_external_payload, is_registered_native_payload,
   register_native_payload, Error, JsExternal,
 };
 
+/// A native value owned by a JavaScript external object, dropped when the
+/// object is garbage collected or its env is torn down.
+///
+/// Env teardown (a terminated worker) waits a short time for the pending
+/// `async fn` calls that borrow the value (`&External<T>`) to be dropped. A call
+/// whose poll is still running after that keeps the value: it is dropped when
+/// the last borrow is released on the env's thread, and otherwise leaked, never
+/// freed under the borrow or dropped on another thread.
+///
+/// Not supported: an `ExternalRef<T>` kept past its env, for example in a
+/// `thread_local` that drops at thread exit after Node freed the env. Its drop
+/// still calls Node-API on the freed env, as it did before #3748.
 #[repr(C)]
 pub struct External<T: 'static> {
   type_id: TypeId,
@@ -303,7 +315,10 @@ impl<T: 'static> ExternalRef<T> {
     let external = External::new(value);
     let mut ref_ptr = ptr::null_mut();
     let (napi_val, external) = unsafe { external.to_napi_value_impl(env.0)? };
-    let guard = acquire_native_borrow(external, true)?;
+    // With the env: if env teardown finalized the external first (its payload
+    // drop then waits for this borrow, see `finalize_external_payload`), the drop
+    // of this guard on the JS thread drops the payload instead of leaking it.
+    let guard = acquire_native_borrow_with_env(env.0, external, true)?;
     check_status!(
       unsafe { sys::napi_create_reference(env.0, napi_val, 1, &mut ref_ptr) },
       "Failed to create reference on external value"
@@ -330,7 +345,7 @@ impl<T: 'static> ExternalRef<T> {
 impl<T: 'static> FromNapiValue for ExternalRef<T> {
   unsafe fn from_napi_value(env: sys::napi_env, napi_val: sys::napi_value) -> crate::Result<Self> {
     let external = unsafe { External::extract_raw_ptr(env, napi_val)? };
-    let guard = acquire_native_borrow(external, true)?;
+    let guard = acquire_native_borrow_with_env(env, external, true)?;
 
     let mut ref_ptr = ptr::null_mut();
     check_status!(

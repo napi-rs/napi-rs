@@ -1,5 +1,8 @@
 use std::cell::RefCell;
-use std::sync::Arc;
+use std::sync::{
+  atomic::{AtomicU32, Ordering},
+  Arc,
+};
 
 use napi::bindgen_prelude::*;
 
@@ -188,6 +191,30 @@ pub fn buffer_slice_copy_from_mutated(env: &Env) -> Result<BufferSlice<'_>> {
 }
 
 #[napi]
+pub fn create_buffer_slice_of_size(env: &Env, kind: String, size: u32) -> Result<BufferSlice<'_>> {
+  let len = size as usize;
+  let data = vec![0x5au8; len];
+  match kind.as_str() {
+    "copy_from" => BufferSlice::copy_from(env, &data),
+    "from_data" => BufferSlice::from_data(env, data),
+    "from_external" => {
+      let mut data = data;
+      let ptr = data.as_mut_ptr();
+      std::mem::forget(data);
+      unsafe {
+        BufferSlice::from_external(env, ptr, len, ptr, move |_, ptr| {
+          std::mem::drop(Vec::from_raw_parts(ptr, len, len));
+        })
+      }
+    }
+    _ => Err(Error::new(
+      Status::InvalidArg,
+      format!("Unknown kind: {kind}"),
+    )),
+  }
+}
+
+#[napi]
 fn get_empty_typed_array() -> Uint8Array {
   vec![].into()
 }
@@ -210,6 +237,58 @@ fn either_uint16_or_float64_array(input: Either<Uint16Array, Float64Array>) -> S
 #[napi]
 fn create_external_typed_array() -> Uint32Array {
   Uint32Array::new(vec![1, 2, 3, 4, 5])
+}
+
+static EXTERNAL_TYPED_ARRAYS_RELEASED: AtomicU32 = AtomicU32::new(0);
+
+/// Converts an external `Uint8Array` by value or through `&mut`. With `exception_pending`
+/// the conversion fails.
+#[napi(ts_return_type = "Uint8Array")]
+fn convert_external_typed_array(
+  env: &Env,
+  length: u32,
+  by_mut_ref: bool,
+  exception_pending: bool,
+) -> Result<Unknown<'_>> {
+  let data: &mut [u8] = Box::leak(vec![7; length as usize].into_boxed_slice());
+  let mut array = unsafe {
+    Uint8Array::with_external_data(data.as_mut_ptr(), data.len(), |data, length| {
+      drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+        data, length,
+      )));
+      EXTERNAL_TYPED_ARRAYS_RELEASED.fetch_add(1, Ordering::Relaxed);
+    })
+  };
+  if exception_pending {
+    env.throw_error("already pending", None)?;
+  }
+  if by_mut_ref {
+    (&mut array).into_unknown(env)
+  } else {
+    array.into_unknown(env)
+  }
+}
+
+/// Too long for any runtime, so the conversion always fails.
+#[napi(ts_return_type = "Uint8Array")]
+fn convert_oversized_external_typed_array(env: &Env, by_mut_ref: bool) -> Result<Unknown<'_>> {
+  let data = Box::into_raw(Box::new(7u8));
+  let mut array = unsafe {
+    Uint8Array::with_external_data(data, usize::MAX, |data, _| {
+      drop(Box::from_raw(data));
+      EXTERNAL_TYPED_ARRAYS_RELEASED.fetch_add(1, Ordering::Relaxed);
+    })
+  };
+  if by_mut_ref {
+    (&mut array).into_unknown(env)
+  } else {
+    array.into_unknown(env)
+  }
+}
+
+#[napi]
+fn external_typed_arrays_released() -> u32 {
+  EXTERNAL_TYPED_ARRAYS_RELEASED.load(Ordering::Relaxed)
 }
 
 #[napi]
@@ -356,6 +435,19 @@ fn accept_uint8_clamped_slice_and_buffer_slice(a: BufferSlice, b: Uint8ClampedSl
   a.len() + b.len()
 }
 
+/// Takes a `*ArraySlice` argument (the `acceptSlice` `&[u8]` argument goes
+/// through a different `FromNapiValue` impl).
+#[napi]
+fn accept_uint8_array_slice(input: Uint8ArraySlice) -> usize {
+  input.len()
+}
+
+/// `Option<&[u8]>` converts through `FromNapiValue for &[u8]`.
+#[napi]
+fn accept_optional_u8_slice(input: Option<&[u8]>) -> Option<u32> {
+  input.map(|input| input.len() as u32)
+}
+
 struct AsyncBuffer {
   buf: Buffer,
 }
@@ -430,6 +522,16 @@ impl Reader {
 #[napi]
 pub fn create_uint8_clamped_array_from_data(env: &Env) -> Result<Uint8ClampedSlice<'_>> {
   Uint8ClampedSlice::from_data(env, b"Hello world")
+}
+
+/// Sets `this.clamped` to `input` and returns it. `assign_to_this` ties the
+/// slice it returns to `This`, not to `input`, so it can be returned here.
+#[napi]
+pub fn assign_uint8_clamped_slice_to_this<'this>(
+  this: This<'this>,
+  input: Uint8ClampedSlice,
+) -> Result<Uint8ClampedSlice<'this>> {
+  input.assign_to_this(this, "clamped")
 }
 
 #[napi]

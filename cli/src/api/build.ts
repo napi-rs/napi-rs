@@ -23,6 +23,7 @@ import {
 import { fileURLToPath } from 'node:url'
 
 import * as colors from 'colorette'
+import { gte } from 'semver'
 
 import type { BuildOptions as RawBuildOptions } from '../def/build.js'
 import {
@@ -35,15 +36,21 @@ import {
   type Crate,
   debugFactory,
   DEFAULT_TYPE_DEF_HEADER,
+  emscriptenEnvironmentSupportsBrowser,
+  emscriptenPackageLayout,
   fileExists,
+  type FallbackBindingConfig,
   getSystemDefaultTarget,
   getNapiDeriveDependentCrates,
   getPackageReconciliationRoot,
   getTargetLinker,
+  isWasmArtifact,
   mkdirAsync,
   type NapiConfig,
+  normalizeFallbackBinding,
   parseMetadata,
   parseTriple,
+  parseWasiArtifactMetadata,
   processTypeDefs,
   readFileAsync,
   readNapiConfig,
@@ -61,6 +68,7 @@ import {
   rustBundledWasiLibc,
   wasiLibcHasNewFutexAbi,
   wasiLoaderSuffix,
+  WASI_ARTIFACT_METADATA_PREFIX,
   wasiSdkMajorVersion,
   wasiTargetHasThreads,
   writeFileAtomic,
@@ -71,10 +79,16 @@ import {
 } from '../utils/index.js'
 
 import {
+  appendEmscriptenLoaderDeclarations,
   assertBindingTargetIdentFree,
   createCjsBinding,
+  createEmscriptenBrowserBinding,
+  createEmscriptenDeferredBinding,
+  createEmscriptenDeferredBindingTypeDef,
+  createEmscriptenNodeBinding,
   createEsmBinding,
   NAPI_BINDING_TARGET_EXPORT,
+  patchEmscriptenGlueJs,
 } from './templates/index.js'
 import {
   createWasiBinding,
@@ -89,6 +103,8 @@ import {
 
 const debug = debugFactory('build')
 const require = createRequire(import.meta.url)
+// Oldest emnapi whose Emscripten JS library links with current emcc.
+const MIN_EMSCRIPTEN_EMNAPI_VERSION = '2.0.0-beta.2'
 const MANAGED_WASI_FLAVORS = [
   { platformArchABI: 'wasm32-wasi', loaderSuffix: 'wasi', hasThreads: true },
   {
@@ -122,7 +138,7 @@ export declare const ${NAPI_BINDING_TARGET_EXPORT}: ${BINDING_TARGET_TYPE_UNION}
 `
 
 /**
- * The declaration for a file that types one fixed WASI artifact.
+ * The declaration for a file that types one fixed WASI or Emscripten artifact.
  *
  * A flavor's own loaders bake their `platformArchABI` in at generation time
  * and have no override to read — `NAPI_RS_NATIVE_LIBRARY_PATH` exists only in
@@ -132,7 +148,7 @@ export declare const ${NAPI_BINDING_TARGET_EXPORT}: ${BINDING_TARGET_TYPE_UNION}
  * deferred `./workerd` entry already emits for the same reason.
  */
 const createBindingTargetFlavorDeclaration = (platformArchABI: string) => `
-/** The WASI flavor this loader instantiates. */
+/** The ${platformArchABI === 'wasm32-emscripten' ? 'Emscripten build' : 'WASI flavor'} this loader instantiates. */
 export declare const ${NAPI_BINDING_TARGET_EXPORT}: '${platformArchABI}'
 `
 
@@ -205,7 +221,7 @@ type ParsedBuildOptions = Omit<BuildOptions, 'cwd' | 'format'> & {
   format: BuildFormat
 }
 
-export const WASI_ARTIFACT_METADATA_PREFIX = '// napi-rs-artifact-metadata:'
+export { WASI_ARTIFACT_METADATA_PREFIX }
 
 // The host protocol a binding built with the `napi-async-runtime` crate
 // exposes (contract version 4). See crates/async-runtime/README.md.
@@ -298,6 +314,50 @@ async function readObservedEmittedCrates(
   } catch {
     return new Set()
   }
+}
+
+const CARGO_TARGET_SELECTION_FLAGS = new Set([
+  '--lib',
+  '--bin',
+  '--bins',
+  '--example',
+  '--examples',
+  '--test',
+  '--tests',
+  '--bench',
+  '--benches',
+  '--all-targets',
+])
+
+/** A flag to add unless the flags already contain `check`. */
+interface RequiredFlag {
+  check: string
+  flag: string
+}
+
+/** `existing` plus each required flag it does not contain yet. */
+function withMissingFlags(
+  existing: string,
+  required: RequiredFlag[],
+  separator = ' ',
+): string {
+  const missing = required
+    .filter(({ check }) => !existing.includes(check))
+    .map(({ flag }) => flag)
+  return [existing, ...missing].filter(Boolean).join(separator)
+}
+
+/** Whether extra cargo args already pick which targets of the package build. */
+export function hasCargoTargetSelection(cargoOptions?: string[]): boolean {
+  for (const option of cargoOptions ?? []) {
+    if (option === '--') {
+      return false
+    }
+    if (CARGO_TARGET_SELECTION_FLAGS.has(option.split('=', 1)[0])) {
+      return true
+    }
+  }
+  return false
 }
 
 export function stripWindowsVerbatimPrefix(path: string): string {
@@ -962,7 +1022,11 @@ export function createArtifactDestinationName(
   platform: boolean,
 ) {
   let destinationName = binaryName
-  if (platform || target.platform === 'wasi') {
+  if (
+    platform ||
+    target.platform === 'wasi' ||
+    target.platform === 'emscripten'
+  ) {
     destinationName += `.${target.platformArchABI}`
   }
   return `${destinationName}.${sourceName.endsWith('.wasm') ? 'wasm' : 'node'}`
@@ -1017,39 +1081,8 @@ function createWasiArtifactMetadata(
 }
 
 function parseExistingWasiArtifactMetadata(content: string) {
-  const firstLine = content.split(/\r?\n/, 1)[0]
-  if (!firstLine.startsWith(WASI_ARTIFACT_METADATA_PREFIX)) {
-    return undefined
-  }
   try {
-    const metadata = JSON.parse(
-      firstLine.slice(WASI_ARTIFACT_METADATA_PREFIX.length),
-    ) as Record<string, unknown>
-    if (
-      (metadata.version !== 1 && metadata.version !== 2) ||
-      (metadata.rootEntry !== null && typeof metadata.rootEntry !== 'string')
-    ) {
-      return undefined
-    }
-    const managedRootEntries =
-      metadata.version === 1
-        ? ['browser.js', ...(metadata.rootEntry ? [metadata.rootEntry] : [])]
-        : metadata.managedRootEntries
-    if (
-      !Array.isArray(managedRootEntries) ||
-      !managedRootEntries.every((entry) => typeof entry === 'string')
-    ) {
-      return undefined
-    }
-    const exports = metadata.exports
-    return {
-      managedRootEntries,
-      exports:
-        Array.isArray(exports) &&
-        exports.every((entry) => typeof entry === 'string')
-          ? exports
-          : undefined,
-    }
+    return parseWasiArtifactMetadata(content)
   } catch {
     return undefined
   }
@@ -1239,6 +1272,28 @@ export function resolveWasmMemory(
   }
 }
 
+/**
+ * The `-sINITIAL_MEMORY` and `-sMAXIMUM_MEMORY` bytes of an Emscripten build.
+ * It runs on one thread with a growable memory, like the threadless WASI
+ * loaders, so `napi.wasm.threadlessInitialMemory` comes before
+ * `napi.wasm.initialMemory`, which is sized for the threaded pool.
+ */
+export function resolveEmscriptenMemoryBytes(
+  wasm: NapiConfig['wasm'],
+): ResolvedWasmMemory {
+  const { initialMemory, maximumMemory } = resolveWasmMemory(wasm, false)
+  return {
+    initialMemory:
+      initialMemory === undefined
+        ? undefined
+        : initialMemory * WASM32_PAGE_BYTES,
+    maximumMemory:
+      maximumMemory === undefined
+        ? undefined
+        : maximumMemory * WASM32_PAGE_BYTES,
+  }
+}
+
 export function resolveWasmStackSize(
   wasm: NapiConfig['wasm'],
   hasThreads: boolean,
@@ -1337,9 +1392,10 @@ function finalizeTypeDefHeader(header: string) {
  * - {@link writeJsBinding} writes the root loader for `--platform` without
  *   `--no-js-binding` (`rootLoaderCandidate`), and then only when the build has
  *   runtime exports or a WASI flavor to fall back to.
- * - `Builder.writeWasiBinding` writes a flavor's loader set when that flavor is
- *   the build target, or when an earlier build of it left metadata on disk
- *   (`emitsWasiLoader`). A merely configured flavor is skipped, and a build
+ * - `Builder.writeEmscriptenBinding` writes the loaders of an Emscripten build,
+ *   and `Builder.writeWasiBinding` writes a flavor's loader set when that
+ *   flavor is the build target, or when an earlier build of it left metadata on
+ *   disk (`emitsWasmLoader`). A merely configured flavor is skipped, and a build
  *   that skips every flavor emits no loader to carry the export.
  *
  * The export list is only known once typegen has run, and typegen writes the
@@ -1354,10 +1410,10 @@ function finalizeTypeDefHeader(header: string) {
 export function bindingTargetDeclarationPredicate(input: {
   rootLoaderCandidate: boolean
   hasWasiFallback: boolean
-  emitsWasiLoader: boolean
+  emitsWasmLoader: boolean
 }): (exports: readonly string[]) => boolean {
   return (exports) =>
-    input.emitsWasiLoader ||
+    input.emitsWasmLoader ||
     (input.rootLoaderCandidate && (input.hasWasiFallback || exports.length > 0))
 }
 
@@ -1572,10 +1628,22 @@ export function collectStaleWasiBuildOutputNames(
   return staleNames
 }
 
+/**
+ * Whether a custom section only carries debug info: DWARF or the `name`
+ * section. The released WASI module drops both; see `copyArtifact`.
+ */
+export function isWasmDebugSection(sectionName: string) {
+  return sectionName === 'name' || sectionName.startsWith('.debug_')
+}
+
 export function removeWasmCustomSection(
   binary: Uint8Array,
-  sectionName: string,
+  sectionName: string | ((name: string) => boolean),
 ): Uint8Array {
+  const matches =
+    typeof sectionName === 'string'
+      ? (name: string) => name === sectionName
+      : sectionName
   if (
     binary.length < 8 ||
     binary[0] !== 0x00 ||
@@ -1608,10 +1676,11 @@ export function removeWasmCustomSection(
       if (nameEnd > sectionEnd) {
         throw new Error('Invalid WebAssembly custom section name')
       }
-      shouldRemove =
+      shouldRemove = matches(
         Buffer.from(binary.subarray(nameSize.nextOffset, nameEnd)).toString(
           'utf8',
-        ) === sectionName
+        ),
+      )
     }
 
     if (shouldRemove) {
@@ -2339,6 +2408,7 @@ class Builder {
   private readonly enableTypeDef: boolean = false
   private readonly stagedOutputDestinations = new Map<string, string>()
   private ephemeralTypeDefFolder: string | undefined
+  private typeDefContent: string | undefined
   private typeDefWithTypeImports: string | undefined
   private resolvedWasmStackSize: ResolvedWasmStackSize | undefined
   /**
@@ -2399,9 +2469,15 @@ class Builder {
       }),
     )
     this.enableTypeDef =
-      Boolean(this.cdyLibName) && this.napiDeriveDependentCrates.length > 0
+      !this.options.binaryOnly &&
+      Boolean(this.cdyLibName) &&
+      this.napiDeriveDependentCrates.length > 0
 
-    if (Boolean(this.cdyLibName) && !this.enableTypeDef) {
+    if (
+      !this.options.binaryOnly &&
+      Boolean(this.cdyLibName) &&
+      !this.enableTypeDef
+    ) {
       const requirementWarning =
         '`napi-derive` crate is not used or `type-def` feature is not enabled for `napi-derive` crate'
       debug.warn(
@@ -2814,6 +2890,17 @@ class Builder {
         resolveManagedOutputPath(this.outputDir, entry, 'WASI root entry'),
       )
     }
+    if (this.target.platform === 'emscripten') {
+      // Removed unless this build writes them again (e.g. after switching
+      // `environment` from 'web,node' to 'node').
+      const loaderSuffix = wasiLoaderSuffix(this.target.platformArchABI)
+      stalePaths.add(
+        join(
+          this.outputDir,
+          `${this.config.binaryName}.${loaderSuffix}-browser.js`,
+        ),
+      )
+    }
 
     return stalePaths
   }
@@ -2849,8 +2936,8 @@ class Builder {
   }
 
   /**
-   * Whether {@link Builder.writeWasiBinding} will actually write a WASI loader
-   * set. A declared WASI target is not enough: a non-WASI build only
+   * Whether this build writes a wasm loader set: always for an Emscripten or
+   * WASI build. A declared WASI target is not enough: a non-WASI build only
    * regenerates the flavors whose previous loader metadata is still on disk and
    * skips the rest, so a configured-but-never-built flavor leaves no loader to
    * carry `__napiBindingTarget`.
@@ -2859,8 +2946,11 @@ class Builder {
    * `finalOutputDir`, which the staging swap never touches, and nothing writes
    * those files between this probe and `writeWasiBinding`.
    */
-  private async willEmitWasiLoader() {
-    if (this.target.platform === 'wasi') {
+  private async willEmitWasmLoader() {
+    if (
+      this.target.platform === 'wasi' ||
+      this.target.platform === 'emscripten'
+    ) {
       return true
     }
     for (const wasiTarget of this.config.targets.filter(
@@ -2967,6 +3057,15 @@ class Builder {
 
     if (this.binName) {
       args.push('--bin', this.binName)
+    } else if (
+      this.target.platform === 'emscripten' &&
+      this.cdyLibName &&
+      !hasCargoTargetSelection(this.options.cargoOptions)
+    ) {
+      // napi-build's link args (including `-o <lib>.mjs`) also reach the
+      // package's bin targets; build only the lib so a bin cannot overwrite
+      // the addon.
+      args.push('--lib')
     }
 
     if (args.length) {
@@ -3033,6 +3132,10 @@ class Builder {
 
     if (this.target.platform === 'wasi') {
       this.setWasiEnv()
+    }
+
+    if (this.target.platform === 'emscripten') {
+      this.setEmscriptenEnv()
     }
 
     if (this.target.platform === 'openharmony') {
@@ -3395,6 +3498,260 @@ class Builder {
     }
   }
 
+  /**
+   * Emscripten settings the CLI acts on. Each one is resolved in this one place
+   * (env var, then `napi.wasm.emscripten`, then default) and the same value is
+   * handed to napi-build, so the loaders and the link flags never disagree.
+   */
+  private resolveEmscriptenSettings() {
+    const config = this.config.wasm?.emscripten
+    const envFlag = (name: string) => {
+      const raw = process.env[name]?.trim()
+      if (!raw) return undefined
+      if (/^(?:1|true|yes)$/i.test(raw)) return true
+      if (/^(?:0|false|no)$/i.test(raw)) return false
+      return undefined
+    }
+    const configEnvironment = config?.environment?.trim() || 'node'
+    const envEnvironment = process.env.NAPI_EMSCRIPTEN_ENVIRONMENT?.trim()
+    // create-npm-dirs, artifacts and pre-publish only read the config, so an
+    // override must not change which loaders (`-browser.js`) the build emits.
+    if (
+      envEnvironment &&
+      emscriptenEnvironmentSupportsBrowser(envEnvironment) !==
+        emscriptenEnvironmentSupportsBrowser(configEnvironment)
+    ) {
+      throw new Error(
+        `NAPI_EMSCRIPTEN_ENVIRONMENT=${envEnvironment} changes browser support from napi.wasm.emscripten.environment (${configEnvironment}), so the release commands would package different files than this build emits. Set \`napi.wasm.emscripten.environment\` to ${JSON.stringify(envEnvironment)} in the NAPI-RS config instead.`,
+      )
+    }
+    return {
+      environment: envEnvironment || configEnvironment,
+      exnref: envFlag('NAPI_EMSCRIPTEN_EXNREF') ?? config?.exnref === true,
+      jspi: envFlag('NAPI_EMSCRIPTEN_JSPI') ?? config?.jspi === true,
+    }
+  }
+
+  /** Where napi-build tells emcc to write `<lib>.mjs` and `<lib>.wasm`. */
+  private emscriptenOutDir() {
+    return join(
+      this.targetDir,
+      this.cargoTriple,
+      this.getArtifactProfile(),
+      'napi-emscripten',
+    )
+  }
+
+  private probeEmcc(path: string) {
+    const env = { ...process.env, PATH: path }
+    const stdio: ['ignore', 'ignore', 'pipe'] = ['ignore', 'ignore', 'pipe']
+    try {
+      if (process.platform === 'win32') {
+        // Node >= 18.20.2 / 20.12.2 / 22.13 rejects spawning `.bat` files
+        // directly via execFileSync without cmd.exe (CVE-2024-27980).
+        execFileSync(
+          process.env.ComSpec || 'cmd.exe',
+          ['/d', '/s', '/c', 'emcc.bat --version'],
+          { env, stdio },
+        )
+      } else {
+        execFileSync('emcc', ['--version'], { env, stdio })
+      }
+      return undefined
+    } catch (error) {
+      const e = error as NodeJS.ErrnoException & {
+        status?: number | null
+        stderr?: Buffer | string
+      }
+      if (e.code === 'ENOENT') {
+        return 'emcc not found on PATH (and EMSDK is not configured). Install and activate the Emscripten SDK (https://emscripten.org/docs/getting_started/downloads.html) before building for wasm32-unknown-emscripten.'
+      }
+      const stderr = e.stderr?.toString().trim()
+      return `\`emcc --version\` failed (exit code ${String(e.status ?? e.code)})${stderr ? `:\n${stderr}` : ''}`
+    }
+  }
+
+  private setEmscriptenEnv() {
+    const emscriptenConfig = this.config.wasm?.emscripten
+    const settings = this.resolveEmscriptenSettings()
+    const emsdk = process.env.EMSDK
+    const currentPath = this.envs.PATH ?? process.env.PATH ?? ''
+    const pathSep = process.platform === 'win32' ? ';' : ':'
+    if (emsdk) {
+      const emsdkBins = [
+        join(emsdk, 'upstream', 'emscripten'),
+        join(emsdk, 'upstream', 'bin'),
+      ].filter((dir) => existsSync(dir))
+      if (emsdkBins.length > 0) {
+        const existingEntries = new Set(currentPath.split(pathSep))
+        const missing = emsdkBins.filter((dir) => !existingEntries.has(dir))
+        if (missing.length > 0) {
+          this.envs.PATH = [...missing, currentPath]
+            .filter(Boolean)
+            .join(pathSep)
+        }
+      }
+    }
+
+    const probeError = this.probeEmcc(this.envs.PATH ?? process.env.PATH ?? '')
+    if (probeError) {
+      if (
+        this.envs.CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_LINKER ||
+        process.env.CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_LINKER
+      ) {
+        // The configured linker may still work without emcc on PATH.
+        debug.warn(probeError)
+      } else {
+        throw new Error(probeError)
+      }
+    }
+
+    const emnapiPkgDir = dirname(require.resolve('emnapi/package.json'))
+    const emnapiVersion: string = require('emnapi/package.json').version
+    if (!gte(emnapiVersion, MIN_EMSCRIPTEN_EMNAPI_VERSION)) {
+      throw new Error(
+        `wasm32-unknown-emscripten requires emnapi >= ${MIN_EMSCRIPTEN_EMNAPI_VERSION}, found emnapi@${emnapiVersion}. Upgrade the emnapi dependency.`,
+      )
+    }
+    const emnapiLinkDir = join(emnapiPkgDir, 'lib', 'wasm32-emscripten')
+    const emnapiArchive = join(emnapiLinkDir, 'libemnapi.a')
+    if (!existsSync(emnapiArchive)) {
+      throw new Error(
+        `emnapi@${emnapiVersion} is missing the wasm32-emscripten archive at ${emnapiArchive}. Upgrade emnapi to a version that ships Emscripten archives.`,
+      )
+    }
+    // The loaders import `@emnapi/runtime`, which must be the release that the
+    // `.wasm` links, as on WASI. A custom `EMNAPI_LINK_DIR` is the caller's
+    // choice.
+    if (!this.envs.EMNAPI_LINK_DIR && !process.env.EMNAPI_LINK_DIR) {
+      const projectRequire = createRequire(
+        resolve(this.options.cwd, 'package.json'),
+      )
+      let runtimeVersion: string
+      try {
+        runtimeVersion = projectRequire('@emnapi/runtime/package.json').version
+      } catch {
+        throw new Error(
+          `wasm32-unknown-emscripten loaders import @emnapi/runtime. Add @emnapi/runtime@${emnapiVersion} to the dependencies.`,
+        )
+      }
+      if (runtimeVersion !== emnapiVersion) {
+        throw new Error(
+          `emnapi version mismatch: emnapi@${emnapiVersion}, @emnapi/runtime@${runtimeVersion}. Please ensure all emnapi packages are the same version.`,
+        )
+      }
+    }
+    this.setEnvIfNotExists('EMNAPI_LINK_DIR', emnapiLinkDir)
+    this.setEnvIfNotExists('EMNAPI_PACKAGE_DIR', emnapiPkgDir)
+
+    const { exnref } = settings
+    const readEnv = (name: string) =>
+      (this.envs[name] ?? process.env[name] ?? '').trim()
+    const requiredRustFlags: RequiredFlag[] = []
+    if (exnref) {
+      requiredRustFlags.push({
+        check: 'wasm-use-legacy-eh',
+        flag: '-Cllvm-args=-wasm-use-legacy-eh=false',
+      })
+    }
+    if (emscriptenConfig?.tokioHostedEventLoop === true) {
+      requiredRustFlags.push(
+        { check: 'tokio_unstable', flag: '--cfg=tokio_unstable' },
+        {
+          check: 'napi_unstable_emscripten_tokio',
+          flag: '--cfg=napi_unstable_emscripten_tokio',
+        },
+      )
+    }
+    if (requiredRustFlags.length > 0) {
+      // Cargo reads only the first of these that is set, so the flags go there
+      // (e.g. `RUSTFLAGS` when `--strip` or the user set it).
+      const sources = [
+        { name: 'CARGO_ENCODED_RUSTFLAGS', separator: '\x1f' },
+        { name: 'RUSTFLAGS', separator: ' ' },
+        {
+          name: 'CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUSTFLAGS',
+          separator: ' ',
+        },
+      ]
+      const source =
+        sources.find(({ name }) => readEnv(name)) ?? sources[sources.length - 1]
+      const existing = readEnv(source.name)
+      if (!existing) {
+        debug.warn(
+          `Setting ${source.name} for exnref / tokioHostedEventLoop; Cargo then ignores \`[build] rustflags\` for this target.`,
+        )
+      }
+      this.envs[source.name] = withMissingFlags(
+        existing,
+        requiredRustFlags,
+        source.separator,
+      )
+    }
+
+    if (exnref) {
+      this.envs.EMCC_CFLAGS = withMissingFlags(readEnv('EMCC_CFLAGS'), [
+        { check: '-fwasm-exceptions', flag: '-fwasm-exceptions' },
+        { check: 'WASM_LEGACY_EXCEPTIONS', flag: '-sWASM_LEGACY_EXCEPTIONS=0' },
+      ])
+    }
+
+    this.envs.NAPI_EMSCRIPTEN_EXNREF = exnref ? '1' : '0'
+    if (emscriptenConfig?.stackSizeBytes !== undefined) {
+      validateWasmStackSizeBytes(
+        emscriptenConfig.stackSizeBytes,
+        'napi.wasm.emscripten.stackSizeBytes',
+      )
+      this.setEnvIfNotExists(
+        'NAPI_EMSCRIPTEN_STACK_SIZE',
+        String(emscriptenConfig.stackSizeBytes),
+      )
+    }
+    this.envs.NAPI_EMSCRIPTEN_ENVIRONMENT = settings.environment
+    for (const [option, env] of [
+      ['nodeRawFs', 'NAPI_EMSCRIPTEN_NODERAWFS'],
+      ['nodeRawSockets', 'NAPI_EMSCRIPTEN_NODERAWSOCKETS'],
+      ['nodeHostEnv', 'NAPI_EMSCRIPTEN_NODE_HOST_ENV'],
+    ] as const) {
+      const value = emscriptenConfig?.[option]
+      if (value !== undefined) {
+        this.setEnvIfNotExists(env, value ? '1' : '0')
+      }
+    }
+    if (settings.jspi) {
+      debug.warn(
+        'napi.wasm.emscripten.jspi is experimental: pair with `-Cpanic=abort` (unwinding across suspended JSPI activations is untested), and note that concurrent suspended activations require per-activation C stacks.',
+      )
+    }
+    this.envs.NAPI_EMSCRIPTEN_JSPI = settings.jspi ? '1' : '0'
+    const { initialMemory, maximumMemory } = resolveEmscriptenMemoryBytes(
+      this.config.wasm,
+    )
+    if (initialMemory !== undefined) {
+      this.setEnvIfNotExists(
+        'NAPI_EMSCRIPTEN_INITIAL_MEMORY',
+        String(initialMemory),
+      )
+    }
+    if (maximumMemory !== undefined) {
+      this.setEnvIfNotExists(
+        'NAPI_EMSCRIPTEN_MAXIMUM_MEMORY',
+        String(maximumMemory),
+      )
+    }
+
+    // napi-build links `<lib>.mjs` + `<lib>.wasm` here; see copyArtifact.
+    if (this.cdyLibName) {
+      const outDir = this.emscriptenOutDir()
+      mkdirSync(outDir, { recursive: true })
+      this.envs.NAPI_EMSCRIPTEN_OUT_JS = join(
+        outDir,
+        `${this.cdyLibName.replace(/-/g, '_')}.mjs`,
+      )
+      this.envs.NAPI_EMSCRIPTEN_OUT_JS_PACKAGE = this.crate.name
+    }
+  }
+
   private setOpenHarmonyEnv() {
     const { OHOS_SDK_PATH, OHOS_SDK_NATIVE } = process.env
     const ndkPath = OHOS_SDK_PATH ? `${OHOS_SDK_PATH}/native` : OHOS_SDK_NATIVE
@@ -3610,24 +3967,33 @@ class Builder {
       })
     }
 
-    const stalePaths = this.options.watch
-      ? new Set<string>()
-      : await this.collectStaleBuildOutputPaths()
+    const stalePaths =
+      this.options.watch || this.options.binaryOnly
+        ? new Set<string>()
+        : await this.collectStaleBuildOutputPaths()
     const stagingDir = await mkdtempAsync(
       join(dirname(finalOutputDir), `.${basename(finalOutputDir)}.napi-stage-`),
     )
     const outputStart = this.outputs.length
     this.stagedOutputDestinations.clear()
+    this.typeDefContent = undefined
+    this.typeDefWithTypeImports = undefined
+    this.typeDefRenderedHeader = undefined
     this.outputDir = stagingDir
 
     try {
-      const wasmBinaryName = await this.copyArtifact()
+      const retiredArtifactPaths = new Set<string>()
+      const wasmBinaryName = await this.copyArtifact(retiredArtifactPaths)
 
       // only for cdylib
-      if (this.cdyLibName) {
+      if (this.cdyLibName && !this.options.binaryOnly) {
         const idents = await this.generateTypeDef()
         const jsOutput = await this.writeJsBinding(idents)
         const wasmBindingsOutput = await this.writeWasiBinding(
+          wasmBinaryName,
+          idents,
+        )
+        const emscriptenBindingsOutput = await this.writeEmscriptenBinding(
           wasmBinaryName,
           idents,
         )
@@ -3636,6 +4002,9 @@ class Builder {
         }
         if (wasmBindingsOutput) {
           this.outputs.push(...wasmBindingsOutput)
+        }
+        if (emscriptenBindingsOutput) {
+          this.outputs.push(...emscriptenBindingsOutput)
         }
       }
 
@@ -3655,16 +4024,15 @@ class Builder {
       const writtenDestinations = new Set(
         writes.map(({ destination }) => destination),
       )
+      const removals = [
+        ...new Set([...stalePaths, ...retiredArtifactPaths]),
+      ].filter((path) => !writtenDestinations.has(path))
       const transactionRoot = commonPathAncestor([
         finalOutputDir,
         ...writtenDestinations,
-        ...stalePaths,
+        ...removals,
       ])
-      await commitFileSystemTransaction(
-        transactionRoot,
-        writes,
-        [...stalePaths].filter((path) => !writtenDestinations.has(path)),
-      )
+      await commitFileSystemTransaction(transactionRoot, writes, removals)
 
       const committedOutputs = this.outputs
         .slice(outputStart)
@@ -3690,7 +4058,7 @@ class Builder {
     }
   }
 
-  private async copyArtifact() {
+  private async copyArtifact(retiredArtifactPaths: Set<string>) {
     const [srcName, destName, wasmBinaryName] = this.getArtifactNames()
     if (!srcName || !destName) {
       return
@@ -3712,8 +4080,65 @@ class Builder {
     try {
       debug('Copy artifact to:')
       debug('  %i', dest)
-      if (isWasm) {
+      if (isWasm && this.target.platform === 'emscripten') {
+        // emcc writes both files next to NAPI_EMSCRIPTEN_OUT_JS (set in
+        // setEmscriptenEnv); Cargo's uplifted `<profile>/<lib>.wasm` is not
+        // the linked output.
+        const cdyLib = this.cdyLibName!.replace(/-/g, '_')
+        const outDir = this.emscriptenOutDir()
+        const wasmSrc = join(outDir, `${cdyLib}.wasm`)
+        const glueSrc = join(outDir, `${cdyLib}.mjs`)
+        for (const file of [wasmSrc, glueSrc]) {
+          if (!existsSync(file)) {
+            throw new Error(
+              `Emscripten output ${file} not found. Ensure napi_build::setup() runs in build.rs.`,
+            )
+          }
+        }
+        // Like the WASI flow: a build with debug info ships the module
+        // without DWARF and names, and keeps the full one as `.debug.wasm`.
+        const wasmBinary = await readFileAsync(wasmSrc)
+        const releaseWasmBinary = removeWasmCustomSection(
+          wasmBinary,
+          isWasmDebugSection,
+        )
+        if (releaseWasmBinary === wasmBinary) {
+          await copyFileAtomic(wasmSrc, dest)
+          retiredArtifactPaths.add(
+            join(
+              this.finalOutputDir,
+              destName.replace(/\.wasm$/, '.debug.wasm'),
+            ),
+          )
+        } else {
+          await writeFileAtomic(debugDest!, wasmBinary)
+          await writeFileAtomic(dest, releaseWasmBinary)
+        }
+        artifactReplaced = true
+        const glueDest = dest.replace(/\.wasm$/, '.mjs')
+        const rawGlue = await readFileAsync(glueSrc, 'utf8')
+        const supportsBrowser = emscriptenEnvironmentSupportsBrowser(
+          this.resolveEmscriptenSettings().environment,
+        )
+        const patchedGlue = patchEmscriptenGlueJs(
+          rawGlue,
+          basename(wasmSrc),
+          destName,
+          (message) => {
+            // Pages and workers have no `setImmediate`, so an unpatched glue
+            // would fail there on first use.
+            if (supportsBrowser) throw new Error(message)
+            debug.warn(message)
+          },
+        )
+        await writeFileAtomic(glueDest, patchedGlue, 'utf8')
+        this.outputs.push({
+          kind: 'js',
+          path: glueDest,
+        })
+      } else if (isWasm) {
         const { ModuleConfig } = await import('@napi-rs/wasm-tools')
+        let hasDebugArtifact = false
         debug('Generate debug wasm module')
         try {
           const debugWasmBinary = removeWasmCustomSection(
@@ -3728,6 +4153,7 @@ class Builder {
             'build_id',
           )
           await writeFileAtomic(debugDest!, debugWasmBinary)
+          hasDebugArtifact = true
           debug('Generate release wasm module')
           const releaseWasmBinary = removeWasmCustomSection(
             new ModuleConfig()
@@ -3748,8 +4174,17 @@ class Builder {
             `Failed to generate debug wasm module: ${(e as any).message ?? e}`,
           )
           await this.unlinkIfExists(debugDest!)
+          hasDebugArtifact = false
           await copyFileAtomic(src, dest)
           artifactReplaced = true
+          // Retire any previous `.debug.wasm` from the final output directory
+          // once this fallback `.wasm` passes verification and commits.
+          retiredArtifactPaths.add(
+            join(
+              this.finalOutputDir,
+              destName.replace(/\.wasm$/, '.debug.wasm'),
+            ),
+          )
         }
         if (this.target.platform === 'wasi') {
           const hasThreads = wasiTargetHasThreads(this.target)
@@ -3766,13 +4201,17 @@ class Builder {
             this.config.wasm?.threadlessInitialMemory !== undefined
               ? 'napi.wasm.threadlessInitialMemory'
               : 'napi.wasm.initialMemory'
-          await verifyWasiReactor(dest, {
+          const verifyOptions: VerifyWasiReactorOptions = {
             expectedStackSizeBytes: resolvedStack.stackSizeBytes,
             stackSizeSource: resolvedStack.source,
             initialMemoryPages: resolvedMemory.initialMemory,
             initialMemorySource,
             maximumMemoryPages: resolvedMemory.maximumMemory,
-          })
+          }
+          await verifyWasiReactor(dest, verifyOptions)
+          if (hasDebugArtifact && debugDest) {
+            await verifyWasiReactor(debugDest, verifyOptions)
+          }
         }
       } else {
         await copyFileAtomic(src, dest)
@@ -3846,7 +4285,7 @@ class Builder {
           ? `lib${cdyLib}.dylib`
           : this.target.platform === 'win32'
             ? `${cdyLib}.dll`
-            : this.target.platform === 'wasi' || this.target.platform === 'wasm'
+            : isWasmArtifact(this.target)
               ? `${cdyLib}.wasm`
               : `lib${cdyLib}.so`
 
@@ -3857,11 +4296,14 @@ class Builder {
         this.options.platform ?? false,
       )
 
+      const wasmTarget =
+        this.target.platform === 'emscripten' ? this.target : wasiTarget
+
       return [
         srcName,
         destName,
-        wasiTarget
-          ? `${this.config.binaryName}.${wasiTarget.platformArchABI}.wasm`
+        wasmTarget
+          ? `${this.config.binaryName}.${wasmTarget.platformArchABI}.wasm`
           : null,
       ]
     } else if (this.binName) {
@@ -3890,7 +4332,7 @@ class Builder {
         Boolean(this.options.platform) && !this.options.noJsBinding,
       // the same fallback list `writeJsBinding` is handed
       hasWasiFallback: this.declaredWasiFlavors().length > 0,
-      emitsWasiLoader: await this.willEmitWasiLoader(),
+      emitsWasmLoader: await this.willEmitWasmLoader(),
     })
 
     const { exports, dts, dtsWithTypeImports, header } = await generateTypeDef({
@@ -3913,31 +4355,34 @@ class Builder {
     if (declareBindingTarget(exports)) {
       assertBindingTargetIdentFree(exports)
     }
+    this.typeDefContent = dts
     this.typeDefWithTypeImports = dtsWithTypeImports
     this.typeDefRenderedHeader = header
 
-    const typeDefRelativePath = this.options.dts ?? 'index.d.ts'
-    const finalDest = join(this.finalOutputDir, typeDefRelativePath)
-    const dest = this.getStagedOutputPath(finalDest)
+    if (!this.options.noRootDts) {
+      const typeDefRelativePath = this.options.dts ?? 'index.d.ts'
+      const finalDest = join(this.finalOutputDir, typeDefRelativePath)
+      const dest = this.getStagedOutputPath(finalDest)
 
-    try {
-      debug('Writing type def to:')
-      debug('  %i', dest)
-      assertWritableOutputDestination(finalDest)
-      await mkdirAsync(dirname(dest), { recursive: true })
-      await writeFileAtomic(dest, dts, 'utf-8')
-    } catch (e) {
-      throw new Error(`Failed to write type def file ${dest}`, { cause: e })
-    }
+      try {
+        debug('Writing type def to:')
+        debug('  %i', dest)
+        assertWritableOutputDestination(finalDest)
+        await mkdirAsync(dirname(dest), { recursive: true })
+        await writeFileAtomic(dest, dts, 'utf-8')
+      } catch (e) {
+        throw new Error(`Failed to write type def file ${dest}`, { cause: e })
+      }
 
-    // The file is written unconditionally above, so track it whenever this
-    // build filled it. Runtime exports are one reason it has content; the
-    // `__napiBindingTarget` declaration is another, and a crate that registers
-    // everything from a `#[napi(module_exports)]` hook has only the second.
-    // `--pipe` (`cli/src/commands/build.ts`) and the `NapiCli.build` return
-    // value see registered outputs only.
-    if (dts.length > 0) {
-      this.outputs.push({ kind: 'dts', path: dest })
+      // The file is written unconditionally above, so track it whenever this
+      // build filled it. Runtime exports are one reason it has content; the
+      // `__napiBindingTarget` declaration is another, and a crate that registers
+      // everything from a `#[napi(module_exports)]` hook has only the second.
+      // `--pipe` (`cli/src/commands/build.ts`) and the `NapiCli.build` return
+      // value see registered outputs only.
+      if (dts.length > 0) {
+        this.outputs.push({ kind: 'dts', path: dest })
+      }
     }
 
     return exports
@@ -4012,6 +4457,7 @@ class Builder {
       version: process.env.npm_new_version ?? this.config.packageJson.version,
       outputDir: this.outputDir,
       wasiFlavors,
+      fallbackBinding: normalizeFallbackBinding(this.config.fallbackBinding),
     })
   }
 
@@ -4205,11 +4651,8 @@ class Builder {
         this.finalOutputDir,
         this.options.dts ?? 'index.d.ts',
       )
-      const sourceTypeDefPath = this.enableTypeDef
-        ? this.getStagedOutputPath(finalSourceTypeDefPath)
-        : finalSourceTypeDefPath
       const sourceTypeDef = this.enableTypeDef
-        ? await readFileAsync(sourceTypeDefPath, 'utf8')
+        ? (this.typeDefContent ?? '')
         : `${DEFAULT_TYPE_DEF_HEADER}
 declare const binding: Record<string, unknown>
 export = binding
@@ -4305,6 +4748,126 @@ export = binding
         { kind: 'dts', path: deferredTypeDefPath },
       )
     }
+    return outputs
+  }
+
+  private async writeEmscriptenBinding(
+    distFileName: string | undefined | null,
+    idents: string[],
+  ): Promise<Output[]> {
+    if (!distFileName || this.target.platform !== 'emscripten') {
+      return []
+    }
+    const { dir } = parse(distFileName)
+    const asyncRuntime = this.config.wasm?.asyncRuntime === true
+    const hostContract = checkAsyncRuntimeHostContract({
+      idents,
+      asyncRuntime,
+      typeDefAvailable: this.enableTypeDef,
+      packageName: this.config.packageName,
+    })
+    if (hostContract.error) {
+      throw new Error(hostContract.error)
+    }
+    if (hostContract.warning) {
+      debug.warn(hostContract.warning)
+    }
+
+    const platformArchABI = this.target.platformArchABI
+    const wasmFileStem = `${this.config.binaryName}.${platformArchABI}`
+    const layout = emscriptenPackageLayout(
+      this.config.binaryName,
+      platformArchABI,
+      emscriptenEnvironmentSupportsBrowser(
+        this.resolveEmscriptenSettings().environment,
+      ),
+    )
+
+    const nodeBindingPath = join(dir, layout.loader)
+    const deferredBindingPath = join(dir, layout.deferred)
+    const deferredTypeDefPath = join(dir, layout.deferredTypeDef)
+    const bindingTypeDefPath = join(dir, layout.loaderTypeDef)
+
+    await writeFileAtomic(
+      nodeBindingPath,
+      createEmscriptenNodeBinding(
+        wasmFileStem,
+        idents,
+        platformArchABI,
+        asyncRuntime,
+      ),
+      'utf8',
+    )
+    const browserBindingPath = layout.browser && join(dir, layout.browser)
+    if (browserBindingPath) {
+      await writeFileAtomic(
+        browserBindingPath,
+        createEmscriptenBrowserBinding(
+          wasmFileStem,
+          idents,
+          platformArchABI,
+          asyncRuntime,
+        ),
+        'utf8',
+      )
+    }
+    await writeFileAtomic(
+      deferredBindingPath,
+      createEmscriptenDeferredBinding(
+        wasmFileStem,
+        platformArchABI,
+        asyncRuntime,
+      ),
+      'utf8',
+    )
+    await writeFileAtomic(
+      deferredTypeDefPath,
+      createEmscriptenDeferredBindingTypeDef(
+        `./${layout.loader}`,
+        this.enableTypeDef,
+        platformArchABI,
+      ),
+      'utf8',
+    )
+
+    const sourceTypeDef = this.enableTypeDef
+      ? (this.typeDefContent ?? '')
+      : `${DEFAULT_TYPE_DEF_HEADER}
+declare const binding: Record<string, unknown>
+export default binding
+`
+    const strippedTypeDef = removeNodeStreamWebTypeImports(sourceTypeDef)
+    const rebasedTypeDef = this.enableTypeDef
+      ? rebaseDeclarationSpecifiers(
+          strippedTypeDef,
+          join(this.finalOutputDir, this.options.dts ?? 'index.d.ts'),
+          join(
+            this.finalOutputDir,
+            relative(this.outputDir, bindingTypeDefPath),
+          ),
+        )
+      : strippedTypeDef
+    const bindingTypeDef = appendEmscriptenLoaderDeclarations(
+      ensureBindingTargetDeclaration(
+        rebasedTypeDef,
+        platformArchABI,
+        this.typeDefRenderedHeader,
+      ),
+      `./${basename(nodeBindingPath)}`,
+      platformArchABI,
+    )
+    await writeFileAtomic(bindingTypeDefPath, bindingTypeDef, 'utf8')
+
+    const outputs: Output[] = [
+      { kind: 'js', path: nodeBindingPath },
+      ...(browserBindingPath
+        ? [{ kind: 'js' as const, path: browserBindingPath }]
+        : []),
+      { kind: 'js', path: deferredBindingPath },
+      { kind: 'dts', path: deferredTypeDefPath },
+      { kind: 'dts', path: bindingTypeDefPath },
+    ]
+
     return outputs
   }
 
@@ -4604,13 +5167,24 @@ export async function verifyWasiReactor(
       cause: error,
     })
   }
-  if (
-    !WebAssembly.Module.exports(module).some(
-      ({ name, kind }) => name === '_initialize' && kind === 'function',
+  const moduleExports = WebAssembly.Module.exports(module)
+  const hasInitialize = moduleExports.some(
+    ({ name, kind }) => name === '_initialize' && kind === 'function',
+  )
+  const hasStart = moduleExports.some(({ name }) => name === '_start')
+  if (!hasInitialize && hasStart) {
+    throw new Error(
+      `WASI artifact ${wasmPath} does not export _initialize and exports _start (command module instead of WASI reactor). Ensure napi-build can locate crt1-reactor.o for the selected Rust target.`,
     )
-  ) {
+  }
+  if (!hasInitialize) {
     throw new Error(
       `WASI artifact ${wasmPath} does not export _initialize. Ensure napi-build can locate crt1-reactor.o for the selected Rust target.`,
+    )
+  }
+  if (hasStart) {
+    throw new Error(
+      `WASI artifact ${wasmPath} exports _start. WASI addons must be linked as a reactor exporting _initialize without _start.`,
     )
   }
 
@@ -4753,6 +5327,11 @@ export interface WriteJsBindingOptions {
    * through `NAPI_RS_WASI_FLAVOR`.
    */
   wasiFlavors?: string[]
+  /**
+   * Optional declarative fallback module loaded via `require(specifier)` when
+   * both native and WASI binding resolution fail.
+   */
+  fallbackBinding?: string | FallbackBindingConfig
 }
 
 /** Write a platform binding loader in the requested module format. */
@@ -4789,6 +5368,7 @@ export async function writeJsBinding(
     options.version,
     options.wasiFlavors,
     localWasiSpecifier,
+    normalizeFallbackBinding(options.fallbackBinding),
   )
 
   try {

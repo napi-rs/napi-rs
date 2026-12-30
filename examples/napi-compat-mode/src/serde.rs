@@ -1,4 +1,7 @@
-use napi::{bindgen_prelude::Object, CallContext, JsObject, JsString, Result, Unknown};
+use napi::{
+  bindgen_prelude::{FromNapiValue, Object},
+  CallContext, JsObject, JsString, JsValue, Result, Unknown,
+};
 
 use serde_json::{from_str, to_string};
 
@@ -118,6 +121,15 @@ make_test!(make_bytes_struct, {
   }
 });
 
+make_test!(make_u64_above_safe_int, 9_007_199_254_740_992u64);
+
+#[js_function(1)]
+fn serde_value_to_js_value(ctx: CallContext) -> Result<Unknown> {
+  let arg0 = ctx.get::<Unknown>(0)?;
+  let value = unsafe { serde_json::Value::from_napi_value(ctx.env.raw(), arg0.raw())? };
+  ctx.env.to_js_value(&value)
+}
+
 macro_rules! make_expect {
   ($name:ident, $val:expr, $val_type:ty) => {
     #[js_function(1)]
@@ -204,6 +216,8 @@ pub fn register_js(exports: &mut JsObject) -> Result<()> {
   exports.create_named_method("make_object", make_object)?;
   exports.create_named_method("make_map", make_map)?;
   exports.create_named_method("make_bytes_struct", make_bytes_struct)?;
+  exports.create_named_method("make_u64_above_safe_int", make_u64_above_safe_int)?;
+  exports.create_named_method("serde_value_to_js_value", serde_value_to_js_value)?;
 
   exports.create_named_method("expect_hello_world", expect_hello_world)?;
   exports.create_named_method("expect_obj", expect_obj)?;

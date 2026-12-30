@@ -1,13 +1,23 @@
+import { createHook } from 'node:async_hooks'
 import { spawnSync } from 'node:child_process'
+import { EventEmitter, getEventListeners } from 'node:events'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import test from 'ava'
 
 import {
+  abortSignalCountOnAbort,
+  abortSignalNestedOnAbort,
+  abortSignalNestedOnAbortState,
+  abortSignalOnAbortCalls,
+  asyncFnThrowInConversion,
   asyncFnSleep,
   asyncMultiTwo,
   asyncPlus100,
+  asyncTaskAbortProbe,
+  asyncTaskAbortProbeAfter,
+  asyncTaskAbortProbeComputes,
   asyncTaskCounted,
   asyncTaskPromiseSettleMode,
   asyncTaskSettleCounters,
@@ -26,6 +36,11 @@ import {
 const __dirname = dirname(fileURLToPath(import.meta.url))
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+
+// wasm32-unknown-emscripten: a built-in Tokio `async fn` rejects without the
+// hosted event loop.
+const noTokioAsync =
+  Boolean(process.env.EMSCRIPTEN_TEST) && !process.env.EMSCRIPTEN_HOSTED_TOKIO
 
 // A promise that never settles must fail the test, not hang it until the ava timeout.
 function settledWithin<T>(promise: Promise<T>, ms = 5000) {
@@ -83,6 +98,55 @@ test.serial(
   },
 )
 
+// What an `async fn` result throws while it is converted must reject the promise, as is.
+// Serial: the concurrent tests below block this thread in `spawnSync`. On a slow runner the block
+// is longer than the 5 s timeout, and the timer then fires before the settle is dispatched.
+for (const [kind, error] of [
+  ['an Error', true],
+  ['a string', false],
+] as const) {
+  test.serial.skipIf(noTokioAsync)(
+    `an async fn rejects with ${kind} thrown while its result is converted`,
+    async (t) => {
+      const rejection = await t.throwsAsync(
+        settledWithin(asyncFnThrowInConversion(error)),
+        { any: true },
+      )
+      if (error) {
+        t.is((rejection as Error).message, 'thrown in conversion')
+      } else {
+        t.is(rejection, 'thrown in conversion')
+      }
+    },
+  )
+}
+
+// The same in a worker, which settles through the thenable.
+test.skipIf(Boolean(process.env.WASI_TEST))(
+  'a worker async fn rejects with what was thrown while its result is converted',
+  async (t) => {
+    const result = await runInWorker(`
+      ${LOAD_IN_WORKER}
+      const native = load()
+      const settled = (promise) => {
+        let timer
+        const pending = new Promise((resolve) => {
+          timer = setTimeout(resolve, 5000, 'pending')
+        })
+        return Promise.race([
+          promise.then(() => 'fulfilled', (e) => (e instanceof Error ? e.message : e)),
+          pending,
+        ]).finally(() => clearTimeout(timer))
+      }
+      Promise.all([
+        settled(native.asyncFnThrowInConversion(true)),
+        settled(native.asyncFnThrowInConversion(false)),
+      ]).then((out) => parentPort.postMessage(out))
+    `)
+    t.deepEqual(result, ['thrown in conversion', 'thrown in conversion'])
+  },
+)
+
 test.serial(
   'a refused AsyncWorkPromise::cancel still settles the promise',
   async (t) => {
@@ -105,6 +169,304 @@ test.serial(
     t.is(await settledWithin(promise), 200)
     // Cancelling a completed task is a no-op.
     t.true(task.cancel())
+  },
+)
+
+// An already aborted signal never fires `abort` again: the task must not compute at all.
+test.serial(
+  'an already aborted signal rejects an AsyncTask without computing it',
+  async (t) => {
+    const before = asyncTaskAbortProbeComputes()
+    await t.throwsAsync(
+      settledWithin(asyncTaskAbortProbe(AbortSignal.abort(), false)),
+      { name: 'AbortError', message: 'AbortError' },
+    )
+    t.is(asyncTaskAbortProbeComputes(), before)
+    t.is(
+      await settledWithin(
+        asyncTaskAbortProbe(new AbortController().signal, false),
+      ),
+      1,
+    )
+    t.is(asyncTaskAbortProbeComputes(), before + 1)
+  },
+)
+
+// The addon listens with `addEventListener`, so an `onabort` handler set by the caller is kept
+// and still runs.
+test.serial(
+  'an AsyncTask keeps the onabort handler set by the caller',
+  async (t) => {
+    const controller = new AbortController()
+    let calls = 0
+    const onabort = () => {
+      calls += 1
+    }
+    controller.signal.onabort = onabort
+    const task = asyncTaskAbortProbeAfter(controller.signal, () =>
+      controller.abort(),
+    )
+    t.is(controller.signal.onabort, onabort)
+    t.is(calls, 1)
+    await t.throwsAsync(settledWithin(task), {
+      name: 'AbortError',
+      message: 'AbortError',
+    })
+  },
+)
+
+// A synthetic `abort` event doesn't abort the signal: a real abort afterwards must still cancel a
+// task that takes it.
+test.serial(
+  'a synthetic abort event does not stop a later abort from cancelling a task',
+  async (t) => {
+    const controller = new AbortController()
+    t.is(await settledWithin(asyncTaskAbortProbe(controller.signal, false)), 1)
+    controller.signal.dispatchEvent(new Event('abort'))
+    t.false(controller.signal.aborted)
+    const task = asyncTaskAbortProbeAfter(controller.signal, () =>
+      controller.abort(),
+    )
+    await t.throwsAsync(settledWithin(task), {
+      name: 'AbortError',
+      message: 'AbortError',
+    })
+  },
+)
+
+// `node-abort-controller` calls listeners through an internal `EventEmitter`, so their `this` is
+// the emitter and only the event's `target` is the signal.
+test.serial(
+  'an AsyncTask is cancelled by a signal that calls its listeners with another receiver',
+  async (t) => {
+    const emitter = new EventEmitter()
+    const signal = {
+      aborted: false,
+      addEventListener: (type: string, listener: () => void) =>
+        emitter.on(type, listener),
+    }
+    const abort = () => {
+      signal.aborted = true
+      emitter.emit('abort', { type: 'abort', target: signal })
+    }
+    const task = asyncTaskAbortProbeAfter(
+      signal as unknown as AbortSignal,
+      abort,
+    )
+    await t.throwsAsync(settledWithin(task), {
+      name: 'AbortError',
+      message: 'AbortError',
+    })
+  },
+)
+
+// Every conversion checks if the listener is registered. A second listener would run each
+// `on_abort` callback twice.
+test.serial('conversions of one signal share one abort listener', (t) => {
+  const controller = new AbortController()
+  const before = abortSignalOnAbortCalls()
+  for (let i = 0; i < 3; i++) {
+    abortSignalCountOnAbort(controller.signal)
+  }
+  t.is(getEventListeners(controller.signal, 'abort').length, 1)
+  controller.abort()
+  t.is(abortSignalOnAbortCalls(), before + 3)
+})
+
+// A signal whose listener could not be added must not be taken for one that already has it: its
+// tasks could never be cancelled.
+test.serial(
+  'a signal whose addEventListener failed can still cancel a later AsyncTask',
+  async (t) => {
+    const controller = new AbortController()
+    const { signal } = controller
+    Object.defineProperty(signal, 'addEventListener', {
+      configurable: true,
+      value: () => {
+        throw new Error('addEventListener failed')
+      },
+    })
+    for (let i = 0; i < 2; i++) {
+      t.throws(() => asyncTaskAbortProbe(signal, false), {
+        message: 'addEventListener failed',
+      })
+    }
+    Reflect.deleteProperty(signal, 'addEventListener')
+    const task = asyncTaskAbortProbeAfter(signal, () => controller.abort())
+    await t.throwsAsync(settledWithin(task), {
+      name: 'AbortError',
+      message: 'AbortError',
+    })
+  },
+)
+
+// Only a real abort cancels tasks and runs the Rust `on_abort` callbacks, and it runs them once.
+test.serial(
+  'abort events before and after the abort cancel nothing and run no callback',
+  async (t) => {
+    const controller = new AbortController()
+    const { signal } = controller
+    const before = abortSignalOnAbortCalls()
+    abortSignalCountOnAbort(signal)
+    const task = asyncTaskAbortProbeAfter(signal, () =>
+      signal.dispatchEvent(new Event('abort')),
+    )
+    t.is(await settledWithin(task), 1)
+    t.is(abortSignalOnAbortCalls(), before)
+    controller.abort()
+    t.is(abortSignalOnAbortCalls(), before + 1)
+    signal.dispatchEvent(new Event('abort'))
+    t.is(abortSignalOnAbortCalls(), before + 1)
+  },
+)
+
+// JavaScript that runs while an abort is handled, or while a cancelled work completes, can reach
+// the same signal or task again. Spawned so a crash is reported, not fatal to ava. See
+// abort-reentrancy.js for the modes.
+for (const mode of [
+  'convert-in-callback',
+  'event-in-completion',
+  'event-in-completion-pre-aborted',
+  'cancel-in-completion',
+]) {
+  test.skipIf(Boolean(process.env.WASI_TEST))(
+    `reaching an aborted signal or task again is safe (${mode})`,
+    (t) => {
+      const result = spawnSync(
+        process.execPath,
+        [join(__dirname, 'abort-reentrancy.js'), mode],
+        { encoding: 'utf8', env: process.env, timeout: 60_000 },
+      )
+      const output = `${result.stdout}\n${result.stderr}`
+      t.is(result.error, undefined, result.error?.stack)
+      t.is(result.signal, null, output)
+      t.is(result.status, 0, output)
+      t.true(result.stdout.includes(`abort re-entrancy ok (${mode})`), output)
+    },
+  )
+}
+
+test.serial.skipIf(Boolean(process.env.WASI_TEST))(
+  'an already aborted AsyncTask rejects without waiting for a busy pool',
+  async (t) => {
+    // Every pool thread is taken by a blocker queued first, and the pool takes work in order, so
+    // the aborted task settles this soon only if it was cancelled while still queued.
+    const poolSize = Number(process.env.UV_THREADPOOL_SIZE) || 4
+    const blockers = Array.from({ length: poolSize }, () => spawnAsyncTask(1))
+    try {
+      await t.throwsAsync(
+        settledWithin(asyncTaskAbortProbe(AbortSignal.abort(), false), 2000),
+        { name: 'AbortError', message: 'AbortError' },
+      )
+    } finally {
+      blockers[0].task.release()
+    }
+    const values = await settledWithin(
+      Promise.all(blockers.map(({ promise }) => promise)),
+    )
+    t.is(values.length, poolSize)
+  },
+)
+
+// One signal shared by a completed task and a queued one: aborting it must still cancel the
+// queued one.
+test.serial.skipIf(Boolean(process.env.WASI_TEST))(
+  'aborting a signal cancels a queued task after a completed task on the same signal',
+  async (t) => {
+    const controller = new AbortController()
+    t.is(await settledWithin(asyncTaskAbortProbe(controller.signal, false)), 1)
+    // Every pool thread is taken by a blocker queued first, so the second task stays queued
+    // until the abort cancels it.
+    const poolSize = Number(process.env.UV_THREADPOOL_SIZE) || 4
+    const blockers = Array.from({ length: poolSize }, () => spawnAsyncTask(1))
+    try {
+      const queued = asyncTaskAbortProbe(controller.signal, false)
+      controller.abort()
+      await t.throwsAsync(settledWithin(queued, 2000), {
+        name: 'AbortError',
+        message: 'AbortError',
+      })
+    } finally {
+      blockers[0].task.release()
+    }
+    const values = await settledWithin(
+      Promise.all(blockers.map(({ promise }) => promise)),
+    )
+    t.is(values.length, poolSize)
+  },
+)
+
+// The signal aborts while the function that took it still runs, before its task is queued.
+test.serial(
+  'aborting the signal before its task is queued rejects the task without computing it',
+  async (t) => {
+    const controller = new AbortController()
+    const before = asyncTaskAbortProbeComputes()
+    await t.throwsAsync(
+      settledWithin(
+        asyncTaskAbortProbeAfter(controller.signal, () => controller.abort()),
+      ),
+      { name: 'AbortError', message: 'AbortError' },
+    )
+    t.is(asyncTaskAbortProbeComputes(), before)
+  },
+)
+
+// `napi_create_async_work` runs `async_hooks` init hooks: JavaScript inside `async_work::run`,
+// after the task was converted and before it is queued.
+test.serial.skipIf(Boolean(process.env.WASI_TEST))(
+  'aborting the signal from an async_hooks init hook rejects the task without computing it',
+  async (t) => {
+    const controller = new AbortController()
+    const before = asyncTaskAbortProbeComputes()
+    let fired = false
+    const hook = createHook({
+      init(_asyncId, type) {
+        // The work's resource name is `undefined`, so its type is the string 'undefined'.
+        if (!fired && type === 'undefined') {
+          fired = true
+          controller.abort()
+        }
+      },
+    })
+    hook.enable()
+    let promise: Promise<number>
+    try {
+      promise = asyncTaskAbortProbe(controller.signal, false)
+    } finally {
+      hook.disable()
+    }
+    t.true(fired)
+    await t.throwsAsync(settledWithin(promise), {
+      name: 'AbortError',
+      message: 'AbortError',
+    })
+    t.is(asyncTaskAbortProbeComputes(), before)
+  },
+)
+
+test.serial(
+  'AbortSignal::on_abort runs at once for a signal that has already aborted',
+  (t) => {
+    const before = abortSignalOnAbortCalls()
+    abortSignalCountOnAbort(AbortSignal.abort())
+    t.is(abortSignalOnAbortCalls(), before + 1)
+    const controller = new AbortController()
+    abortSignalCountOnAbort(controller.signal)
+    t.is(abortSignalOnAbortCalls(), before + 1)
+    controller.abort()
+    t.is(abortSignalOnAbortCalls(), before + 2)
+  },
+)
+
+test.serial(
+  'AbortSignal::on_abort runs at once when an abort callback registers it on the same signal',
+  (t) => {
+    const controller = new AbortController()
+    abortSignalNestedOnAbort(controller.signal, controller.signal)
+    t.is(abortSignalNestedOnAbortState(), 0)
+    controller.abort()
+    t.is(abortSignalNestedOnAbortState(), 1)
   },
 )
 
@@ -179,6 +541,13 @@ test.serial.skipIf(Boolean(process.env.WASI_TEST))(
           (error) => error.name + ': ' + error.message,
         )
         out.blockers = (await Promise.all(blockers.map(({ promise }) => promise))).length
+        // Already aborted: the work completes as cancelled and never computes.
+        const computesBefore = native.asyncTaskAbortProbeComputes()
+        out.alreadyAborted = await native.asyncTaskAbortProbe(AbortSignal.abort(), false).then(
+          (value) => 'fulfilled with ' + value,
+          (error) => error.name + ': ' + error.message,
+        )
+        out.alreadyAbortedComputes = native.asyncTaskAbortProbeComputes() - computesBefore
         // The env compiled its promise wrapper once, at its first task, and made every promise
         // with it. A second load is a second env, with a wrapper of its own.
         const again = load()
@@ -208,6 +577,8 @@ test.serial.skipIf(Boolean(process.env.WASI_TEST))(
       cancelValue: 200,
       accepted: 'AbortError: AbortError',
       blockers: Number(process.env.UV_THREADPOOL_SIZE) || 4,
+      alreadyAborted: 'AbortError: AbortError',
+      alreadyAbortedComputes: 0,
       againValues: 10,
       wrappersCompiled: 1,
       againWrappersCompiled: 1,
@@ -217,9 +588,52 @@ test.serial.skipIf(Boolean(process.env.WASI_TEST))(
   },
 )
 
+// A task with an already aborted signal completes through the same callback as any other task.
+// A failing `finally` is an uncaught exception there, and the caller keeps the promise: a throw
+// at the caller would drop it, and Node would report it as an unhandled rejection too.
+test.serial.skipIf(Boolean(process.env.WASI_TEST))(
+  'a failing finally is an uncaught exception for an already aborted AsyncTask too',
+  async (t) => {
+    const result = await runInWorker(`
+      ${LOAD_IN_WORKER}
+      const native = load()
+      ;(async () => {
+        const uncaught = []
+        const unhandled = []
+        process.on('uncaughtException', (error) => uncaught.push(error.message))
+        process.on('unhandledRejection', (error) =>
+          unhandled.push(error.name + ': ' + error.message),
+        )
+        const run = async (signal) => {
+          let result
+          try {
+            result = await native.asyncTaskAbortProbe(signal, true).then(
+              (value) => 'fulfilled with ' + value,
+              (error) => error.name + ': ' + error.message,
+            )
+          } catch (error) {
+            result = 'threw ' + error.message
+          }
+          await new Promise((resolve) => setTimeout(resolve, 50))
+          return { result, uncaught: uncaught.splice(0), unhandled: unhandled.splice(0) }
+        }
+        parentPort.postMessage({
+          queued: await run(new AbortController().signal),
+          alreadyAborted: await run(AbortSignal.abort()),
+        })
+      })()
+    `)
+    const reported = { uncaught: ['finally failed'], unhandled: [] }
+    t.deepEqual(result, {
+      queued: { result: 'fulfilled with 1', ...reported },
+      alreadyAborted: { result: 'AbortError: AbortError', ...reported },
+    })
+  },
+)
+
 // `#[napi] async fn` promises (`JsDeferred`) follow the env's settle mode too: the main thread keeps
 // `napi_create_promise`, so no promise state is created there.
-test.serial(
+test.serial.skipIf(noTokioAsync)(
   'the main thread makes async fn promises with napi_create_promise',
   async (t) => {
     t.is(asyncTaskPromiseSettleMode(), 'deferred')
@@ -529,8 +943,8 @@ for (const mode of ['blocked', 'then-ran']) {
   )
 }
 
-// A worker terminated before its `#[napi] async fn` promises settle: their futures still run (or
-// finish) off the JS thread, and their settle can never come back. Each promise's settle state
+// A worker terminated before its `#[napi] async fn` promises settle: their futures finished off
+// the JS thread, or are dropped by the env teardown, and their settle can never come back. Each promise's settle state
 // must be freed at teardown anyway, where a `napi_create_promise` deferred would stay for ever.
 // Spawned so a crash is reported, not fatal to ava. See async-fn-terminate.js for the modes.
 for (const mode of ['settled', 'inflight', 'queued', 'blocked']) {

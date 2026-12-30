@@ -21,8 +21,20 @@ pub enum ValueType {
 
 impl Display for ValueType {
   fn fmt(&self, f: &mut Formatter<'_>) -> Result {
-    let status_string = format!("{self:?}");
-    write!(f, "{status_string}")
+    f.write_str(match self {
+      ValueType::Undefined => "Undefined",
+      ValueType::Null => "Null",
+      ValueType::Boolean => "Boolean",
+      ValueType::Number => "Number",
+      ValueType::String => "String",
+      ValueType::Symbol => "Symbol",
+      ValueType::Object => "Object",
+      ValueType::Function => "Function",
+      ValueType::External => "External",
+      #[cfg(feature = "napi6")]
+      ValueType::BigInt => "BigInt",
+      ValueType::Unknown => "Unknown",
+    })
   }
 }
 

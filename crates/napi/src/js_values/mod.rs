@@ -72,9 +72,22 @@ pub use date::*;
 pub use de::De;
 #[cfg(all(
   any(feature = "tokio_rt", feature = "async-runtime"),
+  feature = "napi4",
+  not(feature = "noop"),
+  not(target_family = "wasm")
+))]
+pub(crate) use deferred::CancelOnTeardown;
+#[cfg(all(
+  any(feature = "tokio_rt", feature = "async-runtime"),
   feature = "napi4"
 ))]
 pub(crate) use deferred::FinalizeCallback;
+#[cfg(all(
+  any(feature = "tokio_rt", feature = "async-runtime"),
+  feature = "napi4",
+  not(feature = "noop")
+))]
+pub(crate) use deferred::WaitingCallback;
 #[cfg(feature = "napi4")]
 pub use deferred::*;
 pub use either::Either;

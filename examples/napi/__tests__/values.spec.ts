@@ -1,7 +1,8 @@
 import { Buffer } from 'node:buffer'
-import { exec } from 'node:child_process'
+import { exec, spawnSync } from 'node:child_process'
 import { join, dirname } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, parse as parseLegacyUrl } from 'node:url'
+import { getEventListeners } from 'node:events'
 import { createReadStream } from 'node:fs'
 import { readFile as nodeReadFile } from 'node:fs/promises'
 import { Readable } from 'node:stream'
@@ -49,6 +50,8 @@ import {
   roundtripStr,
   appendToOsString,
   joinPath,
+  osStringIntoBytes,
+  pathOrObject,
   pathParent,
   getNums,
   getWords,
@@ -68,6 +71,27 @@ import {
   getCwd,
   Animal,
   Kind,
+  CopyPoint,
+  CopySegment,
+  ManualCopyPoint,
+  acceptCopyPoint,
+  acceptCopyPointEither,
+  acceptCopyPointOption,
+  acceptCopyPointOptionStrict,
+  acceptCopyPointStrict,
+  awaitCopyPointPromise,
+  cloneCopySegment,
+  createForeignWrappedObject,
+  sumCopyPoints,
+  copyThenAdd,
+  mutThenCopy,
+  mutateCopyPointWithCallback,
+  readCopyPointFromArray,
+  readCopyPointFromCallback,
+  readCopyPointFromObject,
+  refThenCopy,
+  acceptManualCopyPoint,
+  acceptCopyPointAsync,
   NinjaTurtle,
   ClassWithFactory,
   CustomNumEnum,
@@ -171,6 +195,7 @@ import {
   f64ArrayToArray,
   acceptUint8ClampedSlice,
   acceptUint8ClampedSliceAndBufferSlice,
+  assignUint8ClampedSliceToThis,
   convertU32Array,
   createExternalTypedArray,
   mutateTypedArray,
@@ -191,6 +216,8 @@ import {
   receiveMutClassOrNumber,
   getStrFromObject,
   testSerdeRoundtrip,
+  testSerdeValueToString,
+  testSerdeValueToJsValue,
   makeDeepSerdeValue,
   testSerdeBigNumberPrecision,
   testSerdeBufferBytes,
@@ -372,6 +399,14 @@ const __dirname = join(fileURLToPath(import.meta.url), '..')
 
 const Napi4Test = Number(process.versions.napi) >= 4 ? test : test.skip
 
+// wasm32-unknown-emscripten has no threads, and a built-in Tokio `async fn`
+// rejects there without the hosted event loop.
+const isEmscripten = Boolean(process.env.EMSCRIPTEN_TEST)
+const noTokioAsync = isEmscripten && !process.env.EMSCRIPTEN_HOSTED_TOKIO
+// The Emscripten lanes set WASI_TEST too, but they unwind panics and reach
+// the host file system.
+const isWasi = Boolean(process.env.WASI_TEST) && !isEmscripten
+
 test.after(() => {
   shutdownRuntime()
 })
@@ -427,6 +462,27 @@ test('string', (t) => {
   for (const s of ['', 'a', 'ÿ', longAscii, 'æ¶½¾'.repeat(512)]) {
     t.is(concatLatin1(s), s + suffix)
   }
+  for (const s of [
+    '©' + longAscii,
+    longAscii + 'ÿ',
+    'æ¶½¾'.repeat(512),
+    '©'.repeat(40),
+    longAscii + '你',
+    '🌳' + longAscii,
+    longMixed,
+    // U+0100 has lead byte 0xC4, the first one Latin-1 cannot hold
+    'Ā' + 'a'.repeat(70),
+    'ÿ' + 'a'.repeat(70),
+    // NUL inside a transcoded string over 64 bytes
+    'ab\0©'.repeat(30),
+    'ab\0你'.repeat(30),
+    // first non-ASCII char at the very end: UTF-16 content takes the UTF-8
+    // fallback, Latin-1 content is still transcoded
+    longAscii + '😀',
+    longAscii + '\0©',
+  ]) {
+    t.is(roundtripStr(s), s)
+  }
 })
 
 test('JsStringUtf8 methods', (t) => {
@@ -467,6 +523,220 @@ test('PathBuf / Path', (t) => {
   const nested = join('tmp', 'dir', 'baz.txt')
   t.is(pathParent(nested), dirname(nested))
   t.is(pathParent('baz.txt'), '')
+})
+
+const pathSuffix = ' + Rust 🦀 string!'
+
+test('PathLike buffer input', (t) => {
+  t.is(appendToOsString(Buffer.from('foo')), 'foo' + pathSuffix)
+  t.is(appendToOsString(Buffer.alloc(0)), pathSuffix)
+  t.is(joinPath(Buffer.from('foo'), 'bar'), join('foo', 'bar'))
+  t.is(appendToOsString(Buffer.from('xxfoo').subarray(2)), 'foo' + pathSuffix)
+
+  t.throws(() =>
+    appendToOsString(new Uint8Array(Buffer.from('foo')) as unknown as string),
+  )
+  t.throws(() => appendToOsString(new Uint16Array([1]) as unknown as string))
+  t.throws(() => appendToOsString(1 as unknown as string))
+
+  const raw = Buffer.from([0xff, 0xfe])
+  if (process.platform === 'win32') {
+    // Decoded as WTF-8, like libuv: a lone surrogate survives, junk does not.
+    t.is(
+      appendToOsString(Buffer.from([0x61, 0xed, 0xa0, 0x80])),
+      'a\ud800' + pathSuffix,
+    )
+    t.throws(() => appendToOsString(raw), {
+      message: 'A Buffer path must be valid WTF-8 on Windows',
+    })
+  } else {
+    t.deepEqual(osStringIntoBytes(raw), raw)
+  }
+})
+
+test('PathLike file URL input', (t) => {
+  const fileUrl =
+    process.platform === 'win32'
+      ? new URL('file:///C:/foo/bar')
+      : new URL('file:///tmp/foo%20bar')
+  t.is(appendToOsString(fileUrl), fileURLToPath(fileUrl) + pathSuffix)
+  t.is(joinPath(fileUrl, 'baz.txt'), join(fileURLToPath(fileUrl), 'baz.txt'))
+
+  // Not a path in `Either`, but a plain `PathBuf` argument keeps Node's error.
+  // WASI builds are checked for the message only.
+  const schemeError = t.throws(() =>
+    appendToOsString(new URL('http://example.com/')),
+  )
+  t.is(schemeError?.message, 'The URL must be of scheme file')
+  if (!process.env.WASI_TEST) {
+    t.is(
+      (schemeError as NodeJS.ErrnoException | undefined)?.code,
+      'ERR_INVALID_URL_SCHEME',
+    )
+  }
+  t.throws(() =>
+    appendToOsString(
+      process.platform === 'win32'
+        ? new URL('file:///C:/foo%2Fbar')
+        : new URL('file:///tmp/a%2Fb'),
+    ),
+  )
+  if (process.platform === 'win32') {
+    t.throws(() => appendToOsString(new URL('file:///C:/foo%5Cbar')))
+  }
+  t.throws(() =>
+    appendToOsString(parseLegacyUrl('file:///tmp/a') as unknown as string),
+  )
+})
+
+test('PathLike in Either', (t) => {
+  t.is(pathOrObject('foo'), 'path:foo')
+  t.is(pathOrObject(Buffer.from('foo')), 'path:foo')
+  const fileUrl =
+    process.platform === 'win32'
+      ? new URL('file:///C:/foo/bar')
+      : new URL('file:///tmp/foo')
+  t.is(pathOrObject(fileUrl), `path:${fileURLToPath(fileUrl)}`)
+  // Only a `file:` URL validates as a path; `fileURLToPath` would throw.
+  t.is(pathOrObject(new URL('http://example.com/')), 'object')
+  t.is(pathOrObject({}), 'object')
+  // The getter's exception is taken (on Node 20 too), so `Object` is tried.
+  t.is(
+    pathOrObject({
+      get href(): string {
+        throw new RangeError('href')
+      },
+    }),
+    'object',
+  )
+  // A cyclic `cause` must not overflow the stack while it is captured.
+  const cyclicHref = {
+    get href(): string {
+      const error = new Error('cyclic href') as Error & { cause?: unknown }
+      error.cause = error
+      throw error
+    },
+  }
+  t.is(pathOrObject(cyclicHref), 'object')
+  t.throws(() => pathParent(cyclicHref as unknown as string), {
+    message: 'cyclic href',
+  })
+})
+
+test('PathLike rejects parsed JSON that looks like a file URL', (t) => {
+  const fromJson = JSON.parse(
+    JSON.stringify({
+      href: 'file:///tmp/foo',
+      protocol: 'file:',
+      hostname: '',
+      pathname: '/tmp/foo',
+    }),
+  )
+  t.is(pathOrObject(fromJson), 'object')
+  const expected = {
+    message: 'Expect value to be string, Buffer, or URL, but received Object',
+  }
+  t.throws(() => appendToOsString(fromJson), expected)
+  t.throws(() => joinPath(fromJson, 'bar'), expected)
+
+  // `fileURLToPath` never returns for this `pathname`. Spawned, so that a
+  // regression fails the test instead of blocking it.
+  const loader = join(__dirname, '..', 'index.cjs')
+  const result = spawnSync(
+    process.execPath,
+    [
+      '-e',
+      `
+      const { pathOrObject } = require(${JSON.stringify(loader)})
+      const fromJson = JSON.parse(
+        '{"href":"x","protocol":"file:","hostname":"","pathname":{"length":1e300}}',
+      )
+      console.log('endless-pathname ' + pathOrObject(fromJson))
+      `,
+    ],
+    { encoding: 'utf8', env: process.env, timeout: 60_000 },
+  )
+  const output = `${result.error}\n${result.stdout}\n${result.stderr}`
+  t.is(result.status, 0, output)
+  t.true(result.stdout.includes('endless-pathname object'), output)
+})
+
+test('PathLike accepts a URL of another realm', (t) => {
+  const fileUrl =
+    process.platform === 'win32'
+      ? new URL('file:///C:/foo/bar')
+      : new URL('file:///tmp/foo%20bar')
+  // Like jsdom's `URL`: the same interface, but not an instance of the global
+  // `URL`. The path comes from `href` alone.
+  class ForeignURL {
+    href = fileUrl.href
+    protocol = fileUrl.protocol
+    hostname = ''
+    pathname = '/other'
+    get [Symbol.toStringTag]() {
+      return 'URL'
+    }
+  }
+  const foreignUrl = new ForeignURL() as unknown as URL
+  t.is(pathOrObject(foreignUrl), `path:${fileURLToPath(fileUrl)}`)
+  t.is(appendToOsString(foreignUrl), fileURLToPath(fileUrl) + pathSuffix)
+})
+
+test('PathLike in Either leaves no exception when Symbol throws', (t) => {
+  // The class string of a URL is read through `globalThis.Symbol`.
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'Symbol')!
+  const httpUrlLike = { href: 'http://example.com/', protocol: 'http:' }
+  let result: string
+  Object.defineProperty(globalThis, 'Symbol', {
+    configurable: true,
+    get() {
+      throw new Error('Symbol getter')
+    },
+  })
+  try {
+    result = pathOrObject(httpUrlLike)
+  } finally {
+    Object.defineProperty(globalThis, 'Symbol', descriptor)
+  }
+  t.is(result, 'object')
+})
+
+test('PathLike file URL needs process.getBuiltinModule', (t) => {
+  // Node 18 and Node 20 before 20.16 have no `process.getBuiltinModule`.
+  // Spawned, because it must be gone before the addon converts a URL.
+  const loader = join(__dirname, '..', 'index.cjs')
+  const result = spawnSync(
+    process.execPath,
+    [
+      '-e',
+      `
+      delete process.getBuiltinModule
+      const { appendToOsString } = require(${JSON.stringify(loader)})
+      let error
+      try {
+        appendToOsString(new URL('file:///tmp/foo'))
+      } catch (e) {
+        error = e.message
+      }
+      console.log('no-get-builtin-module ' + JSON.stringify({
+        error,
+        fromString: appendToOsString('foo'),
+      }))
+      `,
+    ],
+    { encoding: 'utf8', env: process.env, timeout: 60_000 },
+  )
+  const output = `${result.stdout}\n${result.stderr}`
+  t.is(result.status, 0, output)
+  const line = result.stdout
+    .split('\n')
+    .find((text) => text.startsWith('no-get-builtin-module '))
+  t.truthy(line, output)
+  t.deepEqual(JSON.parse(line!.slice('no-get-builtin-module '.length)), {
+    error:
+      'Converting a file URL to a path needs `process.getBuiltinModule` (Node.js 20.16+ or 22.3+). Pass `url.fileURLToPath(url)` instead.',
+    fromString: 'foo' + pathSuffix,
+  })
 })
 
 test('JsStringLatin1::from_external tests', (t) => {
@@ -534,6 +804,10 @@ test('map', (t) => {
   t.deepEqual(getIndexMapping(), { a: 101, b: 102, '\0c': 103 })
   t.deepEqual(getIndexMappingWithHasher(), { a: 101, b: 102 })
   t.is(sumIndexMapping({ a: 101, b: 102, '\0c': 103 }), 306)
+  // An `undefined` value skips its entry instead of failing the value conversion.
+  t.is(sumMapping({ a: 1, b: undefined } as any), 1)
+  t.is(sumBtreeMapping({ a: 1, b: undefined } as any), 1)
+  t.is(sumIndexMapping({ a: 1, b: undefined } as any), 1)
   t.deepEqual(indexmapPassthrough({ a: 101, b: 102, '\0c': 103 }), {
     a: 101,
     b: 102,
@@ -748,9 +1022,11 @@ test('function call', async (t) => {
     '可乐',
   )
   t.is(ctx3.name, '可乐')
-  const cbSpy = spy()
-  await createReferenceOnFunction(cbSpy)
-  t.is(cbSpy.callCount, 1)
+  if (!noTokioAsync) {
+    const cbSpy = spy()
+    await createReferenceOnFunction(cbSpy)
+    t.is(cbSpy.callCount, 1)
+  }
   t.is(
     referenceAsCallback((a, b) => a + b, 42, 10),
     52,
@@ -760,6 +1036,89 @@ test('function call', async (t) => {
   // Verify the generated types
   t.notThrows(() => optionalCallbackTypes())
   t.notThrows(() => optionalCallbackTypes((arg) => arg))
+})
+
+test('copy class is accepted by value', async (t) => {
+  const point = new CopyPoint(1, 2)
+  t.is(acceptCopyPoint(point), 3)
+  t.is(acceptCopyPointStrict(point), 3)
+  t.is(acceptCopyPointOption(null), -1)
+  t.is(acceptCopyPointOption(undefined), -1)
+  t.is(acceptCopyPointOption(new CopyPoint(3, 4)), 7)
+  t.is(acceptCopyPointOptionStrict(null), -1)
+  t.is(acceptCopyPointOptionStrict(new CopyPoint(3, 4)), 7)
+  t.throws(() => acceptCopyPointOptionStrict(123 as any), {
+    message: /Option<Object>/,
+  })
+  t.is(acceptCopyPointEither(new CopyPoint(2, 5)), 7)
+  t.is(acceptCopyPointEither(42), 42)
+  t.is(sumCopyPoints([new CopyPoint(1, 1), new CopyPoint(2, 3)]), 7)
+  if (!noTokioAsync) {
+    t.is(await acceptCopyPointAsync(new CopyPoint(8, 1)), 9)
+  }
+  t.is(acceptManualCopyPoint(new ManualCopyPoint(5, 6)), 11)
+
+  // Method taking `self` mutably and another `CopyPoint` by value on the same instance.
+  const selfAdd = new CopyPoint(2, 3)
+  t.is(selfAdd.addAssign(selfAdd), 10)
+  t.is(selfAdd.x, 4)
+  t.is(selfAdd.y, 6)
+
+  const shared = new CopyPoint(1, 2)
+  t.is(copyThenAdd(shared, shared), 6)
+  t.is(shared.x, 2)
+  t.is(shared.y, 4)
+  t.is(refThenCopy(shared, shared), 12)
+
+  const left = new CopyPoint(1, 2)
+  const right = new CopyPoint(3, 4)
+  t.is(mutThenCopy(left, right), 4)
+
+  const aliased = new CopyPoint(1, 2)
+  t.throws(() => mutThenCopy(aliased, aliased))
+  t.throws(() =>
+    mutateCopyPointWithCallback(aliased, () => {
+      acceptCopyPoint(aliased)
+    }),
+  )
+  t.is(
+    mutateCopyPointWithCallback(aliased, () => {
+      acceptCopyPoint(new CopyPoint(9, 1))
+    }),
+    4,
+  )
+  t.throws(() => acceptCopyPoint(1 as any))
+  t.throws(() => acceptCopyPoint(new ManualCopyPoint(1, 2) as any))
+  t.throws(() => acceptCopyPoint(createForeignWrappedObject(0x123456) as any))
+  t.throws(() => acceptCopyPointStrict('nope' as any))
+
+  // Paths behind a NativeBorrowBarrier (callback body, Promise, default ctor, field accessors).
+  t.is(readCopyPointFromObject({ point: new CopyPoint(4, 5) }), 9)
+  t.is(readCopyPointFromArray([new CopyPoint(6, 7)]), 13)
+  t.is(
+    readCopyPointFromCallback(() => new CopyPoint(10, 11)),
+    21,
+  )
+  if (!noTokioAsync) {
+    t.is(
+      await awaitCopyPointPromise(Promise.resolve(new CopyPoint(12, 13))),
+      25,
+    )
+  }
+
+  const segment = new CopySegment(new CopyPoint(1, 2), new CopyPoint(3, 4))
+  t.is(segment.start.x, 1)
+  t.is(segment.start.y, 2)
+  t.is(segment.end.x, 3)
+  t.is(segment.end.y, 4)
+  segment.start = new CopyPoint(7, 8)
+  t.is(segment.start.x, 7)
+  t.is(segment.start.y, 8)
+  const cloned = cloneCopySegment(segment)
+  t.is(cloned.start.x, 7)
+  t.is(cloned.start.y, 8)
+  t.is(cloned.end.x, 3)
+  t.is(cloned.end.y, 4)
 })
 
 test('class', (t) => {
@@ -815,7 +1174,7 @@ test('class', (t) => {
         new CatchOnConstructor2()
       },
       (() =>
-        process.env.WASI_TEST
+        isWasi
           ? undefined
           : {
               message: 'CatchOnConstructor2 panic',
@@ -1042,6 +1401,10 @@ test('define class', (t) => {
 })
 
 test('async self in class', async (t) => {
+  if (noTokioAsync) {
+    t.pass()
+    return
+  }
   const b = new Bird('foo')
   t.is(await b.getNameAsync(), 'foo')
 })
@@ -1072,6 +1435,10 @@ test('class factory', (t) => {
 })
 
 test('async class factory', async (t) => {
+  if (noTokioAsync) {
+    t.pass()
+    return
+  }
   const instance = await ClassWithFactory.with4Name('foo')
   t.is(instance.name, 'foo-4')
   const instance2 = await ClassWithFactory.with4NameResult('foo')
@@ -1124,7 +1491,7 @@ test('should be able to into_reference', (t) => {
 })
 
 test('callback', (t) => {
-  if (!process.env.WASI_TEST) {
+  if (!isWasi) {
     getCwd((cwd) => {
       t.is(cwd, process.cwd())
     })
@@ -1153,6 +1520,10 @@ test('callback', (t) => {
 })
 
 Napi4Test('callback function return Promise', async (t) => {
+  if (noTokioAsync) {
+    t.pass()
+    return
+  }
   const cbSpy = spy()
   await callbackReturnPromise<string>(() => '1', spy)
   t.is(cbSpy.callCount, 0)
@@ -1168,6 +1539,10 @@ Napi4Test('callback function return Promise', async (t) => {
 })
 
 Napi4Test('callback function return Promise and spawn', async (t) => {
+  if (noTokioAsync) {
+    t.pass()
+    return
+  }
   const finalReturn = await callbackReturnPromiseAndSpawn((input) =>
     Promise.resolve(`${input} world`),
   )
@@ -1416,7 +1791,7 @@ test('Result', (t) => {
   t.is(errorWithCause?.message, 'Manual Error')
   t.is((errorWithCause?.cause as Error)?.message, 'Inner Error')
   if (!process.env.SKIP_UNWIND_TEST) {
-    t.throws(() => panic(), void 0, `Don't panic`)
+    t.throws(() => panic(), isWasi ? void 0 : { message: "Don't panic" })
   }
   t.throws(() => errorMessageContainsNullByte('\u001a\u0000'))
 
@@ -1466,38 +1841,40 @@ test('Result', (t) => {
   // so assert nullish rather than one specific value.
   t.is(errWithNullCause!.cause ?? null, null)
 
-  // Regression for napi-rs#3370: try_clone off the owning JS thread can't share
-  // the thread-affine napi_ref, so it returns a reference-less copy that still
-  // carries the message instead of a guard placeholder. rolldown depends on this
-  // to surface plugin errors (`load error`, `transform hook error`) from its
-  // build workers via `try_clone().unwrap_or_else(|e| e)`; the guard used to
-  // replace them with its own message. Containment mirrors rolldown's `toContain`
-  // (the reason is the coerced `Error: <message>` form).
-  const offThreadClonedMessage = tryCloneErrorOffThread(
-    new Error('cloned off-thread'),
-  )
-  t.true(offThreadClonedMessage.includes('cloned off-thread'))
-  t.false(
-    offThreadClonedMessage.includes(
-      'can only be cloned on the thread that owns it',
-    ),
-  )
+  if (!isEmscripten) {
+    // Regression for napi-rs#3370: try_clone off the owning JS thread can't share
+    // the thread-affine napi_ref, so it returns a reference-less copy that still
+    // carries the message instead of a guard placeholder. rolldown depends on this
+    // to surface plugin errors (`load error`, `transform hook error`) from its
+    // build workers via `try_clone().unwrap_or_else(|e| e)`; the guard used to
+    // replace them with its own message. Containment mirrors rolldown's `toContain`
+    // (the reason is the coerced `Error: <message>` form).
+    const offThreadClonedMessage = tryCloneErrorOffThread(
+      new Error('cloned off-thread'),
+    )
+    t.true(offThreadClonedMessage.includes('cloned off-thread'))
+    t.false(
+      offThreadClonedMessage.includes(
+        'can only be cloned on the thread that owns it',
+      ),
+    )
 
-  // The off-thread clone rebuilds a fresh Error from the captured fields, so it
-  // must keep the cause chain rather than dropping it — the reference-less
-  // clone recurses into `cause`.
-  const offThreadClonedCause = tryCloneErrorCauseOffThread(
-    new Error('outer error', { cause: new Error('inner cause') }),
-  )
-  t.true(offThreadClonedCause.includes('inner cause'))
+    // The off-thread clone rebuilds a fresh Error from the captured fields, so it
+    // must keep the cause chain rather than dropping it — the reference-less
+    // clone recurses into `cause`.
+    const offThreadClonedCause = tryCloneErrorCauseOffThread(
+      new Error('outer error', { cause: new Error('inner cause') }),
+    )
+    t.true(offThreadClonedCause.includes('inner cause'))
 
-  // Cause survival must not depend on clone order: clone on the JS thread first
-  // (a ref-sharing clone that keeps a reference-less cause backup), then clone
-  // that off-thread. The backup keeps the chain alive.
-  const transitiveClonedCause = tryCloneErrorCauseTransitiveOffThread(
-    new Error('outer error', { cause: new Error('inner cause') }),
-  )
-  t.true(transitiveClonedCause.includes('inner cause'))
+    // Cause survival must not depend on clone order: clone on the JS thread first
+    // (a ref-sharing clone that keeps a reference-less cause backup), then clone
+    // that off-thread. The backup keeps the chain alive.
+    const transitiveClonedCause = tryCloneErrorCauseTransitiveOffThread(
+      new Error('outer error', { cause: new Error('inner cause') }),
+    )
+    t.true(transitiveClonedCause.includes('inner cause'))
+  }
 
   // A detached (reference-less) Error tagged PendingException — the shape an
   // off-thread try_clone of a JS-thrown error produces — must actually be
@@ -1505,33 +1882,38 @@ test('Result', (t) => {
   const detachedPending = t.throws(() => throwDetachedPendingException())
   t.is(detachedPending!.message, 'detached pending exception message')
 
-  // Off-thread *fidelity*: a JS-derived Error cloned on a worker thread and then
-  // surfaced on the owning JS thread must reuse the ORIGINAL JS object — keeping
-  // its stack and arbitrary own properties, not just the message. This is
-  // rolldown's plugin-error path; a reference-less clone would rebuild a bare
-  // Error(message) and drop the stack + props.
-  const richError = (() => {
-    function errorFn2() {
-      return Object.assign(new Error('offthread fidelity message'), {
-        customProp: 8888,
-      })
+  if (!isEmscripten) {
+    // Off-thread *fidelity*: a JS-derived Error cloned on a worker thread and then
+    // surfaced on the owning JS thread must reuse the ORIGINAL JS object — keeping
+    // its stack and arbitrary own properties, not just the message. This is
+    // rolldown's plugin-error path; a reference-less clone would rebuild a bare
+    // Error(message) and drop the stack + props.
+    const richError = (() => {
+      function errorFn2() {
+        return Object.assign(new Error('offthread fidelity message'), {
+          customProp: 8888,
+        })
+      }
+      function errorFn1() {
+        return errorFn2()
+      }
+      return errorFn1()
+    })()
+    const offThreadRich = t.throws(() =>
+      tryCloneErrorOffThreadKeepReference(richError),
+    )
+    t.true(offThreadRich!.message.includes('offthread fidelity message'))
+    if (!process.env.WASI_TEST) {
+      // Native shares the JS reference across the off-thread clone: the surfaced
+      // error is the very same object, stack and own props intact. (WASM can't
+      // hold a cross-thread JS ref, so it rebuilds from the message alone.)
+      t.is(offThreadRich, richError)
+      t.true(offThreadRich!.stack!.includes('errorFn2'))
+      t.is(
+        (offThreadRich as unknown as { customProp: number }).customProp,
+        8888,
+      )
     }
-    function errorFn1() {
-      return errorFn2()
-    }
-    return errorFn1()
-  })()
-  const offThreadRich = t.throws(() =>
-    tryCloneErrorOffThreadKeepReference(richError),
-  )
-  t.true(offThreadRich!.message.includes('offthread fidelity message'))
-  if (!process.env.WASI_TEST) {
-    // Native shares the JS reference across the off-thread clone: the surfaced
-    // error is the very same object, stack and own props intact. (WASM can't
-    // hold a cross-thread JS ref, so it rebuilds from the message alone.)
-    t.is(offThreadRich, richError)
-    t.true(offThreadRich!.stack!.includes('errorFn2'))
-    t.is((offThreadRich as unknown as { customProp: number }).customProp, 8888)
   }
 
   // non-nullish cause should still be preserved
@@ -1545,6 +1927,10 @@ test('Result', (t) => {
 })
 
 test('Async error with stack trace', async (t) => {
+  if (noTokioAsync) {
+    t.pass()
+    return
+  }
   const err = await t.throwsAsync(() => throwAsyncError())
   t.not(err?.stack, undefined)
   t.deepEqual(err!.message, 'Async Error')
@@ -1611,7 +1997,7 @@ test('aliased rust struct and enum', (t) => {
 })
 
 test('serde-json', (t) => {
-  if (process.env.WASI_TEST || process.platform === 'freebsd') {
+  if (isWasi || process.platform === 'freebsd') {
     t.pass()
     return
   }
@@ -1624,7 +2010,7 @@ test('serde-json', (t) => {
 })
 
 test('serde-json-ref', (t) => {
-  if (process.env.WASI_TEST || process.platform === 'freebsd') {
+  if (isWasi || process.platform === 'freebsd') {
     t.pass()
     return
   }
@@ -1638,6 +2024,68 @@ test('serde-roundtrip', (t) => {
   t.is(testSerdeRoundtrip(1), 1)
   t.is(testSerdeRoundtrip(1.2), 1.2)
   t.is(testSerdeRoundtrip(-1), -1)
+  t.is(testSerdeRoundtrip(-0), 0)
+  t.is(testSerdeRoundtrip(2 ** 32), 2 ** 32)
+  t.is(testSerdeRoundtrip(-(2 ** 31) - 1), -(2 ** 31) - 1)
+  t.is(testSerdeRoundtrip(Number.MAX_SAFE_INTEGER), Number.MAX_SAFE_INTEGER)
+  t.is(testSerdeRoundtrip(Number.MIN_SAFE_INTEGER), Number.MIN_SAFE_INTEGER)
+  t.is(testSerdeRoundtrip(2 ** 53), 2 ** 53)
+  t.is(testSerdeRoundtrip(-(2 ** 53)), -(2 ** 53))
+
+  for (const value of [
+    0,
+    2 ** 32 - 1,
+    2 ** 32,
+    -(2 ** 31),
+    -(2 ** 31) - 1,
+    Number.MAX_SAFE_INTEGER,
+    Number.MIN_SAFE_INTEGER,
+    2 ** 53,
+    -(2 ** 53),
+    1e18,
+    1.5,
+  ]) {
+    const viaEnv = testSerdeValueToJsValue(value)
+    t.is(viaEnv, value)
+    t.is(typeof viaEnv, 'number')
+    t.is(JSON.parse(JSON.stringify(viaEnv)), value)
+  }
+  t.is(testSerdeValueToJsValue(-0), 0)
+  t.deepEqual(
+    testSerdeValueToJsValue({
+      a: -(2 ** 31) - 1,
+      b: [Number.MAX_SAFE_INTEGER, Number.MIN_SAFE_INTEGER],
+      c: 2 ** 32,
+    }),
+    {
+      a: -(2 ** 31) - 1,
+      b: [Number.MAX_SAFE_INTEGER, Number.MIN_SAFE_INTEGER],
+      c: 2 ** 32,
+    },
+  )
+  t.is(testSerdeValueToJsValue(2n ** 53n), 2n ** 53n)
+
+  t.is(testSerdeValueToString(0), '0')
+  t.is(testSerdeValueToString(-0), '0')
+  t.is(testSerdeValueToString(2 ** 32 - 1), '4294967295')
+  t.is(testSerdeValueToString(2 ** 32), '4294967296')
+  t.is(testSerdeValueToString(-(2 ** 31)), '-2147483648')
+  t.is(testSerdeValueToString(-(2 ** 31) - 1), '-2147483649')
+  t.is(testSerdeValueToString(Number.MAX_SAFE_INTEGER), '9007199254740991')
+  t.is(testSerdeValueToString(Number.MIN_SAFE_INTEGER), '-9007199254740991')
+  t.is(
+    testSerdeValueToString({
+      a: -(2 ** 31) - 1,
+      b: [Number.MAX_SAFE_INTEGER, Number.MIN_SAFE_INTEGER],
+      c: 2 ** 32,
+    }),
+    '{"a":-2147483649,"b":[9007199254740991,-9007199254740991],"c":4294967296}',
+  )
+  for (const value of [2 ** 53, -(2 ** 53), 1e18, 1.5, Number.MIN_VALUE]) {
+    const serialized = testSerdeValueToString(value)
+    t.regex(serialized, /[.eE]/)
+    t.is(JSON.parse(serialized), value)
+  }
 
   t.deepEqual(testSerdeRoundtrip([1, 1.2, -1]), [1, 1.2, -1])
   t.deepEqual(testSerdeRoundtrip({ a: 1, b: 1.2, c: -1 }), {
@@ -1645,9 +2093,14 @@ test('serde-roundtrip', (t) => {
     b: 1.2,
     c: -1,
   })
-  t.throws(() => testSerdeRoundtrip(NaN))
+  for (const nonFinite of [NaN, Infinity, -Infinity]) {
+    t.throws(() => testSerdeRoundtrip(nonFinite))
+    t.throws(() => testSerdeValueToString(nonFinite))
+  }
 
   t.is(testSerdeRoundtrip(null), null)
+  // `undefined` properties are dropped, as `JSON.stringify` drops them.
+  t.deepEqual(testSerdeRoundtrip({ a: 1, b: undefined }), { a: 1 })
 
   let err = t.throws(() => testSerdeRoundtrip(undefined))
   t.is(err?.message, 'undefined cannot be represented as a serde_json::Value')
@@ -1706,6 +2159,8 @@ test('serde-number-from-js-range', (t) => {
   t.is(testSerdeJsonFromJs(NaN), 'null')
   t.is(testSerdeJsonFromJs(Infinity), 'null')
   t.is(testSerdeJsonFromJs(-Infinity), 'null')
+  // `from_js_value` reads object keys as JS values, so a key may contain NUL.
+  t.is(testSerdeJsonFromJs({ 'a\0b': 1 }), JSON.stringify({ 'a\0b': 1 }))
 
   // Verify in-range whole numbers dispatch to visit_i64
   t.is(testSerdeI64FromJs(0), 0)
@@ -1885,7 +2340,9 @@ test('get bigint json value', (t) => {
 // `example.wasi.cjs` (wasm32-wasip1-threads) first and never falls through to
 // `example.wasip1.cjs` unless that variable names it. Same discriminator
 // `wasi-eager-before-exit.spec.ts` uses.
-const isThreadlessWasi = process.env.NAPI_RS_WASI_FLAVOR === 'wasm32-wasip1'
+// wasm32-unknown-emscripten memory is not shared either.
+const isThreadlessWasi =
+  process.env.NAPI_RS_WASI_FLAVOR === 'wasm32-wasip1' || isEmscripten
 
 for (const [name, readBack, mutated] of [
   ['from_data', bufferSliceFromDataReadBack, bufferSliceFromDataMutated],
@@ -2005,6 +2462,15 @@ test('TypedArray', (t) => {
     ),
     6n,
   )
+})
+
+test('Uint8ClampedSlice::assign_to_this sets the property on this', (t) => {
+  const target: { clamped?: Uint8ClampedArray } = {}
+  const input = new Uint8ClampedArray([1, 2, 255])
+  const result = assignUint8ClampedSliceToThis.call(target, input)
+  t.is(result, input)
+  t.is(target.clamped, input)
+  t.deepEqual(Array.from(target.clamped ?? []), [1, 2, 255])
 })
 
 test('emptybuffer', (t) => {
@@ -2143,7 +2609,7 @@ test('within async runtime', (t) => {
 })
 
 test('panic in async fn', async (t) => {
-  if (!process.env.SKIP_UNWIND_TEST && !process.env.WASI_TEST) {
+  if (!process.env.SKIP_UNWIND_TEST && !isWasi && !noTokioAsync) {
     await t.throwsAsync(() => panicInAsync(), {
       message: 'panic in async function',
     })
@@ -2153,16 +2619,28 @@ test('panic in async fn', async (t) => {
 })
 
 test('async move', async (t) => {
+  if (noTokioAsync) {
+    t.pass()
+    return
+  }
   t.is(await asyncMultiTwo(2), 4)
 })
 
 test('buffer passthrough', async (t) => {
+  if (noTokioAsync) {
+    t.pass()
+    return
+  }
   const fixture = Buffer.from('hello world')
   const ret = await bufferPassThrough(fixture)
   t.deepEqual(ret, fixture)
 })
 
 test('arraybuffer passthrough', async (t) => {
+  if (noTokioAsync) {
+    t.pass()
+    return
+  }
   const fixture = new Uint8Array([1, 2, 3, 4, 5])
   const ret = await arrayBufferPassThrough(fixture)
   t.deepEqual(ret, fixture)
@@ -2190,6 +2668,10 @@ test('create arraybuffer with native', (t) => {
 })
 
 test('Uint8Array from String', async (t) => {
+  if (noTokioAsync) {
+    t.pass()
+    return
+  }
   t.is(
     Buffer.from(await uInit8ArrayFromString()).toString('utf8'),
     'Hello world',
@@ -2254,6 +2736,10 @@ test('either4', (t) => {
 })
 
 test('either promise in either a', async (t) => {
+  if (noTokioAsync) {
+    t.pass()
+    return
+  }
   t.is(await eitherPromiseInEitherA(1), false)
   t.is(await eitherPromiseInEitherA(20), true)
   t.is(await eitherPromiseInEitherA(Promise.resolve(1)), false)
@@ -2323,17 +2809,22 @@ AbortSignalTest('class instance is rejected as AbortSignal', (t) => {
   t.is(notASignal.name, 'rex')
 })
 
-// The onabort handler is an extractable function value; calling it with a
+// The abort listener is an extractable function value; calling it with a
 // foreign receiver must be rejected instead of casting the receiver's wrap
 // payload to the AbortSignal stack.
-AbortSignalTest('stolen onabort rejects a foreign receiver', async (t) => {
-  const ctrl = new AbortController()
-  await withAbortController(1, 2, ctrl.signal)
-  const stolen = ctrl.signal.onabort as unknown as () => void
-  t.throws(() => stolen.call(new Animal(Kind.Cat, 'felix')), {
-    message: 'Value is not an AbortSignal',
-  })
-})
+AbortSignalTest(
+  'stolen abort listener rejects a foreign receiver',
+  async (t) => {
+    const ctrl = new AbortController()
+    await withAbortController(1, 2, ctrl.signal)
+    const [stolen] = getEventListeners(ctrl.signal, 'abort') as Array<
+      () => void
+    >
+    t.throws(() => stolen.call(new Animal(Kind.Cat, 'felix')), {
+      message: 'Value is not an AbortSignal',
+    })
+  },
+)
 
 AbortSignalTest('two tasks can share one AbortSignal', async (t) => {
   const ctrl = new AbortController()
@@ -2358,10 +2849,19 @@ test.skip('async task with abort controller', async (t) => {
   }
 })
 
+AbortSignalTest('async task with an already aborted signal', async (t) => {
+  const ctrl = new AbortController()
+  ctrl.abort()
+  await t.throwsAsync(withAbortController(1, 2, ctrl.signal), {
+    name: 'AbortError',
+    message: 'AbortError',
+  })
+})
+
 test('async task with different resolved values', async (t) => {
   const r1 = await asyncTaskOptionalReturn()
   t.falsy(r1)
-  if (!process.env.WASI_TEST) {
+  if (!isWasi) {
     await asyncTaskReadFile(import.meta.filename)
   }
   const r2 = await asyncResolveArray(2)
@@ -2515,6 +3015,10 @@ Napi4Test('call ThreadsafeFunction', (t) => {
 })
 
 Napi4Test('throw error from ThreadsafeFunction', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   const throwPromise = new Promise((_, reject) => {
     threadsafeFunctionThrowError(reject)
   })
@@ -2523,6 +3027,10 @@ Napi4Test('throw error from ThreadsafeFunction', async (t) => {
 })
 
 Napi4Test('throw error from ThreadsafeFunction with status', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   const throwPromise = new Promise((_, reject) => {
     threadsafeFunctionThrowErrorWithStatus(reject)
   })
@@ -2533,6 +3041,10 @@ Napi4Test('throw error from ThreadsafeFunction with status', async (t) => {
 Napi4Test(
   'throw error from ThreadsafeFunction with builder and status',
   async (t) => {
+    if (isEmscripten) {
+      t.pass()
+      return
+    }
     const throwPromise = new Promise((_, reject) => {
       threadsafeFunctionBuildThrowErrorWithStatus(reject)
     })
@@ -2552,6 +3064,10 @@ Napi4Test('ThreadsafeFunction closure capture data', (t) => {
 })
 
 Napi4Test('resolve value from thread safe function fatal mode', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   const tsfnFatalMode = new Promise<boolean>((resolve) => {
     threadsafeFunctionFatalMode(resolve)
   })
@@ -2559,6 +3075,10 @@ Napi4Test('resolve value from thread safe function fatal mode', async (t) => {
 })
 
 Napi4Test('throw error from thread safe function fatal mode', (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   const p = exec('node ./tsfn-error.cjs', {
     cwd: __dirname,
   })
@@ -2578,6 +3098,10 @@ Napi4Test('throw error from thread safe function fatal mode', (t) => {
 })
 
 Napi4Test('await Promise in rust', async (t) => {
+  if (noTokioAsync) {
+    t.pass()
+    return
+  }
   const fx = 20
   const result = await asyncPlus100(
     new Promise((resolve) => {
@@ -2588,6 +3112,10 @@ Napi4Test('await Promise in rust', async (t) => {
 })
 
 Napi4Test('Promise should reject raw error in rust', async (t) => {
+  if (noTokioAsync) {
+    t.pass()
+    return
+  }
   const fxError = new Error('What is Happy Planet')
   await t.throwsAsync(() => asyncPlus100(Promise.reject(fxError)), {
     message: fxError.message,
@@ -2595,6 +3123,10 @@ Napi4Test('Promise should reject raw error in rust', async (t) => {
 })
 
 Napi4Test('Promise rejection is captured without coercion', async (t) => {
+  if (noTokioAsync) {
+    t.pass()
+    return
+  }
   // `describePromiseRejection` reports `"<status>|<reason>|<cause chain>"`, with
   // `-` for "no cause".
   //
@@ -2626,6 +3158,10 @@ Napi4Test('Promise rejection is captured without coercion', async (t) => {
 })
 
 Napi4Test('a `message` accessor is never invoked', async (t) => {
+  if (noTokioAsync) {
+    t.pass()
+    return
+  }
   // The central claim of the non-coercing capture: `reason` is built only from
   // data readable *without running JavaScript*. `message` is looked up with
   // `Reflect.getOwnPropertyDescriptor` walking the prototype chain, so a data
@@ -2697,6 +3233,10 @@ Napi4Test('a `message` accessor is never invoked', async (t) => {
 })
 
 Napi4Test('the `cause` chain survives the capture', async (t) => {
+  if (noTokioAsync) {
+    t.pass()
+    return
+  }
   // `Error::cause` used to be hardcoded to `None` here, which lost the cause on
   // the fallback path — off-thread or a foreign env, exactly where the retained
   // value is gone and `JsError::into_value` has to rebuild the error from
@@ -2851,6 +3391,10 @@ test('capture reads lone surrogates without re-validating UTF-8', (t) => {
 Napi4Test(
   'a rejected promise settles JavaScript with the identical value',
   async (t) => {
+    if (noTokioAsync) {
+      t.pass()
+      return
+    }
     // The central claim: the value is retained, not coerced, so it comes back as
     // *itself*. Asserting the message is not enough — a synthesized `Error`
     // carrying the same message would pass that and fail this.
@@ -2923,6 +3467,10 @@ Napi4Test('call ThreadsafeFunction with callback', async (t) => {
 })
 
 Napi4Test('async call ThreadsafeFunction', async (t) => {
+  if (noTokioAsync) {
+    t.pass()
+    return
+  }
   await t.notThrowsAsync(() =>
     tsfnAsyncCall((arg1, arg2, arg3) => {
       t.is(arg1, 0)
@@ -2942,6 +3490,10 @@ test('provide undefined to tsfn', async (t) => {
 })
 
 test('Throw from ThreadsafeFunction JavaScript callback', async (t) => {
+  if (noTokioAsync) {
+    t.pass()
+    return
+  }
   const errMsg = 'ThrowFromJavaScriptRawCallback'
   await t.throwsAsync(
     () =>
@@ -2981,6 +3533,10 @@ test('Throw from ThreadsafeFunction JavaScript callback', async (t) => {
 })
 
 test('a primitive thrown from a ThreadsafeFunction callback is delivered, not fatal', async (t) => {
+  if (noTokioAsync) {
+    t.pass()
+    return
+  }
   // `napi_create_reference` rejects every non-object below Node-API 10, so
   // retaining the thrown value used to fail here and take the process down:
   // reporting the failure as the callback's own status raised a fatal exception
@@ -2997,6 +3553,10 @@ test('a primitive thrown from a ThreadsafeFunction callback is delivered, not fa
 })
 
 test('a value thrown from a ThreadsafeFunction callback keeps its identity', async (t) => {
+  if (noTokioAsync) {
+    t.pass()
+    return
+  }
   // Same contract as a promise rejection: JavaScript may throw *anything* and
   // the value has to come back as itself. Asserting the message is not enough —
   // a synthesized `Error` carrying the same message would pass that and fail
@@ -3124,6 +3684,10 @@ test('the JsError wrappers keep their subclass when there is nothing to reuse', 
 })
 
 test('call_async_catch catches throw from CalleeHandled=false ThreadsafeFunction', async (t) => {
+  if (noTokioAsync) {
+    t.pass()
+    return
+  }
   await t.throwsAsync(
     () =>
       tsfnThrowFromJsCatch((arg) => {
@@ -3136,6 +3700,10 @@ test('call_async_catch catches throw from CalleeHandled=false ThreadsafeFunction
 })
 
 test('call_async_catch on CalleeHandled=true ThreadsafeFunction propagates throw', async (t) => {
+  if (noTokioAsync) {
+    t.pass()
+    return
+  }
   await t.throwsAsync(
     () =>
       tsfnThrowFromJsCatchHandled((_err, arg) => {
@@ -3148,6 +3716,10 @@ test('call_async_catch on CalleeHandled=true ThreadsafeFunction propagates throw
 })
 
 test('call_async_catch preserves original JS exception object', async (t) => {
+  if (noTokioAsync) {
+    t.pass()
+    return
+  }
   const thrown = new Error('foo')
   // @ts-expect-error custom property on Error
   thrown.code = 'E_FOO'
@@ -3166,6 +3738,10 @@ test('call_async_catch preserves original JS exception object', async (t) => {
 })
 
 test('a JS exception keeps its subclass, cause and own properties', async (t) => {
+  if (noTokioAsync) {
+    t.pass()
+    return
+  }
   // The shape a real addon sees: user code throws an `Error` subclass carrying
   // `cause` and custom fields. Everything but the message used to be erased on
   // wasm, where the exception object was not referenced at all.
@@ -3194,6 +3770,10 @@ test('a JS exception keeps its subclass, cause and own properties', async (t) =>
 Napi4Test(
   'a rejected promise keeps its subclass, cause and own properties',
   async (t) => {
+    if (noTokioAsync) {
+      t.pass()
+      return
+    }
     // Same identity requirement on the other capture path: `Promise` rejection,
     // which reaches Rust through `Error::from_unknown_without_coercion`.
     const cause = new RangeError('the cause')
@@ -3213,6 +3793,10 @@ Napi4Test(
 )
 
 test('napi::Error from a JS sync throw can be dropped on another thread', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   // https://github.com/rolldown/rolldown/issues/10075
   // On wasm targets this used to crash the wasi worker with
   // `Cannot read properties of undefined (reading 'checkGCAccess')`.
@@ -3223,6 +3807,10 @@ test('napi::Error from a JS sync throw can be dropped on another thread', async 
 })
 
 Napi4Test('accept ThreadsafeFunction', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   await new Promise<void>((resolve, reject) => {
     acceptThreadsafeFunction((err, value) => {
       if (err) {
@@ -3291,6 +3879,10 @@ test('capturing a JS value into an Error pins the addon image', (t) => {
 })
 
 Napi4Test('accept ThreadsafeFunction Fatal', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   await new Promise<void>((resolve) => {
     acceptThreadsafeFunctionFatal((value) => {
       t.is(value, 1)
@@ -3300,6 +3892,10 @@ Napi4Test('accept ThreadsafeFunction Fatal', async (t) => {
 })
 
 Napi4Test('accept ThreadsafeFunction tuple args', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   await new Promise<void>((resolve, reject) => {
     acceptThreadsafeFunctionTupleArgs((err, num, bool, str) => {
       if (err) {
@@ -3314,6 +3910,10 @@ Napi4Test('accept ThreadsafeFunction tuple args', async (t) => {
 })
 
 Napi4Test('threadsafe function return Promise and await in Rust', async (t) => {
+  if (noTokioAsync) {
+    t.pass()
+    return
+  }
   const value = await tsfnReturnPromise((err, value) => {
     if (err) {
       throw err
@@ -3342,6 +3942,10 @@ Napi4Test('threadsafe function return Promise and await in Rust', async (t) => {
 })
 
 Napi4Test('call async with unknown return value', async (t) => {
+  if (noTokioAsync) {
+    t.pass()
+    return
+  }
   await new Promise<number>((resolve, reject) => {
     return callAsyncWithUnknownReturnValue((err, value) => {
       if (err) {
@@ -3358,6 +3962,10 @@ Napi4Test('call async with unknown return value', async (t) => {
 })
 
 Napi4Test('object only from js', (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   return new Promise((resolve, reject) => {
     receiveObjectOnlyFromJs({
       count: 100,
@@ -3374,6 +3982,10 @@ Napi4Test('object only from js', (t) => {
 })
 
 Napi4Test('build ThreadsafeFunction from Function', (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   const subject = new Subject<void>()
   const fn = (a: number, b: number) => {
     t.is(a, 1)
@@ -3392,6 +4004,10 @@ Napi4Test('build ThreadsafeFunction from Function', (t) => {
 })
 
 Napi4Test('promise in either', async (t) => {
+  if (noTokioAsync) {
+    t.pass()
+    return
+  }
   t.is(await promiseInEither(1), false)
   t.is(await promiseInEither(20), true)
   t.is(await promiseInEither(Promise.resolve(1)), false)
@@ -3506,6 +4122,10 @@ test('get class from array', (t) => {
 })
 
 test('acceptStream', async (t) => {
+  if (noTokioAsync) {
+    t.pass()
+    return
+  }
   if (process.version.startsWith('v18')) {
     // https://github.com/nodejs/node/issues/56432
     t.pass('Skip when Node.js is 18 and WASI due to bug')
@@ -3518,6 +4138,10 @@ test('acceptStream', async (t) => {
 })
 
 test('reading a stream that errors does not abort the process', async (t) => {
+  if (noTokioAsync) {
+    t.pass()
+    return
+  }
   if (process.version.startsWith('v18')) {
     t.pass('Skip when Node.js is 18 and WASI due to bug')
     return
@@ -3541,6 +4165,10 @@ test('reading a stream that errors does not abort the process', async (t) => {
 })
 
 test('reading a stream whose read() throws synchronously does not abort the process', async (t) => {
+  if (noTokioAsync) {
+    t.pass()
+    return
+  }
   if (process.version.startsWith('v18')) {
     t.pass('Skip when Node.js is 18 and WASI due to bug')
     return
@@ -3567,6 +4195,10 @@ test('reading a stream whose read() throws synchronously does not abort the proc
 })
 
 test('reading a stream that rejects with a throwing message getter does not abort or hang', async (t) => {
+  if (noTokioAsync) {
+    t.pass()
+    return
+  }
   if (process.version.startsWith('v18')) {
     t.pass('Skip when Node.js is 18 and WASI due to bug')
     return
@@ -3589,6 +4221,10 @@ test('reading a stream that rejects with a throwing message getter does not abor
 })
 
 test('Reader::cancel cancels the source once and keeps the stream locked', async (t) => {
+  if (noTokioAsync) {
+    t.pass()
+    return
+  }
   for (const type of [undefined, 'bytes'] as const) {
     for (const reason of [undefined, 'why']) {
       const label = `type=${type}, reason=${reason}`
@@ -3627,6 +4263,10 @@ test('Reader::cancel cancels the source once and keeps the stream locked', async
 })
 
 test('Reader cancel handle settles a pending read and ends the reader', async (t) => {
+  if (noTokioAsync) {
+    t.pass()
+    return
+  }
   let markPulled!: () => void
   const pulled = new Promise<undefined>((resolve) => {
     markPulled = () => resolve(undefined)
@@ -3658,6 +4298,10 @@ test('Reader cancel handle settles a pending read and ends the reader', async (t
 })
 
 test('Reader::cancel returns an error when the cancel fails', async (t) => {
+  if (noTokioAsync) {
+    t.pass()
+    return
+  }
   const stream = new ReadableStream<Uint8Array>(
     {
       pull(controller) {
@@ -3681,6 +4325,10 @@ test('Reader::cancel returns an error when the cancel fails', async (t) => {
 })
 
 test('Reader::cancel on a reader without cancel() fails and read() still works', async (t) => {
+  if (noTokioAsync) {
+    t.pass()
+    return
+  }
   const stream = new ReadableStream<Uint8Array>()
   // A custom reader with no cancel method: read() must work as before.
   ;(stream as unknown as { getReader: () => unknown }).getReader = () => ({
@@ -3714,6 +4362,10 @@ function neverSettlingReader(cancel?: (reason: unknown) => unknown) {
 }
 
 test('Reader cancel wakes a pending next() even when the read never settles', async (t) => {
+  if (noTokioAsync) {
+    t.pass()
+    return
+  }
   const cases: [
     string,
     ((reason: unknown) => unknown) | undefined,
@@ -3745,6 +4397,10 @@ test('Reader cancel wakes a pending next() even when the read never settles', as
 })
 
 test('a kept cancel handle does not keep the waker of a finished reader', async (t) => {
+  if (noTokioAsync) {
+    t.pass()
+    return
+  }
   const cases: [string, () => ReadableStream<Uint8Array>, string][] = [
     [
       'end',
@@ -3796,6 +4452,10 @@ test('a kept cancel handle does not keep the waker of a finished reader', async 
 })
 
 test('what reader.cancel() returns is followed like await', async (t) => {
+  if (noTokioAsync) {
+    t.pass()
+    return
+  }
   const cases: [string, () => unknown, string | undefined][] = [
     ['undefined', () => undefined, undefined],
     ['a number', () => 42, undefined],
@@ -3874,6 +4534,10 @@ test('what reader.cancel() returns is followed like await', async (t) => {
 })
 
 test('ReaderCancelHandle::cancel_on_js_thread runs the source cancel before it returns', async (t) => {
+  if (noTokioAsync) {
+    t.pass()
+    return
+  }
   for (const reason of [undefined, 'why']) {
     const log: string[] = []
     const cancels: unknown[][] = []
@@ -3920,6 +4584,10 @@ test('ReaderCancelHandle::cancel_on_js_thread runs the source cancel before it r
 })
 
 test('ReaderCancelHandle::cancel runs the source cancel later, even from the JS thread', async (t) => {
+  if (noTokioAsync) {
+    t.pass()
+    return
+  }
   const log: string[] = []
   const { promise: pulled, resolve: markPulled } =
     Promise.withResolvers<undefined>()
@@ -3947,6 +4615,10 @@ test('ReaderCancelHandle::cancel runs the source cancel later, even from the JS 
 })
 
 test('cancel_on_js_thread can be called again from inside the source cancel', async (t) => {
+  if (noTokioAsync) {
+    t.pass()
+    return
+  }
   const log: string[] = []
   let nested: Promise<string | null | undefined> | undefined
   const stream = new ReadableStream<Uint8Array>({
@@ -3966,6 +4638,10 @@ test('cancel_on_js_thread can be called again from inside the source cancel', as
 })
 
 test('cancel_on_js_thread after the stream ended or errored', async (t) => {
+  if (noTokioAsync) {
+    t.pass()
+    return
+  }
   const cancels: unknown[] = []
   const ended = new ReadableStream<Uint8Array>({
     start(controller) {
@@ -3997,6 +4673,10 @@ test('cancel_on_js_thread after the stream ended or errored', async (t) => {
 })
 
 test('cancel_on_js_thread on a custom reader throws at once and still ends the reader', async (t) => {
+  if (noTokioAsync) {
+    t.pass()
+    return
+  }
   const cases: [string, ((reason: unknown) => unknown) | undefined, string][] =
     [
       [
@@ -4117,6 +4797,10 @@ test('a queued cancel settles when its env is torn down before the call runs', a
 })
 
 test('ReadableStream::cancel cancels an unlocked stream and rejects on a locked one', async (t) => {
+  if (noTokioAsync) {
+    t.pass()
+    return
+  }
   const cancels: unknown[][] = []
   const makeStream = () =>
     new ReadableStream<Uint8Array>({
@@ -4250,6 +4934,10 @@ test('readable stream cancellation should cleanup resources', async (t) => {
 })
 
 test('spawnThreadInThread should be fine', async (t) => {
+  if (isEmscripten) {
+    t.pass()
+    return
+  }
   await new Promise((resolve, reject) => {
     spawnThreadInThread((err, num) => {
       if (err) {
@@ -4279,6 +4967,10 @@ test('should be able to recursively hidden lifetime', async (t) => {
 })
 
 test('should be able to correct lifetime of spawn_future_lifetime', async (t) => {
+  if (noTokioAsync) {
+    t.pass()
+    return
+  }
   const result = await spawnFutureLifetime(1)
   t.is(result, '1')
   const result2 = await promiseRawReturnClassInstance()

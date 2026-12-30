@@ -86,6 +86,9 @@ typings/
 # parcel-bundler cache (https://parceljs.org/)
 .cache
 
+# miniflare 5 cf cache (written when the cwd has no node_modules)
+.wrangler
+
 # next.js build output
 .next
 

@@ -13,6 +13,9 @@ import {
   rustBundledWasiLibc,
   wasiSdkMajorVersion,
   AVAILABLE_TARGETS,
+  isWasmTarget,
+  onlyWasmTargets,
+  wasiLoaderSuffix,
 } from '../target.js'
 
 async function withWasiSdkDir(
@@ -294,4 +297,11 @@ posixOnly('returns null when the compiler cannot be run', (t) => {
       process.env.RUSTC = previous
     }
   }
+})
+
+test('wasm32-unknown-emscripten is a wasm target with its own loader suffix', (t) => {
+  const target = parseTriple('wasm32-unknown-emscripten')
+  t.true(isWasmTarget(target))
+  t.is(wasiLoaderSuffix(target.platformArchABI), 'emscripten')
+  t.true(onlyWasmTargets([target]))
 })

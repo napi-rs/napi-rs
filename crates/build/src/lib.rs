@@ -1,10 +1,12 @@
 use std::env;
 
 mod android;
+mod emscripten;
 mod wasi;
 mod windows;
 
-/// The build-script lines that give the calling crate `cfg(napi_wasi_threads)`.
+/// The build-script lines for the napi cfgs the calling crate can test, and the
+/// one that gives it `cfg(napi_wasi_threads)`.
 ///
 /// The `rustc-check-cfg` line is unconditional, so the cfg is a *known* cfg on
 /// every target and `#[cfg(napi_wasi_threads)]` never trips the
@@ -21,11 +23,14 @@ mod windows;
 /// `napi_wasi_no_heap_sync` is only declared, never set: an addon turns it on
 /// with `--cfg napi_wasi_no_heap_sync` in its target rustflags to opt out of the
 /// allocator wrap (see `wasi.rs`), and the declaration lets its own code test
-/// the cfg without tripping `unexpected_cfgs`.
-fn wasi_threads_cfg_lines(target: &str) -> Vec<&'static str> {
+/// the cfg without tripping `unexpected_cfgs`. `napi_unstable_emscripten_tokio`
+/// is declared the same way: it turns on the hosted Tokio event loop on
+/// Emscripten.
+fn napi_cfg_lines(target: &str) -> Vec<&'static str> {
   let mut lines = vec![
     "cargo::rustc-check-cfg=cfg(napi_wasi_threads)",
     "cargo::rustc-check-cfg=cfg(napi_wasi_no_heap_sync)",
+    "cargo::rustc-check-cfg=cfg(napi_unstable_emscripten_tokio)",
   ];
   if target == "wasm32-wasip1-threads" {
     lines.push("cargo::rustc-cfg=napi_wasi_threads");
@@ -37,6 +42,7 @@ fn wasi_threads_cfg_lines(target: &str) -> Vec<&'static str> {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SetupOptions {
   wasi_stack_size: Option<u32>,
+  emscripten_stack_size: Option<u32>,
 }
 
 impl SetupOptions {
@@ -59,6 +65,20 @@ impl SetupOptions {
   /// 4. Default: `64_000_000` bytes (~61.04 MiB)
   pub fn wasi_stack_size(mut self, bytes: u32) -> Self {
     self.wasi_stack_size = Some(bytes);
+    self
+  }
+
+  /// Sets the Emscripten `-sSTACK_SIZE` linker argument in bytes.
+  ///
+  /// The value must be a non-zero 16-byte multiple.
+  ///
+  /// Effective precedence (highest to lowest):
+  /// 1. `NAPI_EMSCRIPTEN_STACK_SIZE` environment variable (non-empty)
+  /// 2. `napi.wasm.emscripten.stackSizeBytes` in `package.json`
+  /// 3. `SetupOptions::emscripten_stack_size(...)` in `build.rs`
+  /// 4. Default: `1_048_576` bytes (1 MiB)
+  pub fn emscripten_stack_size(mut self, bytes: u32) -> Self {
+    self.emscripten_stack_size = Some(bytes);
     self
   }
 }
@@ -117,8 +137,12 @@ pub fn setup_with(options: SetupOptions) {
     wasi::validate_stack_size(bytes, "SetupOptions::wasi_stack_size")
       .unwrap_or_else(|error| panic!("{error}"));
   }
+  if let Some(bytes) = options.emscripten_stack_size {
+    wasi::validate_stack_size(bytes, "SetupOptions::emscripten_stack_size")
+      .unwrap_or_else(|error| panic!("{error}"));
+  }
 
-  for line in wasi_threads_cfg_lines(&env::var("TARGET").unwrap_or_default()) {
+  for line in napi_cfg_lines(&env::var("TARGET").unwrap_or_default()) {
     println!("{line}");
   }
 
@@ -144,6 +168,9 @@ pub fn setup_with(options: SetupOptions) {
 
   match target_os.as_str() {
     "android" => if android::setup().is_ok() {},
+    "emscripten" => {
+      emscripten::setup(options.emscripten_stack_size);
+    }
     "wasi" => {
       wasi::setup(options.wasi_stack_size);
     }
@@ -180,10 +207,11 @@ mod tests {
   #[test]
   fn emits_the_cfg_for_the_threaded_wasi_target() {
     assert_eq!(
-      wasi_threads_cfg_lines("wasm32-wasip1-threads"),
+      napi_cfg_lines("wasm32-wasip1-threads"),
       vec![
         "cargo::rustc-check-cfg=cfg(napi_wasi_threads)",
         "cargo::rustc-check-cfg=cfg(napi_wasi_no_heap_sync)",
+        "cargo::rustc-check-cfg=cfg(napi_unstable_emscripten_tokio)",
         "cargo::rustc-cfg=napi_wasi_threads",
       ]
     );
@@ -192,10 +220,11 @@ mod tests {
   #[test]
   fn keeps_the_cfg_off_the_threadless_wasi_target() {
     assert_eq!(
-      wasi_threads_cfg_lines("wasm32-wasip1"),
+      napi_cfg_lines("wasm32-wasip1"),
       vec![
         "cargo::rustc-check-cfg=cfg(napi_wasi_threads)",
         "cargo::rustc-check-cfg=cfg(napi_wasi_no_heap_sync)",
+        "cargo::rustc-check-cfg=cfg(napi_unstable_emscripten_tokio)",
       ]
     );
   }
@@ -203,10 +232,11 @@ mod tests {
   #[test]
   fn still_declares_the_cfg_on_a_native_target() {
     assert_eq!(
-      wasi_threads_cfg_lines("x86_64-unknown-linux-gnu"),
+      napi_cfg_lines("x86_64-unknown-linux-gnu"),
       vec![
         "cargo::rustc-check-cfg=cfg(napi_wasi_threads)",
         "cargo::rustc-check-cfg=cfg(napi_wasi_no_heap_sync)",
+        "cargo::rustc-check-cfg=cfg(napi_unstable_emscripten_tokio)",
       ]
     );
   }
@@ -216,9 +246,13 @@ mod tests {
     let default_options = SetupOptions::default();
     assert_eq!(SetupOptions::new(), default_options);
     assert_eq!(default_options.wasi_stack_size, None);
+    assert_eq!(default_options.emscripten_stack_size, None);
 
-    let configured = SetupOptions::new().wasi_stack_size(8_388_608);
+    let configured = SetupOptions::new()
+      .wasi_stack_size(8_388_608)
+      .emscripten_stack_size(2_097_152);
     assert_eq!(configured.wasi_stack_size, Some(8_388_608));
+    assert_eq!(configured.emscripten_stack_size, Some(2_097_152));
     assert_eq!(configured.clone(), configured);
   }
 
@@ -232,5 +266,11 @@ mod tests {
   #[should_panic(expected = "SetupOptions::wasi_stack_size must be a 16-byte multiple")]
   fn setup_with_rejects_unaligned_wasi_stack_size_before_target_dispatch() {
     setup_with(SetupOptions::new().wasi_stack_size(17));
+  }
+
+  #[test]
+  #[should_panic(expected = "SetupOptions::emscripten_stack_size must be greater than 0 bytes")]
+  fn setup_with_rejects_zero_emscripten_stack_size_before_target_dispatch() {
+    setup_with(SetupOptions::new().emscripten_stack_size(0));
   }
 }

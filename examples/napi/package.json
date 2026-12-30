@@ -48,7 +48,7 @@
     "electron": "^45.0.0",
     "esbuild": "^0.28.1",
     "lodash": "^4.18.1",
-    "miniflare": "^4.20260630.0",
+    "miniflare": "^5.0.0",
     "playwright": "^1.60.0",
     "rxjs": "^7.8.2",
     "sinon": "^22.0.0",
@@ -74,7 +74,7 @@
     "timeout": "10m"
   },
   "dependencies": {
-    "@emnapi/core": "2.0.0-beta.3",
-    "@emnapi/runtime": "2.0.0-beta.3"
+    "@emnapi/core": "2.0.0-rc.1",
+    "@emnapi/runtime": "2.0.0-rc.1"
   }
 }

@@ -23,9 +23,9 @@ use std::sync::mpsc;
 
 use futures::task::{waker_ref, ArcWake};
 use napi::bindgen_prelude::{
-  register_async_runtime, shutdown_async_runtime, start_async_runtime, AsyncGenerator,
-  AsyncRuntime, AsyncRuntimeGuard, AsyncRuntimeRejection, AsyncRuntimeTask, Buffer, Env, Error,
-  JsValue, Object, PromiseRaw, Result, Status, Unknown,
+  register_async_runtime, shutdown_async_runtime, start_async_runtime, AsyncBlock,
+  AsyncBlockBuilder, AsyncGenerator, AsyncRuntime, AsyncRuntimeGuard, AsyncRuntimeRejection,
+  AsyncRuntimeTask, Buffer, Env, Error, JsValue, Object, PromiseRaw, Result, Status, Unknown,
 };
 // `set_named_property` on the global object; only the wasm-only
 // registration-failure hook needs it.
@@ -41,6 +41,11 @@ static BACKEND_IDENTITY: OnceLock<String> = OnceLock::new();
 static EXTERNALLY_RETAINED_TASK_WAKER: Mutex<Option<Waker>> = Mutex::new(None);
 
 type BlockingWork = Box<dyn FnOnce() + Send + 'static>;
+
+thread_local! {
+  /// The `TestRuntime::enter` guards alive on this thread: the backend's context is entered.
+  static ENTERED_ON_THREAD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 #[cfg(not(target_family = "wasm"))]
 const BLOCKING_WORKER_COUNT: usize = 2;
@@ -1116,6 +1121,7 @@ unsafe impl AsyncRuntime for TestRuntime {
   fn enter(&self) -> Result<Box<dyn AsyncRuntimeGuard + '_>> {
     self.state.enter_calls.fetch_add(1, Ordering::Relaxed);
     self.state.active_guards.fetch_add(1, Ordering::Relaxed);
+    ENTERED_ON_THREAD.with(|entered| entered.set(entered.get() + 1));
     Ok(Box::new(TestRuntimeGuard {
       state: self.state.clone(),
     }))
@@ -1201,6 +1207,7 @@ impl AsyncRuntimeGuard for TestRuntimeGuard {}
 
 impl Drop for TestRuntimeGuard {
   fn drop(&mut self) {
+    ENTERED_ON_THREAD.with(|entered| entered.set(entered.get() - 1));
     self.state.active_guards.fetch_sub(1, Ordering::Relaxed);
     self.state.exit_calls.fetch_add(1, Ordering::Relaxed);
   }
@@ -1475,6 +1482,60 @@ pub async fn async_never() {
   std::future::pending::<()>().await;
 }
 
+static ISSUE3748_DROPS_IN_CONTEXT: AtomicUsize = AtomicUsize::new(0);
+static ISSUE3748_DROPS_WITHOUT_CONTEXT: AtomicUsize = AtomicUsize::new(0);
+
+/// napi-rs#3748: like a pooled connection that returns to its pool on drop, this needs the
+/// backend's context (its `enter` guard) on the thread that drops it.
+struct NeedsContextOnDrop;
+
+impl Drop for NeedsContextOnDrop {
+  fn drop(&mut self) {
+    if ENTERED_ON_THREAD.with(std::cell::Cell::get) > 0 {
+      ISSUE3748_DROPS_IN_CONTEXT.fetch_add(1, Ordering::Relaxed);
+    } else {
+      ISSUE3748_DROPS_WITHOUT_CONTEXT.fetch_add(1, Ordering::Relaxed);
+    }
+  }
+}
+
+/// napi-rs#3748: a worker terminated while `wait_needing_context_on_drop` is pending drops its
+/// future from the env teardown, on the worker's JavaScript thread.
+#[napi]
+pub struct Issue3748CustomHolder {
+  value: u32,
+}
+
+#[napi]
+impl Issue3748CustomHolder {
+  #[napi(constructor)]
+  pub fn new(value: u32) -> Self {
+    Self { value }
+  }
+
+  /// Pending for ever, holding a value whose drop needs the backend's context.
+  #[napi]
+  pub async fn wait_needing_context_on_drop(&self) -> u32 {
+    let _conn = NeedsContextOnDrop;
+    std::future::pending::<()>().await;
+    self.value
+  }
+}
+
+#[napi(object)]
+pub struct Issue3748CustomDrops {
+  pub in_context: u32,
+  pub without_context: u32,
+}
+
+#[napi]
+pub fn issue3748_custom_drops() -> Issue3748CustomDrops {
+  Issue3748CustomDrops {
+    in_context: load(&ISSUE3748_DROPS_IN_CONTEXT),
+    without_context: load(&ISSUE3748_DROPS_WITHOUT_CONTEXT),
+  }
+}
+
 #[napi]
 pub fn test_buffer() -> Buffer {
   Buffer::from(vec![0, 1, 255])
@@ -1688,6 +1749,62 @@ pub fn spawn_future<'env>(env: &'env Env, value: u32) -> Result<PromiseRaw<'env,
     yield_once().await;
     Ok(value + 1)
   })
+}
+
+static DISPOSE_EVENTS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+
+/// What the `dispose` of [`spawn_with_dispose`] captures. Not `Send`: it must drop on the thread
+/// that made it, not on the one that drops the task.
+struct DisposeCapture(
+  std::thread::ThreadId,
+  std::marker::PhantomData<std::rc::Rc<()>>,
+);
+
+impl DisposeCapture {
+  fn record(&self, here: &'static str, elsewhere: &'static str) {
+    let same = std::thread::current().id() == self.0;
+    lock(&DISPOSE_EVENTS).push(if same { here } else { elsewhere });
+  }
+}
+
+impl Drop for DisposeCapture {
+  fn drop(&mut self) {
+    self.record("dropped", "dropped on another thread");
+  }
+}
+
+/// Fails, or never completes.
+#[napi]
+pub fn spawn_with_dispose(env: &Env, never: bool) -> Result<AsyncBlock<u32>> {
+  let capture = DisposeCapture(std::thread::current().id(), std::marker::PhantomData);
+  AsyncBlockBuilder::with(async move {
+    yield_once().await;
+    if never {
+      std::future::pending::<()>().await;
+    }
+    Err(Error::from_reason("custom runtime dispose error"))
+  })
+  .with_dispose(move |_| {
+    capture.record("disposed", "disposed on another thread");
+    Ok(())
+  })
+  .build(env)
+}
+
+#[napi]
+pub fn take_dispose_events() -> Vec<String> {
+  std::mem::take(&mut *lock(&DISPOSE_EVENTS))
+    .into_iter()
+    .map(Into::into)
+    .collect()
+}
+
+/// Whether the capture was dropped, without `dispose`, on the JavaScript thread. A raw export: the
+/// test asks after it destroyed the env.
+#[cfg(target_family = "wasm")]
+#[no_mangle]
+pub extern "C" fn dispose_capture_was_only_dropped() -> bool {
+  matches!(lock(&DISPOSE_EVENTS).as_slice(), ["dropped"])
 }
 
 #[napi(async_runtime)]

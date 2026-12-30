@@ -25,6 +25,7 @@ struct StructParseState {
 struct ParsedStruct {
   js_name: String,
   ctor_defined: bool,
+  disposable: bool,
 }
 
 #[derive(Default)]
@@ -71,6 +72,8 @@ macro_rules! attrgen {
       (object_from_js, ObjectFromJs(Span, Option<bool>), true),
       (object_to_js, ObjectToJs(Span, Option<bool>), true),
       (custom_finalize, CustomFinalize(Span)),
+      (disposable, Disposable(Span)),
+      (copy, Copy(Span)),
       (namespace, Namespace(Span, String, Span)),
       (type_tag, TypeTag(Span, String, Span)),
       (iterator, Iterator(Span)),
@@ -385,8 +388,17 @@ pub fn record_struct(ident: &Ident, js_name: String, opts: &BindgenAttrs) {
     ParsedStruct {
       js_name,
       ctor_defined: opts.constructor().is_some(),
+      disposable: opts.disposable().is_some(),
     },
   );
+}
+
+pub fn is_recorded_struct_disposable(ident: &Ident) -> bool {
+  let state = STRUCTS.get_or_init(StructParseState::default);
+  let map = state.parsed.lock().unwrap();
+  map
+    .get(&ident.to_string())
+    .is_some_and(|parsed| parsed.disposable)
 }
 
 pub fn check_recorded_struct_for_impl(ident: &Ident, opts: &BindgenAttrs) -> BindgenResult<String> {
@@ -795,5 +807,13 @@ mod tests {
       "{error}"
     );
     assert!(syn::parse_str::<BindgenAttrs>(r#"namespace = "a.b""#).is_ok());
+  }
+
+  #[test]
+  fn parses_copy_attr() {
+    let attrs = syn::parse_str::<BindgenAttrs>("copy, constructor").unwrap();
+    assert!(attrs.copy().is_some());
+    assert!(attrs.constructor().is_some());
+    assert!(syn::parse_str::<BindgenAttrs>("copy = true").is_err());
   }
 }
