@@ -1,75 +1,109 @@
-use crate::Result;
-use napi_sys as sys;
-use std::marker::PhantomData;
+use std::{
+  marker::PhantomData,
+  mem::ManuallyDrop,
+  thread::{self, ThreadId},
+};
 
-/// A resolver that can be moved to another thread, for example into the future that
-/// `execute_tokio_future` spawns, and called back on the JavaScript thread.
+use crate::{sys, Error, Result, Status};
+
+/// A resolver that can be moved to another thread, for example inside a future that your own
+/// runtime polls, and called back on the JavaScript thread that made it.
 ///
-/// [`SendableResolver::new`] requires the resolver to be `Send`. A resolver that is not `Send`
-/// is not allowed on another thread, so it fails to compile:
-///
-/// ```compile_fail
-/// use std::rc::Rc;
-/// use napi::{sys, Result, SendableResolver};
-///
-/// let rc = Rc::new(42);
-/// let resolver = SendableResolver::new(move |_env: sys::napi_env, _data: ()| -> Result<sys::napi_value> {
-///   let _ = *rc;
-///   Ok(std::ptr::null_mut())
-/// });
-/// std::thread::spawn(move || drop(resolver));
-/// ```
-///
-/// Use [`SendableResolver::new_unchecked`] for a resolver that is not `Send` but is only called
-/// and dropped on the JavaScript thread.
+/// The resolver does not have to be `Send`, because only the thread that called
+/// [`SendableResolver::new`] calls or drops it. On any other thread, [`SendableResolver::resolve`]
+/// returns an error and dropping leaks the resolver, even if the resolver is `Send`.
 pub struct SendableResolver<
   Data: 'static + Send,
   R: 'static + FnOnce(sys::napi_env, Data) -> Result<sys::napi_value>,
 > {
-  inner: R,
+  inner: ManuallyDrop<R>,
+  owner: ThreadId,
   _data: PhantomData<Data>,
 }
 
-// `new` only accepts a `Send` resolver, and `new_unchecked` makes its caller promise that the
-// resolver is only called and dropped on the JavaScript thread, so moving the wrapper to another
-// thread is sound either way.
+// SAFETY: `resolve` and `drop` call or drop `inner` on `owner`, the thread it was made on, only.
 unsafe impl<Data: 'static + Send, R: 'static + FnOnce(sys::napi_env, Data) -> Result<sys::napi_value>>
   Send for SendableResolver<Data, R>
 {
 }
 
-impl<
-    Data: 'static + Send,
-    R: 'static + Send + FnOnce(sys::napi_env, Data) -> Result<sys::napi_value>,
-  > SendableResolver<Data, R>
-{
-  pub fn new(inner: R) -> Self {
-    Self {
-      inner,
-      _data: PhantomData,
-    }
-  }
-}
-
 impl<Data: 'static + Send, R: 'static + FnOnce(sys::napi_env, Data) -> Result<sys::napi_value>>
   SendableResolver<Data, R>
 {
-  /// Wraps a resolver that is not `Send`.
-  ///
-  /// # Safety
-  ///
-  /// The returned value may be moved to other threads, but it must be resolved and dropped on
-  /// the JavaScript thread. Whatever the resolver captures that is not `Send` must stay confined
-  /// to the JavaScript thread together with all of its aliases: for example, no other thread may
-  /// hold a clone of a captured `Rc`.
-  pub unsafe fn new_unchecked(inner: R) -> Self {
+  pub fn new(inner: R) -> Self {
     Self {
-      inner,
+      inner: ManuallyDrop::new(inner),
+      owner: thread::current().id(),
       _data: PhantomData,
     }
   }
 
   pub fn resolve(self, env: sys::napi_env, data: Data) -> Result<sys::napi_value> {
-    (self.inner)(env, data)
+    if thread::current().id() != self.owner {
+      return Err(Error::new(
+        Status::GenericFailure,
+        "SendableResolver must be resolved on the thread that created it",
+      ));
+    }
+    let mut this = ManuallyDrop::new(self);
+    // SAFETY: `this` is never dropped, so `inner` is taken once.
+    let inner = unsafe { ManuallyDrop::take(&mut this.inner) };
+    inner(env, data)
+  }
+}
+
+impl<Data: 'static + Send, R: 'static + FnOnce(sys::napi_env, Data) -> Result<sys::napi_value>> Drop
+  for SendableResolver<Data, R>
+{
+  fn drop(&mut self) {
+    if thread::current().id() == self.owner {
+      // SAFETY: `resolve` skips this `drop`, so `inner` is still here.
+      unsafe { ManuallyDrop::drop(&mut self.inner) };
+    }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use std::{ptr, rc::Rc, thread};
+
+  use super::*;
+
+  fn resolver(
+    rc: Rc<i32>,
+  ) -> SendableResolver<i32, impl FnOnce(sys::napi_env, i32) -> Result<sys::napi_value>> {
+    SendableResolver::new(move |_env, data| {
+      assert_eq!(*rc, data);
+      Ok(ptr::null_mut())
+    })
+  }
+
+  #[test]
+  fn comes_back_to_its_thread() {
+    let rc = Rc::new(42);
+    let resolver = resolver(rc.clone());
+    let resolver = thread::spawn(move || resolver).join().unwrap();
+    assert!(resolver.resolve(ptr::null_mut(), 42).unwrap().is_null());
+    assert_eq!(Rc::strong_count(&rc), 1);
+  }
+
+  #[test]
+  fn dropped_on_its_thread() {
+    let rc = Rc::new(42);
+    drop(resolver(rc.clone()));
+    assert_eq!(Rc::strong_count(&rc), 1);
+  }
+
+  #[test]
+  fn another_thread_neither_drops_nor_calls_it() {
+    let rc = Rc::new(42);
+    let dropped = resolver(rc.clone());
+    let resolved = resolver(rc.clone());
+    let refused = thread::spawn(move || {
+      drop(dropped);
+      resolved.resolve(ptr::null_mut(), 42).is_err()
+    });
+    assert!(refused.join().unwrap());
+    assert_eq!(Rc::strong_count(&rc), 3);
   }
 }
