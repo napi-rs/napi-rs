@@ -1639,7 +1639,7 @@ impl Env {
       value: value.raw(),
       value_type: ValueType::Unknown,
     };
-    let mut de = De(&value);
+    let mut de = De::from_value(&value);
     T::deserialize(&mut de)
   }
 

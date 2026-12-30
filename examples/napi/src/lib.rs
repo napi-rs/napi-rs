@@ -130,6 +130,7 @@ mod js_mod;
 mod lent_memory;
 mod lifetime;
 mod map;
+mod nested_value;
 mod nullable;
 mod number;
 mod object;

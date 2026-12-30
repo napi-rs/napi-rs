@@ -4,15 +4,30 @@ use serde::de::{DeserializeSeed, EnumAccess, MapAccess, SeqAccess, Unexpected, V
 #[cfg(feature = "napi6")]
 use crate::bindgen_runtime::BigInt;
 use crate::{
-  bindgen_runtime::{ArrayBuffer, BufferSlice, FromNapiValue, JsObjectValue, Object, Unknown},
+  bindgen_runtime::{
+    js_values::serde::{max_json_depth_error, MAX_JSON_DEPTH},
+    ArrayBuffer, BufferSlice, FromNapiValue, JsObjectValue, Object, Unknown,
+  },
   type_of, Error, JsValue, Result, Status, Value, ValueType,
 };
 
-pub struct De<'env>(pub(crate) &'env Value);
+/// The value to deserialize, and how many more levels of arrays and objects it may hold.
+pub struct De<'env>(&'env Value, u32);
 impl<'env> De<'env> {
   pub fn new(value: &'env Object<'env>) -> Self {
-    Self(&value.0)
+    Self::from_value(&value.0)
   }
+
+  pub(crate) fn from_value(value: &'env Value) -> Self {
+    Self(value, MAX_JSON_DEPTH)
+  }
+}
+
+/// The depth that is left for the elements of an array or object.
+fn enter_container(remaining_depth: u32) -> Result<u32> {
+  remaining_depth
+    .checked_sub(1)
+    .ok_or_else(max_json_depth_error)
 }
 
 #[doc(hidden)]
@@ -49,7 +64,7 @@ impl<'x> serde::de::Deserializer<'x> for &mut De<'_> {
         let js_object = Object::from_raw(self.0.env, self.0.value);
         if js_object.is_array()? {
           let mut deserializer =
-            JsArrayAccess::new(&js_object, js_object.get_array_length_unchecked()?);
+            JsArrayAccess::new(&js_object, js_object.get_array_length_unchecked()?, self.1)?;
           visitor.visit_seq(&mut deserializer)
         } else if js_object.is_typedarray()? {
           visitor.visit_bytes(unsafe { FromNapiValue::from_napi_value(self.0.env, self.0.value)? })
@@ -62,7 +77,7 @@ impl<'x> serde::de::Deserializer<'x> for &mut De<'_> {
           }
           visitor.visit_bytes(array_buf.data)
         } else {
-          let mut deserializer = JsObjectAccess::new(&js_object)?;
+          let mut deserializer = JsObjectAccess::new(&js_object, self.1)?;
           visitor.visit_map(&mut deserializer)
         }
       }
@@ -185,6 +200,7 @@ impl<'x> serde::de::Deserializer<'x> for &mut De<'_> {
       ValueType::String => visitor.visit_enum(JsEnumAccess::new(
         unsafe { FromNapiValue::from_napi_value(self.0.env, self.0.value) }?,
         None,
+        self.1,
       )),
       ValueType::Object => {
         let js_object = Object::from_raw(self.0.env, self.0.value);
@@ -198,7 +214,11 @@ impl<'x> serde::de::Deserializer<'x> for &mut De<'_> {
         } else {
           let key = properties.get_element::<String>(0)?;
           let value: Unknown = js_object.get_named_property_unchecked(&key)?;
-          visitor.visit_enum(JsEnumAccess::new(key, Some(&value.0)))
+          visitor.visit_enum(JsEnumAccess::new(
+            key,
+            Some(&value.0),
+            enter_container(self.1)?,
+          ))
         }
       }
       _ => Err(Error::new(
@@ -251,12 +271,17 @@ impl<'x> serde::de::Deserializer<'x> for &mut De<'_> {
 pub(crate) struct JsEnumAccess<'env> {
   variant: String,
   value: Option<&'env Value>,
+  remaining_depth: u32,
 }
 
 #[doc(hidden)]
 impl<'env> JsEnumAccess<'env> {
-  fn new(variant: String, value: Option<&'env Value>) -> Self {
-    Self { variant, value }
+  fn new(variant: String, value: Option<&'env Value>, remaining_depth: u32) -> Self {
+    Self {
+      variant,
+      value,
+      remaining_depth,
+    }
   }
 }
 
@@ -271,7 +296,10 @@ impl<'de, 'env> EnumAccess<'de> for JsEnumAccess<'env> {
   {
     use serde::de::IntoDeserializer;
     let variant = self.variant.into_deserializer();
-    let variant_access = JsVariantAccess { value: self.value };
+    let variant_access = JsVariantAccess {
+      value: self.value,
+      remaining_depth: self.remaining_depth,
+    };
     seed.deserialize(variant).map(|v| (v, variant_access))
   }
 }
@@ -279,6 +307,7 @@ impl<'de, 'env> EnumAccess<'de> for JsEnumAccess<'env> {
 #[doc(hidden)]
 pub(crate) struct JsVariantAccess<'env> {
   value: Option<&'env Value>,
+  remaining_depth: u32,
 }
 
 #[doc(hidden)]
@@ -287,7 +316,7 @@ impl<'de> VariantAccess<'de> for JsVariantAccess<'_> {
   fn unit_variant(self) -> Result<()> {
     match self.value {
       Some(val) => {
-        let mut deserializer = De(val);
+        let mut deserializer = De(val, self.remaining_depth);
         serde::de::Deserialize::deserialize(&mut deserializer)
       }
       None => Ok(()),
@@ -300,7 +329,7 @@ impl<'de> VariantAccess<'de> for JsVariantAccess<'_> {
   {
     match self.value {
       Some(val) => {
-        let mut deserializer = De(val);
+        let mut deserializer = De(val, self.remaining_depth);
         seed.deserialize(&mut deserializer)
       }
       None => Err(serde::de::Error::invalid_type(
@@ -318,8 +347,11 @@ impl<'de> VariantAccess<'de> for JsVariantAccess<'_> {
       Some(js_value) => {
         let js_object = Object::from_raw(js_value.env, js_value.value);
         if js_object.is_array()? {
-          let mut deserializer =
-            JsArrayAccess::new(&js_object, js_object.get_array_length_unchecked()?);
+          let mut deserializer = JsArrayAccess::new(
+            &js_object,
+            js_object.get_array_length_unchecked()?,
+            self.remaining_depth,
+          )?;
           visitor.visit_seq(&mut deserializer)
         } else {
           Err(serde::de::Error::invalid_type(
@@ -342,7 +374,7 @@ impl<'de> VariantAccess<'de> for JsVariantAccess<'_> {
     match self.value {
       Some(js_value) => {
         if let Ok(val) = unsafe { Object::from_napi_value(js_value.env, js_value.value) } {
-          let mut deserializer = JsObjectAccess::new(&val)?;
+          let mut deserializer = JsObjectAccess::new(&val, self.remaining_depth)?;
           visitor.visit_map(&mut deserializer)
         } else {
           Err(serde::de::Error::invalid_type(
@@ -364,12 +396,18 @@ struct JsArrayAccess<'env> {
   input: &'env Object<'env>,
   idx: u32,
   len: u32,
+  remaining_depth: u32,
 }
 
 #[doc(hidden)]
 impl<'env> JsArrayAccess<'env> {
-  fn new(input: &'env Object, len: u32) -> Self {
-    Self { input, idx: 0, len }
+  fn new(input: &'env Object, len: u32, remaining_depth: u32) -> Result<Self> {
+    Ok(Self {
+      input,
+      idx: 0,
+      len,
+      remaining_depth: enter_container(remaining_depth)?,
+    })
   }
 }
 
@@ -387,7 +425,7 @@ impl<'de> SeqAccess<'de> for JsArrayAccess<'_> {
     let v = self.input.get_element::<Unknown>(self.idx)?;
     self.idx += 1;
 
-    let mut de = De(&v.0);
+    let mut de = De(&v.0, self.remaining_depth);
     seed.deserialize(&mut de).map(Some)
   }
 }
@@ -398,11 +436,13 @@ pub(crate) struct JsObjectAccess<'env> {
   properties: Object<'env>,
   idx: u32,
   property_len: u32,
+  remaining_depth: u32,
 }
 
 #[doc(hidden)]
 impl<'env> JsObjectAccess<'env> {
-  fn new(value: &'env Object) -> Result<Self> {
+  fn new(value: &'env Object, remaining_depth: u32) -> Result<Self> {
+    let remaining_depth = enter_container(remaining_depth)?;
     let properties = value.get_property_names()?;
     let property_len = properties.get_array_length_unchecked()?;
     Ok(Self {
@@ -410,6 +450,7 @@ impl<'env> JsObjectAccess<'env> {
       properties,
       idx: 0,
       property_len,
+      remaining_depth,
     })
   }
 }
@@ -428,7 +469,7 @@ impl<'de> MapAccess<'de> for JsObjectAccess<'_> {
 
     let prop_name = self.properties.get_element::<Unknown>(self.idx)?;
 
-    let mut de = De(&prop_name.0);
+    let mut de = De(&prop_name.0, self.remaining_depth);
     seed.deserialize(&mut de).map(Some)
   }
 
@@ -446,7 +487,7 @@ impl<'de> MapAccess<'de> for JsObjectAccess<'_> {
     let value: Unknown = self.value.get_property_unchecked(prop_name)?;
 
     self.idx += 1;
-    let mut de = De(&value.0);
+    let mut de = De(&value.0, self.remaining_depth);
     let res = seed.deserialize(&mut de)?;
     Ok(res)
   }
