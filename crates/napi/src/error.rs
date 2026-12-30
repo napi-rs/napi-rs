@@ -282,20 +282,24 @@ fn join_primitives(array: Unknown<'_>) -> Result<String> {
   if len > MAX_JOINED_ELEMENTS {
     return Ok(NOT_JOINED.to_owned());
   }
-  let mut joined = String::new();
+  let mut elements = Vec::with_capacity(len as usize);
   for index in 0..len {
-    if index > 0 {
-      joined.push(',');
-    }
     let mut element = ptr::null_mut();
     check_status!(unsafe { sys::napi_get_element(env, array, index, &mut element) })?;
     match type_of!(env, element)? {
-      ValueType::Undefined | ValueType::Null => {}
+      ValueType::Undefined | ValueType::Null => elements.push(None),
       ValueType::Object | ValueType::Function => return Ok(NOT_JOINED.to_owned()),
-      _ => {
-        let element = unsafe { Unknown::from_raw_unchecked(env, element) };
-        joined.push_str(element.coerce_to_string()?.into_utf8()?.as_str()?);
-      }
+      _ => elements.push(Some(unsafe { Unknown::from_raw_unchecked(env, element) })),
+    }
+  }
+
+  let mut joined = String::new();
+  for (index, element) in elements.into_iter().enumerate() {
+    if index > 0 {
+      joined.push(',');
+    }
+    if let Some(element) = element {
+      joined.push_str(element.coerce_to_string()?.into_utf8()?.as_str()?);
     }
   }
   Ok(joined)

@@ -241,6 +241,9 @@ test('a thrown array is only joined when that is cheap', (t) => {
   t.is(reason(Array(65).fill(1)), '[object Array]')
   t.is(reason([[1, 2]]), '[object Array]')
   t.is(reason(sharedArrays()), '[object Array]')
+  // A symbol can't be joined, but that must not hide the nested array after it.
+  t.is(reason([Symbol('x'), []]), '[object Array]')
+  t.is(reason([[], Symbol('x')]), '[object Array]')
   const sparse: unknown[] = []
   sparse.length = 2 ** 32 - 1
   t.is(reason(sparse), '[object Array]')
