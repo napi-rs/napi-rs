@@ -4,9 +4,10 @@ use serde::{ser, Serialize, Serializer};
 
 use crate::{
   bindgen_runtime::{
-    js_values::serde::MAX_SAFE_INT, Array, BufferSlice, JsObjectValue, Null, Object, ToNapiValue,
+    js_values::{map_object::MapObject, serde::MAX_SAFE_INT},
+    Array, BufferSlice, JsObjectValue, Null, Object, ToNapiValue,
   },
-  Env, Error, JsString, JsValue, Result, Unknown, Value, ValueType,
+  check_status, sys, Env, Error, JsString, JsValue, Result, Unknown, Value, ValueType,
 };
 
 pub struct Ser<'env>(pub(crate) &'env Env);
@@ -245,7 +246,7 @@ impl<'env> Serializer for Ser<'env> {
   fn serialize_map(self, _len: Option<usize>) -> Result<Self::SerializeMap> {
     let env = self.0;
     let key = env.create_string("")?;
-    let obj = Object::new(env)?;
+    let obj = MapObject::new(env)?;
     Ok(MapSerializer { key, obj })
   }
 
@@ -474,7 +475,21 @@ impl ser::SerializeTupleVariant for SeqSerializer<'_> {
 
 pub struct MapSerializer<'env> {
   key: JsString<'env>,
-  obj: Object<'env>,
+  obj: MapObject<'env>,
+}
+
+impl MapSerializer<'_> {
+  fn insert(&mut self, key: Value, value: Value) -> Result<()> {
+    let mut key_value = key.value;
+    // Keys such as numbers and tuples become strings, as they do in an assignment.
+    if key.value_type != ValueType::String {
+      check_status!(
+        unsafe { sys::napi_coerce_to_string(key.env, key.value, &mut key_value) },
+        "Failed to convert the map key to a string"
+      )?;
+    }
+    unsafe { self.obj.insert(key_value, value.value) }
+  }
 }
 
 #[doc(hidden)]
@@ -486,7 +501,7 @@ impl ser::SerializeMap for MapSerializer<'_> {
   where
     T: ?Sized + Serialize,
   {
-    let env = Env::from_raw(self.obj.0.env);
+    let env = Env::from_raw(self.obj.value().env);
     self.key = JsString(key.serialize(Ser::new(&env))?, std::marker::PhantomData);
     Ok(())
   }
@@ -495,12 +510,9 @@ impl ser::SerializeMap for MapSerializer<'_> {
   where
     T: ?Sized + Serialize,
   {
-    let env = Env::from_raw(self.obj.0.env);
-    self.obj.set_property(
-      JsString::from_raw(self.key.0.env, self.key.0.value),
-      Unknown(value.serialize(Ser::new(&env))?, std::marker::PhantomData),
-    )?;
-    Ok(())
+    let env = Env::from_raw(self.obj.value().env);
+    let value = value.serialize(Ser::new(&env))?;
+    self.insert(self.key.0, value)
   }
 
   fn serialize_entry<K, V>(&mut self, key: &K, value: &V) -> StdResult<(), Self::Error>
@@ -508,16 +520,14 @@ impl ser::SerializeMap for MapSerializer<'_> {
     K: ?Sized + Serialize,
     V: ?Sized + Serialize,
   {
-    let env = Env::from_raw(self.obj.0.env);
-    self.obj.set_property(
-      JsString(key.serialize(Ser::new(&env))?, std::marker::PhantomData),
-      Unknown(value.serialize(Ser::new(&env))?, std::marker::PhantomData),
-    )?;
-    Ok(())
+    let env = Env::from_raw(self.obj.value().env);
+    let key = key.serialize(Ser::new(&env))?;
+    let value = value.serialize(Ser::new(&env))?;
+    self.insert(key, value)
   }
 
   fn end(self) -> Result<Self::Ok> {
-    Ok(self.obj.0)
+    Ok(self.obj.value())
   }
 }
 
