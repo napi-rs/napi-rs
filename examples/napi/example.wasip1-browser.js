@@ -2062,11 +2062,22 @@ export const tryCloneErrorOffThread = __napiModule.exports.tryCloneErrorOffThrea
 export const tryCloneErrorOffThreadKeepReference =
   __napiModule.exports.tryCloneErrorOffThreadKeepReference;
 export const tsfnAsyncCall = __napiModule.exports.tsfnAsyncCall;
+export const tsfnCallAsyncNestedJson = __napiModule.exports.tsfnCallAsyncNestedJson;
+export const tsfnCallNestedJson = __napiModule.exports.tsfnCallNestedJson;
 export const tsfnCallWithCallback = __napiModule.exports.tsfnCallWithCallback;
+export const tsfnCatchFailingCallback = __napiModule.exports.tsfnCatchFailingCallback;
+export const tsfnCatchNestedJson = __napiModule.exports.tsfnCatchNestedJson;
+export const tsfnCatchNestedJsonHandled = __napiModule.exports.tsfnCatchNestedJsonHandled;
+export const tsfnCatchThrowingConversion = __napiModule.exports.tsfnCatchThrowingConversion;
+export const tsfnCatchThrowingConversionHandled =
+  __napiModule.exports.tsfnCatchThrowingConversionHandled;
 export const tsfnInEither = __napiModule.exports.tsfnInEither;
 export const tsfnReturnExternal = __napiModule.exports.tsfnReturnExternal;
 export const tsfnReturnPromise = __napiModule.exports.tsfnReturnPromise;
 export const tsfnReturnPromiseTimeout = __napiModule.exports.tsfnReturnPromiseTimeout;
+export const tsfnReturnValueOfNestedJson = __napiModule.exports.tsfnReturnValueOfNestedJson;
+export const tsfnReturnValueOfNestedJsonHandled =
+  __napiModule.exports.tsfnReturnValueOfNestedJsonHandled;
 export const tsfnThrowFromJs = __napiModule.exports.tsfnThrowFromJs;
 export const tsfnThrowFromJsCallbackContainsTsfn =
   __napiModule.exports.tsfnThrowFromJsCallbackContainsTsfn;

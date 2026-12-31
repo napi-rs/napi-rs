@@ -2,6 +2,7 @@ use std::{sync::Arc, thread, time::Duration};
 
 use napi::{
   bindgen_prelude::*,
+  check_status, sys,
   threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode, UnknownReturnValue},
   UnknownRef,
 };
@@ -382,4 +383,151 @@ pub async fn tsfn_weak(
   tsfn: ThreadsafeFunction<(), (), (), Status, false, true>,
 ) -> napi::Result<()> {
   tsfn.call_async(()).await
+}
+
+/// JSON with `depth` arrays in each other. More than 128 levels don't convert to JavaScript.
+fn nested_json(depth: u32) -> serde_json::Value {
+  (1..depth).fold(serde_json::Value::Array(vec![]), |inner, _| {
+    serde_json::Value::Array(vec![inner])
+  })
+}
+
+#[napi]
+pub async fn tsfn_catch_nested_json(
+  tsfn: ThreadsafeFunction<serde_json::Value, u32, serde_json::Value, Status, false>,
+  depth: u32,
+) -> napi::Result<u32> {
+  tsfn.call_async_catch(nested_json(depth)).await
+}
+
+#[napi]
+pub async fn tsfn_catch_nested_json_handled(
+  tsfn: ThreadsafeFunction<serde_json::Value, u32>,
+  depth: u32,
+) -> napi::Result<u32> {
+  tsfn.call_async_catch(Ok(nested_json(depth))).await
+}
+
+/// Not `call_async_catch`: an argument that doesn't convert ends the process.
+#[napi]
+pub async fn tsfn_call_async_nested_json(
+  tsfn: ThreadsafeFunction<serde_json::Value, u32, serde_json::Value, Status, false>,
+  depth: u32,
+) -> napi::Result<u32> {
+  tsfn.call_async(nested_json(depth)).await
+}
+
+/// Nobody waits for the call: an argument that doesn't convert ends the process.
+#[napi]
+pub fn tsfn_call_nested_json(
+  tsfn: ThreadsafeFunction<serde_json::Value, u32, serde_json::Value, Status, false>,
+  depth: u32,
+) {
+  tsfn.call(nested_json(depth), ThreadsafeFunctionCallMode::NonBlocking);
+}
+
+/// The callback of `call_with_return_value` keeps the error it gets.
+#[napi]
+pub async fn tsfn_return_value_of_nested_json(
+  tsfn: ThreadsafeFunction<serde_json::Value, u32, serde_json::Value, Status, false>,
+  depth: u32,
+) -> napi::Result<u32> {
+  let (sender, receiver) = futures::channel::oneshot::channel();
+  tsfn.call_with_return_value(
+    nested_json(depth),
+    ThreadsafeFunctionCallMode::NonBlocking,
+    move |returned, _| {
+      let _ = sender.send(returned);
+      Ok(())
+    },
+  );
+  receiver
+    .await
+    .map_err(|_| Error::from_reason("The callback was dropped"))?
+}
+
+/// The callback of `call_with_return_value` hands the error it gets back.
+#[napi]
+pub async fn tsfn_return_value_of_nested_json_handled(
+  tsfn: ThreadsafeFunction<serde_json::Value, u32>,
+  depth: u32,
+) -> napi::Result<String> {
+  let (sender, receiver) = futures::channel::oneshot::channel();
+  tsfn.call_with_return_value(
+    Ok(nested_json(depth)),
+    ThreadsafeFunctionCallMode::NonBlocking,
+    move |returned, _| {
+      let _ = sender.send(match &returned {
+        Ok(value) => value.to_string(),
+        Err(error) => error.reason.to_string(),
+      });
+      returned.map(|_| ())
+    },
+  );
+  receiver
+    .await
+    .map_err(|_| Error::from_reason("The callback was dropped"))
+}
+
+/// Converting it throws a JavaScript exception.
+pub struct ThrowsOnConversion;
+
+impl TypeName for ThrowsOnConversion {
+  fn type_name() -> &'static str {
+    "ThrowsOnConversion"
+  }
+
+  fn value_type() -> ValueType {
+    ValueType::Object
+  }
+}
+
+impl ToNapiValue for ThrowsOnConversion {
+  unsafe fn to_napi_value(env: sys::napi_env, _: Self) -> napi::Result<sys::napi_value> {
+    let message = c"thrown by the conversion";
+    check_status!(unsafe { sys::napi_throw_range_error(env, std::ptr::null(), message.as_ptr()) })?;
+    Err(Error::new(
+      Status::PendingException,
+      "The conversion threw".to_owned(),
+    ))
+  }
+}
+
+#[napi(ts_args_type = "tsfn: (arg: never) => number")]
+pub async fn tsfn_catch_throwing_conversion(
+  tsfn: ThreadsafeFunction<
+    FnArgs<(ThrowsOnConversion,)>,
+    u32,
+    FnArgs<(ThrowsOnConversion,)>,
+    Status,
+    false,
+  >,
+) -> napi::Result<u32> {
+  tsfn.call_async_catch((ThrowsOnConversion,).into()).await
+}
+
+#[napi(ts_args_type = "tsfn: (err: Error | null, arg: never) => number")]
+pub async fn tsfn_catch_throwing_conversion_handled(
+  tsfn: ThreadsafeFunction<FnArgs<(ThrowsOnConversion,)>, u32>,
+) -> napi::Result<u32> {
+  tsfn
+    .call_async_catch(Ok((ThrowsOnConversion,).into()))
+    .await
+}
+
+/// The closure that makes the arguments fails.
+#[napi(ts_return_type = "Promise<number>")]
+pub fn tsfn_catch_failing_callback<'env>(
+  env: &'env Env,
+  func: Function<u32, u32>,
+) -> napi::Result<PromiseRaw<'env, u32>> {
+  let tsfn = func
+    .build_threadsafe_function::<u32>()
+    .build_callback(|_| -> napi::Result<u32> {
+      Err(Error::new(
+        Status::InvalidArg,
+        "no arguments today".to_owned(),
+      ))
+    })?;
+  env.spawn_future(async move { tsfn.call_async_catch(1).await })
 }
