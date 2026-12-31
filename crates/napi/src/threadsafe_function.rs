@@ -1051,7 +1051,10 @@ unsafe extern "C" fn call_js_cb<
     let callback_arg = callback_arg
       .and_then(|return_value| unsafe { Return::from_napi_value(raw_env, return_value) });
     if let Err(err) = callback(callback_arg, Env::from_raw(raw_env)) {
-      if !error_reported {
+      if error_reported {
+        // The ignored error can have left its exception pending.
+        take_pending_exception(raw_env);
+      } else {
         unsafe { sys::napi_fatal_exception(raw_env, JsError::from(err).into_value(raw_env)) };
       }
     }

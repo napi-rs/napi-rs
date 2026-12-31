@@ -446,7 +446,7 @@ pub async fn tsfn_return_value_of_nested_json(
     .map_err(|_| Error::from_reason("The callback was dropped"))?
 }
 
-/// The callback of `call_with_return_value` hands the error it gets back.
+/// The callback of `call_with_return_value` fails with an exception that it leaves pending.
 #[napi]
 pub async fn tsfn_return_value_of_nested_json_handled(
   tsfn: ThreadsafeFunction<serde_json::Value, u32>,
@@ -456,12 +456,12 @@ pub async fn tsfn_return_value_of_nested_json_handled(
   tsfn.call_with_return_value(
     Ok(nested_json(depth)),
     ThreadsafeFunctionCallMode::NonBlocking,
-    move |returned, _| {
-      let _ = sender.send(match &returned {
+    move |returned, env| {
+      let _ = sender.send(match returned {
         Ok(value) => value.to_string(),
         Err(error) => error.reason.to_string(),
       });
-      returned.map(|_| ())
+      env.run_script::<_, ()>("throw new Error('thrown by the Rust callback')")
     },
   );
   receiver
