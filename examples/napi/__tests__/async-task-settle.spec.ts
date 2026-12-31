@@ -177,10 +177,11 @@ test.serial(
   'an already aborted signal rejects an AsyncTask without computing it',
   async (t) => {
     const before = asyncTaskAbortProbeComputes()
-    await t.throwsAsync(
-      settledWithin(asyncTaskAbortProbe(AbortSignal.abort(), false)),
-      { name: 'AbortError', message: 'AbortError' },
-    )
+    const signal = AbortSignal.abort()
+    await t.throwsAsync(settledWithin(asyncTaskAbortProbe(signal, false)), {
+      any: true,
+      is: signal.reason,
+    })
     t.is(asyncTaskAbortProbeComputes(), before)
     t.is(
       await settledWithin(
@@ -189,6 +190,136 @@ test.serial(
       1,
     )
     t.is(asyncTaskAbortProbeComputes(), before + 1)
+  },
+)
+
+// `reason` can be any value. The promise must reject with that very value, whenever the signal
+// aborts: before its conversion, before the task is queued, or while the task waits in the queue.
+for (const [kind, reason] of [
+  ['an Error', new TypeError('custom reason')],
+  ['a plain object', { code: 'CUSTOM' }],
+  ['a string', 'custom reason'],
+  ['null', null],
+] as const) {
+  test.serial(
+    `an aborted AsyncTask rejects with signal.reason (${kind})`,
+    async (t) => {
+      await t.throwsAsync(
+        settledWithin(asyncTaskAbortProbe(AbortSignal.abort(reason), false)),
+        { any: true, is: reason },
+      )
+      const controller = new AbortController()
+      await t.throwsAsync(
+        settledWithin(
+          asyncTaskAbortProbeAfter(controller.signal, () =>
+            controller.abort(reason),
+          ),
+        ),
+        { any: true, is: reason },
+      )
+    },
+  )
+}
+
+// Signals have no `reason` before Node.js 17.2.
+test.serial(
+  'an AsyncTask aborted by a signal without a reason rejects with AbortError',
+  async (t) => {
+    const signal = AbortSignal.abort()
+    Object.defineProperty(signal, 'reason', { value: undefined })
+    await t.throwsAsync(settledWithin(asyncTaskAbortProbe(signal, false)), {
+      name: 'AbortError',
+      message: 'AbortError',
+    })
+  },
+)
+
+test.serial(
+  'a reason getter that throws does not keep an AsyncTask from being cancelled',
+  async (t) => {
+    const reason = {
+      get() {
+        throw new Error('reason getter')
+      },
+    }
+    const aborted = AbortSignal.abort()
+    Object.defineProperty(aborted, 'reason', reason)
+    await t.throwsAsync(settledWithin(asyncTaskAbortProbe(aborted, false)), {
+      name: 'AbortError',
+      message: 'AbortError',
+    })
+
+    const controller = new AbortController()
+    Object.defineProperty(controller.signal, 'reason', reason)
+    await t.throwsAsync(
+      settledWithin(
+        asyncTaskAbortProbeAfter(controller.signal, () => controller.abort()),
+      ),
+      { name: 'AbortError', message: 'AbortError' },
+    )
+  },
+)
+
+// The getter runs while the task is being aborted. The task takes the reason that this read gives,
+// not one read for another `abort` event in the meantime.
+test.serial(
+  'an abort event dispatched by a reason getter does not change the reason',
+  async (t) => {
+    const controller = new AbortController()
+    const { signal } = controller
+    let nested = false
+    Object.defineProperty(signal, 'reason', {
+      get() {
+        if (nested) {
+          return 'inner'
+        }
+        nested = true
+        signal.dispatchEvent(new Event('abort'))
+        return 'outer'
+      },
+    })
+    await t.throwsAsync(
+      settledWithin(asyncTaskAbortProbeAfter(signal, () => controller.abort())),
+      { any: true, is: 'outer' },
+    )
+  },
+)
+
+// The getter can run for a while, and a pool thread can become free in the meantime. The queued task
+// must be cancelled by then, or it starts and resolves although its signal has aborted.
+test.serial.skipIf(Boolean(process.env.WASI_TEST))(
+  'a queued AsyncTask does not start while the abort reason is read',
+  async (t) => {
+    const poolSize = Number(process.env.UV_THREADPOOL_SIZE) || 4
+    const blockers = Array.from({ length: poolSize }, () => spawnAsyncTask(1))
+    const before = asyncTaskAbortProbeComputes()
+    const controller = new AbortController()
+    Object.defineProperty(controller.signal, 'reason', {
+      get() {
+        blockers[0].task.release()
+        const until = Date.now() + 500
+        while (
+          Date.now() < until &&
+          asyncTaskAbortProbeComputes() === before
+        ) {}
+        return 'custom reason'
+      },
+    })
+    try {
+      const queued = asyncTaskAbortProbe(controller.signal, false)
+      controller.abort()
+      await t.throwsAsync(settledWithin(queued), {
+        any: true,
+        is: 'custom reason',
+      })
+      t.is(asyncTaskAbortProbeComputes(), before)
+    } finally {
+      blockers[0].task.release()
+    }
+    const values = await settledWithin(
+      Promise.all(blockers.map(({ promise }) => promise)),
+    )
+    t.is(values.length, poolSize)
   },
 )
 
@@ -209,8 +340,8 @@ test.serial(
     t.is(controller.signal.onabort, onabort)
     t.is(calls, 1)
     await t.throwsAsync(settledWithin(task), {
-      name: 'AbortError',
-      message: 'AbortError',
+      any: true,
+      is: controller.signal.reason,
     })
   },
 )
@@ -228,8 +359,8 @@ test.serial(
       controller.abort(),
     )
     await t.throwsAsync(settledWithin(task), {
-      name: 'AbortError',
-      message: 'AbortError',
+      any: true,
+      is: controller.signal.reason,
     })
   },
 )
@@ -294,8 +425,8 @@ test.serial(
     Reflect.deleteProperty(signal, 'addEventListener')
     const task = asyncTaskAbortProbeAfter(signal, () => controller.abort())
     await t.throwsAsync(settledWithin(task), {
-      name: 'AbortError',
-      message: 'AbortError',
+      any: true,
+      is: signal.reason,
     })
   },
 )
@@ -353,10 +484,11 @@ test.serial.skipIf(Boolean(process.env.WASI_TEST))(
     // the aborted task settles this soon only if it was cancelled while still queued.
     const poolSize = Number(process.env.UV_THREADPOOL_SIZE) || 4
     const blockers = Array.from({ length: poolSize }, () => spawnAsyncTask(1))
+    const signal = AbortSignal.abort()
     try {
       await t.throwsAsync(
-        settledWithin(asyncTaskAbortProbe(AbortSignal.abort(), false), 2000),
-        { name: 'AbortError', message: 'AbortError' },
+        settledWithin(asyncTaskAbortProbe(signal, false), 2000),
+        { any: true, is: signal.reason },
       )
     } finally {
       blockers[0].task.release()
@@ -379,12 +511,13 @@ test.serial.skipIf(Boolean(process.env.WASI_TEST))(
     // until the abort cancels it.
     const poolSize = Number(process.env.UV_THREADPOOL_SIZE) || 4
     const blockers = Array.from({ length: poolSize }, () => spawnAsyncTask(1))
+    const reason = new Error('custom reason')
     try {
       const queued = asyncTaskAbortProbe(controller.signal, false)
-      controller.abort()
+      controller.abort(reason)
       await t.throwsAsync(settledWithin(queued, 2000), {
-        name: 'AbortError',
-        message: 'AbortError',
+        any: true,
+        is: reason,
       })
     } finally {
       blockers[0].task.release()
@@ -406,7 +539,7 @@ test.serial(
       settledWithin(
         asyncTaskAbortProbeAfter(controller.signal, () => controller.abort()),
       ),
-      { name: 'AbortError', message: 'AbortError' },
+      { any: true, is: controller.signal.reason },
     )
     t.is(asyncTaskAbortProbeComputes(), before)
   },
@@ -438,8 +571,8 @@ test.serial.skipIf(Boolean(process.env.WASI_TEST))(
     }
     t.true(fired)
     await t.throwsAsync(settledWithin(promise), {
-      name: 'AbortError',
-      message: 'AbortError',
+      any: true,
+      is: controller.signal.reason,
     })
     t.is(asyncTaskAbortProbeComputes(), before)
   },
@@ -534,18 +667,19 @@ test.serial.skipIf(Boolean(process.env.WASI_TEST))(
         const blockers = Array.from({ length: poolSize }, () => native.spawnAsyncTask(1))
         const controller = new AbortController()
         const aborted = native.withAbortController(1, 2, controller.signal)
-        controller.abort()
+        controller.abort('custom reason')
         blockers[0].task.release()
         out.accepted = await aborted.then(
           (value) => 'fulfilled with ' + value,
-          (error) => error.name + ': ' + error.message,
+          (reason) => reason,
         )
         out.blockers = (await Promise.all(blockers.map(({ promise }) => promise))).length
         // Already aborted: the work completes as cancelled and never computes.
         const computesBefore = native.asyncTaskAbortProbeComputes()
-        out.alreadyAborted = await native.asyncTaskAbortProbe(AbortSignal.abort(), false).then(
+        const { signal } = controller
+        out.alreadyAborted = await native.asyncTaskAbortProbe(signal, false).then(
           (value) => 'fulfilled with ' + value,
-          (error) => error.name + ': ' + error.message,
+          (reason) => reason,
         )
         out.alreadyAbortedComputes = native.asyncTaskAbortProbeComputes() - computesBefore
         // The env compiled its promise wrapper once, at its first task, and made every promise
@@ -575,9 +709,9 @@ test.serial.skipIf(Boolean(process.env.WASI_TEST))(
       finallyCalls: 1,
       cancelRefused: true,
       cancelValue: 200,
-      accepted: 'AbortError: AbortError',
+      accepted: 'custom reason',
       blockers: Number(process.env.UV_THREADPOOL_SIZE) || 4,
-      alreadyAborted: 'AbortError: AbortError',
+      alreadyAborted: 'custom reason',
       alreadyAbortedComputes: 0,
       againValues: 10,
       wrappersCompiled: 1,
@@ -609,7 +743,7 @@ test.serial.skipIf(Boolean(process.env.WASI_TEST))(
           try {
             result = await native.asyncTaskAbortProbe(signal, true).then(
               (value) => 'fulfilled with ' + value,
-              (error) => error.name + ': ' + error.message,
+              (reason) => 'rejected with ' + reason,
             )
           } catch (error) {
             result = 'threw ' + error.message
@@ -619,14 +753,14 @@ test.serial.skipIf(Boolean(process.env.WASI_TEST))(
         }
         parentPort.postMessage({
           queued: await run(new AbortController().signal),
-          alreadyAborted: await run(AbortSignal.abort()),
+          alreadyAborted: await run(AbortSignal.abort('custom reason')),
         })
       })()
     `)
     const reported = { uncaught: ['finally failed'], unhandled: [] }
     t.deepEqual(result, {
       queued: { result: 'fulfilled with 1', ...reported },
-      alreadyAborted: { result: 'AbortError: AbortError', ...reported },
+      alreadyAborted: { result: 'rejected with custom reason', ...reported },
     })
   },
 )
