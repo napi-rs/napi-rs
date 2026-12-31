@@ -9,7 +9,7 @@ use crate::{
 
 #[cfg(feature = "napi6")]
 use super::BigInt;
-use super::{FromNapiValue, ToNapiValue};
+use super::{map_object::MapObject, FromNapiValue, ToNapiValue};
 
 /// Maximum nesting depth allowed when converting between `serde_json::Value`
 /// and JavaScript values. Mirrors `serde_json`'s default recursion limit so a
@@ -95,7 +95,7 @@ unsafe fn map_to_napi_value(
   remaining_depth: u32,
   remaining_nodes: &mut usize,
 ) -> Result<sys::napi_value> {
-  let obj = Object::new(&Env::from(env))?;
+  let mut obj = MapObject::new(&Env::from(env))?;
 
   for (k, v) in val.iter() {
     let napi_val = unsafe { value_to_napi_value(env, v, remaining_depth - 1, remaining_nodes)? };
@@ -106,13 +106,10 @@ unsafe fn map_to_napi_value(
       },
       "Failed to create property key with `{k}`"
     )?;
-    check_status!(
-      unsafe { sys::napi_set_property(env, obj.0.value, property_key, napi_val) },
-      "Failed to set property with field `{k}`"
-    )?;
+    unsafe { obj.insert(property_key, napi_val)? };
   }
 
-  Ok(obj.0.value)
+  Ok(obj.value().value)
 }
 
 impl ToNapiValue for Value {

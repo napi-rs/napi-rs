@@ -1258,6 +1258,8 @@ export declare function blockBorrowGate(gate: number): Promise<void>
 /** Number of tasks currently blocked inside `wait_borrow_gate`. */
 export declare function borrowGateWaiters(id: number): number
 
+export declare function btreeMapFromEntries(entries: Array<[string, any]>): Record<string, any>
+
 export declare function btreeSetToJs(): Set<string>
 
 export declare function btreeSetToRust(set: Set<string>): void
@@ -2038,6 +2040,8 @@ export declare function getUndefined(): void
 
 export declare function getWords(): Array<string>
 
+export declare function hashMapFromEntries(entries: Array<[string, any]>): Record<string, any>
+
 /**
  * Moves `callbacks` to a new thread, which drops them all at once (one `Vec`
  * drop) when the hook added by [`drop_held_function_refs_at_teardown`] runs.
@@ -2051,6 +2055,8 @@ export declare function i32ArrayToArray(input: Int32Array): Array<number>
 export declare function i64ArrayToArray(input: BigInt64Array): Array<number>
 
 export declare function i8ArrayToArray(input: Int8Array): Array<number>
+
+export declare function indexMapFromEntries(entries: Array<[string, any]>): Record<string, any>
 
 export declare function indexmapPassthrough(fixture: Record<string, number>): Record<string, number>
 
@@ -2208,6 +2214,8 @@ export declare function jsErrorCallback(value: unknown): Array<Error>
 export declare function jsErrorFromRetainedValue(value: unknown): Error
 
 export declare function jsErrorWithoutRetainedValue(reason: string): Error
+
+export declare function jsonFromEntries(entries: Array<[string, any]>): any
 
 export declare function jsRangeErrorFromRetainedValue(value: unknown): RangeError
 
@@ -2700,6 +2708,14 @@ export interface Rule {
 export type RuleHandler<Args, Ret> = (arg: Args) => Ret
 
 export declare function runScript(script: string): unknown
+
+/**
+ * The keys can be anything that serializes, such as numbers and arrays. `split` passes each
+ * key and its value to the serializer in two steps.
+ */
+export declare function serializeEntries(entries: Array<[any, any]>, split: boolean): unknown
+
+export declare function serializeFlattened(id: number, rest: Record<string, any>): unknown
 
 export declare function setNullByteProperty(obj: object): void
 

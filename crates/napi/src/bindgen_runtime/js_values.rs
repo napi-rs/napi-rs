@@ -19,6 +19,8 @@ mod either;
 mod external;
 mod function;
 mod map;
+#[cfg(any(feature = "serde-json", not(feature = "noop")))]
+pub(crate) mod map_object;
 mod nil;
 mod number;
 mod object;
