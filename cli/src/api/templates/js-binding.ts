@@ -439,6 +439,12 @@ function requireNative() {
     } else {
       loadErrors.push(new Error(\`Unsupported architecture on FreeBSD: \${process.arch}\`))
     }
+  } else if (process.platform === 'sunos') {
+    if (process.arch === 'x64') {
+      ${requireTuple('sunos-x64')}
+    } else {
+      loadErrors.push(new Error(\`Unsupported architecture on SunOS: \${process.arch}\`))
+    }
   } else if (process.platform === 'linux') {
     if (process.arch === 'x64') {
       if (isMusl()) {

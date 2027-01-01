@@ -428,6 +428,15 @@ for (const arch of ['x64', 'arm64']) {
   })
 }
 
+test('createCjsBinding loads the illumos x64 binding', (t) => {
+  const code = createCjsBinding('test', '@scope/test', ['sum'])
+  const { exports, attempted } = loadCjsBindingOn(code, 'sunos', 'x64', [
+    '@scope/test-sunos-x64',
+  ])
+  t.deepEqual(attempted, ['./test.sunos-x64.node', '@scope/test-sunos-x64'])
+  t.is((exports.sum as () => number)(), 3)
+})
+
 // `napi_prepare_wasm_env_cleanup` only *queues* the promise settlements of the
 // tasks it cancels: `napi_call_threadsafe_function` appends to the
 // threadsafe-function queue, and @emnapi/core dispatches that queue from a
