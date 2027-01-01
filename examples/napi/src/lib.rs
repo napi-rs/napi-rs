@@ -151,4 +151,5 @@ mod transparent;
 mod r#type;
 mod type_tag;
 mod typed_array;
+mod value_ref_release;
 mod wasm;

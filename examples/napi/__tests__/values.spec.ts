@@ -2817,10 +2817,12 @@ AbortSignalTest(
   'stolen abort listener rejects a foreign receiver',
   async (t) => {
     const ctrl = new AbortController()
-    await withAbortController(1, 2, ctrl.signal)
+    const task = withAbortController(1, 2, ctrl.signal)
+    // The listener is removed once the task has completed.
     const [stolen] = getEventListeners(ctrl.signal, 'abort') as Array<
       () => void
     >
+    await task
     t.throws(() => stolen.call(new Animal(Kind.Cat, 'felix')), {
       message: 'Value is not an AbortSignal',
     })

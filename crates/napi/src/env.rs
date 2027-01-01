@@ -997,11 +997,7 @@ impl Env {
   where
     T: FromNapiValue,
   {
-    let mut js_value = ptr::null_mut();
-    check_status!(unsafe {
-      sys::napi_get_reference_value(self.0, reference.raw_ref, &mut js_value)
-    })?;
-    unsafe { T::from_napi_value(self.0, js_value) }
+    unsafe { T::from_napi_value(self.0, reference.inner.get(self.0)?) }
   }
 
   #[cfg(feature = "compat-mode")]
@@ -1015,11 +1011,7 @@ impl Env {
   where
     T: FromNapiValue,
   {
-    let mut js_value = ptr::null_mut();
-    check_status!(unsafe {
-      sys::napi_get_reference_value(self.0, reference.raw_ref, &mut js_value)
-    })?;
-    unsafe { T::from_napi_value(self.0, js_value) }
+    unsafe { T::from_napi_value(self.0, reference.inner.get(self.0)?) }
   }
 
   #[cfg(feature = "compat-mode")]
@@ -1140,7 +1132,7 @@ impl Env {
     &self,
     task: T,
   ) -> Result<AsyncWorkPromise<T::JsValue>> {
-    async_work::run(self.0, task, None, None)
+    async_work::run(self.0, task, None, None, None)
   }
 
   pub fn run_in_scope<T, F>(&self, executor: F) -> Result<T>
