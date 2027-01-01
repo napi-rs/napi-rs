@@ -1,9 +1,9 @@
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::c_void;
 use std::marker::PhantomData;
 use std::ptr;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::{LazyLock, Mutex};
 use std::{cell::Cell, panic::UnwindSafe};
 
@@ -56,8 +56,8 @@ impl<T: for<'task> ScopedTask<'task>> AsyncTask<T> {
 }
 
 type AbortCallback = Rc<RefCell<Vec<Box<dyn Fn()>>>>;
-/// Arguments of `signal.addEventListener('abort', listener)`.
-type AddEventListenerArgs<'env> = FnArgs<(&'env str, Function<'env, (), Unknown<'env>>)>;
+/// Arguments of `signal.addEventListener('abort', listener)` and `signal.removeEventListener`.
+type AbortListenerArgs<'env> = FnArgs<(&'env str, Function<'env, (), Unknown<'env>>)>;
 
 /// <https://developer.mozilla.org/zh-CN/docs/Web/API/AbortController>
 pub struct AbortSignal {
@@ -67,11 +67,18 @@ pub struct AbortSignal {
   /// or its `abort` event has fired since.
   aborted: Rc<Cell<bool>>,
   abort: AbortCallback,
+  /// This conversion's entry on the signal. `None` in the entry itself, and for a signal that
+  /// had already aborted.
+  registration: Option<AbortRegistration>,
 }
 
 impl AbortSignal {
   /// Registers `cb` to run when the signal aborts. A signal that has already aborted never
   /// fires `abort` again, so `cb` then runs at once.
+  ///
+  /// When this `AbortSignal` is given to an [`AsyncTask`], `cb` is dropped once the task has
+  /// completed: a later abort does not run it. Otherwise `cb` stays until the signal aborts or
+  /// is garbage collected.
   pub fn on_abort<F: Fn() + 'static>(&self, cb: F) {
     if self.aborted.get() {
       cb();
@@ -84,12 +91,176 @@ impl AbortSignal {
 impl UnwindSafe for AbortSignal {}
 impl std::panic::RefUnwindSafe for AbortSignal {}
 
-/// What a conversion wraps onto the JavaScript signal.
+/// What a conversion wraps onto the JavaScript signal. The wrap holds one strong `Rc`, which its
+/// finalizer drops. JavaScript can convert, abort or release the same signal again while one of
+/// these methods calls into it, so no `RefCell` borrow is held across a call or a drop.
 struct AbortSignalStack {
-  /// One entry per conversion of the signal.
-  entries: Vec<AbortSignal>,
+  env: sys::napi_env,
+  /// `env`'s registration, which tells whether `env` still runs.
+  #[cfg(not(feature = "noop"))]
+  env_registration: Option<crate::bindgen_runtime::env_registration::RegistrationId>,
+  /// One entry per conversion of the signal that an abort still has to reach, oldest first.
+  entries: RefCell<BTreeMap<u64, AbortSignal>>,
+  next_id: Cell<u64>,
   /// Whether `on_abort` listens on the signal. One listener serves every entry.
-  listening: bool,
+  listening: Cell<bool>,
+  /// Weak reference to the listener, which the signal keeps alive. Null while `listening` is
+  /// `false` or the listener is being added.
+  listener: Cell<sys::napi_ref>,
+  /// Weak reference to the signal, which `removeEventListener` needs.
+  signal: Cell<sys::napi_ref>,
+}
+
+impl AbortSignalStack {
+  /// Adds `entry`, and returns what removes it again.
+  fn register(self: &Rc<Self>, entry: AbortSignal) -> AbortRegistration {
+    let id = self.next_id.get();
+    self.next_id.set(id + 1);
+    self.entries.borrow_mut().insert(id, entry);
+    AbortRegistration {
+      stack: Rc::downgrade(self),
+      id,
+      in_task: false,
+    }
+  }
+
+  /// Whether `env` can still be called. A drop can come as late as its teardown.
+  fn env_is_running(&self) -> bool {
+    #[cfg(not(feature = "noop"))]
+    return self.env_registration.is_some_and(|id| {
+      crate::bindgen_runtime::env_registration::is_registration_alive(id, self.env)
+    });
+    #[cfg(feature = "noop")]
+    false
+  }
+
+  /// Listens for `abort`, unless `on_abort` does already.
+  ///
+  /// `addEventListener` can be missing or throw. The signal stays wrapped then, so record that
+  /// nothing listens: the next conversion tries again instead of returning a signal that can
+  /// never cancel its task.
+  fn listen(&self, signal: Object) -> crate::Result<()> {
+    if self.listening.replace(true) {
+      return Ok(());
+    }
+    match listen_for_abort(&Env::from_raw(self.env), signal) {
+      Ok(listener) => {
+        self.listener.set(weak_reference(self.env, listener));
+        Ok(())
+      }
+      Err(err) => {
+        self.listening.set(false);
+        Err(err)
+      }
+    }
+  }
+
+  /// Stops listening once no entry needs the listener. An `abort` listener keeps some signals
+  /// alive: Node.js holds on to an `AbortSignal.any()` signal that has one for as long as any of
+  /// its source signals lives, and everything the listener reaches with it.
+  fn stop_listening_if_idle(&self) {
+    if !self.entries.borrow().is_empty() || !self.listening.get() || !self.env_is_running() {
+      return;
+    }
+    let listener = self.listener.replace(ptr::null_mut());
+    if listener.is_null() {
+      // The listener is being added right now, or its reference could not be made.
+      return;
+    }
+    // A conversion that runs inside `removeEventListener` adds its own listener.
+    self.listening.set(false);
+    let removed = quietly(self.env, || {
+      let (Some(signal), Some(listener)) = (
+        referenced_value(self.env, self.signal.get()),
+        referenced_value(self.env, listener),
+      ) else {
+        // Collected, so the signal can't abort anymore.
+        return Ok(());
+      };
+      let signal = Object::from_raw(self.env, signal);
+      let remove_event_listener: Function<AbortListenerArgs, Unknown> =
+        signal.get_named_property("removeEventListener")?;
+      let listener = unsafe { Function::from_napi_value(self.env, listener) }?;
+      remove_event_listener.apply(signal, FnArgs::from(("abort", listener)))?;
+      Ok(())
+    });
+    if removed.is_err() && !self.listening.get() {
+      // Some polyfills have no `removeEventListener`. The listener still serves later entries.
+      self.listening.set(true);
+      self.listener.set(listener);
+    } else {
+      unsafe { sys::napi_delete_reference(self.env, listener) };
+    }
+  }
+}
+
+/// Removes an entry from its signal when dropped, and the listener with the last entry.
+///
+/// An entry with [`AbortSignal::on_abort`] callbacks and no task outlives the `AbortSignal`: an
+/// abort must still run them.
+pub(crate) struct AbortRegistration {
+  /// Dead once the signal is garbage collected.
+  stack: Weak<AbortSignalStack>,
+  id: u64,
+  /// An `AsyncTask` owns this now, so the entry has nothing to do once it is dropped.
+  in_task: bool,
+}
+
+impl Drop for AbortRegistration {
+  fn drop(&mut self) {
+    let Some(stack) = self.stack.upgrade() else {
+      return;
+    };
+    let mut entries = stack.entries.borrow_mut();
+    if !self.in_task
+      && entries
+        .get(&self.id)
+        .is_some_and(|entry| !entry.abort.borrow().is_empty())
+    {
+      return;
+    }
+    let entry = entries.remove(&self.id);
+    drop(entries);
+    // Can drop callbacks, and so run any code.
+    drop(entry);
+    stack.stop_listening_if_idle();
+  }
+}
+
+/// A weak reference to `value`, or null when it can't be made.
+fn weak_reference(env: sys::napi_env, value: sys::napi_value) -> sys::napi_ref {
+  let mut reference = ptr::null_mut();
+  if unsafe { sys::napi_create_reference(env, value, 0, &mut reference) } != sys::Status::napi_ok {
+    return ptr::null_mut();
+  }
+  reference
+}
+
+/// The value of a weak reference. `None` once it is collected, or for a null `reference`.
+fn referenced_value(env: sys::napi_env, reference: sys::napi_ref) -> Option<sys::napi_value> {
+  let mut value = ptr::null_mut();
+  if reference.is_null()
+    || unsafe { sys::napi_get_reference_value(env, reference, &mut value) } != sys::Status::napi_ok
+    || value.is_null()
+  {
+    return None;
+  }
+  Some(value)
+}
+
+/// Runs `cleanup`, which can call JavaScript, where nobody can handle what it throws: in a drop.
+/// An exception that was pending before stays pending. `cleanup` needs no open handle scope.
+fn quietly<T>(env: sys::napi_env, cleanup: impl FnOnce() -> crate::Result<T>) -> crate::Result<T> {
+  let mut scope = ptr::null_mut();
+  check_status!(unsafe { sys::napi_open_handle_scope(env, &mut scope) })?;
+  let pending = async_work::take_pending_exception(env);
+  let result = cleanup();
+  async_work::take_pending_exception(env);
+  if let Some(pending) = pending {
+    unsafe { sys::napi_throw(env, pending) };
+  }
+  unsafe { sys::napi_close_handle_scope(env, scope) };
+  result
 }
 
 /// Registry of live `AbortSignalStack` allocations. `napi_unwrap` and
@@ -102,11 +273,11 @@ struct AbortSignalStack {
 static ABORT_SIGNAL_STACKS: LazyLock<Mutex<HashSet<usize>>> =
   LazyLock::new(|| Mutex::new(HashSet::new()));
 
-fn register_stack(ptr: *mut AbortSignalStack) {
+fn register_stack(ptr: *const AbortSignalStack) {
   ABORT_SIGNAL_STACKS.lock().unwrap().insert(ptr as usize);
 }
 
-fn unregister_stack(ptr: *mut AbortSignalStack) {
+fn unregister_stack(ptr: *const AbortSignalStack) {
   ABORT_SIGNAL_STACKS.lock().unwrap().remove(&(ptr as usize));
 }
 
@@ -117,30 +288,41 @@ fn is_registered_stack(ptr: *const AbortSignalStack) -> bool {
     .contains(&(ptr as usize))
 }
 
-/// The stack that a conversion by this addon binary wrapped onto `value`, if there is one.
-fn wrapped_stack(env: sys::napi_env, value: sys::napi_value) -> Option<*mut AbortSignalStack> {
-  let mut stack = ptr::null_mut();
-  let status = unsafe { sys::napi_unwrap(env, value, &mut stack) };
-  if status != sys::Status::napi_ok || stack.is_null() || !is_registered_stack(stack.cast()) {
+/// The stack at `ptr`, the payload of a wrapped object, if a conversion by this addon binary
+/// wrapped it.
+fn registered_stack(ptr: *mut c_void) -> Option<Rc<AbortSignalStack>> {
+  let ptr = ptr.cast_const().cast::<AbortSignalStack>();
+  if ptr.is_null() || !is_registered_stack(ptr) {
     return None;
   }
-  Some(stack.cast())
+  // SAFETY: a registered stack came from `Rc::into_raw`, and the wrap still holds its `Rc`.
+  unsafe {
+    Rc::increment_strong_count(ptr);
+    Some(Rc::from_raw(ptr))
+  }
+}
+
+/// The stack that a conversion by this addon binary wrapped onto `value`, if there is one.
+fn wrapped_stack(env: sys::napi_env, value: sys::napi_value) -> Option<Rc<AbortSignalStack>> {
+  let mut stack = ptr::null_mut();
+  let status = unsafe { sys::napi_unwrap(env, value, &mut stack) };
+  if status != sys::Status::napi_ok {
+    return None;
+  }
+  registered_stack(stack)
 }
 
 /// Listens with `addEventListener` rather than assigning `onabort`, so an `onabort` handler set
-/// by the caller keeps working. The listener stays registered, so a synthetic `abort` event can't
-/// remove it; `on_abort` ignores events while the signal hasn't aborted.
-fn listen_for_abort(env: &Env, signal: Object) -> crate::Result<()> {
-  let add_event_listener: Function<AddEventListenerArgs, Unknown> =
+/// by the caller keeps working. Returns the listener. It stays registered when it is called, so a
+/// synthetic `abort` event can't remove it; `on_abort` ignores events while the signal hasn't
+/// aborted.
+fn listen_for_abort(env: &Env, signal: Object) -> crate::Result<sys::napi_value> {
+  let add_event_listener: Function<AbortListenerArgs, Unknown> =
     signal.get_named_property("addEventListener")?;
-  add_event_listener.apply(
-    signal,
-    FnArgs::from((
-      "abort",
-      env.create_function::<(), Unknown>("onabort", on_abort)?,
-    )),
-  )?;
-  Ok(())
+  let listener = env.create_function::<(), Unknown>("onabort", on_abort)?;
+  let value = listener.value;
+  add_event_listener.apply(signal, FnArgs::from(("abort", listener)))?;
+  Ok(value)
 }
 
 impl FromNapiValue for AbortSignal {
@@ -162,8 +344,8 @@ impl FromNapiValue for AbortSignal {
       status: task_status.clone(),
       aborted: aborted.clone(),
       abort: abort_cbs.clone(),
+      registration: None,
     };
-    let js_env = Env::from_raw(env);
 
     // If the object is already wrapped, its payload may only be read as an
     // `AbortSignalStack` when a conversion by THIS addon binary registered
@@ -171,78 +353,78 @@ impl FromNapiValue for AbortSignal {
     // type confusion.
     //
     // Two deliberate consequences:
-    // - A recognized stack is only BORROWED to push onto it: ownership,
+    // - A recognized stack is only BORROWED to add to it: the wrap's share,
     //   finalizer, and registry entry stay with the wrap's installer.
     //   Detaching and re-wrapping would leave the installer's registry entry
     //   stale after the new owner's finalizer frees the stack.
     // - A wrap made by a SIBLING addon binary is rejected too: mutating
-    //   another binary's Rust `Vec` (or dropping its `Rc` contents) crosses
-    //   allocator and ABI boundaries that Rust does not stabilize.
+    //   another binary's Rust collections (or dropping its `Rc` contents)
+    //   crosses allocator and ABI boundaries that Rust does not stabilize.
     let mut maybe_stack = ptr::null_mut();
     let unwrap_status = unsafe { sys::napi_unwrap(env, signal.0.value, &mut maybe_stack) };
-    let stack_ptr: *mut AbortSignalStack = if unwrap_status == sys::Status::napi_ok {
-      if maybe_stack.is_null() || !is_registered_stack(maybe_stack.cast()) {
-        return Err(Error::new(
-          Status::InvalidArg,
-          "Value is not an AbortSignal".to_owned(),
-        ));
-      }
-      maybe_stack.cast()
+    let stack = if unwrap_status == sys::Status::napi_ok {
+      registered_stack(maybe_stack)
+        .ok_or_else(|| Error::new(Status::InvalidArg, "Value is not an AbortSignal".to_owned()))?
     } else {
-      let stack_ptr = Box::into_raw(Box::new(AbortSignalStack {
-        entries: vec![],
-        listening: false,
-      }));
+      let stack = Rc::new(AbortSignalStack {
+        env,
+        #[cfg(not(feature = "noop"))]
+        env_registration: match crate::bindgen_runtime::env_registration::env_state(env) {
+          crate::bindgen_runtime::env_registration::EnvState::Live(id) => Some(id),
+          _ => None,
+        },
+        entries: RefCell::new(BTreeMap::new()),
+        next_id: Cell::new(0),
+        listening: Cell::new(false),
+        listener: Cell::new(ptr::null_mut()),
+        signal: Cell::new(ptr::null_mut()),
+      });
+      let stack_ptr = Rc::into_raw(stack.clone());
       let wrap_status = unsafe {
         sys::napi_wrap(
           env,
           signal.0.value,
-          stack_ptr.cast(),
+          stack_ptr.cast_mut().cast(),
           Some(async_task_abort_controller_finalize),
           ptr::null_mut(),
           ptr::null_mut(),
         )
       };
       if wrap_status != sys::Status::napi_ok {
-        // The finalizer will never run; reclaim the box here.
-        drop(unsafe { Box::from_raw(stack_ptr) });
+        // The finalizer will never run; reclaim its `Rc` here.
+        drop(unsafe { Rc::from_raw(stack_ptr) });
         return Err(Error::new(
           Status::from(wrap_status),
           "Wrap AbortSignal failed".to_owned(),
         ));
       }
       register_stack(stack_ptr);
-      stack_ptr
+      stack.signal.set(weak_reference(env, signal.0.value));
+      stack
     };
-    // `addEventListener` can be missing or throw. The signal stays wrapped then, so record that
-    // nothing listens yet: the next conversion tries again instead of returning a signal that can
-    // never cancel its task.
-    // SAFETY: `napi_val` keeps the signal alive, and the signal owns the stack. No reference into
-    // the stack is held while `listen_for_abort` runs JavaScript, which can convert this signal
-    // again.
-    if unsafe { !(*stack_ptr).listening } {
-      unsafe { (*stack_ptr).listening = true };
-      if let Err(err) = listen_for_abort(&js_env, signal) {
-        unsafe { (*stack_ptr).listening = false };
-        return Err(err);
-      }
-    }
+    // Add the entry first: it keeps the listener in place while the JavaScript below runs, which
+    // can convert or release this signal again. Every early return drops `registration`, which
+    // removes the entry.
+    let registration = stack.register(abort_signal);
+    stack.listen(signal)?;
     // An already-aborted signal never fires `abort` again, so mark the task cancelled immediately.
     // The listener has nothing to do for it then, so it needs no entry.
-    if signal
+    let registration = if signal
       .get_named_property_unchecked::<Unknown>("aborted")?
       .coerce_to_bool()?
     {
       aborted.set(true);
       task_status.set(2);
+      None
     } else {
-      unsafe { &mut *stack_ptr }.entries.push(abort_signal);
-    }
+      Some(registration)
+    };
     Ok(AbortSignal {
       raw_work: async_work_inner,
       status: task_status,
       aborted,
       abort: abort_cbs,
+      registration,
     })
   }
 }
@@ -323,14 +505,14 @@ fn on_abort_impl(
     }
     // The signal aborts only once, so its entries are done after this. Take them out of the stack
     // before any callback runs: a callback can run JavaScript that converts this signal again,
-    // which pushes onto the stack. A repeated `abort` event finds no callback to run twice.
-    let entries = std::mem::take(&mut (*stack).entries);
+    // which adds to the stack. A repeated `abort` event finds no callback to run twice.
+    let entries = stack.entries.take();
     // Mark every entry aborted before any callback runs: a callback can register on another
     // entry of the same signal, and that registration must run at once too.
-    for abort_controller in entries.iter() {
+    for abort_controller in entries.values() {
       abort_controller.aborted.set(true);
     }
-    for abort_controller in entries.iter() {
+    for abort_controller in entries.values() {
       // call abort callback
       for cb in abort_controller.abort.borrow().iter() {
         cb();
@@ -359,6 +541,8 @@ fn on_abort_impl(
         abort_controller.status.set(2);
       }
     }
+    // The entries are gone, and an aborted signal gets no new one.
+    stack.stop_listening_if_idle();
     let mut undefined = ptr::null_mut();
     check_status!(
       sys::napi_get_undefined(env, &mut undefined),
@@ -379,27 +563,41 @@ impl<T: for<'task> ScopedTask<'task>> ToNapiValue for AsyncTask<T> {
     // same scope) and a conversion with no deferred scope (the task came from
     // `Env::spawn`, `spawn_future`, user code) yields `None`.
     let borrow_lease = crate::bindgen_runtime::claim_deferred_native_borrow_lease()?;
-    if let Some(abort_signal) = val.abort_signal {
+    if let Some(mut abort_signal) = val.abort_signal {
+      // The work drops the registration once it has completed, or when it can't be queued.
+      let abort_registration = abort_signal.registration.take().map(|mut registration| {
+        registration.in_task = true;
+        registration
+      });
       let async_promise = async_work::run(
         env,
         val.inner,
         Some(abort_signal.status.clone()),
+        abort_registration,
         borrow_lease,
       )?;
       abort_signal.raw_work.set(async_promise.napi_async_work);
       Ok(async_promise.promise_object().inner)
     } else {
-      let async_promise = async_work::run(env, val.inner, None, borrow_lease)?;
+      let async_promise = async_work::run(env, val.inner, None, None, borrow_lease)?;
       Ok(async_promise.promise_object().inner)
     }
   }
 }
 
 unsafe extern "C" fn async_task_abort_controller_finalize(
-  _env: sys::napi_env,
+  env: sys::napi_env,
   finalize_data: *mut c_void,
   _finalize_hint: *mut c_void,
 ) {
-  unregister_stack(finalize_data.cast());
-  drop(unsafe { Box::from_raw(finalize_data as *mut AbortSignalStack) });
+  let stack_ptr = finalize_data.cast_const().cast::<AbortSignalStack>();
+  unregister_stack(stack_ptr);
+  // SAFETY: the share that `napi_wrap` was given.
+  let stack = unsafe { Rc::from_raw(stack_ptr) };
+  for reference in [&stack.signal, &stack.listener] {
+    let reference = reference.replace(ptr::null_mut());
+    if !reference.is_null() {
+      unsafe { sys::napi_delete_reference(env, reference) };
+    }
+  }
 }

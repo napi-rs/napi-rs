@@ -39,6 +39,7 @@ mod object;
 mod serde;
 mod string;
 mod symbol;
+mod value_ref;
 
 use napi_version::get_napi_version;
 
@@ -54,6 +55,7 @@ fn init(mut exports: JsObject, env: Env) -> Result<()> {
   buffer::register_js(&mut exports)?;
   either::register_js(&mut exports)?;
   symbol::register_js(&mut exports)?;
+  value_ref::register_js(&mut exports)?;
   function::register_js(&mut exports)?;
   class::register_js(&mut exports)?;
   env::register_js(&mut exports)?;

@@ -908,8 +908,14 @@ export declare function abortSignalNestedOnAbort(first: AbortSignal, second: Abo
 /** The state that [`abort_signal_nested_on_abort`] recorded. */
 export declare function abortSignalNestedOnAbortState(): number
 
-/** How many times the callbacks of [`abort_signal_count_on_abort`] have run in this process. */
+/**
+ * How many times the callbacks of [`abort_signal_count_on_abort`] and
+ * [`async_task_count_on_abort`] have run in this process.
+ */
 export declare function abortSignalOnAbortCalls(): number
+
+/** Takes `signal` and does nothing with it. */
+export declare function abortSignalUnused(signal: AbortSignal): void
 
 export declare function acceptArraybuffer(fixture: ArrayBuffer): bigint
 
@@ -1080,6 +1086,9 @@ export declare function asyncReduceBuffer(buf: import("buffer").Buffer): Promise
 
 export declare function asyncResolveArray(inner: number): Promise<unknown[]>
 
+/** A task that always rejects. */
+export declare function asyncTaskAbortFailing(signal: AbortSignal): Promise<void>
+
 /**
  * A task that counts its `compute` calls and can fail in `finally`. An already aborted `signal`
  * must reject it with `AbortError` without computing, and a failing `finally` must be an
@@ -1100,6 +1109,9 @@ export declare function asyncTaskArraybuffer(data: Array<number>): Promise<Array
 
 /** A task that counts its creation and its drop, for the worker-terminate test. */
 export declare function asyncTaskCounted(): Promise<number>
+
+/** Like [`async_task_abort_probe`], with a callback as in [`abort_signal_count_on_abort`]. */
+export declare function asyncTaskCountOnAbort(signal: AbortSignal): Promise<number>
 
 export declare function asyncTaskFinally(inner: object): Promise<void>
 
@@ -1863,6 +1875,9 @@ export declare function dropKeptDeferreds(): number
 
 /** Drops the stashed cancel handle, on the calling thread. */
 export declare function dropStashedCancelHandle(): void
+
+/** Drops `values` on a new thread, then counts them in `valueRefsDroppedOffThread`. */
+export declare function dropValueRefsOffThread(values: Array<object>): void
 
 export declare function either3(input: string | number | boolean): number
 
@@ -3095,6 +3110,38 @@ export declare function validateTypedArraySlice(input: Uint8Array): number
 export declare function validateUint8ClampedSlice(input: Uint8ClampedArray): number
 
 export declare function validateUndefined(i: undefined): boolean
+
+/** Drops every reference. Nothing is converted after `last`, so a wrong `last` drops them too. */
+export declare function valueRefArgs(object: object, unknown: unknown, symbol: symbol, last: number): void
+
+/** As [`value_ref_args`], with the leak check turned off. */
+export declare function valueRefArgsUnchecked(object: object, unknown: unknown, symbol: symbol, last: number): void
+
+/** Fails while it converts `fields.last`, after the two references. */
+export declare function valueRefFields(fields: ValueRefFields): void
+
+export interface ValueRefFields {
+  first: object
+  second: unknown
+  last: number
+}
+
+export declare function valueRefNestedArgs(option: object | undefined | null, list: Array<unknown>, last: number): void
+
+/** As [`value_ref_return_unknown`] for an `ObjectRef`. */
+export declare function valueRefReturnObject(value: object): object
+
+/** As [`value_ref_return_unknown`] for a `SymbolRef`. */
+export declare function valueRefReturnSymbol(value: symbol): symbol
+
+/** Hands `value` back, which consumes the reference. */
+export declare function valueRefReturnUnknown(value: unknown): unknown
+
+/** How many references `dropValueRefsOffThread` has dropped in this process. */
+export declare function valueRefsDroppedOffThread(): number
+
+/** Releases `value` explicitly. */
+export declare function valueRefUnref(value: unknown): void
 
 export interface ViteImportGlobMeta {
   isSubImportsPattern?: boolean
