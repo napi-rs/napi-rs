@@ -18,9 +18,19 @@ A framework for building compiled `Node.js` add-ons in `Rust` via Node-API. Webs
 
 ![](https://napi.rs/sponsors.svg)
 
-![Exa logo](https://exa.imgix.net/site/brand/exa-mark-email.png)
-
-Sponsored by **Exa**, the search engine for AI. [Try Exa Search →](https://exa.ai/?utm_source=github&utm_medium=readme&utm_campaign=oss_builder_grant&utm_content=oss_a35f5ad39a9528f941c0863dcf29065e)
+<p align="center">
+  <a href="https://exa.ai/?utm_source=github&utm_medium=readme&utm_campaign=oss_builder_grant&utm_content=oss_a35f5ad39a9528f941c0863dcf29065e">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="images/exa-logo-white.png">
+      <source media="(prefers-color-scheme: light)" srcset="images/exa-logo-blue.png">
+      <img src="images/exa-logo-blue.png" width="120" height="37" alt="Exa">
+    </picture>
+  </a>
+</p>
+<p align="center">
+  Sponsored by <strong>Exa</strong>, the search engine for AI.
+  <a href="https://exa.ai/?utm_source=github&utm_medium=readme&utm_campaign=oss_builder_grant&utm_content=oss_a35f5ad39a9528f941c0863dcf29065e">Try Exa Search →</a>
+</p>
 
 ## Platform Support
 
