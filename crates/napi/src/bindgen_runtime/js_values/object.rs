@@ -8,7 +8,7 @@ use std::ptr;
 
 use crate::{
   bindgen_prelude::*, check_status, finalize_tagged_object, register_payload, sys, type_of,
-  unregister_payload, unwrap_tagged_object, Callback, TaggedObject, Value,
+  unregister_payload, unwrap_tagged_object, Callback, StrongRef, TaggedObject, Value,
 };
 #[cfg(feature = "napi5")]
 use crate::{Env, PropertyClosuresData};
@@ -952,96 +952,57 @@ impl Object<'_> {
     Ok(ret)
   }
 
-  /// Create a reference to the object.
-  ///
-  /// Set the `LEAK_CHECK` to `false` to disable the leak check during the `Drop`
+  /// Create a reference to the object, released when it is dropped.
   pub fn create_ref<const LEAK_CHECK: bool>(&self) -> Result<ObjectRef<LEAK_CHECK>> {
-    let mut ref_ = ptr::null_mut();
-    check_status!(
-      unsafe { sys::napi_create_reference(self.0.env, self.0.value, 1, &mut ref_) },
-      "Failed to create reference"
-    )?;
-    Ok(ObjectRef { inner: ref_ })
+    Ok(ObjectRef {
+      inner: unsafe { StrongRef::new(self.0.env, self.0.value) }?,
+    })
   }
 }
 
 /// A reference to a JavaScript object.
 ///
-/// You must call the `unref` method to release the reference, or the object under the hood will be leaked forever.
+/// It keeps the object alive until it is dropped, converted back into a JavaScript value, or
+/// released with [`ObjectRef::unref`]. It can be dropped on any thread.
 ///
-/// Set the `LEAK_CHECK` to `false` to disable the leak check during the `Drop`
+/// `LEAK_CHECK` has no effect anymore: there is nothing left to leak. Use [`std::mem::forget`]
+/// to keep the object alive for as long as the env.
 pub struct ObjectRef<const LEAK_CHECK: bool = true> {
-  pub(crate) inner: sys::napi_ref,
-}
-
-unsafe impl<const LEAK_CHECK: bool> Send for ObjectRef<LEAK_CHECK> {}
-
-impl<const LEAK_CHECK: bool> Drop for ObjectRef<LEAK_CHECK> {
-  fn drop(&mut self) {
-    if LEAK_CHECK && !self.inner.is_null() {
-      eprintln!("ObjectRef is not unref, it considered as a memory leak");
-    }
-  }
+  pub(crate) inner: StrongRef,
 }
 
 impl<const LEAK_CHECK: bool> ObjectRef<LEAK_CHECK> {
   /// Get the object from the reference
   pub fn get_value<'env>(&self, env: &'env Env) -> Result<Object<'env>> {
-    let mut result = ptr::null_mut();
-    check_status!(
-      unsafe { sys::napi_get_reference_value(env.0, self.inner, &mut result) },
-      "Failed to get reference value"
-    )?;
-    Ok(Object::from_raw(env.0, result))
+    let value = self.inner.get(env.0)?;
+    Ok(Object::from_raw(env.0, value))
   }
 
-  /// Unref the reference
+  /// Release the reference now, and report a failure to do so. Dropping it releases it too.
   pub fn unref(mut self, env: &Env) -> Result<()> {
-    check_status!(
-      unsafe { sys::napi_delete_reference(env.0, self.inner) },
-      "delete Ref failed"
-    )?;
-    self.inner = ptr::null_mut();
-    Ok(())
+    self.inner.delete(env.0)
   }
 }
 
 impl<const LEAK_CHECK: bool> FromNapiValue for ObjectRef<LEAK_CHECK> {
   unsafe fn from_napi_value(env: sys::napi_env, napi_val: sys::napi_value) -> Result<Self> {
-    let mut ref_ = ptr::null_mut();
-    check_status!(
-      unsafe { sys::napi_create_reference(env, napi_val, 1, &mut ref_) },
-      "Failed to create reference"
-    )?;
-    Ok(Self { inner: ref_ })
+    Ok(Self {
+      inner: unsafe { StrongRef::new(env, napi_val) }?,
+    })
   }
 }
 
 impl<const LEAK_CHECK: bool> ToNapiValue for &ObjectRef<LEAK_CHECK> {
   unsafe fn to_napi_value(env: sys::napi_env, val: Self) -> Result<sys::napi_value> {
-    let mut result = ptr::null_mut();
-    check_status!(
-      unsafe { sys::napi_get_reference_value(env, val.inner, &mut result) },
-      "Failed to get reference value"
-    )?;
-    Ok(result)
+    val.inner.get(env)
   }
 }
 
 impl<const LEAK_CHECK: bool> ToNapiValue for ObjectRef<LEAK_CHECK> {
   unsafe fn to_napi_value(env: sys::napi_env, mut val: Self) -> Result<sys::napi_value> {
-    let mut result = ptr::null_mut();
-    check_status!(
-      unsafe { sys::napi_get_reference_value(env, val.inner, &mut result) },
-      "Failed to get reference value"
-    )?;
-    check_status!(
-      unsafe { sys::napi_delete_reference(env, val.inner) },
-      "delete Ref failed"
-    )?;
-    val.inner = ptr::null_mut();
-    drop(val);
-    Ok(result)
+    let value = val.inner.get(env)?;
+    val.inner.delete(env)?;
+    Ok(value)
   }
 }
 

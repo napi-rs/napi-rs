@@ -47,6 +47,7 @@ mod object_property;
 #[cfg(feature = "serde-json")]
 mod ser;
 mod string;
+mod strong_ref;
 mod symbol;
 mod tagged_object;
 #[cfg(feature = "compat-mode")]
@@ -104,6 +105,7 @@ pub use object_property::*;
 #[cfg(feature = "serde-json")]
 pub use ser::Ser;
 pub use string::*;
+pub(crate) use strong_ref::StrongRef;
 pub use symbol::*;
 #[cfg(feature = "napi6")]
 pub(crate) use tagged_object::unregister_native_payload;

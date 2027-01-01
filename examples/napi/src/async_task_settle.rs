@@ -236,7 +236,48 @@ pub fn abort_signal_count_on_abort(signal: AbortSignal) {
   });
 }
 
-/// How many times the callbacks of [`abort_signal_count_on_abort`] have run in this process.
+/// Takes `signal` and does nothing with it.
+#[napi]
+pub fn abort_signal_unused(_signal: AbortSignal) {}
+
+/// Like [`async_task_abort_probe`], with a callback as in [`abort_signal_count_on_abort`].
+#[napi]
+pub fn async_task_count_on_abort(signal: AbortSignal) -> AsyncTask<AbortProbe> {
+  signal.on_abort(|| {
+    ON_ABORT_CALLS.fetch_add(1, Ordering::SeqCst);
+  });
+  AsyncTask::with_signal(
+    AbortProbe {
+      fail_finally: false,
+    },
+    signal,
+  )
+}
+
+pub struct FailingProbe;
+
+#[napi]
+impl Task for FailingProbe {
+  type Output = ();
+  type JsValue = ();
+
+  fn compute(&mut self) -> Result<Self::Output> {
+    Err(Error::from_reason("compute failed"))
+  }
+
+  fn resolve(&mut self, _env: Env, _output: Self::Output) -> Result<Self::JsValue> {
+    Ok(())
+  }
+}
+
+/// A task that always rejects.
+#[napi]
+pub fn async_task_abort_failing(signal: AbortSignal) -> AsyncTask<FailingProbe> {
+  AsyncTask::with_signal(FailingProbe, signal)
+}
+
+/// How many times the callbacks of [`abort_signal_count_on_abort`] and
+/// [`async_task_count_on_abort`] have run in this process.
 #[napi]
 pub fn abort_signal_on_abort_calls() -> u32 {
   ON_ABORT_CALLS.load(Ordering::SeqCst)
