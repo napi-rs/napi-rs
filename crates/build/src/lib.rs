@@ -176,7 +176,6 @@ pub fn setup_with(options: SetupOptions) {
     }
     "macos" => {
       // Keep the dynamic lookup behavior on macOS to avoid breaking changes.
-      println!("cargo:rustc-cdylib-link-arg=-Wl");
       println!("cargo:rustc-cdylib-link-arg=-undefined");
       println!("cargo:rustc-cdylib-link-arg=dynamic_lookup");
     }
