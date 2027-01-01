@@ -18,6 +18,10 @@ A framework for building compiled `Node.js` add-ons in `Rust` via Node-API. Webs
 
 ![](https://napi.rs/sponsors.svg)
 
+![Exa logo](https://exa.imgix.net/site/brand/exa-mark-email.png)
+
+Sponsored by **Exa**, the search engine for AI. [Try Exa Search →](https://exa.ai/?utm_source=github&utm_medium=readme&utm_campaign=oss_builder_grant&utm_content=oss_a35f5ad39a9528f941c0863dcf29065e)
+
 ## Platform Support
 
 [![Test & Release](https://github.com/napi-rs/napi-rs/actions/workflows/test-release.yaml/badge.svg)](https://github.com/napi-rs/napi-rs/actions/workflows/test-release.yaml)
