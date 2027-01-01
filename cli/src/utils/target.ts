@@ -30,6 +30,7 @@ export const AVAILABLE_TARGETS = [
   'x86_64-unknown-linux-musl',
   'x86_64-unknown-linux-ohos',
   'x86_64-unknown-freebsd',
+  'x86_64-unknown-illumos',
   'i686-pc-windows-msvc',
   'armv7-unknown-linux-gnueabihf',
   'armv7-unknown-linux-musleabihf',
@@ -48,11 +49,14 @@ export const AVAILABLE_TARGETS = [
 export type TargetTriple = (typeof AVAILABLE_TARGETS)[number]
 
 /**
- * Targets `napi new` offers. `wasm32-unknown-emscripten` is left out: it
- * builds with `napi build`, but the project template has no CI job for it.
+ * Targets `napi new` offers. `wasm32-unknown-emscripten` and
+ * `x86_64-unknown-illumos` are left out: they build with `napi build`, but the
+ * project template has no CI job for them.
  */
 export const NEW_PROJECT_TARGETS: TargetTriple[] = AVAILABLE_TARGETS.filter(
-  (target) => target !== 'wasm32-unknown-emscripten',
+  (target) =>
+    target !== 'wasm32-unknown-emscripten' &&
+    target !== 'x86_64-unknown-illumos',
 )
 
 export const DEFAULT_TARGETS = [
@@ -115,6 +119,8 @@ export const NodeArchToCpu: Record<string, string> = {
 const SysToNodePlatform: Record<string, Platform> = {
   linux: 'linux',
   freebsd: 'freebsd',
+  // Node.js reports illumos as `sunos`.
+  illumos: 'sunos',
   darwin: 'darwin',
   windows: 'win32',
   ohos: 'openharmony',
