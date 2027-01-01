@@ -1,8 +1,6 @@
-use std::ptr;
-
 use crate::{
   bindgen_runtime::{Env, FromNapiValue, ToNapiValue, TypeName, ValidateNapiValue},
-  check_status, sys, JsValue, Result, Value, ValueType,
+  sys, JsValue, Result, StrongRef, Value, ValueType,
 };
 
 #[derive(Clone, Copy)]
@@ -46,91 +44,54 @@ impl ValidateNapiValue for JsSymbol<'_> {}
 impl JsSymbol<'_> {
   /// Create a reference to the symbol
   pub fn create_ref<const LEAK_CHECK: bool>(&self) -> Result<SymbolRef<LEAK_CHECK>> {
-    let mut ref_ = ptr::null_mut();
-    check_status!(
-      unsafe { sys::napi_create_reference(self.0.env, self.0.value, 1, &mut ref_) },
-      "Failed to create reference"
-    )?;
-    Ok(SymbolRef { inner: ref_ })
+    Ok(SymbolRef {
+      inner: unsafe { StrongRef::new(self.0.env, self.0.value) }?,
+    })
   }
 }
 
 /// A reference to a JavaScript Symbol.
 ///
-/// You must call the `unref` method to release the reference, or the symbol under the hood will be leaked forever.
+/// It keeps the symbol alive until it is dropped, converted back into a JavaScript value, or
+/// released with [`SymbolRef::unref`]. It can be dropped on any thread.
 ///
-/// Set the `LEAK_CHECK` to `false` to disable the leak check during the `Drop`
+/// `LEAK_CHECK` has no effect anymore: there is nothing left to leak. Use [`std::mem::forget`]
+/// to keep the symbol alive for as long as the env.
 pub struct SymbolRef<const LEAK_CHECK: bool = true> {
-  pub(crate) inner: sys::napi_ref,
-}
-
-unsafe impl<const LEAK_CHECK: bool> Send for SymbolRef<LEAK_CHECK> {}
-
-impl<const LEAK_CHECK: bool> Drop for SymbolRef<LEAK_CHECK> {
-  fn drop(&mut self) {
-    if LEAK_CHECK && !self.inner.is_null() {
-      eprintln!("ObjectRef is not unref, it considered as a memory leak");
-    }
-  }
+  pub(crate) inner: StrongRef,
 }
 
 impl<const LEAK_CHECK: bool> SymbolRef<LEAK_CHECK> {
-  /// Get the object from the reference
+  /// Get the symbol from the reference
   pub fn get_value<'env>(&self, env: &'env Env) -> Result<JsSymbol<'env>> {
-    let mut result = ptr::null_mut();
-    check_status!(
-      unsafe { sys::napi_get_reference_value(env.0, self.inner, &mut result) },
-      "Failed to get reference value"
-    )?;
-    unsafe { JsSymbol::from_napi_value(env.0, result) }
+    let value = self.inner.get(env.0)?;
+    unsafe { JsSymbol::from_napi_value(env.0, value) }
   }
 
-  /// Unref the reference
+  /// Release the reference now, and report a failure to do so. Dropping it releases it too.
   pub fn unref(mut self, env: &Env) -> Result<()> {
-    check_status!(
-      unsafe { sys::napi_delete_reference(env.0, self.inner) },
-      "delete Ref failed"
-    )?;
-    self.inner = ptr::null_mut();
-    Ok(())
+    self.inner.delete(env.0)
   }
 }
 
 impl<const LEAK_CHECK: bool> FromNapiValue for SymbolRef<LEAK_CHECK> {
   unsafe fn from_napi_value(env: sys::napi_env, napi_val: sys::napi_value) -> Result<Self> {
-    let mut ref_ = ptr::null_mut();
-    check_status!(
-      unsafe { sys::napi_create_reference(env, napi_val, 1, &mut ref_) },
-      "Failed to create reference"
-    )?;
-    Ok(Self { inner: ref_ })
+    Ok(Self {
+      inner: unsafe { StrongRef::new(env, napi_val) }?,
+    })
   }
 }
 
 impl<const LEAK_CHECK: bool> ToNapiValue for &SymbolRef<LEAK_CHECK> {
   unsafe fn to_napi_value(env: sys::napi_env, val: Self) -> Result<sys::napi_value> {
-    let mut result = ptr::null_mut();
-    check_status!(
-      unsafe { sys::napi_get_reference_value(env, val.inner, &mut result) },
-      "Failed to get reference value"
-    )?;
-    Ok(result)
+    val.inner.get(env)
   }
 }
 
 impl<const LEAK_CHECK: bool> ToNapiValue for SymbolRef<LEAK_CHECK> {
   unsafe fn to_napi_value(env: sys::napi_env, mut val: Self) -> Result<sys::napi_value> {
-    let mut result = ptr::null_mut();
-    check_status!(
-      unsafe { sys::napi_get_reference_value(env, val.inner, &mut result) },
-      "Failed to get reference value"
-    )?;
-    check_status!(
-      unsafe { sys::napi_delete_reference(env, val.inner) },
-      "delete Ref failed"
-    )?;
-    val.inner = ptr::null_mut();
-    drop(val);
-    Ok(result)
+    let value = val.inner.get(env)?;
+    val.inner.delete(env)?;
+    Ok(value)
   }
 }

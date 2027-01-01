@@ -4,14 +4,14 @@ use std::marker::PhantomData;
 use std::os::raw::c_void;
 use std::ptr::{self, null_mut};
 use std::sync::{
-  self,
   atomic::{AtomicBool, AtomicPtr, Ordering},
-  Arc, RwLock, RwLockWriteGuard,
+  Arc, PoisonError, RwLock, RwLockWriteGuard,
 };
 
 use futures::channel::oneshot::channel;
 
 use crate::{
+  async_work::take_pending_exception,
   bindgen_runtime::{FromNapiValue, JsValuesTupleIntoVec, TypeName, Unknown, ValidateNapiValue},
   check_status, sys, Env, Error, JsError, Result, Status,
 };
@@ -44,7 +44,8 @@ impl From<ThreadsafeFunctionCallMode> for sys::napi_threadsafe_function_call_mod
 
 pub struct ThreadsafeFunctionHandle {
   raw: AtomicPtr<sys::napi_threadsafe_function__>,
-  aborted: RwLock<bool>,
+  /// Shared with the finalizer of the threadsafe function, see `create_raw`.
+  aborted: Arc<RwLock<bool>>,
   referred: AtomicBool,
 }
 
@@ -65,7 +66,7 @@ impl ThreadsafeFunctionHandle {
 
     Arc::new(Self {
       raw: AtomicPtr::new(raw),
-      aborted: RwLock::new(false),
+      aborted: Arc::new(RwLock::new(false)),
       referred: AtomicBool::new(true),
     })
   }
@@ -349,22 +350,32 @@ fn create_raw(
 
   let mut raw_tsfn = ptr::null_mut();
   let handle = ThreadsafeFunctionHandle::null();
+  // The finalizer gets the `aborted` lock itself and not a `Weak` to the handle. A `Weak` fails to
+  // upgrade as soon as the last `Arc` is being dropped, while that drop may still be inside
+  // `napi_release_threadsafe_function` on another thread. The finalizer has to wait for it: the
+  // runtime may free the threadsafe function once the finalizer returns.
+  let finalize_data = Arc::into_raw(Arc::clone(&handle.aborted));
+  let create_status = unsafe {
+    sys::napi_create_threadsafe_function(
+      env,
+      func,
+      ptr::null_mut(),
+      async_resource_name,
+      max_queue_size,
+      1,
+      finalize_data.cast_mut().cast(),
+      thread_finalize_cb,
+      callback_ptr,
+      call_js_cb,
+      &mut raw_tsfn,
+    )
+  };
+  if create_status != sys::Status::napi_ok {
+    // Nothing was created, so the finalizer never runs.
+    drop(unsafe { Arc::from_raw(finalize_data) });
+  }
   check_status!(
-    unsafe {
-      sys::napi_create_threadsafe_function(
-        env,
-        func,
-        ptr::null_mut(),
-        async_resource_name,
-        max_queue_size,
-        1,
-        Arc::downgrade(&handle).into_raw().cast_mut().cast(), // pass handler to thread_finalize_cb
-        thread_finalize_cb,
-        callback_ptr,
-        call_js_cb,
-        &mut raw_tsfn,
-      )
-    },
+    create_status,
     "Create threadsafe function in ThreadsafeFunction::create failed"
   )?;
   handle.set_raw(raw_tsfn);
@@ -577,6 +588,10 @@ impl<
   }
 
   /// Call the ThreadsafeFunction, and handle the return value with a callback
+  ///
+  /// If `value` can't be converted to JavaScript, the JavaScript function is called with that
+  /// error, and then `cb` with the same error. What the JavaScript function returns or throws, and
+  /// an `Err` from `cb`, are ignored then.
   pub fn call_with_return_value<F: 'static + FnOnce(Result<Return>, Env) -> Result<()>>(
     &self,
     value: Result<T, ErrorStatus>,
@@ -598,6 +613,10 @@ impl<
   }
 
   /// Call the ThreadsafeFunction, and handle the return value with in `async` way
+  ///
+  /// If `value` can't be converted to JavaScript, the JavaScript function is called with that
+  /// error, and this method returns the same error. What the JavaScript function returns or throws
+  /// is ignored then.
   pub async fn call_async(&self, value: Result<T, ErrorStatus>) -> Result<Return> {
     let (sender, receiver) = channel::<Result<Return>>();
 
@@ -664,6 +683,12 @@ impl<
   }
 
   /// Call the ThreadsafeFunction, and handle the return value with a callback
+  ///
+  /// `cb` also gets the error when `value` can't be converted to JavaScript. The JavaScript
+  /// function isn't called then.
+  ///
+  /// **Warning:** an `Err` that `cb` returns goes to `napi_fatal_exception`, which terminates the
+  /// host process.
   pub fn call_with_return_value<F: 'static + FnOnce(Result<Return>, Env) -> Result<()>>(
     &self,
     value: T,
@@ -687,10 +712,11 @@ impl<
   /// Call the ThreadsafeFunction in an `async` way and return the JavaScript
   /// callback's resolved value.
   ///
-  /// **Warning:** if the JavaScript callback throws, this method will route
-  /// the captured exception through `napi_fatal_exception`, which terminates
-  /// the host process. Use [`call_async_catch`](Self::call_async_catch)
-  /// if you need to handle JavaScript-thrown errors as `Err(napi::Error)`.
+  /// **Warning:** if the JavaScript callback throws, or `value` can't be
+  /// converted to JavaScript, this method will route the error through
+  /// `napi_fatal_exception`, which terminates the host process. Use
+  /// [`call_async_catch`](Self::call_async_catch) if you need to handle
+  /// these errors as `Err(napi::Error)`.
   pub async fn call_async(&self, value: T) -> Result<Return> {
     let (sender, receiver) = channel::<Return>();
 
@@ -732,6 +758,9 @@ impl<
   /// ```ignore
   /// let js_value: Unknown = JsError::from(err).into_unknown(env);
   /// ```
+  ///
+  /// If `value` can't be converted to JavaScript, the callback isn't called and
+  /// the `Err` is the error of the conversion.
   pub async fn call_async_catch(&self, value: T) -> Result<Return> {
     let (sender, receiver) = channel::<Result<Return>>();
 
@@ -763,6 +792,24 @@ impl<
   }
 }
 
+/// Non-generic core of [`thread_finalize_cb`].
+///
+/// The write lock waits for every handle that is using the threadsafe function under the read
+/// lock, the release in the last handle's drop included. A drop that comes later sees `true` and
+/// leaves the threadsafe function alone.
+///
+/// The lock isn't held on return: the callback that `thread_finalize_cb` drops next can own a
+/// handle, whose drop takes the read lock.
+///
+/// # Safety
+///
+/// `finalize_data` must be the pointer that `create_raw` made, and must not be used again.
+unsafe fn mark_aborted(finalize_data: *mut c_void) {
+  let aborted = unsafe { Arc::<RwLock<bool>>::from_raw(finalize_data.cast()) };
+  // A panic can't leave this function, so a poisoned lock is taken as it is.
+  *aborted.write().unwrap_or_else(PoisonError::into_inner) = true;
+}
+
 unsafe extern "C" fn thread_finalize_cb<T: 'static, V: 'static + JsValuesTupleIntoVec, R>(
   #[allow(unused_variables)] env: sys::napi_env,
   finalize_data: *mut c_void,
@@ -770,19 +817,19 @@ unsafe extern "C" fn thread_finalize_cb<T: 'static, V: 'static + JsValuesTupleIn
 ) where
   R: 'static + FnMut(ThreadsafeCallContext<T>) -> Result<V>,
 {
-  let handle_option: Option<Arc<ThreadsafeFunctionHandle>> =
-    unsafe { sync::Weak::from_raw(finalize_data.cast()).upgrade() };
-
-  if let Some(handle) = handle_option {
-    handle.with_write_aborted(|mut aborted_guard| {
-      if !*aborted_guard {
-        *aborted_guard = true;
-      }
-    });
-  }
+  unsafe { mark_aborted(finalize_data) };
 
   // cleanup
   drop(unsafe { Box::<R>::from_raw(finalize_hint.cast()) });
+}
+
+/// Arguments that could not be made for a JavaScript call.
+struct FailedArguments {
+  /// The error as a JavaScript value, for the JavaScript function.
+  error_value: sys::napi_value,
+  /// The same error for the Rust callback of a [`ThreadsafeFunctionCallVariant::WithCallback`]
+  /// call. `None` when nothing in Rust waits for the call.
+  error: Option<Error>,
 }
 
 /// Non-generic core of [`call_js_cb`].
@@ -797,7 +844,7 @@ fn call_js_cb_raw(
   raw_env: sys::napi_env,
   js_callback: sys::napi_value,
   recv: sys::napi_value,
-  call: std::result::Result<(Vec<sys::napi_value>, bool), sys::napi_value>,
+  call: std::result::Result<(Vec<sys::napi_value>, bool), FailedArguments>,
   callee_handled: bool,
 ) -> (sys::napi_status, Option<Result<sys::napi_value>>) {
   // Follow async callback conventions: https://nodejs.org/en/knowledge/errors/what-are-the-error-conventions/
@@ -877,23 +924,64 @@ fn call_js_cb_raw(
       });
       (status, callback_arg)
     }
-    Err(error_value) if !callee_handled => (
-      unsafe { sys::napi_fatal_exception(raw_env, error_value) },
-      None,
-    ),
-    Err(error_value) => (
-      unsafe {
-        sys::napi_call_function(
-          raw_env,
-          recv,
-          js_callback,
-          1,
-          [error_value].as_mut_ptr(),
-          ptr::null_mut(),
-        )
-      },
-      None,
-    ),
+    Err(FailedArguments { error_value, error }) => {
+      let mut status = if callee_handled {
+        unsafe {
+          sys::napi_call_function(
+            raw_env,
+            recv,
+            js_callback,
+            1,
+            [error_value].as_mut_ptr(),
+            ptr::null_mut(),
+          )
+        }
+      } else if error.is_none() {
+        unsafe { sys::napi_fatal_exception(raw_env, error_value) }
+      } else {
+        // The JavaScript function takes no error, the Rust callback does.
+        sys::Status::napi_ok
+      };
+      if status == sys::Status::napi_pending_exception && error.is_some() {
+        // The JavaScript function threw, most often the error it was called with. The Rust
+        // callback gets the error that explains why the call failed, so nothing is left to
+        // report and the exception must not end the process.
+        take_pending_exception(raw_env);
+        status = sys::Status::napi_ok;
+      }
+      (status, error.map(Err))
+    }
+  }
+}
+
+/// Turns the error of a failed argument conversion into what [`call_js_cb_raw`] takes.
+///
+/// # Safety
+///
+/// `raw_env` must be the env of the threadsafe function, and this must run on its thread.
+unsafe fn failed_arguments<ErrorStatus: AsRef<str> + From<Status>>(
+  raw_env: sys::napi_env,
+  error: Error,
+  with_callback: bool,
+) -> FailedArguments {
+  // A conversion that ran JavaScript can leave its exception pending. That exception is the
+  // error then, and no JavaScript can be called before it is taken.
+  if let Some(exception) = take_pending_exception(raw_env) {
+    return FailedArguments {
+      error_value: exception,
+      error: with_callback.then(|| {
+        let mut error = Error::from_unknown_without_coercion(unsafe {
+          Unknown::from_raw_unchecked(raw_env, exception)
+        });
+        error.status = Status::PendingException;
+        error
+      }),
+    };
+  }
+  let js_error = Error::new(ErrorStatus::from(error.status), error.reason.clone());
+  FailedArguments {
+    error_value: unsafe { JsError::from(js_error).into_value(raw_env) },
+    error: with_callback.then_some(error),
   }
 }
 
@@ -932,34 +1020,43 @@ unsafe extern "C" fn call_js_cb<
   let mut recv = ptr::null_mut();
   unsafe { sys::napi_get_undefined(raw_env, &mut recv) };
 
-  let ret = val.and_then(|v| {
-    (callback)(ThreadsafeCallContext {
-      env: Env::from_raw(raw_env),
-      value: v.data,
-    })
-    .and_then(|ret| {
-      Ok((
-        ret.into_vec(raw_env)?,
-        matches!(v.call_variant, ThreadsafeFunctionCallVariant::WithCallback),
-        v.callback,
-      ))
-    })
-    .map_err(|err| Error::new(err.status.into(), err.reason.clone()))
-  });
-
-  let (call, callback) = match ret {
-    Ok((values, with_callback, callback)) => (Ok((values, with_callback)), Some(callback)),
+  let (call, callback) = match val {
+    Ok(ThreadsafeFunctionCallJsBackData {
+      data,
+      call_variant,
+      callback: return_callback,
+    }) => {
+      let with_callback = matches!(call_variant, ThreadsafeFunctionCallVariant::WithCallback);
+      let call = (callback)(ThreadsafeCallContext {
+        env: Env::from_raw(raw_env),
+        value: data,
+      })
+      .and_then(|args| args.into_vec(raw_env))
+      .map(|values| (values, with_callback))
+      .map_err(|error| unsafe { failed_arguments::<ErrorStatus>(raw_env, error, with_callback) });
+      (call, Some(return_callback))
+    }
     Err(error) => (
-      Err(unsafe { JsError::from(error).into_value(raw_env) }),
+      Err(FailedArguments {
+        error_value: unsafe { JsError::from(error).into_value(raw_env) },
+        error: None,
+      }),
       None,
     ),
   };
+  // Whether the JavaScript function was already called with the error of this call.
+  let error_reported = CalleeHandled && call.is_err();
   let (status, callback_arg) = call_js_cb_raw(raw_env, js_callback, recv, call, CalleeHandled);
   if let (Some(callback_arg), Some(callback)) = (callback_arg, callback) {
     let callback_arg = callback_arg
       .and_then(|return_value| unsafe { Return::from_napi_value(raw_env, return_value) });
     if let Err(err) = callback(callback_arg, Env::from_raw(raw_env)) {
-      unsafe { sys::napi_fatal_exception(raw_env, JsError::from(err).into_value(raw_env)) };
+      if error_reported {
+        // The ignored error can have left its exception pending.
+        take_pending_exception(raw_env);
+      } else {
+        unsafe { sys::napi_fatal_exception(raw_env, JsError::from(err).into_value(raw_env)) };
+      }
     }
   }
   handle_call_js_cb_status(status, raw_env)
@@ -1051,5 +1148,51 @@ impl ValidateNapiValue for UnknownReturnValue {}
 impl FromNapiValue for UnknownReturnValue {
   unsafe fn from_napi_value(_env: sys::napi_env, _napi_val: sys::napi_value) -> Result<Self> {
     Ok(UnknownReturnValue)
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use std::sync::mpsc::{channel, RecvTimeoutError};
+  use std::thread;
+  use std::time::Duration;
+
+  use super::*;
+
+  // The state in which a native thread is inside the release of the last handle: no `Arc` of the
+  // handle is left, and the thread holds the read lock.
+  #[test]
+  fn finalizer_waits_for_the_release_of_the_last_handle() {
+    // `raw` is null, so the drop below doesn't release anything itself.
+    let handle = ThreadsafeFunctionHandle::null();
+    let aborted = Arc::clone(&handle.aborted);
+    let finalize_data = Arc::into_raw(Arc::clone(&handle.aborted)) as usize;
+    let releasing = aborted.read().unwrap();
+    drop(handle);
+
+    let (sender, receiver) = channel();
+    let finalizer = thread::spawn(move || {
+      unsafe { mark_aborted(finalize_data as *mut c_void) };
+      sender.send(()).unwrap();
+    });
+    assert_eq!(
+      receiver.recv_timeout(Duration::from_millis(100)),
+      Err(RecvTimeoutError::Timeout),
+      "the finalizer returned during the release"
+    );
+    assert!(!*releasing);
+
+    drop(releasing);
+    finalizer.join().unwrap();
+    assert!(*aborted.read().unwrap());
+    assert_eq!(Arc::strong_count(&aborted), 1);
+  }
+
+  #[test]
+  fn finalizer_marks_a_live_handle_aborted() {
+    let handle = ThreadsafeFunctionHandle::null();
+    let finalize_data = Arc::into_raw(Arc::clone(&handle.aborted));
+    unsafe { mark_aborted(finalize_data.cast_mut().cast()) };
+    assert!(handle.with_read_aborted(|aborted| aborted));
   }
 }

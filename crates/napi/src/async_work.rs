@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use crate::bindgen_runtime::JsObjectValue;
 use crate::{
-  bindgen_runtime::{NativeBorrowLease, PromiseRaw, ToNapiValue},
+  bindgen_runtime::{AbortRegistration, NativeBorrowLease, PromiseRaw, ToNapiValue},
   check_status, sys, Env, Error, JsError, Result, ScopedTask, Status,
 };
 
@@ -22,7 +22,6 @@ pub(crate) use promise::release_deferred_pending;
   any(feature = "napi3", not(target_family = "wasm"))
 ))]
 pub(crate) use promise::release_env_promise_states;
-#[cfg(feature = "napi4")]
 pub(crate) use promise::take_pending_exception;
 #[doc(hidden)]
 pub use promise::{
@@ -57,6 +56,9 @@ struct AsyncWork<'task, T: ScopedTask<'task>> {
   /// work as cancelled. Written before the work is queued and never after, so the pool thread
   /// reads it without a race.
   skip_compute: bool,
+  /// The task's entry on its `AbortSignal`. Last, so the task is gone when dropping it runs
+  /// JavaScript to stop listening on the signal.
+  _abort_registration: Option<AbortRegistration>,
 }
 
 pub struct AsyncWorkPromise<T> {
@@ -201,6 +203,7 @@ pub fn run<'task, T: ScopedTask<'task>>(
   env: sys::napi_env,
   task: T,
   abort_status: Option<Rc<Cell<u8>>>,
+  abort_registration: Option<AbortRegistration>,
   borrow_lease: Option<NativeBorrowLease>,
 ) -> Result<AsyncWorkPromise<T::JsValue>> {
   let mut undefined = ptr::null_mut();
@@ -230,6 +233,7 @@ pub fn run<'task, T: ScopedTask<'task>>(
     napi_async_work: ptr::null_mut(),
     status: task_status.clone(),
     skip_compute: false,
+    _abort_registration: abort_registration,
   }));
   // `run` still owns the `AsyncWork` allocation until `napi_queue_async_work` succeeds, so a
   // failed create/queue must reclaim it: the task, the promise's settle state and the

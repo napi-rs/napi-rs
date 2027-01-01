@@ -1,10 +1,15 @@
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasher, Hash};
+#[cfg(not(feature = "noop"))]
+use std::ptr;
 
 #[cfg(feature = "object_indexmap")]
 use indexmap::IndexMap;
 
 use crate::bindgen_prelude::*;
+
+#[cfg(not(feature = "noop"))]
+use super::map_object::MapObject;
 
 impl<K, V, S> TypeName for HashMap<K, V, S> {
   fn type_name() -> &'static str {
@@ -25,39 +30,7 @@ where
 {
   #[cfg(not(feature = "noop"))]
   unsafe fn to_napi_value(raw_env: sys::napi_env, val: Self) -> Result<sys::napi_value> {
-    let env = Env::from(raw_env);
-    #[cfg_attr(feature = "napi10", allow(unused_mut))]
-    let mut obj = Object::new(&env)?;
-    #[cfg(all(
-      feature = "napi10",
-      feature = "node_version_detect",
-      feature = "dyn-symbols",
-      not(feature = "noop"),
-    ))]
-    let node_version = NODE_VERSION.get().unwrap();
-    for (k, v) in val.into_iter() {
-      #[cfg(all(
-        feature = "napi10",
-        feature = "node_version_detect",
-        feature = "dyn-symbols",
-        not(feature = "noop"),
-      ))]
-      {
-        if node_version.major >= 20 && node_version.minor >= 18 {
-          fast_set_property(raw_env, obj.0.value, k, v)?;
-        } else {
-          obj.set(k.as_ref(), v)?;
-        }
-      }
-      #[cfg(not(all(
-        feature = "napi10",
-        feature = "node_version_detect",
-        feature = "dyn-symbols"
-      )))]
-      obj.set(k.as_ref(), v)?;
-    }
-
-    unsafe { Object::to_napi_value(raw_env, obj) }
+    unsafe { entries_to_napi_value(raw_env, val) }
   }
 
   #[cfg(feature = "noop")]
@@ -106,39 +79,7 @@ where
 {
   #[cfg(not(feature = "noop"))]
   unsafe fn to_napi_value(raw_env: sys::napi_env, val: Self) -> Result<sys::napi_value> {
-    let env = Env::from(raw_env);
-    #[cfg_attr(feature = "napi10", allow(unused_mut))]
-    let mut obj = Object::new(&env)?;
-    #[cfg(all(
-      feature = "napi10",
-      feature = "node_version_detect",
-      feature = "dyn-symbols",
-      not(feature = "noop"),
-    ))]
-    let node_version = NODE_VERSION.get().unwrap();
-    for (k, v) in val.into_iter() {
-      #[cfg(all(
-        feature = "napi10",
-        feature = "node_version_detect",
-        feature = "dyn-symbols",
-        not(feature = "noop"),
-      ))]
-      {
-        if node_version.major >= 20 && node_version.minor >= 18 {
-          fast_set_property(raw_env, obj.0.value, k, v)?;
-        } else {
-          obj.set(k.as_ref(), v)?;
-        }
-      }
-      #[cfg(not(all(
-        feature = "napi10",
-        feature = "node_version_detect",
-        feature = "dyn-symbols"
-      )))]
-      obj.set(k.as_ref(), v)?;
-    }
-
-    unsafe { Object::to_napi_value(raw_env, obj) }
+    unsafe { entries_to_napi_value(raw_env, val) }
   }
 
   #[cfg(feature = "noop")]
@@ -190,39 +131,7 @@ where
 {
   #[cfg(not(feature = "noop"))]
   unsafe fn to_napi_value(raw_env: sys::napi_env, val: Self) -> Result<sys::napi_value> {
-    let env = Env::from(raw_env);
-    #[cfg_attr(feature = "napi10", allow(unused_mut))]
-    let mut obj = Object::new(&env)?;
-    #[cfg(all(
-      feature = "napi10",
-      feature = "node_version_detect",
-      feature = "dyn-symbols",
-      not(feature = "noop"),
-    ))]
-    let node_version = NODE_VERSION.get().unwrap();
-    for (k, v) in val.into_iter() {
-      #[cfg(all(
-        feature = "napi10",
-        feature = "node_version_detect",
-        feature = "dyn-symbols",
-        not(feature = "noop"),
-      ))]
-      {
-        if node_version.major >= 20 && node_version.minor >= 18 {
-          fast_set_property(raw_env, obj.0.value, k, v)?;
-        } else {
-          obj.set(k.as_ref(), v)?;
-        }
-      }
-      #[cfg(not(all(
-        feature = "experimental",
-        feature = "node_version_detect",
-        feature = "dyn-symbols"
-      )))]
-      obj.set(k.as_ref(), v)?;
-    }
-
-    unsafe { Object::to_napi_value(raw_env, obj) }
+    unsafe { entries_to_napi_value(raw_env, val) }
   }
 
   #[cfg(feature = "noop")]
@@ -253,33 +162,53 @@ where
   }
 }
 
-#[cfg(all(
-  feature = "napi10",
-  feature = "node_version_detect",
-  feature = "dyn-symbols",
-  not(feature = "noop"),
-))]
-fn fast_set_property<K: AsRef<str>, V: ToNapiValue>(
+#[cfg(not(feature = "noop"))]
+unsafe fn entries_to_napi_value<K, V>(
   raw_env: sys::napi_env,
-  obj: sys::napi_value,
-  k: K,
-  v: V,
-) -> Result<()> {
-  let mut property_key = std::ptr::null_mut();
-  check_status!(
-    unsafe {
-      sys::node_api_create_property_key_utf8(
-        raw_env,
-        k.as_ref().as_ptr().cast(),
-        k.as_ref().len() as isize,
-        &mut property_key,
-      )
-    },
-    "Create property key failed"
-  )?;
-  check_status!(
-    unsafe { sys::napi_set_property(raw_env, obj, property_key, V::to_napi_value(raw_env, v)?,) },
-    "Failed to set property"
-  )?;
-  Ok(())
+  entries: impl IntoIterator<Item = (K, V)>,
+) -> Result<sys::napi_value>
+where
+  K: AsRef<str>,
+  V: ToNapiValue,
+{
+  let env = Env::from(raw_env);
+  let mut map = MapObject::new(&env)?;
+  #[cfg(all(
+    feature = "napi10",
+    feature = "node_version_detect",
+    feature = "dyn-symbols",
+  ))]
+  let create_key = {
+    let node_version = NODE_VERSION.get().unwrap();
+    if node_version.major >= 20 && node_version.minor >= 18 {
+      sys::node_api_create_property_key_utf8
+    } else {
+      sys::napi_create_string_utf8
+    }
+  };
+  #[cfg(not(all(
+    feature = "napi10",
+    feature = "node_version_detect",
+    feature = "dyn-symbols"
+  )))]
+  let create_key = sys::napi_create_string_utf8;
+
+  for (k, v) in entries {
+    let key = k.as_ref();
+    let mut property_key = ptr::null_mut();
+    check_status!(
+      unsafe {
+        create_key(
+          raw_env,
+          key.as_ptr().cast(),
+          key.len() as isize,
+          &mut property_key,
+        )
+      },
+      "Failed to create property key with `{key}`"
+    )?;
+    unsafe { map.insert(property_key, V::to_napi_value(raw_env, v)?)? };
+  }
+
+  Ok(map.value().value)
 }

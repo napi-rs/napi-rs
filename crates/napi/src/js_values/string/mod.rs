@@ -57,18 +57,6 @@ impl ToNapiValue for &JsString<'_> {
 }
 
 impl<'env> JsString<'env> {
-  #[cfg(feature = "serde-json")]
-  pub(crate) fn from_raw(env: sys::napi_env, value: sys::napi_value) -> Self {
-    JsString(
-      Value {
-        env,
-        value,
-        value_type: ValueType::String,
-      },
-      PhantomData,
-    )
-  }
-
   pub fn utf8_len(&self) -> Result<usize> {
     let mut length = 0;
     check_status!(unsafe {

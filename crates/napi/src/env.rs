@@ -23,6 +23,8 @@ use serde::Serialize;
 
 #[cfg(feature = "napi8")]
 use crate::async_cleanup_hook::AsyncCleanupHook;
+#[cfg(feature = "compat-mode")]
+use crate::bindgen_runtime::lent_memory;
 #[cfg(all(feature = "napi6", feature = "compat-mode"))]
 use crate::bindgen_runtime::u128_with_sign_to_napi_value;
 #[cfg(feature = "napi6")]
@@ -351,6 +353,9 @@ impl Env {
           data = Vec::from_raw_parts(dest_data_ptr.cast(), length, length);
           status
         } else {
+          if status == sys::Status::napi_ok {
+            lent_memory::lend(data_ptr.cast(), length);
+          }
           status
         }
       }
@@ -552,6 +557,7 @@ impl Env {
         }
       } else {
         check_status!(status, "Failed to create arraybuffer")?;
+        lent_memory::lend(data_ptr.cast(), length);
       }
     }
 
@@ -991,11 +997,7 @@ impl Env {
   where
     T: FromNapiValue,
   {
-    let mut js_value = ptr::null_mut();
-    check_status!(unsafe {
-      sys::napi_get_reference_value(self.0, reference.raw_ref, &mut js_value)
-    })?;
-    unsafe { T::from_napi_value(self.0, js_value) }
+    unsafe { T::from_napi_value(self.0, reference.inner.get(self.0)?) }
   }
 
   #[cfg(feature = "compat-mode")]
@@ -1009,11 +1011,7 @@ impl Env {
   where
     T: FromNapiValue,
   {
-    let mut js_value = ptr::null_mut();
-    check_status!(unsafe {
-      sys::napi_get_reference_value(self.0, reference.raw_ref, &mut js_value)
-    })?;
-    unsafe { T::from_napi_value(self.0, js_value) }
+    unsafe { T::from_napi_value(self.0, reference.inner.get(self.0)?) }
   }
 
   #[cfg(feature = "compat-mode")]
@@ -1134,7 +1132,7 @@ impl Env {
     &self,
     task: T,
   ) -> Result<AsyncWorkPromise<T::JsValue>> {
-    async_work::run(self.0, task, None, None)
+    async_work::run(self.0, task, None, None, None)
   }
 
   pub fn run_in_scope<T, F>(&self, executor: F) -> Result<T>
@@ -1313,6 +1311,9 @@ impl Env {
   ))]
   /// Spawn a future with a callback
   /// So you can access the `Env` and resolved value after the future completed
+  ///
+  /// The callback runs on the JavaScript thread. When the promise is rejected instead, it is
+  /// dropped there without running, so it does not have to be `Send`.
   ///
   /// A task dropped before it completed rejects the promise, as in [`Env::spawn_future`].
   pub fn spawn_future_with_callback<
@@ -1630,7 +1631,7 @@ impl Env {
       value: value.raw(),
       value_type: ValueType::Unknown,
     };
-    let mut de = De(&value);
+    let mut de = De::from_value(&value);
     T::deserialize(&mut de)
   }
 
@@ -1672,7 +1673,8 @@ unsafe extern "C" fn drop_buffer(
   if length == 0 || finalize_data.is_null() {
     return;
   }
-  mem::drop(unsafe { Vec::from_raw_parts(finalize_data as *mut u8, length, cap) });
+  let data = unsafe { Vec::from_raw_parts(finalize_data as *mut u8, length, cap) };
+  lent_memory::finalize(finalize_data, data);
 }
 
 pub(crate) unsafe extern "C" fn raw_finalize<T>(

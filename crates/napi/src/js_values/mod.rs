@@ -47,6 +47,7 @@ mod object_property;
 #[cfg(feature = "serde-json")]
 mod ser;
 mod string;
+mod strong_ref;
 mod symbol;
 mod tagged_object;
 #[cfg(feature = "compat-mode")]
@@ -82,6 +83,12 @@ pub(crate) use deferred::CancelOnTeardown;
   feature = "napi4"
 ))]
 pub(crate) use deferred::FinalizeCallback;
+#[cfg(all(
+  any(feature = "tokio_rt", feature = "async-runtime"),
+  feature = "napi4",
+  not(feature = "noop")
+))]
+pub(crate) use deferred::WaitingCallback;
 #[cfg(feature = "napi4")]
 pub use deferred::*;
 pub use either::Either;
@@ -98,6 +105,7 @@ pub use object_property::*;
 #[cfg(feature = "serde-json")]
 pub use ser::Ser;
 pub use string::*;
+pub(crate) use strong_ref::StrongRef;
 pub use symbol::*;
 #[cfg(feature = "napi6")]
 pub(crate) use tagged_object::unregister_native_payload;

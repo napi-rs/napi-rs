@@ -63,6 +63,9 @@ const incompleteIdentity: ProcessExecutionIdentity = {
 // which the default getter probes by spawning a platform command (powershell
 // on Windows) on every call until one succeeds. Unit tests inject a fixture
 // so no acquisition pays a real probe inside its lock-acquisition budget.
+//
+// Don't set a short `lockAcquisitionTimeout` where the lock has to be taken:
+// on a slow CI runner the file operations alone can need more than 10s.
 const testIncarnation = 'test-incarnation:1'
 const getProcessIncarnation = async () => testIncarnation
 
@@ -296,7 +299,6 @@ test('withFileSystemReconciliation publishes lock owners stamped with the inject
     {
       getProcessExecutionIdentity: async () => completeIdentity,
       getProcessIncarnation,
-      lockAcquisitionTimeout: 10_000,
     },
   )
 
@@ -359,7 +361,6 @@ test('withFileSystemReconciliation retries identity probes until complete, then 
         return reads < 3 ? incompleteIdentity : completeIdentity
       },
       getProcessIncarnation,
-      lockAcquisitionTimeout: 10_000,
     },
   )
 
@@ -393,7 +394,6 @@ test('withFileSystemReconciliation serializes concurrent operations on the same 
       {
         getProcessExecutionIdentity,
         getProcessIncarnation,
-        lockAcquisitionTimeout: 10_000,
       },
     ),
     withFileSystemReconciliation(
@@ -406,7 +406,6 @@ test('withFileSystemReconciliation serializes concurrent operations on the same 
       {
         getProcessExecutionIdentity,
         getProcessIncarnation,
-        lockAcquisitionTimeout: 10_000,
       },
     ),
   ])
@@ -440,7 +439,6 @@ test('degraded acquisition respects an existing lock it cannot evaluate', async 
     {
       getProcessExecutionIdentity: async () => completeIdentity,
       getProcessIncarnation,
-      lockAcquisitionTimeout: 10_000,
     },
   )
   t.true(recorded.length > 0)
@@ -574,7 +572,6 @@ test('degraded acquisition heals when identity probes recover and reclaims a sta
       },
       getProcessIncarnation,
       identityWaitTimeout: 150,
-      lockAcquisitionTimeout: 10_000,
     },
   )
 
@@ -644,7 +641,6 @@ test('degraded acquisition skips transaction journal recovery; locked acquisitio
     {
       getProcessExecutionIdentity: async () => completeIdentity,
       getProcessIncarnation,
-      lockAcquisitionTimeout: 10_000,
     },
   )
   t.is(locked, 'locked-sentinel')
@@ -666,7 +662,6 @@ test('#3444: symlink guard whose lock would escape the anchor parent is skipped'
     {
       getProcessExecutionIdentity: async () => completeIdentity,
       getProcessIncarnation,
-      lockAcquisitionTimeout: 10_000,
     },
   )
 
@@ -695,7 +690,6 @@ test('#3444: symlink guard whose lock stays within the anchor parent is kept', a
     {
       getProcessExecutionIdentity: async () => completeIdentity,
       getProcessIncarnation,
-      lockAcquisitionTimeout: 10_000,
     },
   )
 
@@ -720,7 +714,6 @@ test('#3444: plain anchor keeps exactly the guard and object locks', async (t) =
     {
       getProcessExecutionIdentity: async () => completeIdentity,
       getProcessIncarnation,
-      lockAcquisitionTimeout: 10_000,
     },
   )
 
@@ -747,7 +740,6 @@ test('#3444: nested symlink guard lands at the fully-canonical walk-time root', 
     {
       getProcessExecutionIdentity: async () => completeIdentity,
       getProcessIncarnation,
-      lockAcquisitionTimeout: 10_000,
     },
   )
 
@@ -861,7 +853,6 @@ test('aborting a waiter queued in the same process rejects at once', async (t) =
   const options = {
     getProcessExecutionIdentity: async () => completeIdentity,
     getProcessIncarnation,
-    lockAcquisitionTimeout: 10_000,
   }
   let releaseHolder!: () => void
   let holderStarted!: () => void
@@ -907,7 +898,6 @@ test('aborting a queued waiter preserves predecessor ordering even in degraded m
     getProcessExecutionIdentity: async () => incompleteIdentity,
     getProcessIncarnation,
     identityWaitTimeout: 0,
-    lockAcquisitionTimeout: 10_000,
   }
   const events: string[] = []
   let releaseFirst!: () => void

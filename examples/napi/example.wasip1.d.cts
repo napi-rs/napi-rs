@@ -908,8 +908,14 @@ export declare function abortSignalNestedOnAbort(first: AbortSignal, second: Abo
 /** The state that [`abort_signal_nested_on_abort`] recorded. */
 export declare function abortSignalNestedOnAbortState(): number
 
-/** How many times the callbacks of [`abort_signal_count_on_abort`] have run in this process. */
+/**
+ * How many times the callbacks of [`abort_signal_count_on_abort`] and
+ * [`async_task_count_on_abort`] have run in this process.
+ */
 export declare function abortSignalOnAbortCalls(): number
+
+/** Takes `signal` and does nothing with it. */
+export declare function abortSignalUnused(signal: AbortSignal): void
 
 export declare function acceptArraybuffer(fixture: ArrayBuffer): bigint
 
@@ -1080,6 +1086,9 @@ export declare function asyncReduceBuffer(buf: import("buffer").Buffer): Promise
 
 export declare function asyncResolveArray(inner: number): Promise<unknown[]>
 
+/** A task that always rejects. */
+export declare function asyncTaskAbortFailing(signal: AbortSignal): Promise<void>
+
 /**
  * A task that counts its `compute` calls and can fail in `finally`. An already aborted `signal`
  * must reject it with `AbortError` without computing, and a failing `finally` must be an
@@ -1100,6 +1109,9 @@ export declare function asyncTaskArraybuffer(data: Array<number>): Promise<Array
 
 /** A task that counts its creation and its drop, for the worker-terminate test. */
 export declare function asyncTaskCounted(): Promise<number>
+
+/** Like [`async_task_abort_probe`], with a callback as in [`abort_signal_count_on_abort`]. */
+export declare function asyncTaskCountOnAbort(signal: AbortSignal): Promise<number>
 
 export declare function asyncTaskFinally(inner: object): Promise<void>
 
@@ -1227,6 +1239,8 @@ export declare function blockBorrowGate(gate: number): Promise<void>
 
 /** Number of tasks currently blocked inside `wait_borrow_gate`. */
 export declare function borrowGateWaiters(id: number): number
+
+export declare function btreeMapFromEntries(entries: Array<[string, any]>): Record<string, any>
 
 export declare function btreeSetToJs(): Set<string>
 
@@ -1472,9 +1486,34 @@ export declare function concatUtf16(s: string): string
 
 export declare function contains(source: string, target: string): boolean
 
+/**
+ * Converts an external `Uint8Array` by value or through `&mut`. With `exception_pending`
+ * the conversion fails.
+ */
+export declare function convertExternalTypedArray(length: number, byMutRef: boolean, exceptionPending: boolean): Uint8Array
+
+/** Too long for any runtime, so the conversion always fails. */
+export declare function convertOversizedExternalTypedArray(byMutRef: boolean): Uint8Array
+
 export declare function convertU32Array(input: Uint32Array): Array<number>
 
 export declare function copyThenAdd(delta: CopyPoint, point: CopyPoint): number
+
+export declare function countNestedArray(value: NestedArray): number
+
+export declare function countNestedEither(value: NestedEither): number
+
+export declare function countNestedEnum(value: NestedEnum): number
+
+export declare function countNestedMap(value: NestedMap): number
+
+export declare function countNestedObject(value: NestedObject): number
+
+export declare function countNestedSerdeEnum(value: unknown): number
+
+export declare function countNestedSerdeStruct(value: unknown): number
+
+export declare function countNestedTransparent(value: NestedTransparent): number
 
 export declare function createArraybuffer(): ArrayBuffer
 
@@ -1837,6 +1876,9 @@ export declare function dropKeptDeferreds(): number
 /** Drops the stashed cancel handle, on the calling thread. */
 export declare function dropStashedCancelHandle(): void
 
+/** Drops `values` on a new thread, then counts them in `valueRefsDroppedOffThread`. */
+export declare function dropValueRefsOffThread(values: Array<object>): void
+
 export declare function either3(input: string | number | boolean): number
 
 export declare function either4(input: string | number | boolean | Obj): number
@@ -1879,6 +1921,8 @@ export declare function extendsJavascriptError(errorClass: any): void
 export type ExternalLinterLoadPluginCb = ((arg: string) => PluginLoadResult)
 
 export type ExternalLinterLoadPluginCb2 = ((arg: string) => PluginLoadResult)
+
+export declare function externalTypedArraysReleased(): number
 
 export declare function f32ArrayToArray(input: Float32Array): Array<number>
 
@@ -1979,6 +2023,8 @@ export declare function getUndefined(): void
 
 export declare function getWords(): Array<string>
 
+export declare function hashMapFromEntries(entries: Array<[string, any]>): Record<string, any>
+
 /**
  * Moves `callbacks` to a new thread, which drops them all at once (one `Vec`
  * drop) when the hook added by [`drop_held_function_refs_at_teardown`] runs.
@@ -1992,6 +2038,8 @@ export declare function i32ArrayToArray(input: Int32Array): Array<number>
 export declare function i64ArrayToArray(input: BigInt64Array): Array<number>
 
 export declare function i8ArrayToArray(input: Int8Array): Array<number>
+
+export declare function indexMapFromEntries(entries: Array<[string, any]>): Record<string, any>
 
 export declare function indexmapPassthrough(fixture: Record<string, number>): Record<string, number>
 
@@ -2150,6 +2198,8 @@ export declare function jsErrorFromRetainedValue(value: unknown): Error
 
 export declare function jsErrorWithoutRetainedValue(reason: string): Error
 
+export declare function jsonFromEntries(entries: Array<[string, any]>): any
+
 export declare function jsRangeErrorFromRetainedValue(value: unknown): RangeError
 
 export declare function jsRangeErrorWithoutRetainedValue(reason: string): RangeError
@@ -2242,10 +2292,30 @@ export type MyPromise = string | Promise<string>
 
 export type MyVec = Array<number | string>
 
+export type NestedArray = [field0: Array<NestedArray>]
+
+export interface NestedEither {
+  children?: Array<NestedEither> | Array<NestedObject>
+}
+
+export type NestedEnum =
+  | { type: 'Leaf' }
+  | { type: 'Node'; children: Array<NestedEnum> }
+
+export interface NestedMap {
+  entries: Record<string, NestedMap>
+}
+
 /** Nested metadata for demonstrating object streaming with complex types */
 export interface NestedMetadata {
   hello: string
 }
+
+export interface NestedObject {
+  children: Array<NestedObject>
+}
+
+export type NestedTransparent = Array<NestedTransparent>
 
 /**
  * A zero-argument `#[napi]` fn returning an `AsyncTask`: the zero-arg fast path
@@ -2617,6 +2687,14 @@ export type RuleHandler<Args, Ret> = (arg: Args) => Ret
 
 export declare function runScript(script: string): unknown
 
+/**
+ * The keys can be anything that serializes, such as numbers and arrays. `split` passes each
+ * key and its value to the serializer in two steps.
+ */
+export declare function serializeEntries(entries: Array<[any, any]>, split: boolean): unknown
+
+export declare function serializeFlattened(id: number, rest: Record<string, any>): unknown
+
 export declare function setNullByteProperty(obj: object): void
 
 export declare function setSymbolInObj(symbol: symbol): object
@@ -2813,6 +2891,9 @@ export declare function throwError(): void
 
 export declare function throwErrorWithCause(): void
 
+/** The reason of the error that `callback` throws, followed by those of its `cause` chain. */
+export declare function thrownReasons(callback: () => void): Array<string>
+
 export declare function throwSyntaxError(error: string, code?: string | undefined | null): void
 
 export declare function toJsObj(): object
@@ -2862,7 +2943,24 @@ export declare function tryCloneErrorOffThreadKeepReference(value: unknown): voi
 
 export declare function tsfnAsyncCall(func: (arg0: number, arg1: number, arg2: number) => string): Promise<void>
 
+/** Not `call_async_catch`: an argument that doesn't convert ends the process. */
+export declare function tsfnCallAsyncNestedJson(tsfn: ((arg: any) => number), depth: number): Promise<number>
+
+/** Nobody waits for the call: an argument that doesn't convert ends the process. */
+export declare function tsfnCallNestedJson(tsfn: ((arg: any) => number), depth: number): void
+
 export declare function tsfnCallWithCallback(tsfn: ((err: Error | null) => string)): void
+
+/** The closure that makes the arguments fails. */
+export declare function tsfnCatchFailingCallback(func: (arg: number) => number): Promise<number>
+
+export declare function tsfnCatchNestedJson(tsfn: ((arg: any) => number), depth: number): Promise<number>
+
+export declare function tsfnCatchNestedJsonHandled(tsfn: ((err: Error | null, arg: any) => number), depth: number): Promise<number>
+
+export declare function tsfnCatchThrowingConversion(tsfn: (arg: never) => number): Promise<number>
+
+export declare function tsfnCatchThrowingConversionHandled(tsfn: (err: Error | null, arg: never) => number): Promise<number>
 
 export declare function tsfnInEither(pet: Pet): void
 
@@ -2871,6 +2969,12 @@ export declare function tsfnReturnExternal(func: ((err: Error | null, arg: numbe
 export declare function tsfnReturnPromise(func: ((err: Error | null, arg: number) => Promise<number>)): Promise<number>
 
 export declare function tsfnReturnPromiseTimeout(func: ((err: Error | null, arg: number) => Promise<number>)): Promise<number>
+
+/** The callback of `call_with_return_value` keeps the error it gets. */
+export declare function tsfnReturnValueOfNestedJson(tsfn: ((arg: any) => number), depth: number): Promise<number>
+
+/** The callback of `call_with_return_value` fails with an exception that it leaves pending. */
+export declare function tsfnReturnValueOfNestedJsonHandled(tsfn: ((err: Error | null, arg: any) => number), depth: number): Promise<string>
 
 export declare function tsfnThrowFromJs(tsfn: ((err: Error | null, arg: number) => Promise<number>)): Promise<number>
 
@@ -3006,6 +3110,38 @@ export declare function validateTypedArraySlice(input: Uint8Array): number
 export declare function validateUint8ClampedSlice(input: Uint8ClampedArray): number
 
 export declare function validateUndefined(i: undefined): boolean
+
+/** Drops every reference. Nothing is converted after `last`, so a wrong `last` drops them too. */
+export declare function valueRefArgs(object: object, unknown: unknown, symbol: symbol, last: number): void
+
+/** As [`value_ref_args`], with the leak check turned off. */
+export declare function valueRefArgsUnchecked(object: object, unknown: unknown, symbol: symbol, last: number): void
+
+/** Fails while it converts `fields.last`, after the two references. */
+export declare function valueRefFields(fields: ValueRefFields): void
+
+export interface ValueRefFields {
+  first: object
+  second: unknown
+  last: number
+}
+
+export declare function valueRefNestedArgs(option: object | undefined | null, list: Array<unknown>, last: number): void
+
+/** As [`value_ref_return_unknown`] for an `ObjectRef`. */
+export declare function valueRefReturnObject(value: object): object
+
+/** As [`value_ref_return_unknown`] for a `SymbolRef`. */
+export declare function valueRefReturnSymbol(value: symbol): symbol
+
+/** Hands `value` back, which consumes the reference. */
+export declare function valueRefReturnUnknown(value: unknown): unknown
+
+/** How many references `dropValueRefsOffThread` has dropped in this process. */
+export declare function valueRefsDroppedOffThread(): number
+
+/** Releases `value` explicitly. */
+export declare function valueRefUnref(value: unknown): void
 
 export interface ViteImportGlobMeta {
   isSubImportsPattern?: boolean

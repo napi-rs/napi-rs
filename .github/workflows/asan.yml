@@ -90,15 +90,22 @@ jobs:
       # Windows build and test
       - name: Build with ASAN (Windows)
         if: matrix.os == 'windows-latest'
-        shell: pwsh
+        # bash stops at the first failing command, pwsh only reports the last one
+        shell: bash
         run: |
           # Build the examples with ASAN enabled
           # Note: -Z build-std flag cannot be passed through napi CLI on Windows
           # The CARGO_UNSTABLE_BUILD_STD env var provides similar functionality
           yarn workspace @examples/napi build --target x86_64-pc-windows-msvc
           yarn workspace @examples/compat-mode build --target x86_64-pc-windows-msvc
+          # Without the ASAN runtime the tests below would check nothing
+          grep -l clang_rt.asan_dynamic-x86_64.dll examples/napi/example.win32-x64-msvc.node
+          grep -l clang_rt.asan_dynamic-x86_64.dll examples/napi-compat-mode/index.node
         env:
-          RUSTFLAGS: -Zsanitizer=address
+          # LLVM 23 can't compile reqwest with ASAN at opt-level 1 on Windows
+          # ("Missing .seh_endepilogue") unless tail merging is off.
+          # Drop the llvm-args once nightly builds without them.
+          RUSTFLAGS: -Zsanitizer=address -Cllvm-args=-enable-tail-merge=false
           RUSTDOCFLAGS: -Zsanitizer=address
           RUST_BACKTRACE: 1
           CARGO_PROFILE_DEV_OPT_LEVEL: 1
@@ -125,7 +132,6 @@ jobs:
           }
 
           yarn test
-        continue-on-error: true
 
       - name: Upload ASAN logs (Windows)
         if: failure() && matrix.os == 'windows-latest'
