@@ -18,9 +18,19 @@ A framework for building compiled `Node.js` add-ons in `Rust` via Node-API. Webs
 
 ![](https://napi.rs/sponsors.svg)
 
-![Exa logo](https://exa.imgix.net/site/brand/exa-mark-email.png)
-
-Sponsored by **Exa**, the search engine for AI. [Try Exa Search →](https://exa.ai/?utm_source=github&utm_medium=readme&utm_campaign=oss_builder_grant&utm_content=oss_a35f5ad39a9528f941c0863dcf29065e)
+<p align="center">
+  <a href="https://exa.ai/?utm_source=github&utm_medium=readme&utm_campaign=oss_builder_grant&utm_content=oss_a35f5ad39a9528f941c0863dcf29065e">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/napi-rs/napi-rs/23858718a4f326fe7ab598eb39900b0810b06f8b/images/exa-logo-white.png">
+      <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/napi-rs/napi-rs/23858718a4f326fe7ab598eb39900b0810b06f8b/images/exa-logo-blue.png">
+      <img src="https://raw.githubusercontent.com/napi-rs/napi-rs/23858718a4f326fe7ab598eb39900b0810b06f8b/images/exa-logo-blue.png" width="60" height="19" alt="Exa">
+    </picture>
+  </a>
+</p>
+<p align="center">
+  <sub>Sponsored by <strong>Exa</strong>, the search engine for AI.
+  <a href="https://exa.ai/?utm_source=github&utm_medium=readme&utm_campaign=oss_builder_grant&utm_content=oss_a35f5ad39a9528f941c0863dcf29065e">Try Exa Search →</a></sub>
+</p>
 
 ## Platform Support
 
