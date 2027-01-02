@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.18.1](https://github.com/napi-rs/napi-rs/compare/napi-v3.18.0...napi-v3.18.1) - 2027-01-02
+
+### Fixed
+
+- *(napi)* derive copied TypedArray length from the copied allocation ([#3814](https://github.com/napi-rs/napi-rs/pull/3814))
+- *(napi)* reject an invalid Date when converting to chrono::DateTime ([#3817](https://github.com/napi-rs/napi-rs/pull/3817))
+- *(napi)* release value references and abort signals when Rust is done with them ([#3839](https://github.com/napi-rs/napi-rs/pull/3839))
+- *(napi)* make every map key an own property of the returned object ([#3837](https://github.com/napi-rs/napi-rs/pull/3837))
+- *(napi)* return the error of ThreadsafeFunction arguments that fail to convert (ANT-2026-10M864SG) ([#3836](https://github.com/napi-rs/napi-rs/pull/3836))
+- *(napi)* bound how deep nested JS values are converted (ANT-2026-T7KL8LTN, ANT-2026-LUBYK235, ANT-2026-IJ5GMAZI, ANT-2026-CDQK0BNT) ([#3835](https://github.com/napi-rs/napi-rs/pull/3835))
+- *(napi)* keep a SendableResolver's resolver on its thread ([#3685](https://github.com/napi-rs/napi-rs/pull/3685))
+- *(napi)* keep the callback of a failed future on the JS thread (ANT-2026-8R02R4UX, ANT-2026-WBJA37PM) ([#3830](https://github.com/napi-rs/napi-rs/pull/3830))
+- *(napi)* drop a queued async fn output before the instance it borrows (ANT-2026-8A8HXPRW) ([#3828](https://github.com/napi-rs/napi-rs/pull/3828))
+- *(napi)* finalize a disposed instance in a handle scope (ANT-2026-X66PP4N3) ([#3827](https://github.com/napi-rs/napi-rs/pull/3827))
+- *(napi)* do not take parsed JSON for a file URL (ANT-2026-NBE3C9FA) ([#3826](https://github.com/napi-rs/napi-rs/pull/3826))
+- *(napi)* free a typed array field once when reading it fails (ANT-2026-A6IH2X8X, ANT-2026-O5WIBBD5) ([#3825](https://github.com/napi-rs/napi-rs/pull/3825))
+- *(napi)* keep memory lent to JS alive while Rust views it (ANT-2026-EMLJC4D0) ([#3824](https://github.com/napi-rs/napi-rs/pull/3824))
+- *(napi)* wait for the last ThreadsafeFunction release in the finalizer ([#3823](https://github.com/napi-rs/napi-rs/pull/3823))
+
+### Other
+
+- *(napi)* use absolute links in crate README ([#3796](https://github.com/napi-rs/napi-rs/pull/3796))
+- polish Exa sponsor callout in README ([#3841](https://github.com/napi-rs/napi-rs/pull/3841))
+- add Exa as a sponsor in README ([#3840](https://github.com/napi-rs/napi-rs/pull/3840))
+
 ## [3.18.0](https://github.com/napi-rs/napi-rs/compare/napi-v3.17.0...napi-v3.18.0) - 2026-12-22
 
 ### Added
