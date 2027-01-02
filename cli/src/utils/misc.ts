@@ -1678,7 +1678,7 @@ async function readReconciliationMetadata(path: string, label: string) {
   }
 }
 
-async function canonicalizeReconciliationPath(path: string) {
+export async function canonicalizeReconciliationPath(path: string) {
   let current = resolve(path)
   const missingSegments: string[] = []
 
