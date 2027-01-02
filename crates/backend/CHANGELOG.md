@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [9.0.1](https://github.com/napi-rs/napi-rs/compare/napi-derive-backend-v9.0.0...napi-derive-backend-v9.0.1) - 2027-01-02
+
+### Fixed
+
+- *(napi)* bound how deep nested JS values are converted (ANT-2026-T7KL8LTN, ANT-2026-LUBYK235, ANT-2026-IJ5GMAZI, ANT-2026-CDQK0BNT) ([#3835](https://github.com/napi-rs/napi-rs/pull/3835))
+
 ## [9.0.0](https://github.com/napi-rs/napi-rs/compare/napi-derive-backend-v8.0.0...napi-derive-backend-v9.0.0) - 2026-12-07
 
 ### Added
