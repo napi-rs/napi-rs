@@ -4036,6 +4036,22 @@ Napi5Test('Date to chrono test', (t) => {
   )
 })
 
+Napi5Test('Invalid Date to chrono should throw', (t) => {
+  const invalid = new Date('31/12/2026')
+  t.true(Number.isNaN(invalid.getTime()))
+  for (const toMillis of [
+    chronoUtcDateToMillis,
+    chronoLocalDateToMillis,
+    chronoDateWithTimezoneToMillis,
+  ]) {
+    t.throws(() => toMillis(invalid), {
+      code: 'DateExpected',
+      message: 'Found invalid date',
+    })
+  }
+  t.is(chronoUtcDateToMillis(new Date(0)), 0)
+})
+
 Napi5Test('Get date', (t) => {
   const fixture1 = new Date('2024-02-07T18:28:18-0800')
   t.deepEqual(chronoDateFixtureReturn1(), fixture1)
