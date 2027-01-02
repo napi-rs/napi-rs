@@ -33,8 +33,8 @@
     "dist/THIRD-PARTY-LICENSE"
   ],
   "devDependencies": {
-    "@emnapi/core": "2.0.0-rc.1",
-    "@emnapi/runtime": "2.0.0-rc.1",
+    "@emnapi/core": "2.0.0-rc.2",
+    "@emnapi/runtime": "2.0.0-rc.2",
     "buffer": "^6.0.3",
     "esbuild": "^0.28.1",
     "events": "^3.3.0",
