@@ -801,10 +801,12 @@ async function createNpmDirsUnlocked(
       }
     }
 
-    if (target.abi === 'gnu') {
-      scopedPackageJson.libc = ['glibc']
-    } else if (target.abi === 'musl') {
-      scopedPackageJson.libc = ['musl']
+    if (target.platform === 'linux') {
+      if (target.abi === 'gnu' || target.abi === 'gnueabihf') {
+        scopedPackageJson.libc = ['glibc']
+      } else if (target.abi === 'musl' || target.abi === 'musleabihf') {
+        scopedPackageJson.libc = ['musl']
+      }
     }
 
     const targetPackageJson = join(targetDir, 'package.json')
