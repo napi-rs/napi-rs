@@ -31,6 +31,7 @@ impl ToTypeDef for NapiConst {
       def: format!("export const {}: {}", self.js_name, ts_type),
       js_mod: self.js_mod.to_owned(),
       js_doc: JSDoc::new(&self.comments),
+      has_hidden_constructor: false,
       type_refs: Default::default(),
     })
   }

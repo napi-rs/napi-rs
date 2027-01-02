@@ -69,6 +69,7 @@ interface TypeDefLine {
   asyncIterator?: [yieldType: string, returnType: string, nextType: string]
   js_doc?: string
   js_mod?: string
+  has_hidden_constructor?: boolean
   type_imports?: TypeImport[]
   /** `#[napi]` types `def` names by their path from the module root. */
   root_refs?: string[]
@@ -2584,6 +2585,179 @@ async function readIntermediateTypeFile(file: string) {
   })
 }
 
+function hasConstructorMember(def: string): boolean {
+  let braceDepth = 0
+  let inBlockComment = false
+  let inLineComment = false
+  let quote: "'" | '"' | undefined
+  let escaped = false
+  let atLineStart = true
+  const templateStack: Array<
+    { kind: 'template' } | { kind: 'interpolation'; braceDepth: number }
+  > = []
+
+  const skipConstructorTrivia = (start: number): number => {
+    let cursor = start
+    while (cursor < def.length) {
+      if (/\s/.test(def[cursor])) {
+        cursor += 1
+      } else if (def.startsWith('/*', cursor)) {
+        const commentEnd = def.indexOf('*/', cursor + 2)
+        if (commentEnd === -1) {
+          break
+        }
+        cursor = commentEnd + 2
+      } else if (def.startsWith('//', cursor)) {
+        const newline = def.indexOf('\n', cursor + 2)
+        if (newline === -1) {
+          break
+        }
+        cursor = newline + 1
+      } else {
+        break
+      }
+    }
+    return cursor
+  }
+
+  const isConstructorAt = (start: number): boolean => {
+    let cursor = start
+    for (const modifier of ['public', 'private', 'protected']) {
+      if (def.startsWith(modifier, cursor)) {
+        const triviaStart = cursor + modifier.length
+        const constructorStart = skipConstructorTrivia(triviaStart)
+        if (constructorStart !== triviaStart) {
+          cursor = constructorStart
+          break
+        }
+      }
+    }
+
+    const constructorQuote =
+      def[cursor] === "'" || def[cursor] === '"' ? def[cursor] : undefined
+    if (constructorQuote) {
+      cursor += 1
+    }
+    if (!def.startsWith('constructor', cursor)) {
+      return false
+    }
+    cursor += 'constructor'.length
+    if (constructorQuote) {
+      if (def[cursor] !== constructorQuote) {
+        return false
+      }
+      cursor += 1
+    }
+
+    return def[skipConstructorTrivia(cursor)] === '('
+  }
+
+  for (let index = 0; index < def.length; index += 1) {
+    const character = def[index]
+    const nextCharacter = def[index + 1]
+
+    if (inLineComment) {
+      if (character === '\n') {
+        inLineComment = false
+        atLineStart = true
+      }
+      continue
+    }
+
+    if (inBlockComment) {
+      if (character === '*' && nextCharacter === '/') {
+        inBlockComment = false
+        index += 1
+      } else if (character === '\n') {
+        atLineStart = true
+      }
+      continue
+    }
+
+    if (quote) {
+      if (escaped) {
+        escaped = false
+      } else if (character === '\\') {
+        escaped = true
+      } else if (character === quote) {
+        quote = undefined
+      }
+      continue
+    }
+
+    const templateContext = templateStack.at(-1)
+    if (templateContext?.kind === 'template') {
+      if (escaped) {
+        escaped = false
+      } else if (character === '\\') {
+        escaped = true
+      } else if (character === '`') {
+        templateStack.pop()
+      } else if (character === '$' && nextCharacter === '{') {
+        templateStack.push({ kind: 'interpolation', braceDepth: 0 })
+        index += 1
+      }
+      continue
+    }
+
+    if (character === '/' && nextCharacter === '/') {
+      inLineComment = true
+      index += 1
+      continue
+    }
+    if (character === '/' && nextCharacter === '*') {
+      inBlockComment = true
+      index += 1
+      continue
+    }
+    if (
+      atLineStart &&
+      braceDepth === 0 &&
+      templateStack.length === 0 &&
+      isConstructorAt(index)
+    ) {
+      return true
+    }
+    if (character === "'" || character === '"') {
+      quote = character
+      atLineStart = false
+      continue
+    }
+    if (character === '`') {
+      templateStack.push({ kind: 'template' })
+      atLineStart = false
+      continue
+    }
+    if (character === '\n') {
+      atLineStart = true
+      continue
+    }
+    if (/\s/.test(character)) {
+      continue
+    }
+
+    atLineStart = false
+    if (character === ';' && braceDepth === 0 && templateStack.length === 0) {
+      atLineStart = true
+    }
+    if (templateContext?.kind === 'interpolation') {
+      if (character === '{') {
+        templateContext.braceDepth += 1
+      } else if (character === '}' && templateContext.braceDepth === 0) {
+        templateStack.pop()
+      } else if (character === '}') {
+        templateContext.braceDepth -= 1
+      }
+    } else if (character === '{') {
+      braceDepth += 1
+    } else if (character === '}') {
+      braceDepth = Math.max(0, braceDepth - 1)
+    }
+  }
+
+  return false
+}
+
 function preprocessTypeDef(defs: TypeDefLine[]): Map<string, TypeDefLine[]> {
   const namespaceGrouped = new Map<string, TypeDefLine[]>()
   const classDefs = new Map<string, TypeDefLine>()
@@ -2609,6 +2783,9 @@ function preprocessTypeDef(defs: TypeDefLine[]): Map<string, TypeDefLine[]> {
       // merge `impl` into class definition
       const classDef = classDefs.get(classKey)
       if (classDef) {
+        if (def.has_hidden_constructor) {
+          classDef.has_hidden_constructor = true
+        }
         const asyncIterator = parseAsyncGeneratorImpl(def.def)
         if (asyncIterator) {
           classDef.asyncIterator = asyncIterator
@@ -2626,6 +2803,17 @@ function preprocessTypeDef(defs: TypeDefLine[]): Map<string, TypeDefLine[]> {
       }
     } else {
       group.push(def)
+    }
+  }
+
+  for (const classDef of classDefs.values()) {
+    if (
+      !classDef.has_hidden_constructor &&
+      !hasConstructorMember(classDef.def)
+    ) {
+      classDef.def = classDef.def
+        ? `protected constructor()\n${classDef.def}`
+        : 'protected constructor()'
     }
   }
 

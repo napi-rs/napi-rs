@@ -100,6 +100,7 @@ export declare class AnotherClassForEither {
 }
 
 export declare class AnotherCssStyleSheet {
+  protected constructor()
   get rules(): CssRuleList
 }
 export type AnotherCSSStyleSheet = AnotherCssStyleSheet
@@ -134,6 +135,7 @@ export type JsAssets = Assets
  * @see https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Iteration_protocols#the_async_iterator_and_async_iterable_protocols
  */
 export declare class AsyncDataSource {
+  protected constructor()
   /** Creates an async data source that yields each item with a simulated I/O delay */
   static fromData(data: Array<string>, delayMs: number): AsyncDataSource
   [globalThis.Symbol.asyncIterator](): globalThis.__NapiRsAsyncGenerator<AsyncDataSource, string, void, undefined>
@@ -165,12 +167,15 @@ export declare class Bird {
 
 /** Smoking test for type generation */
 export declare class Blake2BHasher {
+  protected constructor()
   static withKey(key: Blake2bKey): Blake2BHasher
   update(data: import("buffer").Buffer): void
 }
 export type Blake2bHasher = Blake2BHasher
 
-export declare class Blake2BKey {}
+export declare class Blake2BKey {
+  protected constructor()
+}
 export type Blake2bKey = Blake2BKey
 
 export declare class BorrowedCache {
@@ -194,9 +199,12 @@ export declare class ClassInArray {
   constructor(value: number)
 }
 
-export declare class ClassReturnInPromise {}
+export declare class ClassReturnInPromise {
+  protected constructor()
+}
 
 export declare class ClassWithFactory {
+  protected constructor()
   name: string
   static withName(name: string): ClassWithFactory
   static with4Name(name: string): Promise<ClassWithFactory>
@@ -275,12 +283,14 @@ export declare class CounterRepro {
 }
 
 export declare class CreateStringClass {
+  protected constructor()
   static new(): CreateStringClass
   createString(): string | null
   createStringResult(): string
 }
 
 export declare class CssRuleList {
+  protected constructor()
   getRules(): Array<string>
   get parentStyleSheet(): CSSStyleSheet
   get name(): string | null
@@ -366,6 +376,7 @@ export declare class DisposableNonDisposable {
 }
 
 export declare class DisposableRefHolder {
+  protected constructor()
   read(): number
   cloneRef(): DisposableRefHolder
   release(): void
@@ -402,6 +413,7 @@ export declare class DisposableResource {
 }
 
 export declare class DisposableSharedHolder {
+  protected constructor()
   read(): number
   release(): void
 }
@@ -414,6 +426,7 @@ export declare class DisposableSibling {
 }
 
 export declare class DisposableWeakHolder {
+  protected constructor()
   isAlive(): boolean
   tryGetValue(): number | null
   tryUpgrade(): boolean
@@ -515,6 +528,7 @@ export interface Fib extends globalThis.Omit<globalThis.IteratorObject<number, v
  * @see https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Iteration_protocols#the_iterator_and_iterable_protocols
  */
 export declare class Fib2 {
+  protected constructor()
   static create(seed: number): Fib2
   [globalThis.Symbol.iterator](): this
   next(...[value]: [] | [number]): globalThis.IteratorResult<number, void | undefined>
@@ -567,7 +581,9 @@ export declare class GetterSetterWithClosures {
   constructor()
 }
 
-export declare class Issue3600Empty {}
+export declare class Issue3600Empty {
+  protected constructor()
+}
 
 export declare class Issue3600Tracked {
   constructor()
@@ -592,6 +608,7 @@ export declare class Issue3602Tracked {
 }
 
 export declare class Issue3608Holder {
+  protected constructor()
   static create(): Issue3608Holder
   len(): number
   /** `Reference<T>` argument of another class. */
@@ -649,6 +666,7 @@ export declare class JsClassForEither {
 }
 
 export declare class JSOnlyMethodsClass {
+  protected constructor()
   data: string
   processData(): string
   getLength(): number
@@ -679,6 +697,7 @@ export declare class MyJsNamedClass {
 export type OriginalRustNameForJsNamedStruct = MyJsNamedClass
 
 export declare class NinjaTurtle {
+  protected constructor()
   name: string
   static isInstanceOf(value: unknown): boolean
   /** Create your ninja turtle! 🐢 */
@@ -703,6 +722,7 @@ export declare class NotWritableClass {
 }
 
 export declare class Optional {
+  protected constructor()
   static optionEnd(required: string, optional?: string | undefined | null): string
   static optionStart(optional: string | undefined | null, required: string): string
   static optionStartEnd(optional1: string | undefined | null, required: string, optional2?: string | undefined | null): string
@@ -782,6 +802,7 @@ export declare class SleepOverlapProbe {
  * cancels, and let `compute` finish afterwards.
  */
 export declare class SpawnedAsyncTask {
+  protected constructor()
   /** Whether `compute` has started, so a cancel can no longer take the work. */
   isExecuting(): boolean
   /** Returns whether `AsyncWorkPromise::cancel` succeeded. */
@@ -795,6 +816,7 @@ export declare class SpawnedAsyncTask {
  * not enumerable, not configurable) unless a flag is written out.
  */
 export declare class StaticPropertyFlags {
+  protected constructor()
   static defaultFlags(): number
   static writableConfigurable(): number
   static enumerableOnly(): number
@@ -819,7 +841,9 @@ export declare class SymbolNamedFields {
   constructor(value: number, label: string)
 }
 
-export declare class Thing {}
+export declare class Thing {
+  protected constructor()
+}
 
 export declare class ThingList {
   constructor()

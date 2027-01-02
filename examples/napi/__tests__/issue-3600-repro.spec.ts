@@ -57,6 +57,7 @@ for (const [name, convert] of emptyConversions) {
     t.is(issue3600EmptyDropped() - before, 10)
 
     // The no-constructor stub only throws when the factory flag is reset.
+    // @ts-expect-error: no Rust constructor, so the declared constructor is protected
     t.throws(() => new Issue3600Empty(), {
       message: 'Class contains no `constructor`, can not new it!',
     })
