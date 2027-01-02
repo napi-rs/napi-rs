@@ -11,7 +11,8 @@
   },
   "bin": {
     "napi": "./dist/cli.js",
-    "napi-raw": "./cli.mjs"
+    "napi-raw": "./cli.mjs",
+    "cli": "./dist/cli.js"
   },
   "main": "./dist/index.cjs",
   "module": "./dist/index.js",
