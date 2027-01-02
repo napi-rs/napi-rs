@@ -29,4 +29,12 @@ fn main() {
   if !wasm || target == "wasm32-wasip1-threads" {
     println!("cargo::rustc-cfg=napi_runtime_os_threads");
   }
+  // The `#[napi]` exports write their type definitions only while this crate
+  // compiles. `napi build` recompiles a cached crate through these variables,
+  // as `napi_build::setup()` does for an addon crate; without them a cached
+  // build leaves the exports out of the generated declarations and loaders.
+  if std::env::var_os("CARGO_FEATURE_NAPI_BACKEND").is_some() {
+    println!("cargo::rerun-if-env-changed=NAPI_TYPE_DEF_TMP_FOLDER");
+    println!("cargo::rerun-if-env-changed=NAPI_FORCE_BUILD_NAPI_ASYNC_RUNTIME");
+  }
 }

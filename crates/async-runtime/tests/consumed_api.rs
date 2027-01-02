@@ -131,6 +131,7 @@ fn consumed_api_signatures_are_stable() {
 fn napi_adapter_feature_surfaces_compile() {
   let _: fn(RuntimeOptions) -> napi::Result<()> = napi_async_runtime::install;
   let _: fn(RuntimeOptions) -> napi::Result<()> = napi_async_runtime::install_exact;
+  let _: fn() = napi_async_runtime::mark_process_exiting;
   let flavor: napi_async_runtime::BindingRuntimeFlavor = RuntimeFlavor::CurrentThread.into();
   let _: RuntimeFlavor = flavor.into();
 

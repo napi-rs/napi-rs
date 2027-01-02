@@ -9,16 +9,23 @@ addon's `AsyncRuntime` backend (napi's `async-runtime` SPI).
 - **Scheduler** (always compiled, napi-free). Exposed at the crate root:
   `spawn`, `try_spawn`, `spawn_detached`, `spawn_blocking`, `block_on`,
   `sleep_until`, `configure`/`configure_partial`/`configured_options`,
-  `start`/`shutdown`, metrics (`metrics`/`reset_metrics`), config parsing
-  helpers (`parse_thread_count`, `resolve_thread_count`,
-  `resolve_drain_linger`), and the host driver SPIs (`CurrentThreadTaskDriver`,
-  `TimerDriver`).
+  `start`/`shutdown`, `set_worker_exit_hook`, metrics
+  (`metrics`/`reset_metrics`), config parsing helpers (`parse_thread_count`,
+  `resolve_thread_count`, `resolve_drain_linger`), and the host driver SPIs
+  (`CurrentThreadTaskDriver`, `TimerDriver`).
+- **Runnable gauges** (cargo feature `runnable-gauges`, on by default). The
+  live queued and active runnable counts and their high-water marks in
+  `metrics()` and `getAsyncRuntimeMetrics()`. Each update is a shared atomic on
+  the per-runnable hot path, so a build without the feature skips them and
+  these four fields read 0. Spawns, completions, schedules and polls are
+  always counted.
 - **napi adapter** (cargo feature `napi`, on by default). Composed from
   granular features so addons can opt into only the JS surface they ship:
   - `napi-backend`: `SharedAsyncRuntime` (`AsyncRuntime` SPI backend),
     `BindingRuntimeFlavor`, `install(options)` (resolves
-    `NAPI_RUNTIME_DRAIN_LINGER_US`), and `install_exact(options)` (no
-    adapter-side env reads).
+    `NAPI_RUNTIME_DRAIN_LINGER_US`), `install_exact(options)` (no
+    adapter-side env reads), and `mark_process_exiting()` (see
+    "Lifecycle" below).
   - `napi-task-host` (implies `napi-backend`): `BindingHostRegistration`,
     `NativeCurrentThreadTaskHost`, and contract version 4's task-host exports
     (`reserveCurrentThreadHostRegistration`, `registerCurrentThreadTaskHost`,
@@ -87,16 +94,65 @@ CurrentThread builds.
   single strike); three consecutive live-host failures evict the host;
   eviction is decided only by `Status::Closing` or the liveness probe, never
   by message text; relay ids are never reused while referable.
-- **Blocking admission.** The blocking cap is `worker_threads - 1`: one
+- **Blocking admission.** The blocking cap is one less than the async lanes
+  (`RuntimeOptions::async_lanes`, all `worker_threads` by default): one
   execution lane always stays available for runnable futures and timer
   service. There is no hidden reserve worker, and napi never creates fallback
   threads when `spawn_blocking` declines.
+- **Idle spin.** A MultiThread drainer that runs out of work lingers for
+  `RuntimeOptions::drain_linger` (500 us by default) before it gives its
+  worker back. Before it parks, one drainer at a time spins for a tenth of
+  that (at most 100 us), so a push from another thread (the JS thread with a
+  hook result, a file reader) needs no wake. This pays only when work comes
+  during the spin, so the scheduler keeps the share of recent spins that
+  found work, an average weighted toward the last ~8. A drainer spins while
+  that share is at least one half and parks at once below it; every 8th
+  skipped spin still runs, so the share can rise again. Once spins are off
+  only these probes raise it, so the real cutoff is soft, near a 0.7-0.8 hit
+  rate. Fast JS hooks, where almost every spin finds work, keep the spin;
+  slow file reads, where most spins find nothing, mostly skip it.
+- **Waking from outside the pool.** Once the pool runs, a thread that is not
+  a pool worker (the JS thread with a hook result or a promise, a host's file
+  reader) never locks and never waits when it spawns, wakes a task or
+  submits blocking work. A browser main thread may not wait at all:
+  `memory.atomic.wait` traps there. Such a thread pushes to the lock-free
+  queue, then either sees a spinning or already woken drainer (nothing to
+  do), or claims the lingering drainer that started waiting last (each
+  worker has one slot; one compare-exchange) and unparks it, or sees that
+  nobody is parked and every lane runs a drainer (nothing to do: each
+  drainer looks at the queue again before it stops), or hands the rest of
+  the wake to the wake helper: one thread per runtime, started with the
+  pool, that takes the parked-driver registry lock and starts drainers
+  through Rayon, whose sleep protocol locks to wake a sleeping worker.
+  Blocking work goes to the helper's lock-free inbox, and the helper queues
+  it. Parkers sleep in `std::thread::park`, so `unpark` is an atomic swap
+  plus one thread wake (a futex wake on Linux, Windows and wasm, a semaphore
+  signal on Apple) and takes no lock. Admission is an atomic count; a task
+  publishes its abort handle under the generation lock at its first poll, on
+  the thread that polls it (a pool thread; the host thread under
+  `CurrentThread`). No wake is lost: every driver that can sleep marks
+  itself (lingering slot, registry count, active drainer count) before its
+  last look at the queue, every push makes the queue entry visible before it
+  reads those marks (SeqCst fences on both sides), and the helper's counter
+  and inbox are read after its permit is consumed. A thread outside the pool
+  can still lock or wait at lifecycle edges: the first submission builds the
+  pool under the controller lock; a spawn that races a stop or start takes that lock too;
+  when a shutdown on another thread drops its executor reference while this
+  thread wakes a task, this thread may drop the last one and the pool with
+  it; and dropping a polled `Sleep` (from `sleep_until`) takes the timer
+  lock to cancel its timer.
 - **Lifecycle.** `shutdown` closes admission, waits for the scheduler
   generation to quiesce, JOINS native workers (TLS destructors retire inside
   the barrier), and releases active resources before returning; generation
   identities fail closed before u64 reuse. Detached-task semantics match
   tokio: dropping a `JoinHandle` detaches, and shutdown may cancel accepted
-  work by dropping futures.
+  work by dropping futures. At a real process exit the join only makes the
+  process wait while each worker runs its thread teardown, one at a time
+  under allocators such as mimalloc. A host that knows the process is exiting
+  (for example the main thread's `exit` event with `process._exiting`) calls
+  `mark_process_exiting()`; the adapter's environment-teardown `shutdown`
+  then returns at once on native and leaves the workers parked for the
+  process exit to end.
 - **Threadless wasm** (`wasm32-wasip1`, `wasm32-unknown-unknown`): no threads,
   no `Atomics.wait`. `MultiThread` is rejected at `validate()` there. A
   `block_on` park that provably can never be woken fails loudly with the typed
@@ -126,14 +182,36 @@ CurrentThread builds.
   cannot depend on this crate. Work a host runs on its own threads, outside
   this scheduler, is not covered.
 
+## Rules for code on MultiThread
+
+Futures, blocking closures and Rayon jobs share one Rayon pool. A worker that
+waits in a Rayon call (`join`, `scope`, `par_iter`, `install`) does not sleep:
+Rayon gives it other queued jobs, and one of them can be a drain job that polls
+other futures and runs blocking closures on top of the waiting code. A busy
+drain frame can also run one pending Rayon job in place. So work stacks on one
+thread, the code below continues only after everything above it returns, and a
+parked worker keeps the lane of every drain frame on its stack. The scheduler
+does not prevent this; code that runs on the pool follows these rules:
+
+1. **A worker waits only for the OS.** A blocking closure, a Rayon job, a poll
+   or a `Drop` must not wait for a future, a task, a JS callback, or a channel
+   or lock that only those feed, and must not call `block_on`.
+2. **No blocking lock across a Rayon call, a `block_on` or an `.await`.** Work
+   stacked on the thread may take the same lock and never return. An async
+   lock is fine: a task that wants it gets `Pending`.
+3. **A Rayon job is plain CPU or file work.** Await what it needs first and
+   pass the value in.
+4. **Across a Rayon call the thread is not yours.** Thread-local borrows,
+   tracing spans and timings can see the work stacked above.
+
 ## Running MultiThread on `wasm32-wasip1-threads`
 
 Everything below is the host's job. The crate adds one wasm-specific export,
-and only on this target: `napi_wasm_runtime_pool_workers() -> u32`, the pool
-threads the runtime will still spawn: the configured MultiThread
-`worker_threads`, 0 under CurrentThread (which is also the wasm default before
-any configure), and 0 once a backend has started, because its pool threads
-already exist. It reads an atomic and never takes a lock. The generated
+and only on this target: `napi_wasm_runtime_pool_workers() -> u32`, the
+threads the runtime will still spawn with its pool: the configured MultiThread
+`worker_threads` plus the wake helper, 0 under CurrentThread (which is also
+the wasm default before any configure), and 0 once a backend has started,
+because its threads already exist. It reads an atomic and never takes a lock. The generated
 `@napi-rs/cli` threaded Node loader reads it once the module loaded (and, with
 `napi.wasm.asyncRuntime`, after each successful `configureAsyncRuntime`) and
 keeps that many loaded Workers idle in the emnapi pool, so the first
@@ -148,18 +226,19 @@ MultiThread call does not boot its pool threads from scratch (cli
   (`os.availableParallelism()`, `navigator.hardwareConcurrency`) and pass it
   through `configure` / `configure_partial` before the first async call. The
   crate never probes the CPU count on wasm.
-- **Budget `worker_threads + 1` threads.** The first `sleep_until` lazily
-  spawns one non-Rayon timekeeper thread — one more Node Worker than the pool
-  size suggests.
+- **Budget `worker_threads + 2` threads.** The wake helper starts with the
+  pool, and the first `sleep_until` lazily spawns one non-Rayon timekeeper
+  thread: two more Node Workers than the pool size suggests.
 - **Route through the `try_*` family.** `try_spawn`, `try_spawn_blocking` and
   `try_block_on_dyn` return the pool-build failure (`EAGAIN`, no SAB, a Worker
   that never boots) as an `Err`. The infallible helpers panic instead, and
   `panic = "abort"` makes that a dead instance.
-- **Never from a browser main thread.** Under MultiThread, `block_on`,
-  shutdown's idle barrier and the worker join all park the calling thread on
-  `memory.atomic.wait32`. A browser main thread may not do that — emnapi
-  answers `napi_would_deadlock` — so the threaded artifact is a Node /
-  WebContainer target today. Inside a Worker it is fine.
+- **No `block_on` or shutdown from a browser main thread.** Spawning, waking
+  and submitting blocking work never wait there (see "Waking from outside the
+  pool"), so a page's main thread can run builds. But under MultiThread,
+  `block_on`, shutdown's idle barrier and the worker join park the calling
+  thread on `memory.atomic.wait32`, which a browser main thread may not do
+  (emnapi answers `napi_would_deadlock`). Inside a Worker it is fine.
 - **Panics abort.** Both WASI targets are `panic = "abort"`, so this crate's
   containment (`catch_unwind` around task polls, closure drops and host
   callbacks) never catches anything there: a user panic takes the instance
